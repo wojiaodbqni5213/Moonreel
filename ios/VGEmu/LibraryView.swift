@@ -1,0 +1,150 @@
+// VGEmu iOS — 游戏库（App 既是解压器又是启动器：导入 ZIP → 解压 → 识别引擎 → 启动）
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct LibraryItem: Identifiable, Hashable {
+    let id = UUID()
+    let title: String
+    let root: String
+    let engine: String
+}
+
+final class LibraryModel: ObservableObject {
+    @Published var games: [LibraryItem] = []
+    @Published var importing = false
+    @Published var status: String?
+    let libraryRoot: String
+
+    init() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        libraryRoot = docs.appendingPathComponent("Library").path
+        try? FileManager.default.createDirectory(atPath: libraryRoot, withIntermediateDirectories: true)
+        reload()
+    }
+
+    func reload() {
+        let raw = VGScanLibrary(libraryRoot)
+        var out: [LibraryItem] = []
+        for d in raw {
+            guard let title = d["title"] as? String, let path = d["path"] as? String else { continue }
+            let engine = d["engine"] as? String ?? ""
+            out.append(LibraryItem(title: title, root: path, engine: engine))
+        }
+        games = out
+    }
+
+    func importArchive(_ url: URL) {
+        if importing { return }
+        importing = true
+        status = "正在导入 \(url.lastPathComponent)…"
+        let root = libraryRoot
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            // 先拷贝到临时目录（流式拷贝，避免把大压缩包读进内存），后台解压期间不依赖安全作用域
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("import_\(UUID().uuidString).zip")
+            var archivePath = url.path
+            do {
+                try FileManager.default.copyItem(at: url, to: tmp)
+                archivePath = tmp.path
+            } catch {
+                // 拷贝失败（例如已在沙盒内）则直接使用原路径
+            }
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            var err: NSString?
+            let ok = VGImportArchive(archivePath, root, &err)
+            if archivePath == tmp.path {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+            DispatchQueue.main.async {
+                self.importing = false
+                if ok {
+                    self.status = nil
+                    self.reload()
+                } else {
+                    self.status = "导入失败：\((err as String?) ?? "未知错误")"
+                }
+            }
+        }
+    }
+}
+
+struct LibraryView: View {
+    @StateObject private var model = LibraryModel()
+    @State private var showImporter = false
+    @State private var path: [LibraryItem] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            List {
+                if model.games.isEmpty {
+                    Section {
+                        Text("还没有游戏。点右上角「+」选择 ZIP 压缩包，或在「文件」App 里把压缩包分享到 VGEmu。")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(model.games) { g in
+                    Button {
+                        path.append(g)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(g.title)
+                                    .font(.headline)
+                                Text(g.engine.isEmpty ? "未识别引擎" : "引擎：\(g.engine)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if g.engine.isEmpty {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Image(systemName: "play.circle.fill")
+                                    .font(.title2)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("VGEmu")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                }
+            }
+            .overlay {
+                if model.importing {
+                    ProgressView(model.status ?? "导入中…")
+                        .padding(20)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                } else if let s = model.status {
+                    VStack {
+                        Spacer()
+                        Text(s)
+                            .font(.footnote)
+                            .padding(12)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                            .padding(.bottom, 24)
+                    }
+                }
+            }
+            .navigationDestination(for: LibraryItem.self) { g in
+                GameScreen(game: g)
+            }
+        }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.zip], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let u = urls.first {
+                model.importArchive(u)
+            }
+        }
+        .onOpenURL { url in
+            model.importArchive(url)
+        }
+        .onAppear { model.reload() }
+    }
+}

@@ -1,0 +1,127 @@
+// VGEmu iOS — Swift ↔ C++ core 桥接实现（ObjC++）
+#import "CoreBridge.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "GlyphRaster.h"
+#include "vgemu/cmvs_engine.h"
+#include "vgemu/engine.h"
+#include "vgemu/fsutil.h"
+#include "vgemu/library.h"
+#include "vgemu/ps2a_vm.h"
+
+using namespace vgemu;
+
+@implementation VGGameSession {
+    std::unique_ptr<IEngine> _holder;
+    CmvsEngine *_cmvs;
+    std::string _root;
+    Frame _frame;
+    AudioChunk _audio;
+    int _serial;
+    NSString *_lastError;
+}
+
+- (nullable instancetype)initWithRoot:(NSString *)root {
+    self = [super init];
+    if (!self) return nil;
+    _root = std::string(root.UTF8String ?: "");
+    auto eng = EngineRegistry::instance().create("cmvs");
+    if (!eng) {
+        _lastError = @"cmvs engine not registered";
+        return nil;
+    }
+    _cmvs = static_cast<CmvsEngine *>(eng.get());
+    _holder = std::move(eng);
+    _cmvs->set_glyph_raster(make_ios_glyph_raster());
+    _serial = 0;
+    return self;
+}
+
+- (BOOL)startGame:(NSString * _Nullable * _Nullable)errorOut {
+    if (!_cmvs) {
+        if (errorOut) *errorOut = @"engine not created";
+        return NO;
+    }
+    GameSource src = make_dir_source(_root);
+    std::string err;
+    if (!_cmvs->start(src, &err)) {
+        _lastError = [NSString stringWithUTF8String:err.c_str()] ?: @"start failed";
+        if (errorOut) *errorOut = _lastError;
+        return NO;
+    }
+    // 真实交互：关闭自动点击
+    if (_cmvs->vm()) _cmvs->vm()->auto_click = false;
+    _lastError = @"";
+    return YES;
+}
+
+- (BOOL)stepFrame:(int * _Nullable)rateOut channels:(int * _Nullable)channelsOut {
+    if (!_cmvs) return NO;
+    _frame = Frame{};
+    _audio = AudioChunk{};
+    if (!_cmvs->step(_frame, _audio)) {
+        std::string e = _cmvs->last_error();
+        _lastError = [NSString stringWithUTF8String:e.c_str()] ?: @"step failed";
+        return NO;
+    }
+    if (rateOut) *rateOut = _audio.sample_rate > 0 ? _audio.sample_rate : 44100;
+    if (channelsOut) *channelsOut = _audio.channels > 0 ? _audio.channels : 2;
+    ++_serial;
+    return YES;
+}
+
+- (const void *)framePixels { return _frame.rgba.empty() ? NULL : _frame.rgba.data(); }
+- (int)frameWidth { return _frame.width; }
+- (int)frameHeight { return _frame.height; }
+- (int)frameSerial { return _serial; }
+- (BOOL)exited { return _cmvs && _cmvs->exited(); }
+- (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
+- (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
+- (NSUInteger)audioSamples { return (NSUInteger)_audio.pcm.size(); }
+- (NSString *)lastError { return _lastError ?: @""; }
+
+- (void)setPointerX:(int)x y:(int)y {
+    if (_cmvs && _cmvs->vm()) _cmvs->vm()->set_pointer(x, y);
+}
+- (void)pressAction:(int)action down:(BOOL)down {
+    if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
+}
+- (void)pressFunctionKey:(int)key {
+    if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);
+}
+
+@end
+
+NSArray<NSDictionary<NSString *, id> *> *VGScanLibrary(NSString *libraryRoot) {
+    NSMutableArray *arr = [NSMutableArray array];
+    if (!libraryRoot) return arr;
+    for (const auto &g : scan_library(std::string(libraryRoot.UTF8String))) {
+        NSString *title = [NSString stringWithUTF8String:g.title.c_str()] ?: @"";
+        NSString *path = [NSString stringWithUTF8String:g.path.c_str()] ?: @"";
+        NSString *engine = [NSString stringWithUTF8String:g.engine.c_str()] ?: @"";
+        [arr addObject:@{
+            @"title": title,
+            @"path": path,
+            @"engine": engine,
+            @"score": @(g.score),
+        }];
+    }
+    return arr;
+}
+
+BOOL VGImportArchive(NSString *archivePath, NSString *libraryRoot, NSString * _Nullable * _Nullable errorOut) {
+    if (!archivePath || !libraryRoot) {
+        if (errorOut) *errorOut = @"invalid arguments";
+        return NO;
+    }
+    std::string err;
+    LibraryGame out;
+    bool ok = import_archive(std::string(archivePath.UTF8String), std::string(libraryRoot.UTF8String), &out, &err);
+    if (!ok) {
+        if (errorOut) *errorOut = [NSString stringWithUTF8String:err.c_str()] ?: @"import failed";
+    }
+    return ok ? YES : NO;
+}

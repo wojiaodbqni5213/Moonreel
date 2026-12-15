@@ -1,0 +1,996 @@
+// VGEmu core 自测工具
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "vgemu/audio.h"
+#include "vgemu/cmvs_engine.h"
+#include "vgemu/cmvs_render.h"
+#include "vgemu/cmv.h"
+#include "vgemu/cpz.h"
+#include "vgemu/engine.h"
+#include "vgemu/fsutil.h"
+#include "vgemu/library.h"
+#include "vgemu/pb3.h"
+#include "vgemu/ps2a_vm.h"
+#include "vgemu/zip.h"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+using namespace vgemu;
+
+// ---------------- 测试用字形光栅（Windows GDI，CP932 字符 → alpha 掩码） ----------------
+static GlyphRaster make_glyph_raster() {
+#ifdef _WIN32
+    struct GdiState {
+        HDC dc = nullptr;
+        HFONT font = nullptr;
+        HBITMAP bmp = nullptr;
+        void* bits = nullptr;
+        int size = -1, dim = 0;
+    };
+    static GdiState st;
+    return [](uint32_t code, int size, GlyphBitmap& out) -> bool {
+        int dim = size + 4;
+        if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
+        if (st.size != size || st.dim != dim) {
+            if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
+            if (st.font) { DeleteObject(st.font); st.font = nullptr; }
+            st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                  FIXED_PITCH | FF_MODERN, L"MS Gothic");
+            if (!st.font)
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      DEFAULT_PITCH, L"MS Gothic");
+            BITMAPINFO bi;
+            std::memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = dim;
+            bi.bmiHeader.biHeight = -dim;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            st.bmp = CreateDIBSection(st.dc, &bi, DIB_RGB_COLORS, &st.bits, nullptr, 0);
+            st.size = size;
+            st.dim = dim;
+        }
+        if (!st.bmp) return false;
+        wchar_t wc[2] = {0, 0};
+        int wn = 0;
+        if (code <= 0xff) {
+            char b = (char)code;
+            wn = MultiByteToWideChar(932, 0, &b, 1, wc, 2);
+        } else {
+            char b[2] = {(char)(code >> 8), (char)(code & 0xff)};
+            wn = MultiByteToWideChar(932, 0, b, 2, wc, 2);
+        }
+        if (wn <= 0) return false;
+        HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
+        HGDIOBJ oldfont = SelectObject(st.dc, st.font);
+        RECT rc = {0, 0, dim, dim};
+        HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        FillRect(st.dc, &rc, black);
+        SetBkMode(st.dc, TRANSPARENT);
+        SetTextColor(st.dc, RGB(255, 255, 255));
+        TextOutW(st.dc, 2, 2, wc, wn);
+        GdiFlush();
+        out.width = dim;
+        out.height = dim;
+        out.alpha.resize((size_t)dim * (size_t)dim);
+        const uint8_t* px = (const uint8_t*)st.bits;
+        for (int i = 0; i < dim * dim; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
+        SelectObject(st.dc, oldfont);
+        SelectObject(st.dc, oldbmp);
+        return true;
+    };
+#else
+    return GlyphRaster();
+#endif
+}
+
+static void render_frame_with_glyphs(const Ps2aVm& vm, int w, int h, Frame& frame, const ImageFetch& fetch) {
+    static GlyphRaster gr = make_glyph_raster();
+    render_vm_frame(vm, w, h, frame, fetch, gr);
+}
+
+// ---------------- 最小 PNG 写出（不压缩 stored deflate，仅测试用） ----------------
+static uint32_t crc_table[256];
+static bool crc_ready = false;
+static void crc_init() {
+    if (crc_ready) return;
+    for (uint32_t n = 0; n < 256; ++n) {
+        uint32_t c = n;
+        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+        crc_table[n] = c;
+    }
+    crc_ready = true;
+}
+static uint32_t crc32_buf(const uint8_t* p, size_t n, uint32_t crc = 0) {
+    crc_init();
+    uint32_t c = crc ^ 0xffffffffu;
+    for (size_t i = 0; i < n; ++i) c = crc_table[(c ^ p[i]) & 0xff] ^ (c >> 8);
+    return c ^ 0xffffffffu;
+}
+static uint32_t adler32_buf(const uint8_t* p, size_t n) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; ++i) {
+        a = (a + p[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+static void put_be32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back((uint8_t)(x >> 24)); v.push_back((uint8_t)(x >> 16));
+    v.push_back((uint8_t)(x >> 8)); v.push_back((uint8_t)x);
+}
+static void png_chunk(std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& data) {
+    put_be32(out, (uint32_t)data.size());
+    size_t start = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), data.begin(), data.end());
+    uint32_t crc = crc32_buf(out.data() + start, out.size() - start);
+    put_be32(out, crc);
+}
+static bool write_png(const std::string& path, const Frame& f) {
+    if (f.width <= 0 || f.height <= 0) return false;
+    std::vector<uint8_t> raw;
+    raw.reserve((size_t)f.height * ((size_t)f.width * 4 + 1));
+    for (int y = 0; y < f.height; ++y) {
+        raw.push_back(0);
+        const uint8_t* row = f.rgba.data() + (size_t)y * f.width * 4;
+        raw.insert(raw.end(), row, row + (size_t)f.width * 4);
+    }
+    std::vector<uint8_t> z;
+    z.push_back(0x78); z.push_back(0x01);
+    size_t pos = 0;
+    while (pos < raw.size() || raw.empty()) {
+        size_t n = std::min<size_t>(65535, raw.size() - pos);
+        bool last = pos + n >= raw.size();
+        z.push_back(last ? 1 : 0);
+        z.push_back((uint8_t)(n & 0xff)); z.push_back((uint8_t)(n >> 8));
+        z.push_back((uint8_t)(~n & 0xff)); z.push_back((uint8_t)((~n >> 8) & 0xff));
+        z.insert(z.end(), raw.begin() + pos, raw.begin() + pos + n);
+        pos += n;
+        if (raw.empty()) break;
+    }
+    put_be32(z, adler32_buf(raw.data(), raw.size()));
+    std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    std::vector<uint8_t> ihdr;
+    put_be32(ihdr, (uint32_t)f.width);
+    put_be32(ihdr, (uint32_t)f.height);
+    ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});
+    png_chunk(out, "IHDR", ihdr);
+    png_chunk(out, "IDAT", z);
+    png_chunk(out, "IEND", {});
+    return write_file_utf8(path, out.data(), out.size());
+}
+
+static uint64_t fnv1a(const uint8_t* p, size_t n) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+    return read_file_utf8(path, out);
+}
+
+static std::string dirname_of(const std::string& p) {
+    size_t s = p.find_last_of("/\\");
+    return s == std::string::npos ? "." : p.substr(0, s);
+}
+
+static int run_cli(int argc, char** argv) {
+    if (argc < 2) {
+        std::cerr << "usage:\n"
+                     "  vgtest engines\n"
+                     "  vgtest pb3 <file.pb3> [--base-dir=DIR]\n"
+                     "  vgtest cpz-info <pack.cpz>\n"
+                     "  vgtest cpz-extract <pack.cpz> <name> <out.bin>\n"
+                     "  vgtest probe <game_dir>\n"
+                     "  vgtest cmvs-image <game_dir> <pack> <name>\n"
+                     "  vgtest ps2a-run <script_dir/start.ps3> <story.ps3> [--max-sys=N] [--seed-slots] [--quiet]\n"
+                     "  vgtest cmvs-run <game_dir> [--story=X.ps3 [--seed-slots]] [--sys=N | --frames=N] [--out=frame.png] [--dump]\n"
+                     "  vgtest zip-list <archive.zip>\n"
+                     "  vgtest zip-extract <archive.zip> <out_dir>\n"
+                     "  vgtest import <archive.zip> <library_dir>\n"
+                     "  vgtest library-scan <library_dir>\n";
+        return 2;
+    }
+    std::string cmd = argv[1];
+    if (cmd == "engines") {
+        for (auto& id : EngineRegistry::instance().ids())
+            std::cout << id << "  " << EngineRegistry::instance().display_name(id) << "\n";
+        return 0;
+    }
+    if (cmd == "pb3") {
+        if (argc < 3) return 2;
+        std::string path = argv[2];
+        std::string base_dir = dirname_of(path);
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--base-dir=", 0) == 0) base_dir = a.substr(11);
+        }
+        std::vector<uint8_t> raw;
+        if (!read_file(path, raw)) { std::cerr << "cannot read " << path << "\n"; return 1; }
+        Pb3BaseLoader loader = [base_dir](const std::string& name, std::vector<uint8_t>& out) {
+            return read_file(base_dir + "/" + name, out);
+        };
+        Image img;
+        std::string err;
+        if (!pb3_decode(raw.data(), raw.size(), img, loader, &err)) {
+            std::cout << "FAIL " << path << " : " << err << "\n";
+            return 1;
+        }
+        uint64_t h = fnv1a(img.bgra.data(), img.bgra.size());
+        std::printf("OK %d %d %d %016llx\n", img.width, img.height, img.has_alpha ? 1 : 0,
+                    (unsigned long long)h);
+        return 0;
+    }
+    if (cmd == "cpz-info") {
+        if (argc < 3) return 2;
+        CpzArchive arc;
+        std::string err;
+        if (!arc.open(argv[2], &err)) { std::cerr << "FAIL " << err << "\n"; return 1; }
+        auto& h = arc.header();
+        std::cout << "ver=" << h.version << " dirs=" << h.dir_count << " files=" << arc.file_count()
+                  << " MK=0x" << std::hex << h.master_key << std::dec << "\n";
+        return 0;
+    }
+    if (cmd == "cpz-extract") {
+        if (argc < 5) return 2;
+        CpzArchive arc;
+        std::string err;
+        if (!arc.open(argv[2], &err)) { std::cerr << "FAIL " << err << "\n"; return 1; }
+        std::vector<uint8_t> out;
+        if (!arc.extract_by_name(argv[3], out)) { std::cerr << "FAIL extract\n"; return 1; }
+        if (!write_file_utf8(argv[4], out.data(), out.size())) { std::cerr << "FAIL write\n"; return 1; }
+        std::cout << "OK " << out.size() << "\n";
+        return 0;
+    }
+    if (cmd == "ps2a-run") {
+        if (argc < 4) return 2;
+        std::string start_path = argv[2];
+        std::string story = argv[3];
+        std::string dir = dirname_of(start_path);
+        long long max_sys = 120000;
+        bool seed_slots = false, quiet = false;
+        for (int i = 4; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--max-sys=", 0) == 0) max_sys = atoll(a.c_str() + 10);
+            else if (a == "--seed-slots") seed_slots = true;
+            else if (a == "--quiet") quiet = true;
+        }
+        std::vector<uint8_t> raw;
+        if (!read_file(start_path, raw)) { std::cerr << "cannot read " << start_path << "\n"; return 1; }
+        auto sc = std::make_shared<Ps2aScript>();
+        std::string err;
+        if (!sc->parse(raw.data(), raw.size(), &err)) { std::cerr << "parse: " << err << "\n"; return 1; }
+        Ps2aVm vm(sc);
+        vm.load_script_cb = [dir](const std::string& name, std::vector<uint8_t>& out) {
+            std::string base = name;
+            size_t p = base.find_last_of("/\\");
+            if (p != std::string::npos) base = base.substr(p + 1);
+            return read_file(dir + "/" + base, out);
+        };
+        vm.script_redirect_cb = [story](const std::string& name) {
+            std::string low = name;
+            for (auto& c : low) c = (char)tolower((unsigned char)c);
+            return low == "main.ps3" ? story : name;
+        };
+        vm.image_exists_cb = [](const std::string&) { return true; };
+        vm.on_text_cb = [quiet](int slot, const std::string& txt) {
+            if (!quiet) std::printf("TEXT[win %d]: %s\n", slot, txt.c_str());
+        };
+        uint64_t step_limit = 40000000ULL;
+        uint64_t last_key = ~0ULL;
+        int same = 0;
+        bool seeded = false;
+        while (vm.steps < step_limit) {
+            uint64_t sys_before = vm.sys_calls;
+            if (!vm.pump_one(&err)) {
+                std::printf("VM ERROR at slot=%d pc=%#x: %s\n", vm.slot, vm.pc, err.c_str());
+                return 1;
+            }
+            if (seed_slots && !seeded && vm.img() && vm.img()->name == story) {
+                for (int i = 0; i < 8; ++i) vm.set_int((uint32_t)(0xc8 + i * 0xa), -1);
+                seeded = true;
+            }
+            if (vm.sys_calls != sys_before) {
+                uint64_t key = ((uint64_t)vm.slot << 40) ^ ((uint64_t)vm.pending_pc << 8) ^ vm.pending_cmd;
+                if (key == last_key) ++same; else { last_key = key; same = 1; }
+                if (same == 300) { vm.input_released_set.insert(0); vm.input_released_set.insert(20); same = 0; }
+            }
+            if ((long long)vm.sys_calls >= max_sys) break;
+        }
+        std::printf("done: steps=%llu sys=%llu texts=%zu slot=%d pc=%#x [%s]\n",
+                    (unsigned long long)vm.steps, (unsigned long long)vm.sys_calls, vm.text_log.size(),
+                    vm.slot, vm.pc, vm.img() ? vm.img()->name.c_str() : "?");
+        return 0;
+    }
+    if (cmd == "cmvs-run") {
+        if (argc < 3) return 2;
+        std::string game_dir = argv[2];
+        std::string story;  // 默认不重定向 main.ps3，走真实启动流程（标题画面）；测试剧情可传 --story=sir0200.ps3 --seed-slots
+        std::string out_png = "frame.png";
+        long long max_sys = 120000;
+        int frames = 0;
+        bool seed = false, quiet = false, dump = false;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--story=", 0) == 0) story = a.substr(8);
+            else if (a.rfind("--sys=", 0) == 0) max_sys = atoll(a.c_str() + 6);
+            else if (a.rfind("--frames=", 0) == 0) frames = atoi(a.c_str() + 9);
+            else if (a.rfind("--out=", 0) == 0) out_png = a.substr(6);
+            else if (a == "--seed-slots") seed = true;
+            else if (a == "--quiet") quiet = true;
+            else if (a == "--dump") dump = true;
+        }
+        GameSource src = make_dir_source(game_dir);
+        auto eng = EngineRegistry::instance().create("cmvs");
+        auto* cmvs = static_cast<CmvsEngine*>(eng.get());
+        if (!story.empty()) cmvs->set_story_override(story, seed);
+        cmvs->set_glyph_raster(make_glyph_raster());
+        std::string err;
+        if (!cmvs->start(src, &err)) {
+            std::cerr << "start FAIL: " << err << "\n";
+            return 1;
+        }
+        Ps2aVm* vm = cmvs->vm();
+        vm->frame_capture_cb = [cmvs](std::vector<uint8_t>& rgba, int& w, int& h) {
+            Frame f;
+            static GlyphRaster gr = make_glyph_raster();
+            render_vm_frame(*cmvs->vm(), 1280, 720, f,
+                            [cmvs](const std::string& n) { return cmvs->fetch_image(n); }, gr);
+            rgba = f.rgba;
+            w = f.width;
+            h = f.height;
+            return true;
+        };
+        if (const char* penv = std::getenv("VG_POINTER")) {
+            int px = 0, py = 0;
+            if (std::sscanf(penv, "%d,%d", &px, &py) == 2) vm->set_pointer(px, py);
+        }
+        if (std::getenv("VG_NO_AUTOCLICK")) vm->auto_click = false;
+        if (frames > 0) {
+            Frame frame;
+            AudioChunk audio;
+            size_t nonzero = 0, pcm_total = 0;
+            struct FrameEv { int frame; char mode; int a, b; };
+            struct TestCall { int frame; uint16_t cmd; std::vector<uint32_t> args; };
+            struct TestObj { int frame; int slot; SceneObject obj; };
+            std::vector<TestCall> test_calls;
+            std::vector<TestObj> test_objs;
+            std::vector<FrameEv> fev;
+            if (const char* fi = std::getenv("VG_FRAME_INPUT")) {
+                std::string str(fi);
+                size_t pos = 0;
+                while (pos < str.size()) {
+                    size_t comma = str.find(',', pos);
+                    std::string tok = str.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    int fr = 0, a = 0, b = 0; char md = 0;
+                    if (std::sscanf(tok.c_str(), "%d:%c:%d:%d", &fr, &md, &a, &b) >= 3) fev.push_back({fr, md, a, b});
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            }
+            if (const char* si = std::getenv("VG_SET_INT")) {
+                std::string s(si);
+                size_t pos = 0;
+                while (pos < s.size()) {
+                    size_t comma = s.find(',', pos);
+                    std::string item = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    unsigned idx = 0; long val = 0;
+                    if (std::sscanf(item.c_str(), "%i=%li", &idx, &val) == 2) vm->set_int(idx, (int32_t)val);
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            }
+            if (const char* to = std::getenv("VG_TEST_OBJ")) {
+                // 调试用：在指定帧放置带图像的测试对象 "frame@slot:name:posx:posy;..."（默认 frame 0）
+                std::string s(to);
+                size_t pos = 0;
+                while (pos < s.size()) {
+                    size_t semi = s.find(';', pos);
+                    std::string item = s.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
+                    size_t at = item.find('@');
+                    int at_frame = at == std::string::npos ? 0 : atoi(item.substr(0, at).c_str());
+                    std::string body = at == std::string::npos ? item : item.substr(at + 1);
+                    int slot = 0, px = 0, py = 0, ord = 0; char name[128] = {0};
+                    int nf = std::sscanf(body.c_str(), "%d:%127[^:]:%d:%d:%d", &slot, name, &px, &py, &ord);
+                    if (nf >= 2) {
+                        SceneObject o;
+                        o.has_draw = true;
+                        o.image = name;
+                        o.has_image = true;
+                        if (const Image* im = cmvs->fetch_image(name)) {
+                            o.draw.words[4] = (uint32_t)im->width;
+                            o.draw.words[5] = (uint32_t)im->height;
+                        }
+                        o.draw.words[8] = (uint32_t)px;
+                        o.draw.words[9] = (uint32_t)py;
+                        if (nf >= 5) o.draw.words[10] = (uint32_t)ord;
+                        test_objs.push_back({at_frame, slot, o});
+                    }
+                    if (semi == std::string::npos) break;
+                    pos = semi + 1;
+                }
+            }
+            if (const char* tc = std::getenv("VG_TEST_CALL")) {
+                // 调试用：在指定帧注入系统命令 "frame@cmd:arg0,arg1,...;..."（参数为 0x 十六进制或十进制）
+                std::string s(tc);
+                size_t pos = 0;
+                while (pos < s.size()) {
+                    size_t semi = s.find(';', pos);
+                    std::string item = s.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
+                    size_t at = item.find('@');
+                    size_t colon = item.find(':', at == std::string::npos ? 0 : at + 1);
+                    if (colon != std::string::npos) {
+                        int at_frame = at == std::string::npos ? 0 : atoi(item.substr(0, at).c_str());
+                        uint16_t cmd = (uint16_t)strtoul(item.substr(at == std::string::npos ? 0 : at + 1,
+                                                                  colon - (at == std::string::npos ? 0 : at + 1)).c_str(),
+                                                         nullptr, 0);
+                        std::vector<uint32_t> args;
+                        std::string rest = item.substr(colon + 1);
+                        size_t p2 = 0;
+                        while (p2 <= rest.size() && !rest.empty()) {
+                            size_t c2 = rest.find(',', p2);
+                            std::string tok = rest.substr(p2, c2 == std::string::npos ? std::string::npos : c2 - p2);
+                            if (!tok.empty()) args.push_back((uint32_t)strtoul(tok.c_str(), nullptr, 0));
+                            if (c2 == std::string::npos) break;
+                            p2 = c2 + 1;
+                        }
+                        test_calls.push_back({at_frame, cmd, std::move(args)});
+                    }
+                    if (semi == std::string::npos) break;
+                    pos = semi + 1;
+                }
+            }
+            for (int i = 0; i < frames; ++i) {
+                for (const auto& to : test_objs) {
+                    if (to.frame != i) continue;
+                    vm->objects[to.slot] = to.obj;
+                }
+                for (const auto& tc : test_calls) {
+                    if (tc.frame != i) continue;
+                    for (auto it = tc.args.rbegin(); it != tc.args.rend(); ++it) vm->push_u32(*it);
+                    uint32_t keep_pc = vm->pc;
+                    vm->run_system(keep_pc, tc.cmd, keep_pc, (int)tc.args.size());
+                    if (std::getenv("VG_TEST_CALL_LOG"))
+                        std::fprintf(stderr, "[TESTCALL] frame=%d cmd=%#x sys0=%#x\n", i, (unsigned)tc.cmd, vm->sys_int[0]);
+                }
+                for (const auto& ev : fev) {
+                    if (ev.frame != i) continue;
+                    if (ev.mode == 'm') vm->set_pointer(ev.a, ev.b);
+                    else if (ev.mode == 'b') { vm->press(ev.a, true); vm->press(ev.a, false); }
+                    else if (ev.mode == 'p') vm->press(ev.a, true);
+                    else if (ev.mode == 'r') vm->press(ev.a, false);
+                    else if (ev.mode == 'k') vm->press_function_key(ev.a);
+                }
+                if (!cmvs->step(frame, audio)) {
+                    std::cerr << "step FAIL: " << cmvs->last_error() << "\n";
+                    return 1;
+                }
+                pcm_total += audio.pcm.size();
+                for (int16_t v : audio.pcm) if (v) ++nonzero;
+            }
+            if (!write_png(out_png, frame)) {
+                std::cerr << "write png failed\n";
+                return 1;
+            }
+            if (std::getenv("VG_DUMP_VM")) {
+                std::fprintf(stderr, "FRAME_DUMP waiting=%d slot=%d pc=%#x img0=%s img1=%s fade(ex=%d fin=%d op=%d) ptr=(%d,%d) auto=%d skip=%d objs=%zu texts=%zu sys0=%#x i8c2=%d\n", (int)vm->waiting, vm->slot, vm->pc,
+                    vm->images[0] ? vm->images[0]->name.c_str() : "-", vm->images[1] ? vm->images[1]->name.c_str() : "-",
+                    (int)vm->fade.exists, (int)vm->fade.finished, vm->fade.opacity, vm->pointer[0], vm->pointer[1], (int)vm->auto_advance, (int)vm->message_skip, vm->objects.size(), (size_t)12, vm->sys_int[0], vm->get_int(0x8c2));
+                for (int w = 0; w < 8; ++w) {
+                    const auto& win = vm->windows[w];
+                    if (!win.exists) continue;
+                    std::fprintf(stderr, " win[%d] vis=%d hid=%d text=%d cursor_mode=%u off=(%d,%d) pos=(%d,%d) btnstate=", w, (int)win.visible, (int)win.hidden, win.text, win.cursor_mode, win.cursor_offset[0], win.cursor_offset[1], win.position[0], win.position[1]);
+                    for (int bi = 0; bi < 6; ++bi) std::fprintf(stderr, "%d,", win.buttons[bi].state_word & 0xffff);
+                    std::fprintf(stderr, "\n");
+                    for (int id : {2, 3, 9}) {
+                        auto it = win.object.children.find((uint16_t)id);
+                        if (it == win.object.children.end()) continue;
+                        const auto& ch = it->second;
+                        std::fprintf(stderr, "  ch[%d] shown=%d draw=%d src=(%d,%d,%d,%d) pos=(%d,%d) flags=%#x\n", id, (int)ch.shown, (int)ch.has_draw,
+                            (int)(int16_t)ch.draw.words[2], (int)(int16_t)ch.draw.words[3], (int)(int16_t)ch.draw.words[4], (int)(int16_t)ch.draw.words[5],
+                            (int)(int32_t)ch.draw.words[8], (int)(int32_t)ch.draw.words[9], ch.flags);
+                    }
+                    int ti = win.text;
+                    if (ti >= 0 && ti < 12) std::fprintf(stderr, "  text[%d] cursor=(%d,%d) pen=(%d,%d) area=(%d,%d,%d,%d)\n", ti, vm->texts[ti].cursor[0], vm->texts[ti].cursor[1], vm->texts[ti].pen[0], vm->texts[ti].pen[1], vm->texts[ti].area[0], vm->texts[ti].area[1], vm->texts[ti].area[2], vm->texts[ti].area[3]);
+                }
+            }
+            if (std::getenv("VG_DUMP_VM")) {
+                std::fprintf(stderr, "GEST_BIND:");
+                for (int i = 0; i < 9; ++i) std::fprintf(stderr, " %d", vm->get_int(0xc80 + i));
+                std::fprintf(stderr, "\n");
+            }
+            std::printf("frames=%d steps=%llu sys=%llu out=%s audio_pcm=%zu nonzero=%zu rate=%d ch=%d\n", frames,
+                        (unsigned long long)vm->steps, (unsigned long long)vm->sys_calls, out_png.c_str(),
+                        pcm_total, nonzero, audio.sample_rate, audio.channels);
+        } else {
+            uint64_t last_key = ~0ULL;
+            int same = 0;
+            bool seeded = false;
+            int spin = 0;
+            const char* tr = std::getenv("VG_TRACE_FROM");
+            long long trace_from = tr ? atoll(tr) : -1;
+            // VG_INPUT_AT="sys:mode:a:b,..." 脚本化输入（测试菜单点击用）：
+            //   mode p=按下 action a；r=松开；b=按下+松开；k=功能键 a(1..12)；m=移动指针到 (a,b)
+            struct ScriptEv { long long sys; char mode; int a; int b; bool done; };
+            std::vector<ScriptEv> script_ev;
+            if (const char* ienv = std::getenv("VG_INPUT_AT")) {
+                std::string s(ienv);
+                size_t pos = 0;
+                while (pos < s.size()) {
+                    size_t comma = s.find(',', pos);
+                    std::string item = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    long long at = 0; char mode = 0; int a = 0, b = 0;
+                    if (std::sscanf(item.c_str(), "%lld:%c:%d:%d", &at, &mode, &a, &b) >= 3)
+                        script_ev.push_back({at, mode, a, b, false});
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            }
+            long long idle_streak = 0, max_idle = 0;
+            if (const char* mi = std::getenv("VG_MAX_IDLE")) max_idle = atoll(mi);
+            while ((long long)vm->sys_calls < max_sys) {
+                const char* hw_env = std::getenv("VG_HOLD_WAIT");
+                if (hw_env && (long long)vm->sys_calls >= atoll(hw_env)) {
+                    // 调试：在指定系统调用之后不再注入自动点击，让对白停在等待状态
+                    vm->input_released_set.erase(0);
+                    vm->input_released_set.erase(20);
+                }
+                uint64_t sys_before = vm->sys_calls;
+                if (!vm->pump_one(&err)) {
+                    std::printf("VM ERROR slot=%d pc=%#x: %s\n", vm->slot, vm->pc, err.c_str());
+                    return 1;
+                }
+                if (std::getenv("VG_CLEAR_EDGES") && vm->sys_calls == sys_before) vm->clear_input_edges();
+                if (max_idle > 0 && (vm->masks[0].exists || vm->masks[1].exists || vm->strip.exists)) {
+                    if (vm->sys_calls == sys_before) ++idle_streak;
+                    else idle_streak = 0;
+                    if (idle_streak >= max_idle) break;
+                }
+                for (auto& ev : script_ev) {
+                    if (ev.done || (long long)vm->sys_calls < ev.sys) continue;
+                    ev.done = true;
+                    if (ev.mode == 'p') vm->press(ev.a, true);
+                    else if (ev.mode == 'r') vm->press(ev.a, false);
+                    else if (ev.mode == 'b') { vm->press(ev.a, true); vm->press(ev.a, false); }
+                    else if (ev.mode == 'k') vm->press_function_key(ev.a);
+                    else if (ev.mode == 'm') vm->set_pointer(ev.a, ev.b);
+                }
+                if (trace_from >= 0 && (long long)vm->sys_calls >= trace_from && vm->sys_calls != sys_before) {
+                    std::fprintf(stderr, "T sys=%llu cmd=%#x nargs=%d slot=%d pc=%#x wait=%d\n",
+                                 (unsigned long long)vm->sys_calls, vm->pending_cmd, vm->pending_nargs, vm->slot,
+                                 vm->pending_pc, (int)vm->waiting);
+                }
+                if (seed && !seeded && vm->img() && vm->img()->name == story) {
+                    for (int i = 0; i < 8; ++i) vm->set_int((uint32_t)(0xc8 + i * 0xa), -1);
+                    seeded = true;
+                }
+                if (vm->quit_requested) {
+                    std::printf("VM QUIT requested at sys=%llu slot=%d pc=%#x\n",
+                                (unsigned long long)vm->sys_calls, vm->slot, vm->pc);
+                    break;
+                }
+                if (vm->waiting) {
+                    const char* hw = std::getenv("VG_HOLD_WAIT");
+                    if (hw && (long long)vm->sys_calls >= atoll(hw)) break;  // 调试：停在等待帧（观察等待光标）
+                    // 对白等待：自动点击推进（自动回调也会产生系统调用，不能只看 sys_calls 是否变化）
+                    vm->input_released_set.insert(0);
+                    vm->input_released_set.insert(20);
+                    spin = 0;
+                } else if (vm->sys_calls == sys_before) {
+                    // 无系统调用推进：可能是脚本自身的等待循环（需要时间/输入推进），统计连续自旋
+                    if (++spin > 2000000) {
+                        std::printf("VM SPIN slot=%d pc=%#x waiting=%d steps=%llu img=%s\n", vm->slot, vm->pc,
+                                    (int)vm->waiting, (unsigned long long)vm->steps,
+                                    vm->img() ? vm->img()->name.c_str() : "?");
+                        Ps2aImage* im = vm->img();
+                        if (im) {
+                            // 打印 pc 附近的指令，帮助定位脚本等待循环
+                            for (const auto& ins : im->insns) {
+                                if (ins.pc + 0x60 < vm->pc || ins.pc > vm->pc + 0x60) continue;
+                                std::printf("  ins pc=%#x end=%#x kind=%d op=%#x a=%#x b=%#x\n", ins.pc, ins.end,
+                                            (int)ins.kind, (unsigned)ins.op, ins.a, ins.b);
+                            }
+                        }
+                        return 1;
+                    }
+                } else {
+                    spin = 0;
+                }
+                if (vm->sys_calls != sys_before) {
+                    uint64_t key = ((uint64_t)vm->slot << 40) ^ ((uint64_t)vm->pending_pc << 8) ^ vm->pending_cmd;
+                    if (key == last_key) ++same; else { last_key = key; same = 1; }
+                    if (same == 300) { vm->input_released_set.insert(0); vm->input_released_set.insert(20); same = 0; }
+                }
+            }
+            Frame frame;
+            render_frame_with_glyphs(*vm, 1280, 720, frame, [cmvs](const std::string& n) { return cmvs->fetch_image(n); });
+            if (std::getenv("VG_DUMP_VM")) {
+                std::fprintf(stderr, "VM auto_cb=%d suspended=%d resume=%d waiting=%d slot=%d pc=%#x cross=%zu stack=%zu\n",
+                             (int)vm->callbacks_enabled, (int)vm->callbacks_suspended, (int)vm->resume_run,
+                             (int)vm->waiting, vm->slot, vm->pc, vm->cross_calls.size(), vm->stack.size());
+                for (auto& kv : vm->callbacks) {
+                    std::fprintf(stderr, "  cb[%u] slot=%d target=%#x enabled=%d\n", kv.first, kv.second.slot,
+                                 kv.second.target, (int)kv.second.enabled);
+                }
+                auto gi = [&](uint32_t idx) { return idx < vm->integers.size() ? vm->integers[idx] : -999; };
+                std::fprintf(stderr, "  int[0x6e]=%d int[0x11]=%d int[0x8f8]=%d int[0x2bc]=%d\n", gi(0x6e), gi(0x11), gi(0x8f8), gi(0x2bc));
+                std::fprintf(stderr, "  cfg ints: 0x8e8=%d 0x894=%d 0x893=%d 0x895=%d 0x896=%d 0x8a0=%d 0x8a3=%d 0x8c2=%d 0x916=%d 0xc00=%d 0xc1c=%d 0xc1d=%d 0xc1e=%d 0xc1f=%d 0xc20=%d\n",
+                             gi(0x8e8), gi(0x894), gi(0x893), gi(0x895), gi(0x896), gi(0x8a0), gi(0x8a3), gi(0x8c2), gi(0x916), gi(0xc00), gi(0xc1c), gi(0xc1d), gi(0xc1e), gi(0xc1f), gi(0xc20));
+                {
+                    auto gs = [&](size_t i) -> const char* { return i < vm->strings.size() ? vm->strings[i].c_str() : "<oob>"; };
+                    std::fprintf(stderr, "  cfg strs: [0x10]='%s' [0x11]='%s' [0x12]='%s' [0x13]='%s' [0x14]='%s'\n",
+                                 gs(0x10), gs(0x11), gs(0x12), gs(0x13), gs(0x14));
+                }
+                std::fprintf(stderr, "  slots(0xc8+i*10):");
+                for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %d", gi((uint32_t)(0xc8 + i * 10)));
+                std::fprintf(stderr, "\n  images:");
+                for (int i = 0; i < 4; ++i)
+                    std::fprintf(stderr, " [%d]=%s", i, vm->images[i] ? vm->images[i]->name.c_str() : "-");
+                std::fprintf(stderr, "\n  windows:");
+                for (int i = 0; i < 8; ++i) {
+                    const MessageWindow& w = vm->windows[i];
+                    if (!w.exists) continue;
+                    std::fprintf(stderr, " [%d] vis=%d hid=%d text=%d pos=(%d,%d) size=(%d,%d)", i, (int)w.visible,
+                                 (int)w.hidden, w.text, w.position[0], w.position[1], w.size[0], w.size[1]);
+                    for (int b = 0; b < 32; ++b) {
+                        const WindowButton& wb = w.buttons[b];
+                        if (!wb.enabled) continue;
+                        std::fprintf(stderr, "\n     btn[%d] hit=(%d,%d,%d,%d) state=%u", b, (int16_t)wb.hit[0],
+                                     (int16_t)wb.hit[1], (int)wb.hit[2], (int)wb.hit[3], wb.state_word & 0xffff);
+                    }
+                    {
+                        const SceneObject& o = w.object;
+                        std::fprintf(stderr, "\n     wobj shown=%d img='%s' hasimg=%d draw=%d", (int)o.shown, o.image.c_str(),
+                                     (int)o.has_image, (int)o.has_draw);
+                        if (o.has_draw) {
+                            const uint32_t* d = o.draw.words;
+                            std::fprintf(stderr, " mode=%u src=(%d,%d,%d,%d) org=(%d,%d) pos=(%d,%d) layer=%d alpha=%u blend=%u anim=%d",
+                                         d[0], (int16_t)d[2], (int16_t)d[3], (int16_t)d[4], (int16_t)d[5],
+                                         (int16_t)d[6], (int16_t)d[7], (int32_t)d[8], (int32_t)d[9], (int32_t)d[10],
+                                         d[17], d[1], (int)o.anim.playing);
+                        }
+                    }
+                    if (!w.object.children.empty()) {
+                        std::fprintf(stderr, "\n     wchildren=%zu", w.object.children.size());
+                        int cc = 0;
+                        for (const auto& ck : w.object.children) {
+                            if (++cc > 20) { std::fprintf(stderr, " ..."); break; }
+                            const SceneObject& c = ck.second;
+                            std::fprintf(stderr, "\n       ch[%d] shown=%d img='%s' draw=%d", ck.first, (int)c.shown,
+                                         c.image.c_str(), (int)c.has_draw);
+                            if (c.has_draw) {
+                                const uint32_t* d = c.draw.words;
+                                std::fprintf(stderr, " mode=%u src=(%d,%d,%d,%d) org=(%d,%d) pos=(%d,%d) layer=%d alpha=%u blend=%u",
+                                             d[0], (int16_t)d[2], (int16_t)d[3], (int16_t)d[4], (int16_t)d[5],
+                                             (int16_t)d[6], (int16_t)d[7], (int32_t)d[8], (int32_t)d[9], (int32_t)d[10],
+                                             d[17], d[1]);
+                            }
+                        }
+                    }
+                }
+                std::fprintf(stderr, "\n  cross_calls:");
+                for (int c : vm->cross_calls) std::fprintf(stderr, " %d", c);
+                std::fprintf(stderr, "\n  button_groups:");
+                for (int i = 0; i < 6; ++i) {
+                    const auto& g = vm->button_groups[i];
+                    if (!g.exists) continue;
+                    std::fprintf(stderr, " [%d] obj=%d cur=%d n=%zu", i, g.object, g.current, g.buttons.size());
+                    for (size_t b = 0; b < g.buttons.size(); ++b)
+                        std::fprintf(stderr, "\n     gbtn[%zu] id=%u rect=(%d,%d,%d,%d) links=(%d,%d)", b, g.buttons[b].id,
+                                     g.buttons[b].rect[0], g.buttons[b].rect[1], g.buttons[b].rect[2],
+                                     g.buttons[b].rect[3], g.buttons[b].links[0], g.buttons[b].links[1]);
+                }
+                auto gi2 = [&](uint32_t idx) { return idx < vm->integers.size() ? vm->integers[idx] : -999; };
+                std::fprintf(stderr, "\n  int[0x44]=%d int[0x62]=%d int[0x11]=%d int[0x890]=%d int[0x891]=%d ptr=(%d,%d)", gi2(0x44), gi2(0x62), gi2(0x11), gi2(0x890), gi2(0x891),
+                             vm->pointer[0], vm->pointer[1]);
+                if (vm->images[1]) {
+                    const auto& dd = vm->images[1]->data;
+                    auto dw = [&](size_t o) -> int32_t {
+                        if (o + 4 > dd.size()) return -999;
+                        int32_t v; std::memcpy(&v, &dd[o], 4); return v;
+                    };
+                    std::fprintf(stderr, "\n  intproc.data: [0]=%d [4]=%d [8]=%d [c]=%d [10]=%d [14]=%d [20]=%d [24]=%d", dw(0), dw(4),
+                                 dw(8), dw(12), dw(16), dw(20), dw(32), dw(36));
+                }
+                std::fprintf(stderr, "\n  texts:");
+                for (int i = 0; i < 12; ++i) {
+                    const TextObject& t = vm->texts[i];
+                    if (!t.exists) continue;
+                    std::fprintf(stderr, " [%d] size=%d color=%#x pos=(%d,%d) cur=(%d,%d) area=(%d,%d,%d,%d) lsize=(%d,%d) layer=%d vis=%d raw=%zu '%s'",
+                                 i, t.glyph_size, t.color, t.position[0], t.position[1], t.cursor[0], t.cursor[1],
+                                 t.area[0], t.area[1], t.area[2], t.area[3], t.logical_size[0], t.logical_size[1],
+                                 t.layer, (int)t.visible, t.raw.size(), t.content.c_str());
+                    for (const auto& r : t.runs) std::fprintf(stderr, "\n      run(%d,%d) '%s'", r.x, r.y, r.raw.c_str());
+                }
+                std::fprintf(stderr, "\n  objects=%zu:\n", vm->objects.size());
+                for (const auto& kv : vm->objects) {
+                    const SceneObject& o = kv.second;
+                    std::fprintf(stderr, "   obj[%d] shown=%d img=%s draw=%d", kv.first, (int)o.shown, o.image.c_str(),
+                                 (int)o.has_draw);
+                    if (o.has_draw) {
+                        const uint32_t* d = o.draw.words;
+                        std::fprintf(stderr, " mode=%u src=(%d,%d,%d,%d) org=(%d,%d) pos=(%d,%d) layer=%d alpha=%u blend=%u",
+                                     d[0], (int16_t)d[2], (int16_t)d[3], (int16_t)d[4], (int16_t)d[5], (int16_t)d[6],
+                                     (int16_t)d[7], (int32_t)d[8], (int32_t)d[9], (int32_t)d[10], d[17], d[1]);
+                        {
+                            float wx, wy, wz, wref, woff;
+                            std::memcpy(&wx, &d[11], 4); std::memcpy(&wy, &d[12], 4); std::memcpy(&wz, &d[13], 4);
+                            std::memcpy(&wref, &d[14], 4); std::memcpy(&woff, &d[15], 4);
+                            float sx_, sy_;
+                            std::memcpy(&sx_, &d[18], 4); std::memcpy(&sy_, &d[19], 4);
+                            std::fprintf(stderr, " wxy=(%.1f,%.1f,%.1f) ref=%.1f off=%.1f scale=(%.2f,%.2f) rot=%d flags=%#x",
+                                         wx, wy, wz, wref, woff, sx_, sy_, (int32_t)d[20], o.flags);
+                        }
+                        if (o.opacity.exists) {
+                            const OpacityKey& k = o.opacity.keys[o.opacity.current & 7];
+                            std::fprintf(stderr, " [op exists=1 play=%d base=%d cur=%u el=%u next=%d val=%d hold=%u dur=%u]",
+                                         (int)o.opacity.playing, o.opacity.base, o.opacity.current, o.opacity.elapsed,
+                                         k.next, k.value, k.hold, k.duration);
+                        }
+                    }
+                    if (!o.children.empty()) {
+                        std::fprintf(stderr, " children=%zu", o.children.size());
+                        int shown_children = 0;
+                        for (const auto& ck : o.children)
+                            if (ck.second.shown) ++shown_children;
+                        std::fprintf(stderr, "(shown=%d)", shown_children);
+                    }
+                    std::fprintf(stderr, "\n");
+                    if (o.children.size() <= 8) {
+                        for (const auto& ck : o.children) {
+                            const SceneObject& c = ck.second;
+                            std::fprintf(stderr, "     child[%d] shown=%d img=%s draw=%d", ck.first, (int)c.shown,
+                                         c.image.c_str(), (int)c.has_draw);
+                            if (c.has_draw) {
+                                const uint32_t* d = c.draw.words;
+                                std::fprintf(stderr, " mode=%u src=(%d,%d,%d,%d) org=(%d,%d) pos=(%d,%d) layer=%d alpha=%u",
+                                             d[0], (int16_t)d[2], (int16_t)d[3], (int16_t)d[4], (int16_t)d[5],
+                                             (int16_t)d[6], (int16_t)d[7], (int32_t)d[8], (int32_t)d[9], (int32_t)d[10],
+                                             d[17]);
+                            }
+                            std::fprintf(stderr, "\n");
+                        }
+                    }
+                }
+                std::fprintf(stderr, "\n");
+            }
+            if (!write_png(out_png, frame)) {
+                std::cerr << "write png failed\n";
+                return 1;
+            }
+            std::printf("sys=%llu steps=%llu texts=%zu slot=%d pc=%#x [%s] out=%s\n",
+                        (unsigned long long)vm->sys_calls, (unsigned long long)vm->steps, vm->text_log.size(),
+                        vm->slot, vm->pc, vm->img() ? vm->img()->name.c_str() : "?", out_png.c_str());
+        }
+        if (dump) {
+            for (int s = 0; s < 8; ++s) {
+                const MessageWindow& w = vm->windows[s];
+                if (!w.exists) continue;
+                std::printf("win[%d] text=%d vis=%d hid=%d pos=(%d,%d) size=(%d,%d) obj shown=%d draw=%d img=%s flags=%#x logical=%ux%u\n",
+                            s, w.text, (int)w.visible, (int)w.hidden, w.position[0], w.position[1], w.size[0], w.size[1],
+                            (int)w.object.shown, (int)w.object.has_draw, w.object.image.c_str(), w.object.flags, w.object.logical_size[0], w.object.logical_size[1]);
+                if (w.object.has_draw) {
+                    const uint32_t* d = w.object.draw.words;
+                    std::printf("   draw mode=%u src=(%d,%d,%d,%d) origin=(%d,%d) pos=(%d,%d) layer=%d alpha=%u scale=(%.2f,%.2f) blend=%u\n",
+                                d[0], (int16_t)d[2], (int16_t)d[3], (int16_t)d[4], (int16_t)d[5], (int16_t)d[6], (int16_t)d[7],
+                                (int32_t)d[8], (int32_t)d[9], (int32_t)d[10], d[17], *(float*)&d[18], *(float*)&d[19], d[1]);
+                }
+                for (auto& kv : w.object.children) {
+                    const SceneObject& c = kv.second;
+                    std::printf("   child[%d] shown=%d draw=%d img=%s flags=%#x", kv.first, (int)c.shown, (int)c.has_draw,
+                                c.image.c_str(), c.flags);
+                    if (c.has_draw) {
+                        const uint32_t* d = c.draw.words;
+                        std::printf(" src=(%d,%d,%d,%d) pos=(%d,%d) layer=%d alpha=%u blend=%u",
+                                    (int16_t)d[2], (int16_t)d[3], (int16_t)d[4], (int16_t)d[5], (int32_t)d[8], (int32_t)d[9],
+                                    (int32_t)d[10], d[17], d[1]);
+                    }
+                    std::printf("\n");
+                }
+                const TextObject& t = vm->texts[w.text];
+                std::printf("   text exists=%d glyph=%d color=%06x delay=%d layer=%d visible=%d area=(%d,%d,%d,%d) cursor=(%d,%d) pos=(%d,%d) content=%s\n", (int)t.exists,
+                            t.glyph_size, t.color, t.char_delay, t.layer, (int)t.visible,
+                            t.area[0], t.area[1], t.area[2], t.area[3], t.cursor[0], t.cursor[1], t.position[0], t.position[1], t.content.c_str());
+            }
+            std::printf("scene objects=%zu clear=%06x\n", vm->objects.size(), vm->clear_color);
+            for (auto& kv : vm->objects) {
+                const SceneObject& o = kv.second;
+                std::printf("  obj[%d] shown=%d draw=%d img=%s flags=%#x logical=%ux%u", kv.first, (int)o.shown, (int)o.has_draw,
+                            o.image.c_str(), o.flags, o.logical_size[0], o.logical_size[1]);
+                if (o.has_draw) {
+                    const uint32_t* d = o.draw.words;
+                    std::printf(" src=(%d,%d,%d,%d) origin=(%d,%d) pos=(%d,%d) layer=%d alpha=%u blend=%u scale=(%.3f,%.3f) rot=%d",
+                                (int16_t)d[2], (int16_t)d[3], (int16_t)d[4], (int16_t)d[5], (int16_t)d[6], (int16_t)d[7],
+                                (int32_t)d[8], (int32_t)d[9], (int32_t)d[10], d[17], d[1],
+                                *(float*)&d[18], *(float*)&d[19], (int32_t)d[20]);
+                }
+                std::printf("\n");
+            }
+        }
+        (void)quiet;
+        return 0;
+    }
+    if (cmd == "ogg-info") {
+        if (argc < 3) return 2;
+        OggPcm pcm;
+        if (!decode_ogg_file(argv[2], pcm)) { std::cout << "FAIL decode\n"; return 1; }
+        double sec = pcm.sample_rate > 0 ? (double)pcm.frames() / pcm.sample_rate : 0.0;
+        std::printf("OK rate=%d ch=%d frames=%zu pcm_samples=%zu dur=%.2fs\n", pcm.sample_rate, pcm.channels,
+                    pcm.frames(), pcm.pcm.size(), sec);
+        return 0;
+    }
+    if (cmd == "cmvs-img-png") {
+        if (argc < 6) return 2;
+        GameSource src = make_dir_source(argv[2]);
+        auto eng = EngineRegistry::instance().create("cmvs");
+        if (!eng) { std::cerr << "no cmvs engine registered\n"; return 1; }
+        std::string err;
+        if (!eng->start(src, &err)) { std::cerr << "FAIL start: " << err << "\n"; return 1; }
+        auto* cmvs = static_cast<CmvsEngine*>(eng.get());
+        Image img;
+        if (!cmvs->load_image(argv[3], argv[4], img, &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        Frame f;
+        f.width = img.width;
+        f.height = img.height;
+        f.rgba.resize((size_t)img.width * img.height * 4);
+        for (size_t i = 0, n = (size_t)img.width * img.height; i < n; i++) {
+            const uint8_t* p = &img.bgra[i * 4];
+            f.rgba[i * 4 + 0] = p[2];
+            f.rgba[i * 4 + 1] = p[1];
+            f.rgba[i * 4 + 2] = p[0];
+            f.rgba[i * 4 + 3] = img.has_alpha ? p[3] : 255;
+        }
+        if (!write_png(argv[5], f)) { std::cerr << "write png failed\n"; return 1; }
+        std::printf("OK %d %d -> %s\n", img.width, img.height, argv[5]);
+        return 0;
+    }
+    if (cmd == "cmv-decode") {
+        if (argc < 5) return 2;
+        std::vector<uint8_t> data;
+        if (!read_file_utf8(argv[2], data)) { std::cerr << "read failed\n"; return 1; }
+        CmvIndex idx;
+        std::string err;
+        auto t0 = std::chrono::steady_clock::now();
+        if (!idx.parse(data.data(), data.size(), true, &err)) { std::cout << "FAIL parse: " << err << "\n"; return 1; }
+        uint32_t frame = (uint32_t)atoi(argv[3]);
+        std::vector<uint8_t> rgba;
+        auto t1 = std::chrono::steady_clock::now();
+        if (!idx.decode_frame(data.data(), data.size(), frame, rgba, &err)) { std::cout << "FAIL decode: " << err << "\n"; return 1; }
+        auto t2 = std::chrono::steady_clock::now();
+        std::printf("timing parse=%.1fms decode=%.1fms\n", std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t2 - t1).count());
+        {
+            uint32_t aoff = 0, alen = 0;
+            if (idx.audio_entry(data.data(), data.size(), aoff, alen)) {
+                auto ta = std::chrono::steady_clock::now();
+                OggPcm pcm;
+                bool ok = decode_ogg(data.data() + aoff, alen, pcm);
+                auto tb = std::chrono::steady_clock::now();
+                std::printf("audio off=%u len=%u ok=%d dur=%.1fs decode=%.1fms\n", aoff, alen, (int)ok,
+                            pcm.sample_rate ? (double)pcm.frames() / pcm.sample_rate : 0.0,
+                            std::chrono::duration<double, std::milli>(tb - ta).count());
+            }
+        }
+        Frame f;
+        f.width = (int)idx.width;
+        f.height = (int)idx.height;
+        f.rgba = rgba;
+        if (!write_png(argv[4], f)) { std::cerr << "write png failed\n"; return 1; }
+        std::printf("OK frame=%u %ux%u alpha=%d -> %s\n", frame, idx.width, idx.height, (int)idx.alpha, argv[4]);
+        return 0;
+    }
+    if (cmd == "zip-list") {
+        if (argc < 3) return 2;
+        ZipArchive z;
+        std::string err;
+        if (!z.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        std::printf("OK entries=%zu uncompressed=%llu encrypted=%d\n", z.size(),
+                    (unsigned long long)z.total_uncompressed(), z.has_encrypted() ? 1 : 0);
+        for (size_t i = 0; i < z.size(); ++i) {
+            const ZipEntry& e = z.entries()[i];
+            std::printf("%4zu %c %10llu %10llu m=%u%s%s  %s\n", i, e.is_dir ? 'd' : '-',
+                        (unsigned long long)e.size, (unsigned long long)e.compressed_size, (unsigned)e.method,
+                        e.encrypted ? " E" : "", e.supported ? "" : " U", e.name.c_str());
+            if (!e.raw_name.empty() && e.raw_name != e.name) {
+                std::printf("        raw:");
+                for (unsigned char c : e.raw_name) std::printf(" %02x", c);
+                std::printf("\n");
+            }
+        }
+        return 0;
+    }
+    if (cmd == "zip-extract") {
+        if (argc < 4) return 2;
+        ZipArchive z;
+        std::string err;
+        if (!z.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        int files = 0;
+        if (!z.extract_all(argv[3], &err, &files)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        std::printf("OK files=%d -> %s\n", files, argv[3]);
+        return 0;
+    }
+    if (cmd == "import") {
+        if (argc < 4) return 2;
+        LibraryGame g;
+        std::string err;
+        if (!import_archive(argv[2], argv[3], &g, &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        std::printf("OK title=%s engine=%s score=%d path=%s\n", g.title.c_str(),
+                    g.engine.empty() ? "(unknown)" : g.engine.c_str(), g.score, g.path.c_str());
+        return 0;
+    }
+    if (cmd == "library-scan") {
+        if (argc < 3) return 2;
+        auto games = scan_library(argv[2]);
+        std::printf("OK games=%zu\n", games.size());
+        for (const auto& g : games) {
+            std::printf("  [%s] score=%d title=%s path=%s\n", g.engine.empty() ? "unknown" : g.engine.c_str(),
+                        g.score, g.title.c_str(), g.path.c_str());
+        }
+        return 0;
+    }
+    if (cmd == "probe" || cmd == "cmvs-image") {
+        if (argc < 3) return 2;
+        GameSource src = make_dir_source(argv[2]);
+        auto eng = EngineRegistry::instance().create("cmvs");
+        if (!eng) { std::cerr << "no cmvs engine registered\n"; return 1; }
+        if (cmd == "probe") {
+            std::cout << "probe=" << eng->probe(src) << "\n";
+            std::string err;
+            bool ok = eng->start(src, &err);
+            std::cout << "start=" << (ok ? "OK" : "FAIL " + err) << "\n";
+            return ok ? 0 : 1;
+        }
+        if (argc < 5) return 2;
+        std::string err;
+        if (!eng->start(src, &err)) { std::cerr << "FAIL start: " << err << "\n"; return 1; }
+        auto* cmvs = static_cast<CmvsEngine*>(eng.get());
+        Image img;
+        if (!cmvs->load_image(argv[3], argv[4], img, &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        uint64_t h = fnv1a(img.bgra.data(), img.bgra.size());
+        std::printf("OK %d %d %d %016llx\n", img.width, img.height, img.has_alpha ? 1 : 0,
+                    (unsigned long long)h);
+        return 0;
+    }
+    std::cerr << "unknown command " << cmd << "\n";
+    return 2;
+}
+
+#ifdef _WIN32
+// Windows 下用 wmain 拿 UTF-16 参数再转 UTF-8，避免中文/日文路径在命令行被转成 GBK
+int wmain(int argc, wchar_t** wargv) {
+    std::vector<std::string> storage;
+    storage.reserve((size_t)argc);
+    for (int i = 0; i < argc; ++i) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string s((size_t)(n > 0 ? n - 1 : 0), '\0');
+        if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], n, nullptr, nullptr);
+        storage.push_back(std::move(s));
+    }
+    std::vector<char*> args;
+    args.reserve(storage.size() + 1);
+    for (auto& s : storage) args.push_back(&s[0]);
+    args.push_back(nullptr);
+    return run_cli(argc, args.data());
+}
+#else
+int main(int argc, char** argv) { return run_cli(argc, argv); }
+#endif

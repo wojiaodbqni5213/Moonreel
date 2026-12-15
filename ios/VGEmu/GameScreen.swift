@@ -1,0 +1,265 @@
+// VGEmu iOS — 游戏画面：CADisplayLink 驱动 core 步进 + Metal 渲染 + 触摸输入
+import Combine
+import MetalKit
+import SwiftUI
+import UIKit
+
+final class GameController: NSObject, ObservableObject {
+    let root: String
+    private var session: VGGameSession?
+    private let audio = AudioOutput()
+    private var displayLink: CADisplayLink?
+    private var lastTime: CFTimeInterval = 0
+    private var acc: Double = 0
+    // 每步引擎固定混音 706 帧 @44100Hz（16.009ms），步进周期与之一致
+    private let frameSec: Double = 706.0 / 44100.0
+    private var renderer: MetalRenderer?
+    private var ended = false
+
+    @Published var failed = false
+    @Published var errorText = ""
+
+    init(root: String) {
+        self.root = root
+        super.init()
+    }
+
+    func attach(view: MTKView) {
+        if renderer == nil {
+            renderer = MetalRenderer(view: view)
+        }
+        renderer?.bind(view: view)
+        renderer?.session = session
+    }
+
+    func start() {
+        guard session == nil, !ended else { return }
+        guard let s = VGGameSession(root: root) else {
+            failed = true
+            errorText = "无法创建 CMVS 引擎"
+            return
+        }
+        var err: NSString?
+        guard s.startGame(&err) else {
+            failed = true
+            errorText = (err as String?) ?? "游戏启动失败"
+            return
+        }
+        session = s
+        renderer?.session = s
+        audio.start(sampleRate: 44100)
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        lastTime = CACurrentMediaTime()
+    }
+
+    func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        audio.stop()
+        session = nil
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        guard let s = session else { return }
+        let now = CACurrentMediaTime()
+        var dt = now - lastTime
+        lastTime = now
+        if dt > 0.25 { dt = 0.25 }
+        acc += dt
+        var ran = 0
+        while acc >= frameSec && ran < 4 {
+            acc -= frameSec
+            ran += 1
+            var rate: Int32 = 44100
+            var ch: Int32 = 2
+            if !s.stepFrame(&rate, channels: &ch) {
+                failed = true
+                errorText = s.lastError
+                stop()
+                return
+            }
+            if let pcm = s.audioPcm, s.audioSamples > 0 {
+                audio.push(pcm: pcm.assumingMemoryBound(to: Int16.self), count: Int(s.audioSamples),
+                           sampleRate: Int(rate), channels: Int(ch))
+            }
+            if s.exited {
+                ended = true
+                stop()
+                return
+            }
+        }
+        if ran > 0 {
+            renderer?.requestDraw()
+        }
+    }
+
+    // 输入（主线程）
+    func setPointer(_ x: Int32, _ y: Int32) {
+        session?.setPointerX(x, y: y)
+    }
+
+    func press(_ action: Int32, down: Bool) {
+        session?.pressAction(action, down: down)
+    }
+
+    func pressKey(_ key: Int32) {
+        session?.pressFunctionKey(key)
+    }
+
+    // 右键：key.cfg 绑定 action 1（取消/返回）与 action 6（手势/菜单）
+    func rightClick() {
+        guard let s = session else { return }
+        s.pressAction(1, down: true)
+        s.pressAction(6, down: true)
+        s.pressAction(1, down: false)
+        s.pressAction(6, down: false)
+    }
+}
+
+final class GameMTKView: MTKView {
+    weak var controller: GameController?
+    private var multiTouch = false
+    private var trackingTouch = false
+
+    // 视图坐标 → 脚本坐标 1280×720（按 Metal 渲染的等比 letterbox 区域换算）
+    private func scriptPoint(_ p: CGPoint) -> (Int32, Int32) {
+        let dw = max(bounds.width, 1)
+        let dh = max(bounds.height, 1)
+        let frameAspect = 1280.0 / 720.0
+        var vw = dw
+        var vh = dw / frameAspect
+        if vh > dh {
+            vh = dh
+            vw = dh * frameAspect
+        }
+        let vx = (dw - vw) / 2
+        let vy = (dh - vh) / 2
+        let nx = (p.x - vx) / vw
+        let ny = (p.y - vy) / vh
+        let sx = max(0.0, min(1.0, Double(nx))) * 1280.0
+        let sy = max(0.0, min(1.0, Double(ny))) * 720.0
+        return (Int32(sx), Int32(sy))
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        if let all = event?.allTouches, all.count >= 2 {
+            // 双指触摸 = 右键（取消/菜单）
+            multiTouch = true
+            trackingTouch = false
+            controller?.press(1, down: true)
+            controller?.press(6, down: true)
+            return
+        }
+        if let t = touches.first {
+            let (x, y) = scriptPoint(t.location(in: self))
+            controller?.setPointer(x, y)
+            controller?.press(0, down: true)
+            trackingTouch = true
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesMoved(touches, with: event)
+        if multiTouch || !trackingTouch { return }
+        if let t = touches.first {
+            let (x, y) = scriptPoint(t.location(in: self))
+            controller?.setPointer(x, y)
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        finishTouches(touches, event: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        finishTouches(touches, event: event)
+    }
+
+    private func finishTouches(_ touches: Set<UITouch>, event: UIEvent?) {
+        if multiTouch {
+            let remaining = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled } ?? []
+            if remaining.isEmpty {
+                multiTouch = false
+                controller?.press(1, down: false)
+                controller?.press(6, down: false)
+            }
+            return
+        }
+        if trackingTouch {
+            trackingTouch = false
+            if let t = touches.first {
+                let (x, y) = scriptPoint(t.location(in: self))
+                controller?.setPointer(x, y)
+            }
+            controller?.press(0, down: false)
+        }
+    }
+}
+
+struct MetalGameView: UIViewRepresentable {
+    @ObservedObject var controller: GameController
+
+    func makeUIView(context: Context) -> GameMTKView {
+        let v = GameMTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        v.controller = controller
+        v.isMultipleTouchEnabled = true
+        controller.attach(view: v)
+        return v
+    }
+
+    func updateUIView(_ uiView: GameMTKView, context: Context) {
+        uiView.controller = controller
+    }
+}
+
+struct GameScreen: View {
+    let game: LibraryItem
+    @StateObject private var controller: GameController
+
+    init(game: LibraryItem) {
+        self.game = game
+        _controller = StateObject(wrappedValue: GameController(root: game.root))
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            MetalGameView(controller: controller)
+                .ignoresSafeArea()
+            if controller.failed {
+                VStack(spacing: 12) {
+                    Text("启动失败")
+                        .font(.title2)
+                        .bold()
+                    Text(controller.errorText)
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(24)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Button {
+                    controller.rightClick()
+                } label: {
+                    Image(systemName: "ellipsis.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+                .padding(.trailing, 18)
+                .padding(.bottom, 18)
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .onAppear { controller.start() }
+        .onDisappear { controller.stop() }
+    }
+}

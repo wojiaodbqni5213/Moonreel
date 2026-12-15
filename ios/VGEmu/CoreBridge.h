@@ -1,0 +1,33 @@
+// VGEmu iOS — Swift ↔ C++ core 桥接（ObjC++）
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// 单个游戏会话：持有 CmvsEngine，主线程调用 step，输入事件也由主线程调用
+@interface VGGameSession : NSObject
+- (nullable instancetype)initWithRoot:(NSString *)root;
+- (BOOL)startGame:(NSString *_Nullable *_Nullable)errorOut;
+
+// 推进一帧（同时产生 framePixels 与 audioPcm）
+- (BOOL)stepFrame:(int *_Nullable)rateOut channels:(int *_Nullable)channelsOut;
+
+@property (nonatomic, readonly) const void * _Nullable framePixels;  // RGBA8, frameWidth*frameHeight*4
+@property (nonatomic, readonly) int frameWidth;
+@property (nonatomic, readonly) int frameHeight;
+@property (nonatomic, readonly) int frameSerial;
+@property (nonatomic, readonly) BOOL exited;
+@property (nonatomic, readonly) int cursorId;
+@property (nonatomic, readonly) const void * _Nullable audioPcm;  // int16 交错采样
+@property (nonatomic, readonly) NSUInteger audioSamples;        // int16 样本数（含声道）
+@property (nonatomic, copy, readonly) NSString *lastError;
+
+- (void)setPointerX:(int)x y:(int)y;
+- (void)pressAction:(int)action down:(BOOL)down;
+- (void)pressFunctionKey:(int)key;
+@end
+
+// 游戏库：扫描 / 导入 ZIP（调用 core library）
+NSArray<NSDictionary<NSString *, id> *> *VGScanLibrary(NSString *libraryRoot);
+BOOL VGImportArchive(NSString *archivePath, NSString *libraryRoot, NSString *_Nullable *_Nullable errorOut);
+
+NS_ASSUME_NONNULL_END

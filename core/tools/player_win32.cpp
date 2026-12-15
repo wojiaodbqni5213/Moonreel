@@ -1,0 +1,629 @@
+// VGEmu — Windows 桌面实时播放器（Win32 GDI 显示 RGBA 帧 + waveOut 播放 AudioChunk）
+// 构建：make vgplayer.exe（产物 build/vgplayer.exe）
+// 用法：vgplayer.exe <game_dir> [--story=X.ps3 [--seed-slots]]
+// 操作：鼠标左键/空格/回车=确认，右键/Esc=取消，滚轮/上下键=切换选项，Ctrl=按住快进
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <commdlg.h>
+#include <mmsystem.h>
+#include <shellapi.h>
+
+#include "vgemu/cmvs_engine.h"
+#include "vgemu/engine.h"
+#include "vgemu/ps2a_vm.h"
+
+using namespace vgemu;
+
+namespace {
+static GlyphRaster make_glyph_raster() {
+#ifdef _WIN32
+    struct GdiState {
+        HDC dc = nullptr;
+        HFONT font = nullptr;
+        HBITMAP bmp = nullptr;
+        void* bits = nullptr;
+        int size = -1, dim = 0;
+    };
+    static GdiState st;
+    return [](uint32_t code, int size, GlyphBitmap& out) -> bool {
+        int dim = size + 4;
+        if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
+        if (st.size != size || st.dim != dim) {
+            if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
+            if (st.font) { DeleteObject(st.font); st.font = nullptr; }
+            st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                  FIXED_PITCH | FF_MODERN, L"MS Gothic");
+            if (!st.font)
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      DEFAULT_PITCH, L"MS Gothic");
+            BITMAPINFO bi;
+            std::memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = dim;
+            bi.bmiHeader.biHeight = -dim;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            st.bmp = CreateDIBSection(st.dc, &bi, DIB_RGB_COLORS, &st.bits, nullptr, 0);
+            st.size = size;
+            st.dim = dim;
+        }
+        if (!st.bmp) return false;
+        wchar_t wc[2] = {0, 0};
+        int wn = 0;
+        if (code <= 0xff) {
+            char b = (char)code;
+            wn = MultiByteToWideChar(932, 0, &b, 1, wc, 2);
+        } else {
+            char b[2] = {(char)(code >> 8), (char)(code & 0xff)};
+            wn = MultiByteToWideChar(932, 0, b, 2, wc, 2);
+        }
+        if (wn <= 0) return false;
+        HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
+        HGDIOBJ oldfont = SelectObject(st.dc, st.font);
+        RECT rc = {0, 0, dim, dim};
+        HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        FillRect(st.dc, &rc, black);
+        SetBkMode(st.dc, TRANSPARENT);
+        SetTextColor(st.dc, RGB(255, 255, 255));
+        TextOutW(st.dc, 2, 2, wc, wn);
+        GdiFlush();
+        out.width = dim;
+        out.height = dim;
+        out.alpha.resize((size_t)dim * (size_t)dim);
+        const uint8_t* px = (const uint8_t*)st.bits;
+        for (int i = 0; i < dim * dim; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
+        SelectObject(st.dc, oldfont);
+        SelectObject(st.dc, oldbmp);
+        return true;
+    };
+#else
+    return GlyphRaster();
+#endif
+}
+
+
+const int kWidth = 1280;
+const int kHeight = 720;
+
+// ---------------- 音频输出（waveOut，独立线程 + 环形缓冲，8 块 16ms 轮转） ----------------
+struct AudioOut {
+    HWAVEOUT hwo = nullptr;
+    static const int kBuffers = 8;
+    static const int kChunkFrames = 706;  // 16ms @ 44100Hz
+    std::vector<short> bufs[kBuffers];
+    WAVEHDR hdr[kBuffers];
+    bool in_use[kBuffers] = {};
+    bool prepared[kBuffers] = {};
+    std::deque<short> pending;  // 交错立体声样本（cs 保护）
+    CRITICAL_SECTION cs{};
+    bool cs_init = false;
+    HANDLE ev = nullptr;
+    HANDLE thread = nullptr;
+    volatile bool quit = false;
+    int sample_rate = 44100;
+    int channels = 2;
+    bool started = false;
+    bool starved = false;
+    volatile LONG underruns = 0;
+
+    static DWORD WINAPI thread_proc(LPVOID p) {
+        static_cast<AudioOut*>(p)->worker();
+        return 0;
+    }
+
+    bool open(int rate, int ch) {
+        sample_rate = rate > 0 ? rate : 44100;
+        channels = ch > 0 ? ch : 2;
+        WAVEFORMATEX wf{};
+        wf.wFormatTag = WAVE_FORMAT_PCM;
+        wf.nChannels = (WORD)channels;
+        wf.nSamplesPerSec = (DWORD)sample_rate;
+        wf.wBitsPerSample = 16;
+        wf.nBlockAlign = (WORD)(channels * 2);
+        wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
+        if (waveOutOpen(&hwo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+            hwo = nullptr;
+            return false;
+        }
+        for (int i = 0; i < kBuffers; ++i) {
+            bufs[i].assign((size_t)kChunkFrames * channels, 0);
+            std::memset(&hdr[i], 0, sizeof(hdr[i]));
+            hdr[i].lpData = (LPSTR)bufs[i].data();
+            hdr[i].dwBufferLength = (DWORD)(bufs[i].size() * sizeof(short));
+            in_use[i] = false;
+            prepared[i] = false;
+        }
+        InitializeCriticalSection(&cs);
+        cs_init = true;
+        ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        quit = false;
+        thread = CreateThread(nullptr, 0, thread_proc, this, 0, nullptr);
+        return true;
+    }
+
+    // 主线程调用：把一帧的 PCM 放进队列并唤醒音频线程
+    void push(const AudioChunk& chunk) {
+        if (!hwo || chunk.pcm.empty()) return;
+        EnterCriticalSection(&cs);
+        size_t max_pending = (size_t)sample_rate * (size_t)channels / 2;  // 最多 500ms
+        pending.insert(pending.end(), chunk.pcm.begin(), chunk.pcm.end());
+        while (pending.size() > max_pending) pending.pop_front();
+        LeaveCriticalSection(&cs);
+        if (ev) SetEvent(ev);
+    }
+
+    // 音频线程：独立于渲染节奏持续喂 waveOut，渲染/加载卡顿不会直接造成断流
+    void worker() {
+        const size_t need = (size_t)kChunkFrames * (size_t)channels;
+        while (!quit) {
+            for (int i = 0; i < kBuffers; ++i) {
+                if (in_use[i] && (hdr[i].dwFlags & WHDR_DONE)) {
+                    if (prepared[i]) {
+                        waveOutUnprepareHeader(hwo, &hdr[i], sizeof(hdr[i]));
+                        prepared[i] = false;
+                    }
+                    hdr[i].dwFlags = 0;
+                    in_use[i] = false;
+                }
+            }
+            size_t avail;
+            EnterCriticalSection(&cs);
+            avail = pending.size();
+            LeaveCriticalSection(&cs);
+            if (avail < need) {
+                if (started && !starved) {
+                    bool any = false;
+                    for (int i = 0; i < kBuffers; ++i) any = any || in_use[i];
+                    if (!any) {
+                        InterlockedIncrement(&underruns);
+                        starved = true;
+                    }
+                }
+                WaitForSingleObject(ev, 2);
+                continue;
+            }
+            // 起播前预缓冲 2 块（约 32ms）吸收抖动
+            if (!started && avail < need * 2) {
+                WaitForSingleObject(ev, 2);
+                continue;
+            }
+            int slot = -1;
+            for (int i = 0; i < kBuffers; ++i)
+                if (!in_use[i]) { slot = i; break; }
+            if (slot < 0) {
+                WaitForSingleObject(ev, 2);
+                continue;
+            }
+            EnterCriticalSection(&cs);
+            if (pending.size() < need) {
+                LeaveCriticalSection(&cs);
+                WaitForSingleObject(ev, 2);
+                continue;
+            }
+            for (size_t k = 0; k < need; ++k) bufs[slot][k] = pending.front(), pending.pop_front();
+            LeaveCriticalSection(&cs);
+            std::memset(&hdr[slot], 0, sizeof(hdr[slot]));
+            hdr[slot].lpData = (LPSTR)bufs[slot].data();
+            hdr[slot].dwBufferLength = (DWORD)(need * sizeof(short));
+            if (waveOutPrepareHeader(hwo, &hdr[slot], sizeof(hdr[slot])) == MMSYSERR_NOERROR) {
+                prepared[slot] = true;
+                waveOutWrite(hwo, &hdr[slot], sizeof(hdr[slot]));
+                in_use[slot] = true;
+                started = true;
+                starved = false;
+            } else {
+                Sleep(1);
+            }
+        }
+    }
+
+    void pump() {}  // 输出由音频线程负责
+
+    void close() {
+        if (!hwo) return;
+        quit = true;
+        if (ev) SetEvent(ev);
+        if (thread) {
+            WaitForSingleObject(thread, 2000);
+            CloseHandle(thread);
+            thread = nullptr;
+        }
+        if (ev) {
+            CloseHandle(ev);
+            ev = nullptr;
+        }
+        waveOutReset(hwo);
+        for (int i = 0; i < kBuffers; ++i) {
+            if (prepared[i]) {
+                waveOutUnprepareHeader(hwo, &hdr[i], sizeof(hdr[i]));
+                prepared[i] = false;
+            }
+            in_use[i] = false;
+        }
+        waveOutClose(hwo);
+        hwo = nullptr;
+        if (cs_init) {
+            DeleteCriticalSection(&cs);
+            cs_init = false;
+        }
+    }
+};
+
+// ---------------- 播放器状态 ----------------
+struct Player {
+    CmvsEngine* cmvs = nullptr;
+    Ps2aVm* vm = nullptr;
+    bool running = true;
+    HCURSOR game_cursor = nullptr;
+    int client_w = kWidth, client_h = kHeight;
+    std::vector<uint32_t> bgra;
+};
+
+Player* g_player = nullptr;
+
+void to_script_coords(int cx, int cy, int& sx, int& sy) {
+    Player* p = g_player;
+    if (!p) { sx = cx; sy = cy; return; }
+    int cw = p->client_w > 0 ? p->client_w : kWidth;
+    int ch = p->client_h > 0 ? p->client_h : kHeight;
+    sx = (int)((int64_t)cx * kWidth / cw);
+    sy = (int)((int64_t)cy * kHeight / ch);
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Player* p = g_player;
+    switch (msg) {
+        case WM_SETCURSOR:
+            if (p && p->game_cursor) {
+                SetCursor(p->game_cursor);
+                return TRUE;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            if (p) p->running = false;
+            PostQuitMessage(0);
+            return 0;
+        case WM_SIZE:
+            if (p) {
+                p->client_w = LOWORD(lp);
+                p->client_h = HIWORD(lp);
+            }
+            return 0;
+        case WM_MOUSEMOVE:
+            if (p && p->vm) {
+                int sx, sy;
+                to_script_coords((short)LOWORD(lp), (short)HIWORD(lp), sx, sy);
+                p->vm->set_pointer(sx, sy);
+            }
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (p && p->vm) {
+                int sx, sy;
+                to_script_coords((short)LOWORD(lp), (short)HIWORD(lp), sx, sy);
+                p->vm->set_pointer(sx, sy);
+                p->vm->press(0, true);
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (p && p->vm) {
+                int sx, sy;
+                to_script_coords((short)LOWORD(lp), (short)HIWORD(lp), sx, sy);
+                p->vm->set_pointer(sx, sy);
+                p->vm->press(0, false);
+            }
+            return 0;
+        case WM_RBUTTONDOWN:
+            if (p && p->vm) {
+                // key.cfg：鼠标右键同时绑定 action 1（取消/返回）与 action 6（手势/菜单）
+                p->vm->press(1, true);
+                p->vm->press(6, true);
+            }
+            return 0;
+        case WM_RBUTTONUP:
+            if (p && p->vm) {
+                p->vm->press(1, false);
+                p->vm->press(6, false);
+            }
+            return 0;
+        case WM_MOUSEWHEEL: {
+            if (p && p->vm) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                // key.cfg：滚轮上=action 10/16/23，滚轮下=action 17/24/20
+                static const int up_actions[] = {10, 16, 23};
+                static const int down_actions[] = {17, 24, 20};
+                const int* acts = delta > 0 ? up_actions : down_actions;
+                for (int i = 0; i < 3; ++i) {
+                    p->vm->press(acts[i], true);
+                    p->vm->press(acts[i], false);
+                }
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (p && p->vm) {
+                // F1..F12 → 功能键（工具栏按钮 1..12；0x34e 读取）
+                if (wp >= VK_F1 && wp <= VK_F12) {
+                    if (!(lp & (1 << 30))) p->vm->press_function_key((int)(wp - VK_F1 + 1));
+                    return 0;
+                }
+                int action = -1;
+                switch (wp) {
+                    case VK_SPACE: case VK_RETURN: action = 0; break;
+                    case VK_ESCAPE: action = 1; break;
+                    case VK_UP: action = 2; break;
+                    case VK_DOWN: action = 3; break;
+                    case VK_CONTROL: action = 8; break;  // 按住快进
+                    default: break;
+                }
+                if (action >= 0 && !(lp & (1 << 30))) p->vm->press(action, true);
+            }
+            return 0;
+        }
+        case WM_KEYUP: {
+            if (p && p->vm) {
+                int action = -1;
+                switch (wp) {
+                    case VK_SPACE: case VK_RETURN: action = 0; break;
+                    case VK_ESCAPE: action = 1; break;
+                    case VK_UP: action = 2; break;
+                    case VK_DOWN: action = 3; break;
+                    case VK_CONTROL: action = 8; break;
+                    default: break;
+                }
+                if (action >= 0) p->vm->press(action, false);
+            }
+            return 0;
+        }
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    // GUI 子系统（-mwindows）：不弹控制台窗口，避免黑框盖住游戏窗口/抢焦点
+    int argc = 0;
+    wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; ++i) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string s((size_t)(n > 0 ? n - 1 : 0), '\0');
+        if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], n, nullptr, nullptr);
+        args.push_back(std::move(s));
+    }
+    if (wargv) LocalFree(wargv);
+    // 不传游戏目录时默认用本机路径（方便直接双击/快捷方式启动）
+    std::string game_dir = "D:/幸福噩梦/ハピメア";
+    std::string story;
+    bool seed = false;
+    int exit_after_sec = 0;
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a.rfind("--story=", 0) == 0) story = a.substr(8);
+        else if (a == "--seed-slots") seed = true;
+        else if (a.rfind("--seconds=", 0) == 0) exit_after_sec = atoi(a.c_str() + 10);
+        else if (!a.empty() && a[0] != '-') game_dir = a;
+    }
+
+    GameSource src = make_dir_source(game_dir);
+    auto eng = EngineRegistry::instance().create("cmvs");
+    if (!eng) {
+        std::fprintf(stderr, "cmvs engine not registered\n");
+        return 1;
+    }
+    auto* cmvs = static_cast<CmvsEngine*>(eng.get());
+    if (!story.empty()) cmvs->set_story_override(story, seed);
+    // 真实交互时关闭自动点击/自动选按钮
+    if (cmvs->vm()) cmvs->vm()->auto_click = false;
+    cmvs->set_glyph_raster(make_glyph_raster());
+    std::string err;
+    if (!cmvs->start(src, &err)) {
+        std::fprintf(stderr, "start FAIL: %s\n", err.c_str());
+        return 1;
+    }
+    cmvs->vm()->auto_click = false;
+    // 0x13d 字体选择对话框：当前字体名（Shift-JIS）→ ChooseFontW → 新字体名（Shift-JIS）
+    cmvs->vm()->font_dialog_cb = [](const std::string& cur) -> std::string {
+        wchar_t curw[LF_FACESIZE] = L"MS Gothic";
+        if (!cur.empty())
+            MultiByteToWideChar(932, 0, cur.data(), (int)cur.size(), curw, LF_FACESIZE - 1);
+        curw[LF_FACESIZE - 1] = 0;
+        LOGFONTW lf{};
+        lf.lfCharSet = DEFAULT_CHARSET;
+        wcsncpy(lf.lfFaceName, curw, LF_FACESIZE - 1);
+        CHOOSEFONTW cf{};
+        cf.lStructSize = sizeof(cf);
+        cf.lpLogFont = &lf;
+        cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOVERTFONTS | CF_FORCEFONTEXIST;
+        if (!ChooseFontW(&cf)) return std::string();
+        char sj[64] = {0};
+        int n = WideCharToMultiByte(932, 0, lf.lfFaceName, -1, sj, sizeof(sj) - 1, nullptr, nullptr);
+        if (n <= 1) return std::string();
+        return std::string(sj, (size_t)(n - 1));
+    };
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.lpszClassName = L"VGEmuPlayer";
+    RegisterClassW(&wc);
+    RECT rc = {0, 0, kWidth, kHeight};
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND hwnd = CreateWindowW(L"VGEmuPlayer", L"VGEmu Player", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                              CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr,
+                              wc.hInstance, nullptr);
+    if (!hwnd) {
+        std::fprintf(stderr, "CreateWindow failed\n");
+        return 1;
+    }
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    Player player;
+    player.cmvs = cmvs;
+    player.vm = cmvs->vm();
+    player.bgra.assign((size_t)kWidth * kHeight, 0);
+    g_player = &player;
+
+    AudioOut audio;
+    if (!audio.open(44100, 2)) {
+        std::fprintf(stderr, "warning: waveOutOpen failed (no audio output device?), running silently\n");
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kWidth;
+    bmi.bmiHeader.biHeight = -kHeight;  // 顶向下
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    // 提高定时器精度到 1ms（否则 Sleep(1) 实际 ~15.6ms，音频会周期性断流）
+    timeBeginPeriod(1);
+
+    LARGE_INTEGER freq, last;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&last);
+    double acc = 0.0;
+    // 每步引擎固定混音 706 帧 @44100Hz（16ms），步进周期必须与之一致，否则音频生成速度 < 播放速度会不断欠载
+    const double frame_sec = (double)AudioOut::kChunkFrames / 44100.0;
+    int shown_frames = 0;
+    uint64_t total_steps = 0;
+    double elapsed_sec = 0.0;
+    double t_step = 0.0, t_conv = 0.0, t_blit = 0.0;
+    Frame frame;
+    AudioChunk chunk;
+    size_t n_pixels = (size_t)kWidth * kHeight;
+
+    while (player.running) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) player.running = false;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!player.running) break;
+        // 0x99 鼠标指针样式：按脚本设置的 cursor_id 加载 data/icon/0X.cur
+        {
+            static int last_cursor_id = -1;
+            if (player.vm && player.vm->cursor_id != last_cursor_id) {
+                last_cursor_id = player.vm->cursor_id;
+                wchar_t dir[512] = L"";
+                MultiByteToWideChar(CP_UTF8, 0, game_dir.c_str(), -1, dir, 511);
+                wchar_t path[600] = L"";
+                HCURSOR hc = nullptr;
+                if (last_cursor_id >= 1 && last_cursor_id <= 5) {
+                    _snwprintf(path, 599, L"%ls/data/icon/0%d.cur", dir, last_cursor_id);
+                    path[599] = 0;
+                    hc = LoadCursorFromFileW(path);
+                    if (!hc) hc = (HCURSOR)LoadImageW(nullptr, path, IMAGE_CURSOR, 0, 0, LR_LOADFROMFILE);
+                } else {
+                    // 0（デフォルト）= 系统箭头指针，不使用游戏内角色光标
+                    hc = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
+                }
+                if (std::getenv("VG_DBG_CURSOR")) {
+                    char u8[1200] = {0};
+                    WideCharToMultiByte(CP_UTF8, 0, path, -1, u8, sizeof(u8) - 1, nullptr, nullptr);
+                    std::fprintf(stderr, "[cursor] id=%d path=%s attr=%lu hc=%p\n", last_cursor_id, u8,
+                                 (unsigned long)GetFileAttributesW(path), (void*)hc);
+                }
+                if (hc) {
+                    player.game_cursor = hc;
+                    SetClassLongPtrW(hwnd, GCLP_HCURSOR, (LONG_PTR)hc);
+                    SetCursor(hc);
+                }
+            }
+        }
+
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        double dt = (double)(now.QuadPart - last.QuadPart) / (double)freq.QuadPart;
+        last = now;
+        if (dt > 0.25) dt = 0.25;
+        acc += dt;
+        elapsed_sec += dt;
+        if (exit_after_sec > 0 && elapsed_sec >= exit_after_sec) player.running = false;
+        int ran = 0;
+        while (acc >= frame_sec && ran < 4) {
+            acc -= frame_sec;
+            ++ran;
+            LARGE_INTEGER a0, a1;
+            QueryPerformanceCounter(&a0);
+            bool step_ok = cmvs->step(frame, chunk);
+            QueryPerformanceCounter(&a1);
+            t_step += (double)(a1.QuadPart - a0.QuadPart) / (double)freq.QuadPart;
+            if (!step_ok) {
+                std::fprintf(stderr, "step FAIL: %s\n", cmvs->last_error().c_str());
+                player.running = false;
+                break;
+            }
+            if (cmvs->exited()) {
+                // 脚本请求退出（标题/配置页的「ゲーム終了」）
+                player.running = false;
+                break;
+            }
+            audio.push(chunk);
+            ++shown_frames;
+            if (player.vm) total_steps = player.vm->steps;
+        }
+        if (ran > 0 && player.running) {
+            // RGBA -> BGRA（GDI 32bpp BI_RGB 内存字节序 B,G,R,A）并显示最新一帧
+            LARGE_INTEGER c0, c1, b0, b1;
+            QueryPerformanceCounter(&c0);
+            for (size_t i = 0; i < n_pixels; ++i) {
+                const uint8_t* s = &frame.rgba[i * 4];
+                player.bgra[i] = ((uint32_t)s[2]) | ((uint32_t)s[1] << 8) | ((uint32_t)s[0] << 16) |
+                                 ((uint32_t)s[3] << 24);
+            }
+            QueryPerformanceCounter(&c1);
+            t_conv += (double)(c1.QuadPart - c0.QuadPart) / (double)freq.QuadPart;
+            QueryPerformanceCounter(&b0);
+            HDC hdc = GetDC(hwnd);
+            RECT crc;
+            GetClientRect(hwnd, &crc);
+            SetStretchBltMode(hdc, COLORONCOLOR);
+            StretchDIBits(hdc, 0, 0, crc.right - crc.left, crc.bottom - crc.top, 0, 0, kWidth, kHeight,
+                          player.bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+            ReleaseDC(hwnd, hdc);
+            QueryPerformanceCounter(&b1);
+            t_blit += (double)(b1.QuadPart - b0.QuadPart) / (double)freq.QuadPart;
+        }
+        audio.pump();
+        if (ran == 0) Sleep(1);
+    }
+
+    timeEndPeriod(1);
+    audio.close();
+    g_player = nullptr;
+    std::printf("player exit: frames=%d steps=%llu audio=%s underruns=%d elapsed=%.2fs avg_step=%.2fms avg_conv=%.2fms avg_blit=%.2fms\n",
+                shown_frames, (unsigned long long)total_steps, audio.hwo ? "on" : "OFF", (int)audio.underruns,
+                elapsed_sec, shown_frames ? t_step * 1000.0 / shown_frames : 0.0,
+                shown_frames ? t_conv * 1000.0 / shown_frames : 0.0,
+                shown_frames ? t_blit * 1000.0 / shown_frames : 0.0);
+    if (shown_frames > 0) {
+        double n = (double)shown_frames;
+        std::printf("  engine breakdown: vm=%.2fms events=%.2fms render=%.2fms mix=%.2fms\n", cmvs->prof_vm * 1000.0 / n,
+                    cmvs->prof_events * 1000.0 / n, cmvs->prof_render * 1000.0 / n, cmvs->prof_mix * 1000.0 / n);
+    }
+    return 0;
+}

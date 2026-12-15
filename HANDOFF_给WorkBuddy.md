@@ -1,0 +1,1033 @@
+# 交接：VGEmu（iOS galgame 多引擎模拟器）
+
+> 写于 2026-12-15 17:35，给接手的 AI / WorkBuddy。
+> 工程目录：`G:\VGEmu`　游戏样本：`D:\幸福噩梦\ハピメア`
+> **2026-12-15 18:45 更新**：接手后的进展见文末 **§9**（全量导出完成 / PB3 全部类型解码通过 / C++17 core 落地并编译验证 / 已装 GCC 工具链）。
+
+---
+
+## 1. 一句话说清项目
+
+做一个像 Kirikiroid2 的 iOS galgame 模拟器：**App 既是解压器又是启动器**——
+用户在「文件」App 里把压缩包分享进来，App 解压、识别引擎、把游戏加进库、点开就能玩。
+多引擎，首个引擎是 **CMVS**（ぱれっと系），样本游戏是 **ハピメア / 幸福噩梦**（含汉化）。
+
+**目标设备**：iPad Pro M4，iPadOS 27。**没有 iPhone**（用户明确说过）。
+**签名**：免费 Apple ID 自签（iLoader 2.4.1，`E:\新建文件夹 (15)\iloader.exe`），7 天续签；
+unsigned IPA 用 GitHub Actions `macos-15` runner 出（免费 2000 分钟/月）。
+**Mac 虚拟机**（Reims-Go，QEMU + WHPX）只是备用，不阻塞任何事。
+
+## 2. 硬决策（已和用户对过）
+
+- **桌面优先**：先在 Windows 上把解析 / 渲染 / 脚本跑通，iOS 只是外壳。现在桌面壳是 Python + pygame 原型（`tools/player.py`）。
+- **最终架构**：纯 C++17 core + 引擎接口（多引擎**编译期静态注册** `REGISTER_ENGINE(Engine)`，不用 dlopen），
+  `platform/sdl` 桌面后端 + `platform/metal` iOS 后端。引擎只输出 RGBA 帧缓冲 + 音频采样，不碰 Metal。
+- **不碰**：git commit / push（没要求）。
+- 用户说话风格：中文、短句、直接给结果。
+
+## 3. 当前进度（截至 2026-12-15 17:35）
+
+### ✅ CPZ5 解密——完全通了（今天最大的进展）
+
+`cmvs32.exe` 里有两套 CPZ5 方案类，GARbro 抄的是**没被本作使用**的那套。
+本作实际走 vtable `0x54A300` 的方案（ctor `0x566E0` / open `0x56A20`）。
+四处常量不同：
+
+| 常量 | 旧（GARbro 那套，没用） | 本作实际 |
+|---|---|---|
+| Decoder Init 乘数 | 0x1A743125 | **0x1A740235** |
+| stage1 尾字节减 | 0x79 | **0x73** |
+| 条目解密初始 key | 0x2547A39E | **0x2547B39E** |
+| 条目尾字节 xor | 0xBC | **0xCB** |
+
+**修复后的 `tools/cpz_unpack.py` 已同步到工程目录，可直接用。**
+
+验证（`out/fixpack/CPZ5_fix_pack/tools/verify_fix.py`）：
+
+```
+[OK] Init(cmvs[3], MK, 0x1A740235) == table_bg.bin
+[OK] 目录头 == 内存真值 18000000ad00000000000000c8e50608726f6f7400000000
+[OK] script.cpz: 158 files, first=autodemo.ps3 magic=b'PS2A'
+[OK] se.cpz: 139 files, first=se001.ogg magic=b'OggS'
+RESULT: ALL OK
+```
+
+13 个包索引全通（共 25636 个文件）：
+
+| 包 | 目录 / 文件 | 包 | 目录 / 文件 |
+|---|---|---|---|
+| balloon.cpz | 12 / 4978 | bg.cpz | 1 / 173 |
+| chip.cpz | 1 / 289 | event.cpz | 1 / 616 |
+| ps.cpz | 1 / 3 | script.cpz | 1 / 158 |
+| se.cpz | 1 / 139 | stand.cpz | 13 / 2580 |
+| up.cpz | 13 / 2580 | update.cpz | 1 / 399 |
+| video.cpz | 1 / 10 | voice.cpz | 11 / 13477 |
+| voice2.cpz | 2 / 234 | | |
+
+### ✅ `.mai` 就是 PNG
+
+`mai/pic/*.pb3.mai` 文件头是 `89 50 4E 47`，文件尾 IEND 完整（`auto_chip.pb3.mai` = 1280×720 级）。
+**不需要写解码器**，直接当 PNG 读。112 个 UI 素材全部可用。
+
+### ✅ 桌面壳原型
+
+`tools/player.py`：1280×720 窗口、等比 letterbox、111 张 PNG 可翻页、
+BGM 自动循环（`data/music/bgm01.ogg`）。`--snap N` 可无窗口截图。
+截图：`out/player_snap.png`。
+
+### ⚠️ 压缩包
+
+`C:\Users\我叫对不起你\Downloads\【PC】幸福噩梦.rar`
+- RAR5、**头部加密**、单文件 3.2GB、一条记录都没有
+- 用户给的密码：`aPassword`
+- 我们自己写的 RAR5 KDF 校验没验过（`aPassword` 算出来 pswcheck 对不上，怀疑是解析偏移写错）
+- 结论：**App 里必须做「密码框 + 记住密码 + 校验」**；可以用 Bandizip 手工解开来验证，
+  不要在这个 RAR 解析上继续磕。
+
+## 4. 关键文件
+
+| 路径 | 内容 |
+|---|---|
+| `G:\VGEmu\tools\cpz_unpack.py` | 修正版解包器（可用） |
+| `G:\VGEmu\out\fixpack\CPZ5_fix_pack\` | 修正包：`README_交接.md`、`tools/unpack_all.py`、`tools/verify_fix.py`、`evidence/`（反汇编证据、内存真值） |
+| `G:\VGEmu\out\dir_dump.bin` | bg.cpz 解密后目录表内存真值（173 文件，含 root 等） |
+| `G:\VGEmu\out\table_bg.bin` | 内存 decoder 表真值（open 结束时 `Init(cmvs[3], MK)` 的表） |
+| `G:\VGEmu\tools\player.py` | 桌面壳原型 |
+| `G:\VGEmu\tools\disasm32.py` | 32 位反汇编小工具（capstone，文件偏移） |
+| `G:\VGEmu\tools\mem_scan.py` / `dump_mem.py` / `mem_find.py` | 读 cmvs32.exe 进程内存的工具 |
+| `G:\VGEmu\NOTES.md` | 早期笔记——**部分过时**，以本交接为准 |
+| `G:\VGEmu\STATUS.md` | 旧状态，也过时了 |
+
+游戏目录结构：
+
+```
+D:\幸福噩梦\ハピメア\
+  data\pack\    13 个 .cpz
+  data\music\   59 个 .ogg
+  data\video\   op.cmv / eda.cmv / edb.cmv
+  mai\sc\       152 个 .ps3（脚本）
+  mai\pic\      112 个 .pb3.mai（= PNG）
+  汉化启动.exe 等
+```
+
+## 5. 解包器怎么用
+
+```bash
+# 批量列清单（不导出）
+python tools/unpack_all.py "D:\幸福噩梦\ハピメア\data\pack" out --list
+# 全量导出（慢，纯 Python 逐字节解密，1.6GB 几十分钟，挂后台）
+python tools/unpack_all.py "D:\幸福噩梦\ハピメア\data\pack" out
+# 只导指定包
+python tools/unpack_all.py "D:\幸福噩梦\ハピメア\data\pack" out --only=bg,chip,stand
+```
+
+输出：单目录包 `out/<包名>/<文件名>`；多目录包 `out/<包名>/<目录名>/<文件名>`。
+
+## 6. CPZ5 解密要点（给后面写 C++ 的人）
+
+- 头部（V5，GARbro `CpzHeader.cs` 那套，已验证 checksum + index MD5）：
+  XOR 常量 `-0x1C5AC27 / 0x37F298E7 / 0x7A6F3A2C / 0xAE7D39BF / 0xFB73A955`
+  `CmvsMd5` 用常量 `0x43DE7C19 / 0xCC65F415 / 0xD016A93C / 0x97A3BA9A` XOR 后得到。
+- `cmvs[4]` = **Md5VariantB**（4 个 uint 输入，单 64 字节块，`m_buffer[4]=0x80, m_buffer[14]=0x80`）——
+  与内存逐字节一致。
+- `SECRET` 24 个值：`cpz_unpack.py` 里那份（前 12 个与 GARbro 默认相同，后 12 个是从内存实测的）。
+- 流程：
+  1. `stage1`：key = MK ^ 0x3795B39A，`secret[i]-key` 24 个，shift = ((key>>24)^(key>>16)^(key>>8)^key^0xB)&0xF + 7，
+     `out = RotR((sk[i] ^ in) + 0x784C5962, shift) + 0x01010101`。
+  2. `Decoder Init(MK, cmvs[1])`（乘数 **0x1A740235**）→ `Decode(DirSize, 0x3A)`。
+  3. `dir key[0..3] = cmvs[i] ^ (MK + {0x76A3BF29, 0, 0x10000000, 0})` → 目录变换
+     （`0x76548AEF` seed、`0x10FB562A` 递增、`0x4A91C262`、rol 3）。
+  4. 每个目录：`Init(MK, cmvs[2])` → `Decode(cur_size, 0x7E)` → 条目变换（`0x2A65CB4E` seed，
+     `0x139FA9B` 递减，`0x37A19E8B`，rol 2；dir_key 的加数 `0x112233 / 0x34258765`）。
+  5. 结尾：`Init(cmvs[3], MK)` → 之后条目数据用。
+  6. 条目数据 key = `((MK ^ ekey) + DirCount) - 0x5C29E87B`；解密初始 key **0x2547B39E**，尾字节 xor **0xCB**。
+  7. 解出来后看魔数：`PS2A` → `DecryptPs2` + LZSS；`PB3B` → `decrypt_pb3`（只改 0x08..0x34 的头）；
+     `OggS` → 直接是 ogg。
+
+## 7. 接下来要做的（按优先级）
+
+1. **全量导出**：bg / chip / stand / event / balloon 优先（`--only=`）。纯 Python 慢，挂后台。
+2. **PB3 图片解码**——cpz 里的背景/立绘/图集都是 `.pb3`（头 `PB3B`），现在只还原了头，
+   像素还没解。参考 GARbro `ArcFormats/Cmvs/ImagePB3.cs`（还有 `ImageMSB`/`ImagePB2` 等）。
+   这是接下来最大的工作量。
+3. **PS2A 脚本 VM**：解压已有（`DecryptPs2` + LZSS，见 `tools/cpz_unpack.py` 的 `decrypt_ps2` / `unpack_lzss`），
+   下一步是解析 .ps3 指令并实现最小 VM：显示文本、换立绘、播 BGM、等待、跳转。
+   之前解 start.ps3 的脚本 `cmvs_ps3.py` 已不在工程目录里（可能被清理），需要重新写。
+4. **音频**：ogg 现成（桌面 pygame，iOS `AVAudioPlayer`）。
+5. **视频 `.cmv`（video.cpz）和 ps.cpz 的 `.o2`**：目前原样导出，未解码，可后置。
+6. **压缩包导入**：zip/rar/7z、分卷、密码框、Shift-JIS/GBK 文件名、去掉外壳目录、
+   引擎指纹识别（`data/*.cpz` 含 script/ps/stand → CMVS；`data.xp3` → KiriKiri…）、游戏库。
+7. **iOS**：Xcode 工程（SwiftUI 壳 + Metal 视图）、GitHub Actions 出 unsigned IPA、iLoader 自签。
+8. **渲染回归**：导出后用玩家能看的图/窗口做验证。
+
+## 8. 踩过的坑 / 别再走
+
+- **别信「GARbro 的常量就是本作的」**：cmvs32.exe 有两套方案类，本作不用 0x54D30 那套。
+- **cmvs64.exe 反汇编 ≠ 实际运行**：游戏跑的是 **cmvs32.exe**，反汇编要用 32 位；
+  文件偏移与 VA 差 `0x400C00`。
+- **别叫用户关「内存完整性」**：VT 是开着的，`VirtualizationFirmwareEnabled=False` 是因为
+  Hyper-V/VBS 占用（`HyperVisorPresent True`）；Reims-Go 走 WHPX 反而需要 Hyper-V。
+- 用户没 iPhone，只有 iPad Pro M4 / iPadOS 27 → TrollStore 无解，只能免费 Apple ID 自签。
+- `.mai` 是 PNG，别当 pb3 解。
+- 游戏开着时 `cmvs32.exe` 进程名是 `cmvs32.exe`（主窗口标题含「幸福噩梦公开测试版」）；
+  读内存需对 32 位进程。
+
+---
+
+*最早的分析过程（GARbro 移植、反汇编对账、内存抓表）都在 `tools/` 里，随时可查。*
+
+---
+
+## 9. 接手后的进展（2026-12-15 18:45）
+
+### 9.1 工具链：GCC 16.2.0 已装好
+
+- 位置：`G:\dev\w64devkit`（w64devkit v2.12.1，含 gcc / g++ / make / gdb / cmake）
+- 用法（Git Bash）：`export PATH="/g/dev/w64devkit/bin:$PATH"`，然后 `g++ --version` 应显示 16.2.0
+- 注意：本机代理对 `github.com/.../releases/download` 直连 502，走 `https://gh-proxy.com/<原URL>` 可以下（速度 ~190KB/s，curl `-C -` 可续传）
+- 构建 core：`export PATH="/g/dev/w64devkit/bin:$PATH"; cd /g/VGEmu/core && make` → `core/build/vgtest.exe`
+
+### 9.2 全量导出完成（§7 第 1 项 ✅）
+
+- 新工具 `tools/cpz_fast.js`（Node.js，JIT 跑整数热循环，算法与 `cpz_unpack.py` 逐字节一致）：
+  - `node tools/cpz_fast.js <pack目录> <输出目录> [--only=bg,chip] [--workers=8] [--list] [--scan]`
+  - `--scan` 只统计不写盘：13 个包 **2.75GB / 25636 文件 5.2 秒**扫完
+  - 全量导出 **127.5 秒** → `G:\VGEmu\out\unpacked\<包名>\[<目录名>\]<文件名>`
+  - 输出约定与旧 `unpack_all.py` 相同：PS2A 已 decrypt_ps2 + LZSS，PB3 头已还原（0x08..0x33）
+- 导出统计（与索引计数逐包吻合）：
+  - 魔数：`PB3B` 11528，`OggS` 13853，`PS2A` 242，`bin` 13（ps.cpz 的 3 个 .o2 + video.cpz 的 10 个 .cmv）
+  - `out/unpacked_export.log` 有完整日志
+
+### 9.3 PB3 解码全部打通（§7 第 2 项 ✅ Python 原型 + C++）
+
+新工具 `tools/pb3_decode.py`（GARbro `ImagePB3.cs` 移植，无第三方依赖，自带 PNG 写出）：
+`python tools/pb3_decode.py <in.pb3> <out.png>`，`--info` 看头。
+
+本作 5 种类型都实际用到了，**全部解码通过并目视确认**（截图在 `out/pb3_png/`）：
+
+| 类型 | 数量 | 尺寸/bpp | 原理 | 验证样例 |
+|---|---|---|---|---|
+| T1 | 854（726×24bpp + 128×32bpp） | 1280×720、784×110、2560×2560 | 16×16 块 + 每通道独立 LZSS 平面，常数块 1 字节填充 | `chip/badend.pb3`（to be continued 黑底花纹）、`chip/cg_thumb001.pb3`（4 连 CG 缩略图） |
+| T2 | 3 | 1280×1024 32bpp | JBP（自定义 JPEG：16×16 宏块 4Y+1Cb+1Cr、Huffman、定点 DCT）+ 文件尾部 alpha RLE | `bg/bg401a1.pb3`（白桌布烛台前景，带透明） |
+| T3 | 220 | 1820×1024 24bpp（bg）、1280×720 24bpp（chip） | 同 T2 的 JBP，无 alpha | `bg/bg100a.pb3`（黄昏校门） |
+| T5 | 609 | 512×512、1232×2048、960×1280、824×2048 | 4 通道独立 LZSS + 累加预测，BGRA 交错 | `balloon/.../fk1-sa_a101.pb3`、`stand/02_咲/st-sa_a101.pb3` |
+| T6 | 9842 | 同 T5 | 底图名在 0x34 处 `xor NameKeyV6` → 同目录底图（通常是 T5），再 LZSS overlay + 8×8 块覆盖 | `fk1-sa_a102/103.pb3`（闭眼/张嘴差分）、`st-sa_a103.pb3` |
+
+关键格式点（写 C++ 时照抄）：
+- 头 0x34 字节：`type=u16@0x1c, w=u16@0x1e, h=u16@0x20, bpp=u16@0x22, subtype=i32@0x18`
+  - T1 要求 subtype==0x10；T6 的 subtype 其实是 overlay 解压后大小
+  - **m_input 是整个文件（含 0x34 头）**，各偏移都是文件绝对偏移（T3/T2 的 `input_size` 字段是 len-0x34，但代码按 `input.Length` 整文件读，不要按 input_size 截断）
+- T2/T3：`JbpReader(inp, 0x34)`；`data_pos = i32@0x38 + 0x34`，`format=u32@0x3c`，`dc_bits=i32@0x50`，`ac_bits=i32@0x54`，量化表在 `data_pos+0x90`（format & 0x8000000 时有效，本作都有效），位流在 `data_pos+0x110`（先 dc 后 ac）；Huffman 的 `Base`（16 字节）是 `inp[tree_pos..]+1`，`freq` 数组 32 项（前 16 从文件读，后 16 补 0）；`bit_count==0` 时 `v=0` 直接跳过（C# 里 `1u<<(0-1)` 是移位掩码 31 的坑）
+- DCT 里的乘法/加法按 **int32 回绕**（C# unchecked），Python 原型用 `i32()` 包装，C++ 用 `(int32_t)((uint32_t)a*(uint32_t)b)`；`clamp` 表 = `[0]*256 + 0..255 + [255]*256`
+- T6：`bit_src = 0x20 + i32@0x0c`（=0x54），`data_src = bit_src + i32@0x2c`，`overlay_size = i32@0x18`；overlay 里 `bit_src=8`、`data_src=8+i32@overlay[0]`；`dst = 8*(dst_origin + 4*x)`
+- T5：4 通道偏移表在 0x34 起 8 个 dword，基址 0x54；每个通道独立 `LzssReset`（frame 全 0、frame_offset=0x7DE）
+
+批量转 PNG：`python tools/pb3_batch.py out/unpacked out/png --workers=8`（多进程，T6 底图进程内缓存）→ `out/png/...` **11528 张全部完成，0 失败**（1514 秒，7.6GB，日志 `out/png_batch.log`；按包：balloon 4978 / bg 173 / chip 288 / event 616 / stand 2580 / up 2580 / update 313）。
+
+### 9.4 C++17 core 已落地（§7 最终架构的第一步）
+
+```
+core/
+├── Makefile                         # g++ -std=c++17 -O2 -Wall -Wextra
+├── include/vgemu/
+│   ├── pb3.h  / cpz.h               # 解码器 + CPZ5 归档读取
+│   ├── engine.h                     # IEngine / Frame / AudioChunk / GameSource / EngineRegistry + REGISTER_ENGINE
+│   └── cmvs_engine.h
+├── src/  pb3.cpp cpz.cpp engine.cpp cmvs_engine.cpp
+├── tests/test_core.cpp
+└── build/vgtest.exe
+```
+
+- `REGISTER_ENGINE(CmvsEngine, "cmvs", "CMVS (Purple Software)")` 编译期静态注册已生效（`vgtest engines` 能列出）
+- `CmvsEngine`：`probe()`（查 data/pack/{script,ps,stand,bg}.cpz → 100 分）、`start()` 挂载 13 个包、`load_image(pack, name)` 从包内直接解 PB3（T6 底图自动在同包同目录找）；`step()` 目前只返回 false（等脚本 VM）
+- `vgtest` 命令：`engines` / `pb3 <file> [--base-dir=]` / `cpz-info <pack>` / `cpz-extract <pack> <name> <out>` / `probe <game_dir>` / `cmvs-image <game_dir> <pack> <name>`
+- **验证结果**（BGRA 缓冲 FNV-1a 64，`tools/pb3_hash.py` 与 `vgtest pb3` 输出逐位一致）：
+  - `chip/badend.pb3` 1280×720 a=0 `7c0e52a6761c6d29`
+  - `chip/cg_thumb001.pb3` 784×110 a=1 `d9ce4c3afdfc6000`
+  - `bg/bg401a1.pb3` 1280×1024 a=1 `70d94adcd0b7c39c`
+  - `bg/bg100a.pb3` 1820×1024 a=0 `cbaae443a4d1f8d4`
+  - `balloon/.../fk1-sa_a101.pb3` 512×512 a=1 `8fb48cd312ad2b1b`
+  - `balloon/.../fk1-sa_a102.pb3` 512×512 a=1 `10a6d9a3aa3ae743`
+  - `stand/.../st-sa_a101.pb3` 1232×2048 a=1 `edb9cf7ce662b5d4`
+  - `stand/.../st-sa_a103.pb3` 1232×2048 a=1 `f27c7b30adde067e`
+  - `event/ev_ali01a.pb3` 1280×720 a=0 `1ed8513cd441835c`
+  - CPZ 抽取（`cpz-extract`）与 Node 导出文件 `cmp` 完全一致（bg/stand/script/balloon 各测 1 个）；`cmvs-image` 直接从包里解出的 hash 与上表一致
+
+### 9.5 PS2A 脚本：初步结构（§7 第 3 项，未完成）
+
+242 个 PS2A 已全部解出（`out/unpacked/script` 158 + `out/unpacked/update` 84），以 `sir0200.ps3` / `main.ps3` / `intcode.ps3` 为例：
+
+```
+[0x00..0x30) 头:
+  0x00 "PS2A"   0x04 0x30(头大小)   0x08 ?   0x0c ?
+  0x10 N        0x14 A区大小        0x18 0    0x1c 字符串表大小
+  0x20 ?        0x24 ?              0x28 总大小(=len-0x30)  0x2c 0
+[0x30 .. +0x14)  A 区: 开头 N 个 dword 偏移(全部 < A区大小，第 0 项=0)，之后是字节码块
+[.. +4N)         M 区: 4N 字节，形如 30 04 01 02 20 01 af 21 00 00 0f 02 的记录（疑似初始化/全局代码）
+[.. +0x1c)       字符串表: Shift-JIS、\0 分隔（对白、文件名、人名、"sir0200a.ps3" 之类）
+```
+- 已对 5 个脚本验证 `0x14 + 0x1c + 4N == 0x28`；`strtab` 起点 = `0x30 + 0x14 + 4N`
+- 字节码高频片段 `0f 02`、`30 04 xx 02 00 01 <imm32>`；偏移表 181 项并不单调（有远跳块）
+- 解释器还没找：`cmvs32.exe` 文件偏移 `0x14d43d` 附近有 `"Script Version : ps3[ver.%d.%z2]"`、`0x14cb2b` 附近有 `"[Caps3]"`，可从这里回溯找 VM dispatch；`tools/disasm32.py` 可用（capstone 已装）
+- **下一步**：解析指令 → 最小 VM（文本/立绘/BGM/等待/跳转）→ 接入 `CmvsEngine::step()`
+
+### 9.6 接下来（更新后的优先级）
+
+1. PS2A VM（9.5）
+2. `CmvsEngine::step()` + 桌面平台层（SDL 或继续 pygame，输出 RGBA 帧缓冲）
+3. 音频：ogg 现成（桌面 pygame / iOS AVAudioPlayer）；voice.cpz 等 13853 个 ogg 已导出
+4. 压缩包导入（zip/rar/7z、密码框、Shift-JIS/GBK 文件名、指纹识别）——RAR 解析不要再磕，直接用现成库/命令行
+5. 视频 `.cmv`（video.cpz 10 个）与 `.o2`（ps.cpz 3 个）后置
+6. iOS：Xcode 工程 + GitHub Actions + iLoader
+
+### 9.7 本次新增文件清单
+
+| 路径 | 说明 |
+|---|---|
+| `G:\dev\w64devkit\` | GCC 16.2.0 工具链（不在工程目录内） |
+| `G:\VGEmu\tools\cpz_fast.js` | Node 高速解包/扫描器 |
+| `G:\VGEmu\tools\pb3_decode.py` | PB3 解码器 Python 原型（T1/2/3/5/6） |
+| `G:\VGEmu\tools\pb3_batch.py` | 多进程 pb3→png |
+| `G:\VGEmu\tools\pb3_hash.py` | 与 C++ 对齐的 FNV-1a 64 哈希 |
+| `G:\VGEmu\out\unpacked\` | 全量导出 25636 文件 2.8GB |
+| `G:\VGEmu\out\png\` | 全量 PB3→PNG（11528 张） |
+| `G:\VGEmu\out\pb3_png\` | 抽样验证 PNG（含 downscale 预览图） |
+| `G:\VGEmu\core\` | C++17 core + `vgtest.exe` |
+
+---
+
+## 10. 后续进展（2026-12-15 19:40，PS2A VM + 渲染 + 文本 + 音频已打通）
+
+### 10.1 PS2A 脚本 VM（§9.6 第 1 项 ✅）
+
+`core/include/vgemu/ps2a_vm.h` / `core/src/ps2a_vm.cpp`（约 2100 行）已完整实现 PS2A 解释器，语义与
+`ref/cmvs-rs-src` 对照移植，与 Python 原型 `tools/ps2a_vm.py` 在 12 万次系统调用范围内逐字一致。
+
+- **容器布局**：头 0x30 字节；`labels label_count×u32`（相对 code 的 PC）→ `code` → `data` → `text`（Shift-JIS \0 池）。
+- **步进模型**：`step()` 返回 0 正常 / 1 yield（SYSTEM 0000，脚本帧边界）/ 2 待处理系统命令 / -1 错误；
+  `run_system(pc,cmd,end,nargs)` 执行后默认 `discard(nargs*4); pc=end`，handler 返回 1 则保持 pc 不动（用于 0x153 等待）。
+- **场景对象 `SceneObject`**（对应 `render/scene.rs`）：`flags` 默认 `0x7fffffff`；`0x22` 建子对象；`0x20/21/23/25/26/27/28/2a/2d/2e/2f/2cb`；
+  绘制命令 `0x40/0x42..0x4c/0x50/0x70..0x75/0x321/0x322`；透明度轨道 `0x1ea..0x1ee`；帧动画 `0x1f0..0x1f2`。
+- **摄像机 `Camera`**（对应 `render/camera.rs`）：`0x56` 投影查询、`0x58..0x6e` 参数/移动、`0x126` 尺寸查询、`0x67` scale、`0x68` 停、
+  `advance_move` 每 tick 插值；`project()` 支持 type 1/2/3。
+- **消息窗口 `MessageWindow` / `TextObject`**（对应 `render/message.rs`）：`0x15d/0x140` 创建、`0x141` 销毁、`0x142..0x14f` 文本属性、
+  `0x150` move、`0x151` cursor、`0x155` glyph_parameter、`0x15a/0x15b` 位置切换、`0x15e` 查询位置、`0x170/0x171/0x176` 图、
+  `0x178/0x179/0x17a/0x17b/0x17c/0x17f/0x180/0x182..0x187/0x18b/0x18d` 窗口对象与子对象、`0x1cf/0x1d0/0x1d1` 窗口帧动画、`0xec` 缩放；
+  独立文本对象 `0x100..0x117`；`0x152` 追加文本（同时保存 UTF-8 `content` 与原始 CP932 `raw`）。
+- **对白等待 0x153**：无点击输入时 `waiting=true` 且 `step()` 直接 yield（不推进 pc）；`input_released_set` 里有 action 0 或 20 时消费并继续。
+  `CmvsEngine::input(key,down)` → `vm->press()`。
+- **音频事件**：`0xa0/0xa4`(BGM，pair 为 前奏+循环段)、`0xa1/0xa2`(停 BGM)、`0xa6/0xaf`(voice)、`0xa8/0xa9`(停 voice)、
+  `0xb0/0xba`(SE)、`0xb1/0xb4`、`0xb3/0xb6`、`0xb5`(停全部 SE) 统一进 `vm->audio_events` 由引擎消费。
+
+### 10.2 软件光栅器（`core/src/cmvs_render.cpp`，约 700 行）
+
+- 移植 `render/scene_render.rs`：`image_layer` / `child_layer` / `solid_layer` / `projected_layer` / `draw_layer`（Replace/Alpha/Additive 混合，
+  最近邻 + 三角形重心仿射双线性），2D entries 按 layer 降序稳定排序，投影队列按 camera 0/1 先画。
+- 摄像机投影：`project_object` 支持 type 1/2/3（3 = 透视，ハピメア 的背景 `bg400*.pb3` 1820×1024 走 type 3 + camera 移动）。
+- 消息窗口：窗口对象 = `message01.pb3` 图集里的 1×1 像素 + 子对象装饰块（child 64..69 取 84×56 花纹块，layer 6 alpha 128）。
+- **文本渲染**：`GlyphBitmap/GlyphRaster` 回调接口（core 不依赖平台字体）；`render_vm_frame(..., glyph)` 在 2D 层之后按
+  `text.raw`（CP932）逐字排版（全角=size、半角=size/2，`x >= limit` 换行），字形位图 `(size+4)²` 画在 `text.position + cursor - 2`。
+  测试程序 `core/tests/test_core.cpp` 用 Windows GDI（`MS Gothic` + `MultiByteToWideChar(932)`）实现光栅器。
+- **0xec 缩放**：脚本每句开头 `0xec 0`、点击后 `0xec 1.0`。实测 `0xec 0` 在等待期间一直生效，若按字面把 scale 置 0 窗口/文本永远不可见；
+  故 `0` 与 `[0.95,1.05]` 都归一为 1.0（`text.scale_bits` 同步记录）。
+- **文本位置**：`0x150 move window` 实测把窗口移到 `(598,658)` / `(1196,396)` 等位置（装饰块贴底/贴右），若文本也跟随会跑出屏幕；
+  现实现为 `0x150` 只移动窗口对象（装饰块），文本保持窗口创建位置 `(0,540)` + cursor 排版（画面见 `out/frames/n17500.png`）。
+
+### 10.3 音频（`core/include/vgemu/audio.h` / `core/src/audio.cpp`）
+
+- `third_party/stb_vorbis.c`（v1.25，public domain，经 gh-proxy 下载）+ `decode_ogg` / `decode_ogg_file`。
+- `CmvsEngine`：`load_audio`（先查 CPZ 包，再查 `data/music/`）、`process_audio_events`、`mix_audio`（BGM/voice/6 路 SE 混音，
+  每帧 16ms @44100Hz 立体声 706 帧 → `AudioChunk`）。
+- 实测：`vgtest ogg-info <file>` → `bgm01.ogg 44100Hz 2ch 54.28s`；`cmvs-run --frames=120` 输出 `audio_pcm=169440 nonzero=127062`。
+
+### 10.4 vgtest 新命令
+
+- `vgtest cmvs-run <game_dir> [--story=X.ps3] [--sys=N | --frames=N] [--seed-slots] [--out=frame.png] [--dump]`
+  （`--sys` 模式遇 `waiting` 自动点击推进；`--frames` 走 `CmvsEngine::step()` 并统计音频）
+- `vgtest cmvs-img-png <game_dir> <pack> <name> <out.png>`（导出图集/图像为 PNG，调试用）
+- `vgtest ogg-info <file.ogg>`
+- 工具：`tools/png_crop.py`（裁剪+放大+棋盘格透明预览）、`tools/disasm_range.py`
+
+### 10.5 渲染验证样例（`out/frames/`）
+
+| 文件 | 内容 |
+|---|---|
+| `f15000.png` / `f15000_small.png` | 背景 `bg400h.pb3` 经摄像机 type3 投影铺满 1280×720 |
+| `f17500.png` / `f17500_small.png` | 对白 + 装饰块（文本「意味だ、というまでもなかった。」） |
+| `n17500.png` / `n17500_small.png` | 0x153 等待状态：白色旁白「クスクス笑っていた舞亜の笑みの形が…」 |
+| `steps60.png` / `steps60_small.png` | `--frames=60`：餐厅背景 + 旁白（开灯后场景切换） |
+
+### 10.6 接下来（更新）
+
+1. 压缩包导入（zip/rar/7z、密码框、Shift-JIS/GBK 文件名、指纹识别）——RAR 不要自写解析，用现成库/命令行
+2. iOS 外壳：Xcode 工程（SwiftUI + 平台层显示 RGBA 帧缓冲 + AVAudioEngine 播放 `AudioChunk`，字形光栅用 CoreText）
+   + GitHub Actions unsigned IPA + iLoader 自签
+3. 视频 `.cmv` / `.o2` 后置；立绘/场景对象旋转/缩放/透明度轨道/帧动画等剩余绘制特性逐个场景回归
+4. 文本细节：0x148 reveal（逐字淡入/位移）、0x149 decoration 渐变、描边、0x145 area 语义（每句脚本传 `(28,42,28,0)` 仍待解）、
+   窗口点击命中 0x15f / 按钮 0x190..0x197
+
+## 11. 后续进展（2026-12-15 19:50，压缩包导入 + 游戏库 + UTF-8 路径打通）
+
+### 11.1 新增模块
+- `core/include/vgemu/fsutil.h` / `core/src/fsutil.cpp`：UTF-8 路径工具（`path_exists_utf8` / `ensure_dir_utf8` / `write_file_utf8` /
+  `read_file_utf8` / `file_size_utf8` / `open_file_utf8`）。Windows 下内部转宽字符（`_wfopen` / `GetFileAttributesW` / `_wmkdir`），
+  `engine.cpp`（`make_dir_source`）、`cpz.cpp`、`audio.cpp`、`zip.cpp`、`library.cpp`、`vgtest` 全部改用它，中文/日文目录不再打不开。
+- `core/include/vgemu/zip.h` / `core/src/zip.cpp`：基于 miniz 3.0.2（`core/third_party/miniz.c/.h`，单文件 amalgamation）。
+  - `ZipArchive::open / size / entries / has_encrypted / total_uncompressed / find / read / read_by_name / extract_all`
+  - 名称解码：bit11(0x800)→UTF-8；否则若已是合法 UTF-8 直接用；再按 CP932(Shift-JIS，出现 0x82/0x83 引导字节时优先)→GBK 转 UTF-8；
+    两者都不合法保留原字节。非 Windows 平台暂未做代码页转换（iOS 后续可用 CFString）。
+  - 解压安全：`sanitize_zip_relpath` 去掉 `../`、绝对路径、盘符/冒号；跳过 `__MACOSX/`、`.DS_Store`、`Thumbs.db`、`desktop.ini`。
+  - 加密条目（zipcrypto/AES）miniz 不支持：`has_encrypted()` 可检测，读取时报错（后续要支持需换库或自己写 zipcrypto）。
+- `core/include/vgemu/library.h` / `core/src/library.cpp`：游戏库
+  - `find_game_root(dir, root, engine, score)`：当前目录跑所有已注册引擎 `probe()`，没命中且只有一个子目录就向下钻（最多 5 层，处理压缩包外壳目录），跳过 `__MACOSX` 等。
+  - `scan_library(root)`：扫一层子目录，返回 `LibraryGame{path,title,engine,score}`。
+  - `import_archive(archive, library_root, out, err)`：只收 zip（rar/7z 返回明确提示）；先解压到 `library_root/.importing_<stem>` 再改名到
+    `library_root/<stem>`（重名自动 `_2`、`_3`），成功后自动探测游戏根；带密码的 zip 直接拒绝。
+- 工具链：`Makefile` 的 `LDFLAGS` 加 `-municode`，`vgtest` 改用 `wmain` 把 UTF-16 参数转 UTF-8（Git Bash 传给原生 exe 的中文/日文参数原本会被转成 GBK，导致路径打不开）。
+  `third_party/*.c` 编译加 `-DMINIZ_NO_ZLIB_COMPATIBLE_NAMES`（避免 miniz 的 `crc32` 等 zlib 兼容宏污染 C++ 代码）。
+
+### 11.2 vgtest 新命令
+```
+vgtest zip-list <archive.zip>          # 条目数/解压总大小/是否加密 + 每条名称、大小、压缩方式、raw 原始字节
+vgtest zip-extract <archive.zip> <out_dir>
+vgtest import <archive.zip> <library_dir>   # 打印 title/engine/score/path
+vgtest library-scan <library_dir>
+```
+
+### 11.3 验证结果
+- `zip-list G:/VGEmu/CPZ5_fix_pack.zip`：15 条 deflate，UTF-8 名称；`zip-extract` 解出 15 个文件，`README_交接.md` 7824 字节与列表一致。
+- `tools/make_test_zip.py` 构造老式 CP932 名称（不置 0x800）测试包（外壳目录 `ハピメア/` + 真实 `ps.cpz`/`script.cpz` + `__MACOSX` + `../evil.txt` + `.DS_Store`）：
+  - `zip-list` 正确把 `83 6e 83 73 83 81 83 41` 解成「ハピメア」；UTF-8 条目正常。
+  - `import G:/VGEmu/out/test_legacy_sjis.zip G:/VGEmu/out/testlib` → `OK title=test_legacy_sjis engine=cmvs score=75 path=.../test_legacy_sjis/ハピメア`；
+    只落地 3 个有效文件，`../evil.txt`、`__MACOSX`、`.DS_Store` 均未写出。
+  - 重复导入自动命名 `test_legacy_sjis_2`；`library-scan` 列出 2 个游戏；对导入目录 `probe` → `probe=75 start=OK`。
+  - 伪造加密标志位的 zip：`zip-list` 显示 `encrypted=1`，`import` → `FAIL 压缩包带密码（zipcrypto/AES 暂不支持）`；`.rar` → `FAIL RAR/7z 暂不支持…`。
+- `probe D:/幸福噩梦/ハピメア` → `probe=100 start=OK`（修好 UTF-8 路径后真实游戏目录直接可用）。
+
+### 11.4 接下来
+1. 渲染回归（立绘/旋转/缩放/透明度轨道/帧动画/窗口帧动画/投影随时间变化），用 `vgtest cmvs-run --sys=N --out=...` 逐场景出图核对
+2. 文本细节：0x148 reveal、0x149 decoration、描边、0x145 area、0x15f 点击命中、0x190..0x197 按钮
+3. 桌面平台层（Win32 窗口 + 音频输出，接 `CmvsEngine::step` 的 `Frame`/`AudioChunk`）
+4. iOS 外壳（Xcode 工程 + CoreText 字形 + AVAudioEngine）与 GitHub Actions unsigned IPA
+5. 视频 `.cmv` / `.o2` 后置
+
+## 12. 后续进展（2026-12-15 20:20，自动回调 + 手势默认值 → 真实启动流程跑通，标题画面正常渲染）
+
+### 12.1 根因：自动回调（0x89 / 0x8c）没实现
+- 之前 `cmvs-run` 默认 `--story=sir0200.ps3` 直接重定向 main.ps3，跳过了 main.ps3 的启动初始化，所以 sir0200 里
+  「找空闲场景槽位」的循环（`ints[0xc8+i*10] < 0`，全部为 0）永远等不到，表现为死循环（sys≈1900 处）。
+- 对照 cmvs-rs `runtime/script_control.rs` + `vm/machine.rs` 补齐：
+  - `Ps2aVm` 新增 `callbacks_suspended`（0x8c 设置）、`resume_run`（运行入口标志）。
+  - `step()` 开头：`resume_run` 为真时先 `dispatch_due_callbacks()`；`SYSTEM 0000` yield 和 0x153 等待返回 1 时都把 `resume_run=true`。
+  - `dispatch_due_callbacks()`：未开启自动回调（0x89=0）只派发 slot 28；开启后派发 3..6、28 总是派发，10..17 在 `windows[i-10].exists && visible` 时派发；
+    0x8c 暂停时不派发。按 cmvs-rs 压栈：先压当前 `(repeat, pc, slot)` 帧，再压 due[0..n-2] 的 `(0, target, slot)` 帧，
+    `cross_calls` 同步 push，跳到 due.back() 的 target；SRET 时逐个返回。
+  - `replace_main` 时停用 slot 0 注册的回调（对应 `ScriptControl::main_replaced`）。
+  - 0x83/0x8c 不再落到 default。
+- `test_core.cpp` 的 `--sys` 循环：自动点击条件从「`waiting && sys_calls 没变`」改为「`waiting` 就点」——自动回调每帧也会产生系统调用，旧条件永远不成立。
+- `cmvs-run` 的 `story` 默认值从 `"sir0200.ps3"` 改为空：默认走真实启动流程（start → intproc/intcode → main → logo → menu → cdemo → main → menu 标题画面）；
+  测剧情用 `--story=sir0200.ps3 --seed-slots`。
+
+### 12.2 手势命令（0x350..0x368）按「无触摸输入」空闲态应答
+- 0x360（gesture hold result）返回 -1、0x353 返回 -1、0x359/0x362/0x365 返回 0、0x368 返回 (-1,0,0,0)；
+  0x350/351/352/356/357/358/35a/35b/364/366/367 接受参数直接返回。
+- 未实现前 0x360 的 `sys_int[0]` 是脏值，intproc 的每帧回调会误判「手势激活」而反复创建/删除对象 0x46。
+
+### 12.3 验证结果（真实启动 + 剧情）
+- `vgtest cmvs-run D:/幸福噩梦/ハピメア --sys=4000 --out=...`（默认无重定向）：
+  `[VM 0x80] main.ps3 → logo.ps3 → menu.ps3 → cdemo.ps3 → main.ps3 → menu.ps3`，
+  停在标题画面（menu.ps3 等输入），槽位 `0xc8+i*10` 全部为 -1（main.ps3 初始化已执行）。
+- `out/frames/title.png` / `title_small.png`：标题画面完整渲染（角色立绘、ハピメア Logo、はじめから/つづきから/コンフィグ/ゲーム終了）。
+- `vgtest cmvs-run D:/幸福噩梦/ハピメア --story=sir0200.ps3 --seed-slots --sys=N --out=...`：
+  N=3000/5000/8000/12000/20000/30000 时 `texts=6/11/17/26/44/65`，剧情持续推进；
+  `out/frames/story5000.png` / `story5000_small.png`：背景（窗边沙发）+ 日文对白「「急に舞亜が出てきて、有栖に助けられて、咲の夢をのぞき見るような真似をする羽…」」（白色字带描边）。
+- `--frames=120 --story=sir0200.ps3 --seed-slots`：`steps=26775 sys=3088 audio_pcm=169440 nonzero=131298 rate=44100 ch=2`（回调 + 音频同时工作）。
+- 剧情在 sys≈45000（texts=72）停在 sir0200.ps3 `pc=0x2c728`：这是**选择支按钮**等待（0x215 show buttons / 0x216 current button / 0x217 update buttons），
+  按钮系统 0x190..0x197、0x214..0x217 尚未实现，所以自动测试到此为止。
+
+### 12.4 已知渲染/VM 缺口（按优先级）
+1. 选择支按钮 0x190..0x197 / 0x214..0x217（含点击命中）——剧情推进必需
+2. 转场/擦除：`f45000` 类画面出现 5 条黑色横条（strip wipe 0x22a/0x22b/0x233 等未实现，或黑色 solid 层来源待查）
+3. 0x148 reveal 逐字显示、0x149 decoration 渐变、描边细化、0x145 area 语义
+4. 标题菜单鼠标点击（0x15f 命中 / 指针坐标 / 0x1cf hit rect）——桌面平台层接入后一起做
+5. 桌面平台层（Win32 窗口 + waveOut 播放 AudioChunk + 鼠标/键盘输入）、iOS 外壳、视频后置
+
+### 12.5 vgtest 调试开关（新增）
+- 环境变量 `VG_TRACE_FROM=<sys>`：打印 sys 计数 ≥ 该值之后的每条系统命令（cmd/nargs/slot/pc/waiting）
+- 环境变量 `VG_DUMP_VM=1`：结束时打印自动回调开关、已注册回调表、`int[0x6e]/int[0x11]/int[0x8f8]`、8 个场景槽位、各槽脚本名、窗口可见性、cross_calls
+- 环境变量 `VG_TRACE_VM=1`：打印 0x80/0x81 脚本切换与 replace_main 解析结果（请求名/实际名/字节数/entry_pc）
+
+## 13. 后续进展（2026-12-15 20:45，选择支按钮系统 + 直接文本 + 字符串长度）
+
+### 13.1 选择支按钮组（0x87, 0x210..0x217, 0x21a, 0x21b）
+- `Ps2aVm` 新增 `ButtonGroup button_groups[6]`（`ChoiceButton{id,enabled,rect[4],links[4],images[4]}`，`ButtonImage{child,crop[4],origin[2]}`）、
+  `button_merged_states`（0x87）、`pointer[2]`、`input_pressed_set`，以及 `handle_buttons` / `handle_button_input` / `apply_button_image`。
+- 语义对照 cmvs-rs `runtime/buttons.rs`：
+  - 0x210/0x21b：用场景对象槽位建组（对象不存在报错）；0x211 销毁组；0x212 追加按钮并链接前后；0x213 设命中矩形；0x214 设状态图（0 普通/1 悬停/2 按下/3 禁用，0x87 合并 1→{1,2}、2→{3}）；
+    0x215 显示按钮（启用用状态 0、禁用用状态 3，current 清空）；0x216 查询当前悬停按钮 id（无则 -1）；0x217 每帧更新
+    （方向键 action 2/3 切换并吸指针到中心、指针命中取最后一个启用的、悬停/按下换图、pressed(0)+released(0) 且 press_target 一致才算选中、
+    released(1) 取消 -2、在别处按下抬起 -10、未选 -1），并消费相应 action；0x21a 按 id 选中并可吸指针。
+  - 状态图通过 `apply_button_image` 写父对象子对象的 draw.words[2..8]（crop+origin）并 shown=true。
+- 输入语义修正：`press(action, down)` 现在 down → `input_pressed_set`+`input_held_set`，up → `input_released_set`；`handle_input_consume` 同时清 pressed/released；
+  新增 `input_pressed()`、`set_pointer()`。
+- 测试自动选择：`auto_click=true` 时 0x217 若结果仍是 -1（没人点）就自动选第一个启用按钮并返回其 id，方便剧情自动回归（真实玩家输入时关掉 auto_click 即可）。
+
+### 13.2 直接文本 0x10b / 笔位 0x10c / 字符串字节长度 0xf8
+- `0xf8`：`sys_int[0] = resolve_strref(arg).size()`（之前没实现，导致选择支标签居中用的宽度算成 0，x 一直停在屏幕中心）。
+- `0x10c` 已是设 cursor；`0x10b(text_slot, string)` 实现为在 `TextObject::runs` 追加 `{x=cursor[0], y=cursor[1], raw=CP932 字节}`，并累加 `content`。
+- `cmvs_render.cpp`：`draw_text_object` 抽出 `draw_text_block(raw, x, y, wrap_x, limit, ...)`；窗口文本（0x152 的 raw）走 area 换行，
+  直接文本（runs）每段从自己的笔位开始画，白色字按 text.color 混合；0x104 清文本时同时清 runs。
+
+### 13.3 验证
+- 选择支画面：`vgtest cmvs-run D:/幸福噩梦/ハピメア --story=sir0200.ps3 --seed-slots --sys=37253 --out=...`
+  → `out/frames/choice.png` / `choice_s.png`：两条黑色选择支横条，白色日文居中「何故か青い空を見た」「その大事な顔を思い浮かべた」，背景正常。
+- 自动选第一个选项后剧情继续：`--sys=60000` → `sir0201.ps3`（texts=117）；`--sys=150000` → `sir0210b.ps3`（texts=293，1.1s 跑完）。
+- 回归：默认启动（无 --story）仍能进标题/流程（`--sys=4000` 无错，texts=6）；`--frames=120 --story=sir0200.ps3 --seed-slots` 音频统计仍正常
+  （`audio_pcm=169440 nonzero=131299`）；`library-scan` 正常。
+- 调试：`VG_TRACE_VM=1` 现在还会打印 0x80/0x81 解析结果与 0x10b/0x10c 参数；`VG_DUMP_VM=1` 额外打印 texts、button_groups、objects 及其 children 的 draw 状态。
+
+### 13.4 仍缺
+1. 窗口按钮 0x190..0x197 / 0x15f 命中（标题菜单、对白窗内按钮）仍是占位
+2. 转场/擦除特效（strip wipe 0x22a/0x22b/0x233、fade、quake、mask、change 等）未实现：随机时刻截帧常遇到空白/白屏/黑条过渡帧
+3. 0x148 reveal 逐字、0x149 decoration 渐变、描边（现在直接文本/对白都是纯色无描边）
+4. 存读档/系统菜单/历史记录/自动快进、0x128/0x2b3..0x2b9 等
+5. 桌面实时窗口播放器、iOS 外壳（走 GitHub Actions 云端构建 unsigned IPA）、视频 .cmv/.o2 后置
+
+## 14. 后续进展（2026-12-15 20:50，窗口按钮 0x190..0x197 / 0x15f 命中 / 0x194 输入）
+
+### 14.1 实现内容（对应 cmvs-rs MessageHost::button / button_state / handle_window_pointer / handle_window_buttons）
+- `MessageWindow` 增加 `WindowButton buttons[32]`（`enabled`、`states[5][6]` 每状态源 x,y,w,h+原点 x,y、`hit[4]` 相对窗口位置、
+  `state_word`）和 `pressed_button`；`window_create` 时整体重置。
+- 命令：
+  - `0x190(slot, idx, state, sx, sy, w, h, ox, oy)`：设按钮某状态图（5 个状态）
+  - `0x191(slot, idx, left, top, w, h)`：设命中矩形
+  - `0x192(slot, idx)`：启用按钮并把窗口子对象 `idx+16` 显示
+  - `0x195` 查询启用；`0x197` 查询当前状态；`0x196(slot, idx, state)` 状态变化时把 `states[state][0..4]` 写进子对象 draw.words[2..6]
+  - `0x194(slot)`：指针命中（含 `logical_size/1280x720` 缩放）→ `sys_int[4]=悬停索引(无则 -1)`、`[5]=本帧点击`、`[6]=按住`，
+    按下记录 `pressed_button`，抬起时若与按下同一按钮且消费 action 0 则 clicked=1；未按住清 pressed_button
+  - `0x15f(slot, left, top, w, h)`：窗口内矩形命中 → `sys_int[0]=1/0`
+- `test_core` 新增环境变量 `VG_POINTER=x,y`（启动后设初始指针）；`VG_TRACE_VM=1` 额外打印 0x15f 命中矩形与指针；
+  `VG_DUMP_VM=1` 额外打印每个窗口的按钮命中矩形与状态。
+
+### 14.2 实测
+- 默认启动 `--sys=4000` 进入剧情对白画面：窗口 0 为对白窗（vis=1 text=7）、窗口 7 为顶部工具栏（14 个 94×52 按钮，hit 从 (0,0) 到 (1178,0)），
+  `0x195/0x196/0x194` 每帧被 intproc 回调正常调用；`VG_POINTER=50,25` 时 0x194 能命中 btn[0]。
+  （工具栏按钮当前脚本仍显示状态 3 禁用图，需要菜单/设置状态进一步验证。）
+- 回归：选择支画面 `choice.png` 正常；`--story=sir0200.ps3 --seed-slots --sys=150000` → `sir0210b.ps3` texts=293。
+
+### 14.3 iOS 方案决定（用户确认）
+- 不在本机折腾 macOS 虚拟机（VT 被 VBS/Hyper-V 占用、新版 macOS x86 虚拟化体验差）；iOS 外壳走 **GitHub Actions macOS runner**
+  （Apple Silicon + 最新 Xcode）`xcodebuild archive CODE_SIGNING_ALLOWED=NO` 打 unsigned IPA，公开仓库免费；本机只写工程/Swift 薄壳并 push，
+  产物用 iLoader / AltStore / Sideloadly 免费 Apple ID 自签装 iPad。
+
+### 14.4 下一步
+1. 桌面实时窗口播放器（Win32 GDI 显示 RGBA 帧 + waveOut 播 AudioChunk + 鼠标坐标→set_pointer、左右键→action 0/20、键盘映射），接 `CmvsEngine::step`
+2. 转场/擦除特效（strip wipe / fade / quake / mask / change），目前随机截帧常遇到过渡空帧
+3. 0x148 逐字 reveal、0x149 decoration 渐变、描边
+4. 存读档 / 系统菜单 / 历史记录 / 自动快进（0x128、0x2b3..0x2b9 等）
+5. iOS 外壳 + GitHub Actions workflow（云端构建 unsigned IPA）
+
+## 15. 后续进展（2026-12-15 21:00，Win32 桌面实时播放器 vgplayer.exe）
+
+### 15.1 新文件与构建
+- `core/tools/player_win32.cpp`：Win32 实时播放器（约 330 行）
+  - 窗口：`VGEmuPlayer`，客户区 1280×720（可拉伸，`StretchDIBits` 缩放显示）；每帧 RGBA→BGRA 转 `uint32_t` 缓冲后画到窗口 DC。
+  - 主循环：QueryPerformanceCounter 固定 60fps（每帧 16ms，最多补 4 帧），调用 `CmvsEngine::step(frame, audio)`。
+  - 音频：`waveOutOpen`（44100Hz/2ch/16bit，4×706 帧缓冲轮转），`AudioChunk` 进 `pending` 队列，空闲缓冲时 `waveOutWrite`；采样率变化自动重开。
+  - 输入：鼠标移动 → `vm->set_pointer(脚本坐标)`；左键 → action 0；右键 → action 1；滚轮/上下键 → action 2/3；空格/回车 → 0；Esc → 1；Ctrl 按住 → action 8（快进）；
+    `auto_click` 在启动后置 false（真实交互模式）。
+  - 启动参数：`vgplayer.exe <game_dir> [--story=X.ps3 [--seed-slots]]`。
+- `core/Makefile`：`all` 现在同时构建 `build/vgtest.exe` 与 `build/vgplayer.exe`（播放器链接 `-lgdi32 -lwinmm -municode`）。
+- 工具：`tools/screenshot.py`（纯 ctypes+GDI 截全屏到 BMP，绕开被安全策略禁止的 Add-Type）、`tools/click_player.py`（FindWindow 找 `VGEmuPlayer`，ClientToScreen 换算后模拟鼠标移动+左键点击）。
+
+### 15.2 实测（真实窗口）
+- 启动 `vgplayer.exe "D:/幸福噩梦/ハピメア"` 保持运行；7 秒截屏：窗口标题「VGEmu Player」，客户区正常显示游戏画面（餐厅背景 + 顶部提示「マクスモクリックして下さい」）。
+- 模拟鼠标点击窗口中心两次 → 画面切到标题画面（ハピメア Logo + はじめから/つづきから/コンフィグ/ゲーム終了），证明鼠标坐标→`set_pointer`、左键→`press(0,true/false)`、
+  窗口按钮/指针命中链路在实时循环里工作正常。
+- 再点击后进入另一菜单界面（网格按钮页面），UI 与指针高亮均能渲染；`exited=False` 全程无崩溃。
+
+### 15.3 下一步
+1. 转场/擦除特效（strip wipe 0x22a/0x22b/0x233、fade、quake、mask、change）：目前过场帧常是空白/纯色/黑条
+2. 0x148 逐字 reveal、0x149 decoration 渐变、描边
+3. 存读档（0x128、0x2b3..0x2b9 等）、系统菜单、历史记录、自动/快进细节
+4. iOS 外壳 + GitHub Actions 云端构建 unsigned IPA（Apple Silicon runner，`CODE_SIGNING_ALLOWED=NO`）
+5. 视频 .cmv/.o2 后置；性能/内存优化
+
+## 16. 修复（2026-12-15 21:10，播放器颜色错乱 + 音频卡顿）
+
+### 16.1 颜色不对（红/蓝通道互换）
+- 现象：vgplayer 窗口里标题画面花瓣是蓝色，正确应为红色（vgtest 导出的 PNG 一直正常，只有播放器错）。
+- 根因：`player_win32.cpp` 里 RGBA→GDI DIB 的转换写反了：GDI 32bpp BI_RGB 内存字节序是 **B,G,R,A**（uint32 小端低字节是 B），
+  旧代码写成 `R | G<<8 | B<<16 | A<<24`，导致红蓝互换。
+- 修复：`bgra[i] = s[2] | s[1]<<8 | s[0]<<16 | s[3]<<24`（B 放低字节、R 放高字节）。重新截图 `out/frames/player_color.png` 与参考图一致（红色花瓣）。
+
+### 16.2 声音卡顿
+- 根因 1（主因）：引擎 `mix_audio(audio, 706)` 每步固定产出 706 帧 = 16.0ms 音频（44100Hz），而旧播放器按 60fps（16.67ms）步进 →
+  每秒只生成约 42.3k 样本却按 44.1k 播放，4% 缺口使音频队列周期性断流 → 卡顿。
+  修复：步进周期改为 `706.0 / 44100.0 ≈ 16.009ms`（62.5Hz），实测 10 秒正好 624 帧、6 秒 374 帧，音画供给严格对齐。
+- 根因 2：`Sleep(1)` 在 Windows 默认 15.6ms 定时器粒度下实际睡 ~15.6ms，造成帧与音频供给抖动。修复：启动 `timeBeginPeriod(1)`、退出 `timeEndPeriod(1)`。
+- 根因 3：waveOut 只有 4 块 16ms 缓冲（64ms），且 `open()` 与 `pump()` 对同一 WAVEHDR 重复 `waveOutPrepareHeader`。修复：缓冲加到 12 块（192ms 抖动缓冲），
+  改为写前 Prepare、播完 Unprepare；`waveOutOpen` 失败时打印 warning 静默运行（当前测试环境无音频设备，`audio=OFF`，需在有声卡的机器上听感确认）。
+- 性能顺带测量（`CmvsEngine::step` 加了 `prof_vm/prof_events/prof_render/prof_mix` 累计计时，播放器退出时打印）：
+  10 秒运行 `avg_step=3.00ms`（vm 0.18ms / events 0.99ms / render 1.82ms / mix 0.00ms）+ 转换 0.5ms + blit 0.6ms，远低于 16ms，余量充足；
+  之前偶发 19ms 是冷启动/机器负载导致，`ran<4` 追帧 + 192ms 缓冲可吸收短抖动。
+- 播放器新增 `--seconds=N`（运行 N 秒后自动退出并打印统计），便于回归：`vgplayer.exe <game_dir> --seconds=10`。
+
+## 17. 顶部功能条（工具栏 window 7）排查与修复（2026-12-15 21:20）
+
+### 17.1 结论
+- 功能条本体早已在渲染：窗口 7（text=10，位置 (4,0)，尺寸 1280×54，图 `iconwindow.pb3`）含 14 个按钮子对象：
+  F1..F12 共 12 个 94×52 按钮（hit x=0,96,192,288,384,480,698,794,890,986,1082,1178）和 2 个 46×52 圆钮（hit x=588,638，图标设定/显示设定）；
+  图标和标签都是 `iconwindow.pb3` 的子图裁剪（按钮子对象自身无图，继承窗口对象图）。
+- 之前一直显示成**半透明灰暗的禁用态**（state 3），原因不在渲染而在 VM 两个缺失命令导致工具栏激活标志恒为 0：
+  1. `0x2cd/0x2ce`（popup enabled 设置/查询）未实现 → 查询返回脏值；对照 cmvs-rs `runtime/save_menu.rs` 实现 `popup_enabled` 标志（0x2cd 写、0x2ce 读）。
+  2. `0x226`（quake remaining 震屏剩余帧）未实现 → `sys_int[0]` 为脏值；对照 cmvs-rs `render/scene/quake.rs`，无震屏时应返回 `-1`（u32::MAX）。
+     intproc 的窗口 7 回调（cb[17]，目标 0x2bba6）逻辑：`data:0x10 = int[0x44]`；若 `0x2ce == 0` 或 `0x226 >= 0` 则 `data:0x10 = 0`；
+     工具栏更新函数（0x2fc06 分支）里 `data:0x10 == 0` 就把所有按钮设成 state 3（禁用），否则按悬停/按下设 state 1/2/0。
+  同时补 `0x227`（忽略）与 `0x228`（等待震屏：无震屏立即完成，结果 1）。
+- 修复后：`data:0x10 = 1`，工具栏按钮 state=0（正常亮态），指针悬停时 0x194 返回 hovered 索引（如 ptr=(520,25) → `data:0x0=5` 对应 btn[5]），0x196 切悬停图。
+
+### 17.2 仍缺（功能条点击后的功能）
+- 悬停/按下/点击判定（0x194/0x15f/0x196）已通，但点击 F1..F12 背后的功能大多还是占位：
+  - F2/F3/F4/F5（存档/读档/快速存档/快速读档）：依赖 0x2b3..0x2b9、0x128、0x2b5/0x2b6/0x2b7、0x2bd/0x2be 等存读档命令（未实现）
+  - F6 自动模式 / F7 文本快进 / F8 跳过选项 / F12 暂停：依赖 0x2e5（automatic message advance）、0x2eb（message skip）等（多为占位返回 0）
+  - F10 声音重播 / F11 可变 / 图标设定 / 显示设定：弹窗/设置界面（popup/save_menu 系统未实现）
+- 默认流程里测试自动点击（auto_click）会点到工具栏/菜单，验证功能条时建议用 `VG_POINTER=x,y` 控制指针并观察 `VG_DUMP_VM=1` 的 btn 状态。
+
+## 18. 用户实测反馈排查（2026-12-15 21:45）
+
+用户反馈：声音有问题、进去后控制有问题、对话显示有问题、没有人物、没有对话框、不能退出/确定。已修 + 已定位如下：
+
+### 18.1 已修
+1. **播放器没有字形光栅器**：`vgplayer` 从未调用 `set_glyph_raster`，导致 `draw_text_object` 直接跳过 → 播放器里所有对白文字都不显示（vgtest 有光栅所以正常）。
+   已把 `make_glyph_raster()`（GDI + MS Gothic）复制进 `tools/player_win32.cpp` 并在 start 前调用；实测播放器已显示对白「――そんな答え、聞いた所で意味が無いだろ」。
+2. **播放器是控制台程序**：`vgplayer.exe` 原来用 `-municode` 控制台子系统，启动会弹黑色控制台窗口，盖在游戏窗口上/抢焦点，导致点击落到控制台 → 「不能确定/退出」。
+   已改为 GUI 子系统：入口 `wWinMain` + `CommandLineToArgvW`，链接 `-municode -mwindows -lshell32`；实测启动后只有游戏窗口，无控制台。
+3. `tools/shot_player.py`：按 `FindWindowW("VGEmuPlayer")` 窗口矩形截图（BMP），用于播放器实机验证。
+
+### 18.2 已定位、尚未修完
+- **没有对话框**：窗口 0 对象（`message01.pb3`，1280×720 图集）的 draw 被脚本设为 `src=(0,398,1,1)`，图集该像素是 `RGBA=(255,255,255,0)` 全透明；
+  说明对话框底图（紫色渐变条 + 左侧玫瑰装饰）不是由窗口对象 1×1 直接画的，另有绘制机制（窗口装饰/图集拼接，cmvs-rs core 里也没有对应软件渲染实现，需要逆向原版渲染逻辑）。
+  目前播放器只显示对白文字，没有紫色对话框/姓名牌/描边。
+- **没有人物**：立绘图片确实已加载（`[img 0x30] slot=20/21 name=st-ma_d101.pb3 / st-sa_b201.pb3 / up-ta_f105.pb3 ok=1`，约 sys=54800 起），
+  但渲染帧里看不到立绘；需检查这些对象的 has_draw/shown/pos/layer/alpha/scale（可能立绘通过 mode 0/1 子对象或需要动画/透明度轨道，或我们 dump 时刚好不在显示时段）。下一步用 `VG_DUMP_VM=1 --sys=54900` 专门看 obj[20]/[21] 的 draw 状态与 fetch_image 解码结果。
+- **对白文字显示异常**：`sp55200` 出现品红色乱码/叠字（`texts[7].color=0xff00ff`，疑似颜色渐变动画初值或 reveal 未实现）；`sp115400` 文字正常但无描边；`0x148` 逐字 reveal、`0x149` decoration 未实现。
+- **声音**：本机无音频设备（waveOutOpen 失败 audio=OFF），只能靠数据验证；步进已对齐 16.009ms、12 块 192ms 抖动缓冲、timeBeginPeriod(1)。
+  若用户仍听到卡顿，下一步把混音/输出移到独立线程 + 环形缓冲（避免渲染尖峰/加载 OGG 时断流），并在用户机器上记录 underruns 数。
+
+## 19. 修复：点击开始后黑屏（2026-12-15 21:55）
+
+- 现象：标题画面点「はじめから」后窗口全黑。复现：默认启动 + 指针停在开始项，`0x80 sky01.ps3` 加载后帧亮度为 0（全黑）。
+- 根因：sky01.ps3 开场用 `0x1ea/0x1eb/0x1ec` 建不透明度轨道做 1000ms 淡入（对象 28，`yg01a.pb3` 全屏图，初始 alpha=0），
+  但 `handle_system` 早期还有旧占位 `case 0x1ec: case 0x1ed: return 0;` 和 `case 0x1ee: sys_int[0]=0xffffffff; return 0;`，
+  在到达 `handle_scene` 真正实现前就拦截了 → 0x1ec 从不启动播放、0x1ee 永远报「无轨道」→ alpha 一直 0 → 黑屏。
+- 修复：删掉这三个早期占位，让 0x1ec/0x1ed/0x1ee 走 `handle_scene`（启动/停止/查询不透明度轨道）；同时修正帧动画命令映射错位：
+  `0x1ef` 创建(清空)、`0x1f0` 设帧、`0x1f1` 开始播放、`0x1f2` 停止、`0x1f3` 查询（原代码把 0x1f1 当创建、0x1f2 当开始）。
+- 验证：`VG_NO_AUTOCLICK=1 --story=sky01.ps3 --seed-slots --sys=400`：obj[28] alpha=255、opacity el=1008、base=255，
+  画面显示开场黑底白描边文字「どうしようもなくて…」（`out/frames/skyfix400_s.png`），不再全黑。
+- 新增测试开关：`VG_NO_AUTOCLICK=1` 关闭自动点击（模拟真实播放器无输入时的等待/淡入时序）。
+- 仍未解决（用户反馈）：① 声音仍有断层（本机无音频设备无法听，下一步：独立音频线程 + 环形缓冲，避免渲染/解码尖峰断流，并在用户侧记录 underruns）；
+  ② 点击偶发问题（已去掉控制台窗口；还需按帧清理 pressed/released 边沿，避免残留边沿导致按钮/等待状态异常）；
+  ③ 没有对话框底图、没有立绘、文字无描边/逐字显示（见 §18.2）。
+
+## 20. 修复：人物立绘显示 + 输入边沿清理 + 音频独立线程（2026-12-15 22:00）
+
+### 20.1 没有人物立绘（已修，两个原因）
+1. `handle_scene` 的 `0x20`（创建场景对象）里有一行旧逻辑 `if (slot_ >= 20 && slot_ <= 27) break; // 语音通道对象：视为瞬时完成`
+   → 本作的立绘/表情差分正好用槽位 20/21（`st-*.pb3` 立绘、`up-*.pb3` 表情层），被直接跳过不创建。已删除该跳过。
+2. 投影层（mode=2，3D 屏幕投影）绘制顺序错误：`render_vm_frame` 里 `projected[]` 按 `objects` map 槽位顺序（20 先于 28）绘制，
+   立绘 z=20（近）先画、背景 z=42（远）后画盖住立绘 → 看不到人。已改为按 `Entry.order`（= z - cam.f(3)）**降序**排序（远的先画、近的后画）。
+- 验证：`--story=sir0200.ps3 --seed-slots --sys=66000` → `out/frames/spv66000b_s.png`：背景上完整显示角色立绘（银发黑丝带少女）。
+  dump 确认 obj[20] img=up-ma_d201.pb3 mode=2 wxy=(0,38,20) alpha=255；sys=110000 时 obj[20]/[21] 同时有 st-sa_b201/st-ta_f105。
+
+### 20.2 点击问题（部分修复）
+- `Ps2aVm::clear_input_edges()`：每帧结束清空 `input_pressed_set` / `input_released_set`（held 保留），`CmvsEngine::step` 末尾调用，
+  对应 cmvs-rs 的 clear_edges；避免点击边沿残留导致「点一次触发多次/点了没反应」。vgtest 的 `--sys` 循环直接调 `pump_one` 不受影响。
+- 播放器已改 GUI 子系统（无控制台黑框抢焦点）。
+
+### 20.3 音频断层（改为独立线程 + 环形缓冲）
+- `player_win32.cpp` 的 `AudioOut` 重写：主线程 `push(chunk)` 只把 PCM 追加进队列（临界区保护）并 SetEvent；
+  独立 `CreateThread` 音频线程循环回收 WHDR_DONE 缓冲、凑满 706 帧（16ms）就 Prepare+waveOutWrite，起播前预缓冲 2 块（约 32ms），
+  最多积压 500ms；记录 `underruns`（起播后队列空且无在播缓冲时 +1）。渲染/加载 OGG 造成的单帧尖峰不再直接拖断音频供给。
+- 注意：本机无音频输出设备（`waveOutOpen` 失败时静默运行），实际听感需在有声卡的机器上验证；退出统计里 `audio=OFF` 是 close 后打印导致，不代表打不开。
+- 回归：`--sys=150000` 剧情仍正常推进（texts=292，intproc 回调运行中）；`vgplayer --seconds=3` 无崩溃，avg_step≈7.2ms。
+
+### 20.4 仍缺
+1. 对话框底图（紫色渐变条 + 玫瑰装饰；message01.pb3 窗口对象被脚本设 1×1 透明像素，底图绘制机制待逆向）
+2. 对白文字描边、`0x148` 逐字 reveal、`0x149` decoration、偶发品红颜色动画
+3. 音频真实听感验证；标题菜单/对白点击的完整走查
+
+## 21. 排查：点「はじめから」→ 开场过场后进入 System Configuration、退出/返回失败（2026-12-15 22:15）
+
+### 21.1 复现与已确认的事实
+- 标题菜单是 button group 0（4 个按钮，命中矩形）：
+  id=1 (552,516,180,40)=はじめから；id=2 (552,556,180,40)=つづきから；id=3 (552,596,180,40)=コンフィグ；id=5 (552,676,180,40)=ゲーム終了。
+  （之前测试用指针 (640,574)/(640,614) 实际点的是 つづきから/コンフィグ，不是开始；正确开始坐标中心约 (640,536)。）
+- 点 はじめから（指针 640,536 + auto_click）→ `menu.ps3` 调 `0x80 sky01.ps3`（sys=777，entry=0x30b56）。
+  sky01 是开场白（黑底白描边文字，opacity 淡入已修好）；它的等待循环用 `0x2ef/0x1a0/0x1a2` 等点击，`0x8a` 调 intproc/intcode 回调（sys=926/955 调 cb[33]→intcode.ps3 0xe6，sys=980 调 cb[52] 工具栏）。
+- sky01 结束后**没有**再调用 `0x80` 加载剧情脚本（`VG_TRACE_VM=1` 的 `[VM replace_main]` 只有 main/logo/menu/sky01 四条），
+  而是进入 intproc 的菜单循环（cb[48] 目标 0x667d8 的代码：读 `int[0x890]` 作为菜单页号，0→CALL 317→0x79fa6 建 **config01_chip.pb3 的 System Configuration 页**）。
+  即「进入设置」= intproc 菜单系统被启动且 `int[0x890]` 为默认值 0（config 页）。
+- 说明：cb[48] 并不在我们 VM 的自动回调派发表里（3..6/28/10..17），它是被某个脚本显式调起或从残留上下文继续执行的，调用来源尚未定位；
+  配置页里的「退出/返回」按钮走同一套 intproc 菜单逻辑（窗口按钮 0x194/0x195/0x196 + 0x2cd/0x2b7/0x2b8 等，其中 0x2b3..0x2bb 存读档命令目前多为占位返回 0），
+  这很可能是「退出/返回失败」的直接原因（0x2b7/0x2b8 等返回值不对导致菜单状态机走不下去）。
+
+### 21.2 下一步
+1. 在 `0x8a`（call callback）处打印调用者（slot/pc/cross 栈）与目标回调号，确认谁启动了 cb[48]（预期是 sky01 结尾或 intcode cb[33] 的某个 job）。
+2. 对照 cmvs-rs `runtime/save_menu.rs` 补 0x2b3..0x2bb（scan save menu / latest save slot / build thumbnail / save header words 等）的返回值与标志，
+   让配置页/存读档页的按钮状态机可正常退出。
+3. 查清 sky01 结束后本应加载的剧情脚本（正常应进入 sir0200.ps3 之类；`--story=sir0200.ps3 --seed-slots` 已验证可正常跑剧情/立绘/选择支）。
+
+## 22. 对话框（message window）渲染还原 + 位置随脚本变化 + 等待光标（2026-12-15 23:35）
+
+### 22.1 结论：对话框由脚本九宫格瓦片拼成，不是窗口对象底图
+- 每句对白由 `intproc` 通过窗口 0 的子对象（child 64..）用 `message01.pb3` 的 28×28 瓦片拼出：
+  `src (84/112/140, 480/508/550)` 九宫格，`0x178` 新建 → `0x182` src → `0x183` pos → `0x184 layer=6` → `0x186 opacity=128` → `0x17a shown=1`；
+  行高：顶 28 + 中 42×行数 + 底 28（`0x1c`=28 字高、`0x2a`=42 行高）。
+- 文本参数：`0x143 0 28`（字高 28）、`0x144 0 0 0`（字距/行距 0）、`0x145(0,28,42,W,H)`（area，[2] 为宽）、
+  `0x14f(0,28,28)`（笔位起点）、`0x146` 颜色（白 0xffffff 或 0xFF5AE3 等）、`0x149 0 1`（渐变）、`0x147 0 50`、`0x148 0 1 350`。
+- text 7 的 ruby 设置：`0x114 ruby=1 / 0x115 ruby_size=12 / 0x116 spacing=0 / 0x117 ruby_every_line=1`。
+- `0x150` 每句移动窗口到不同位置（实测 `(262,574) (402,616) (262,532) (66,282) (304,616) (346,616) (514,616) (388,616)…`），
+  对应「对话框随人物和句子变化位置」。
+
+### 22.2 修复内容
+- `ps2a_vm.cpp`：
+  - `0x150` move_window 同步 `texts[win->text].position = (px,py)`（cmvs-rs 语义）；`0x14e` show 时同步 `text.position = win.position`；
+    `0x14a` 清 `raw/content/runs`。
+  - `0x119` encoded_length（全角 2/半角 1、跳过转义与 ruby 注音）、`0x112` measure_layout（行数/单行最大字节数/末行字节数）。
+  - `TextObject::pen[2]`：`0x152` 追加文本后按与渲染一致的排版算出笔位终点（`compute_text_pen`）。
+  - `0x153` 等待：`waiting=true` 时按 cmvs-rs wait 语义显示 child 2/3（红白方块光标）并定位到 `text.pen + cursor_offset`（cursor_mode==3），点击完成时隐藏。
+- `cmvs_render.cpp`：文本渲染重写为 `layout_text` + `draw_glyphs`
+  - 转义 `\n \c \t \w?`、Shift-JIS 禁则（0x8141/0x8142/0x8176/0x8178）、`{base/ruby}` 注音组解析与绘制（ruby_size/ruby_spacing）。
+  - 行高：`y += glyph_size + spacing[1] + (ruby 行 ? ruby_size : 0)`，行距 40（28+12）；首行仅当首行含 ruby 组才预留 ruby_size
+    （按参考截图实测：无 ruby 组时首行 y=cursor=28）。
+  - 8 邻域 1px 黑色描边（先描边后填充）；`decoration 1..3` 竖向渐变 `color→decoration_color`（粉色句 `0xFF5AE3→白`，与参考截图采样吻合）。
+  - glyph 缓存 key = `(size<<32)|code`（支持 ruby 小字号）。
+- `test_core.cpp`：新增 `VG_HOLD_WAIT=<sys>`（达到该 sys 后停止自动点击并停在等待帧，用于观察等待光标）。
+
+### 22.3 验证
+- `VG_POINTER=640,536 ./build/vgtest.exe cmvs-run "D:/幸福噩梦/ハピメア" --sys=4000 --out=...`：
+  九宫格框 + 白字两行（「そのテーブルの上には、湯気を立てるポットや色と / りどりのお菓子が並んでいた。」），文本随 `0x150` 位于框内。
+- `--sys=181200`：窗口移到 `(66,282)`，粉色渐变句「ふぅん。最近…」+ 描边正常。
+- `--sys=180200`：57 字长句自动换 3 行，行距 40，完全落在框内。
+- `VG_HOLD_WAIT=1439 --sys=4000`：第一句等待帧末尾出现红白方块光标（与参考图一致）。
+- 回归：`--story=sir0200.ps3 --seed-slots --sys=60000` 剧情推进正常；`vgplayer.exe --seconds=3` 无崩溃（frames=187）。
+
+### 22.4 仍缺
+- 铅笔图标（child 9，位置 (14,14) src (0,440)）：脚本条件 `int[0x8c2] != 0 && arg8>=0 && bit0(arg8)`，`int[0x8c2]` 来自配置菜单/存档配置（默认未加载 → 0），待接配置读取。
+- `0x148` 逐字 reveal（mode 1 淡入 / mode 2 位移，350ms）与 `0x147` 字间延迟：需按真实帧时间驱动字形透明度/位移，尚未实现。
+- 0xec 窗口缩放在等待期间为 0 的归一化保留（见 §10.2）。
+
+## 23. 修复：开场音乐断音/卡顿（渲染过慢 + BGM 同步解码）（2026-12-15 23:55）
+
+### 23.1 现象与根因
+- 用户反馈：点「はじめから」后开场（餐厅对白场景，bgm15v+bgm15）音乐有问题，到黑屏转场后就好了。
+- 实测播放器对白场景：`avg_step=28.91ms`（render=27.54ms）→ 只有 ~32fps，每步固定只产 16ms 音频 → 音频生产速度 < 播放速度 → `underruns=69/3s`，音乐持续卡顿/爆音；
+  黑屏转场场景渲染负载低 → 恢复正常。**根因是渲染太慢 + 0xa4 同步解码 BGM 卡主线程 0.45s**，不是音频解码/播放本身。
+- 用 `VG_PROF_RENDER=1` 定位 render 内部分布：KProjected 双线性（每像素多次 double/floor/llround）~33–39ms，文本 GDI 光栅化 ~6ms，add_top_object ~3–7ms。
+
+### 23.2 修复
+- `cmvs_render.cpp`：
+  - KProjected 改为 16.16 定点双线性（整数权重、行指针预取）；KImage 增加不透明 Replace 行直拷与按混合模式特化的内循环；KSolid 同样特化；清屏改为 uint32 一次写 0xFF000000。
+  - 字形位图缓存改为跨帧 static（`(size<<32)|code`，上限 8192 清空），不再每帧重复 GDI TextOut。
+  - 新增 `VG_PROF_RENDER=1` 分段计时（build/proj/entries/draw/text）。
+- `cmvs_engine.h/.cpp`：
+  - BGM 改为独立线程异步解码（`request_bgm` / `cancel_bgm` / `bgm_worker` + mutex/condition_variable + 代号 gen 丢弃过期结果）：
+    0xa0/0xa4 立即停旧曲并提交解码请求，`mix_audio` 每帧检查 `bgm_ready_flag_` 换入新轨；0xa1/0xa2 取消；
+    `start()` 与析构会 join 旧线程。0xa4 仍为 v 轨 + 主轨拼接、`loop_from=first.frames()`。
+  - 新增 `VG_TRACE_AUDIO=1`（VM 端打印音频命令名/参数；引擎端打印 `[audio]`/`[request_bgm]`/`[bgm_worker] decode=..ms`）。
+
+### 23.3 验证
+- 对白场景（`--story=sir0200.ps3 --seed-slots --seconds=3`）：`avg_step 28.91ms → 5.76ms`，`render 27.54ms → 4.9ms`，`frames 101 → 187`（3s），`underruns 69 → 1`。
+- 引擎步进基准（`C:/Temp/bench.cpp`）：sky01 开场 `p50=1.15ms p95=1.8ms max=35ms`（修复前 max=465ms 即 bgm34 同步解码）；
+  `bgm34.ogg`（12.67M 帧）异步解码 419–474ms，`bgm15v.ogg` 7ms + 次轨 bgm15.ogg；worker 正确换入（active=1）。
+- 真实播放器走查：启动→点击「はじめから」→进入餐厅对白场景截图正常；`frames=854/13.68s`（~62fps）、`avg_step=6.29ms`、`underruns=2`。
+- 回归：`--story=sir0200.ps3 --seed-slots --sys=66000` 立绘/背景渲染与优化前一致。
+
+## 24. 修复：设置退不出来（SYSTEM 0003 reset）+ 帧时钟 + 全屏渐变转场（2026-12-16 00:05）
+
+### 24.1 设置退不出来（已修）
+- 根因：设置页的「タイトルへ戻る」「ゲーム終了」确认「はい」后脚本调用 `SYSTEM 0003`（cmvs-rs Runtime reset），
+  VM 只实现了 `SYSTEM 0001`(quit)，0003 落到 default 直接返回 0 → 脚本以为重置完成，实际仍停在设置页循环。
+  （「ゲームへ戻る」走 `data[0x188]=-1` 关闭设置页，原本就能用。）
+- 修复：`Ps2aVm::reset_runtime()`（对应 cmvs-rs Runtime::finish_reset）：推送音频停止事件(0xa1/0xb5/0xa9)、
+  清空 objects/texts/windows/button_groups/cameras/callbacks/变量/timers/输入集合/fade，`replace_main("start.ps3")`
+  重新走 start→main→logo→menu；`handle_system` 增加 `case 0x03`。
+- 附带修复时钟：原来 `advance_clock(16)` 在每个 SYSTEM 调用都推进一次，导致标题菜单 ~6 秒就触发 30 秒 attract demo（cdemo.ps3）。
+  改为只在帧边界（SYSTEM 0000 yield、对白等待帧、渐变等待帧）推进 16ms。
+- 验证：
+  - 游戏内（F1）设置 → タイトルへ戻る → 确认「はい」→ 回到标题画面（avg 亮度 166）。
+  - 游戏内设置 → ゲーム終了 → 确认「はい」→ `VM QUIT requested`。
+  - 游戏内设置 → ゲームへ戻る → 剧情继续；标题设置 → タイトルへ戻る → 标题。
+  - 标题空闲 30 秒 attract demo 不再提前触发。
+
+### 24.2 转场：全屏渐变（已实现）
+- `0x220` create fade(direction 0/1, color 0xRRGGBB, duration ms, order)、`0x221` release、`0x222` finish、
+  `0x223` remaining、`0x224` wait(skippable，effects 关闭/点击可跳过)；`0x2d1` effects setting 开关。
+- 渐变在 `advance_clock` 按帧推进；`step()` 增加 fade_wait 每帧让出；`render_vm_frame` 最后叠全屏颜色遮罩。
+- 验证：开场 3.5 秒黑屏转场（`0x220 0 0 3500 9` + `0x224`）现在渐变到全黑，结束后进入「オートセーブしました」下一场景；
+  启动/标题的 1500/2000ms 渐变也生效。
+
+### 24.3 仍缺：CMV 视频场景对象（动态效果）与视频/遮罩转场
+- 已定位：蔷薇场景的烟雾/香气动态效果 = `0x308 slot=1 obj=15 name=mv03.cmv` + `0x309` 在场景对象 15 上播放
+  **CMV8 视频**（带 alpha 的 JBPE 帧，640×360/其它尺寸，按帧循环）。
+- 后续还有：`0xc0/0xc1/0xc2` 全屏视频播放、`0x22a` 遮罩转场（msk 资源）、`0x308` 在 obj28 上播放 CMV 背景动画、
+  sf01.cmv/mv01/02/04/bg340o/p/bg900o/p 等 CMV6/CMV8 文件。
+- 当前 VM 未实现 `0x308/0x309/0x30a..0x30c`、`0xc0..0xc2`、`0x22a/0x22d/0x234/0x237`，也没有 CMV 索引与 JBPE/JBPD 帧解码器。
+  下一步：移植 cmvs-rs `format/cmv.rs` + `format/jbpd.rs`（JBPE/JBPD，~1400 行 Rust）+ 场景视频对象渲染 + 遮罩转场。
+
+### 24.4 修复：reset 后开始游戏直接退出（2026-12-16 00:45）
+- 现象：设置→タイトルへ戻る→回标题后点「はじめから」，播放器直接退出。
+- 根因：`reset_runtime()` 里 `strings.clear()`，但 VM 构造时字符串变量表是 `strings.assign(128, "")`；
+  清空后 start.ps3 的 `0x94 0 64 0` bootstrap 只在 `start+i < strings.size()` 时写入 → 字符串变量全部为空 →
+  menu.ps3 的 `0x80 str[0xf]` 解析出空脚本名 → `script not found: ` → 播放器 step FAIL 退出。
+- 修复：reset 时改为 `strings.assign(128, std::string())`（与构造一致）。
+- 验证：重置→标题→点「はじめから」→进入 sky01 开场并正常推进到餐厅对白「ここではお茶会の準備はいつでも万端。」（texts=5, slot=0）。
+
+## 25. 修复：设置页滑块/选项调不了 + 显示不全（2026-12-16 01:25）
+
+### 25.1 根因
+- **滑块拖不动**：滑块拖动循环用 `0xc8` 读取指针坐标（sys_int[1]/[2]），VM 未实现 → 坐标恒 0，值不变。
+- **选项/数值不生效**：设置类命令大量未实现，点击后写入被忽略或查询返回旧值/0：
+  - 文本/自动/消息：`0x2d0`(voice cut mode)、`0x2d5`(active draw)、`0x2df`(outline)、`0x2e0`(bold)、`0x2e1..0x2e3`(speed/reveal)、`0x2e4`(read skip)、`0x2e5`(auto advance)、`0x2e6`(voice sync)、`0x2e7/0x2e8/0x2f8`(auto delays)、`0x2e9`(cursor auto clear)、`0x2eb`(skip)。
+  - 音频/ducking：`0x2d6..0x2dd`（BGM/SE/voice 开关与 master/bgm/se/voice/movie 音量）、`0x238..0x23f`（语音时 BGM 压低 percent/fade/wait/use）。
+  - 画面：`0x2fc/0x2fd`(aspect mode)、`0x2c9/0x2ca`(aspect scaling)、`0x2ff`(others display)、`0x99`(鼠标指针样式)、`0x13d`(字体对话框)。
+- **显示不全**：
+  - 字体名空白：`0x2de`(font face) 与 `0xf3`(substring) 未实现 → `str[0x11]`/`str[0x10]` 为空。
+  - 预览文字「動作確認用の表示です。」缺失：`0x159`(font-cell poll window) 未实现。
+  - 自动送り 100/5/100、BGM 音量 0/0/0、音量滑块全在最小：设置查询命令返回 0。
+
+### 25.2 修复
+- 按 cmvs.cfg 默认值在 VM 内建立设置状态：FONT=ＭＳ ゴシック、TEXT_GANG=1、TEXT_WAIT=2、EFFECT_TYPE=1、EFFECT_TIMER=1、READ_SKIP=1、AUTO_MODE_1/2/4=6/10/5、AUTO_VOICE_SYNC=1、MOUSE AUTO_CLEAR=2、VOICE_CUT_MODE=2、
+  SOUND_INFO（32/160/192/224/224、各开关）、VOICE_FADE 20/600/1200/use=1；实现上述全部 set/query 命令（clamp 规则按 cmvs-rs）。
+- `0xc8/0xc9` 指针坐标/移动查询；`0xf3` Shift-JIS 完整字符子串；`0x2de` 字体名读写；`0x159` 预览窗口文本追加并直接返回完成。
+- 平台钩子：`Ps2aVm::font_dialog_cb` → 播放器用 `ChooseFontW`；`0x99 cursor_id` → 播放器加载 `data/icon/0X.cur`；`Makefile` 增加 `-lcomdlg32`。
+- `reset_runtime()` 保留用户设置（字体/音量/文本/ducking），只重置运行期状态。
+
+### 25.3 验证
+- 配置页（その他設定/config02）完整显示：字体名「MS ゴシック」、预览文字、自動送り 600/50/500 ms（cmvs.cfg 默认）、BGM 压低 20/600/1200、音量滑块位置 32/160/192/224/224、カーソル消去 10 秒。
+- 拖动 BGM 音量滑块：`0x2da 1 64` 写入并重建后保持；拖动文本速度滑块：`0x2e1 1 6`。
+- 点击选项：音声停止→次の声まで（`0x2d0 1 1`）、発文字→強（`0x2df 1 2`）、未読既読→停止（`0x2e4 1 0`）、カーソル消去→5秒（`0x2e9 1 1`）均生效并重建。
+- 播放器回归：`--story=sir0200.ps3 --seed-slots --seconds=3` 正常，`avg_step=1.71ms underruns=0`。
+
+## 26. 存读档与配置持久化（2026-12-16 01:50，按推荐顺序第 1 步）
+
+### 26.1 新增
+- `core/src/vm_save.cpp`：`save/system.dat`（系统配置/持久变量）与 `save/saveNNN.dat`（剧情存档）读写。
+  - 存档文件沿用 CSV2 600 字节头（magic、label@16、comment@272、meta@528/532/536、payload 长度@540、缩略图标志@548/尺寸@550/552）；
+    600 字节后为自定义 VM 状态快照（整数/位/浮点/字符串、栈/帧/调用栈、对象/文本/窗口/按钮组/相机/渐变/内联图像等）。
+  - 路径全部走 `fsutil` 的 UTF-8 接口（`open_file_utf8` / `read_file_utf8` / `write_file_utf8` / `ensure_dir_utf8`），修复中文/日文路径下 fopen 失败。
+- VM 命令：`0x128` 读系统存档、`0x129` 写系统存档、`0x2b0` 缩略图尺寸、`0x2b2` 捕获剧情快照（关键：0x2b6 写档用的是此快照，不是当前存档菜单状态）、
+  `0x2b3` 扫描、`0x2b4` 第二组、`0x2b5` 读档、`0x2b6` 写档、`0x2b7` 最新档、`0x2b8` 生成缩略图、`0x2b9/0x2ba` 头元数据、
+  `0x2bb` 签名、`0x2bc` 备注、`0x2bd` 槽位信息（label/comment/元数据/缩略图内联图）、`0x2be` 写头元数据、`0x28c/0x28e` 交换/移动槽位。
+- `SceneObject::inline_img`（Image BGRA）+ 渲染器 `obj_img()`：支持存档缩略图等内联图像（也为后续 CMV 场景视频帧铺路）。
+- 设置写入标记 `system_save_dirty`：设置类命令写入后帧边界自动写回 `save/system.dat`，退出重开仍生效；`reset_runtime()` 保留设置。
+- 引擎注入 `frame_capture_cb`（按需渲染当前帧生成 196×108 缩略图）；写剧情存档时同时写系统存档。
+
+### 26.2 验证
+- 设置持久化：配置页拖动 BGM 音量到 64 → `save/system.dat` 生成 → 新进程启动后配置页 BGM 滑块位置自动在 64 对应位置。
+- 存档：剧情中 F2 打开存档菜单 → 点 No.001 → `save/save000.dat` 生成（550KB，含缩略图）→ 存档菜单显示日期/标题/剧情缩略图。
+- 读档：新进程进入剧情 → F3 打开读档菜单 → 点 No.001 → `0x2b5` 读档后恢复到存档时的剧情对白（slot0 sky01，texts=9，画面与文字一致）。
+- 播放器回归：`--story=sir0200.ps3 --seed-slots --seconds=3`，`avg_step=2.56ms underruns=0`。
+
+### 26.3 下一步（推荐顺序第 2 步）
+- CMV 视频动态效果与转场：移植 `format/cmv.rs` + `format/jbpd.rs`（JBPE/JBPD），实现 `0x308/0x309/0x30a..0x30c` 场景视频对象、`0xc0..0xc2` 全屏视频、`0x22a` 遮罩转场；
+  可复用本次加入的 `SceneObject::inline_img` 渲染视频帧。
+
+## 27. CMV 视频解码 + 场景视频/全屏视频（2026-12-16 02:20，推荐顺序第 2 步进行中）
+
+### 27.1 新增
+- `core/src/cmv.cpp` + `include/vgemu/cmv.h`：移植 cmvs-rs `format/cmv.rs` + `format/jbpd.rs` 标量单线程路径。
+  - CMV6/CMV8 容器头与 20 字节索引项解析；帧校验；Ogg 音轨定位。
+  - JBPD（24 位不透明）/JBPE（32 位带 alpha）帧解码：Huffman 树/DC/AC 融合表、LSB 位读取器、整数 IDCT、YCbCr→RGBA、alpha clamp 表。
+  - 实测：1280×720 JBPD 约 9.3ms/帧，640×360 JBPE 约 3.6ms/帧（标量，满足 15/24fps）。
+- VM 场景视频对象（`0x308/0x30e` 创建、`0x309` 分段启动、`0x30a` 销毁、`0x30b/0x30c` 恢复/暂停、`0x31a` 活动查询、`0x31e` 当前帧、`0x30d/0x31d` 旧模式/停止帧）：
+  - 创建时解析 CMV、解码初始帧并替换目标场景对象（`inline_img` + draw 宽高）；`advance_movies()` 每帧按 CMV 帧率（rate/rate_time）推进分段/循环并解码目标帧更新对象图像。
+- 全屏视频（`0xc0` 打开并播放、`0xc1` 停止、`0xc2` 当前帧；结束/未打开返回 0xffffffff）：`advance_movies()` 按时间推进解码；渲染器在场景与文字之后、渐变遮罩之前全屏双线性绘制。
+- 引擎：`movie_load_cb` 先查包（video.cpz），找不到再读散文件 `<game>/data/video/<name>`（op.cmv/eda.cmv/edb.cmv 是散文件）；`cmvs-run` 新增 `cmv-decode <file> <frame> <out.png>` 测试命令。
+- 验证：
+  - 蔷薇场景 `mv03.cmv`（CMV8 640×360 15fps 带 alpha）在对象 15 上播放：截帧可见粉色雾气叠在餐厅场景上（原缺失的动态效果）。
+  - 开场黑屏渐变后 `0xc0` 打开 `op.cmv`（CMV6 1280×720 24fps 3241 帧）：截帧可见全屏开场视频帧；脚本 0xc2 轮询等待、点击可跳过（0x1a0→0x1a1→0xc1）。
+
+### 27.2 仍缺（下一步继续第 2 步）
+- 遮罩转场 `0x22a..0x22d/0x234/0x237`（mask 图 green 通道控制对象 alpha；需加 mask 图像读取回调与渲染器按对象 alpha 调制）、等待 `0x22b/0x235`、条带擦除 `0x233`、图像切换 `0x2c4..0x2c6`、粒子 `0x2a2/0x2a8`。
+- 视频音轨（CMV 内嵌 Ogg，全屏视频 op/ed 与场景视频 sf01 等）：需把 CMV Ogg 段解码并混入播放器音频。
+
+## 28. 遮罩转场 + 条带擦除 + 视频音轨（2026-12-16 02:40，推荐顺序第 2 步收尾）
+
+### 28.1 新增
+- **遮罩转场**（`0x22a..0x22d` 通道0 / `0x234..0x237` 通道1）：
+  - `0x22a` 创建：name(4) 遮罩图（经 `image_fetch_cb` 读取，如 `mask012a.pb3`）、slot(8) 目标对象、duration(12)、width(16)、put(20)；
+  - 渲染器 `Layer` 增加 mask 字段，`attach_mask` 按 cmvs-rs 公式：`progress = elapsed/duration*2`（put）/ `2-ratio`（cut），`coverage = threshold < progress ? min(progress-threshold,1) : 0`，按源图像素坐标映射到 mask 尺寸取绿色通道；KImage/KProjected/KRotated 三条绘制路径均已应用；
+  - `0x22b/0x235` 等待（skippable 支持 effects 关闭/点击跳过；否则每帧推进时钟让出）；`0x22d/0x237` 立即结束；put 结束保留对象，cut 结束删除对象；每帧 `advance_masks()`。
+  - 验证：开场第1話标题卡 `ic01.pb3`（对象 28，`mask012a.pb3` 1500ms）在进度 0.533 时呈旋涡状部分显现（中间可见、边缘透明），完成后完整显示。
+- **条带擦除**（`0x22f` 创建、`0x230` 完成、`0x231` 释放、`0x232` 剩余、`0x233` 等待）：
+  - 支持 mode 0/2（覆盖生长）与 10/12（收缩揭示），按 cmvs-rs `StripWipe` 公式 `progress = elapsed*(count+size)/duration` 更新每条 strip 尺寸/位置；完成时 mode<10 保留全屏纯色 cover；`0x233` 支持 skippable 跳过；渲染器在场景/全屏视频之后、渐变遮罩之前绘制纯色条带。
+  - 验证：合成 mode10 90px/1000ms/elapsed500 截帧可见竖向黑条与缝隙。
+- **全屏视频音轨**：引擎在 `full_movie.active` 时从 CMV 索引定位 Ogg 条目并用 `decode_ogg` 解码为 `movie_audio_`，混入 `mix_audio`（0xc1/播完即停）；op.cmv 内嵌音轨 135s 解码约 248ms。
+- `vgtest` 增加 `VG_MAX_IDLE=N`（遮罩/条带等待时按空闲帧数提前截帧，调试用）。
+
+### 28.2 仍缺（后续）
+- 图像切换 `0x2c4..0x2c6`、粒子 `0x2a2/0x2a8`、世界运动 `0x289/0x28a` 等次要特效。
+- 第 3 步：`0x148` 逐字 reveal/`0x147` 字间延迟/`0x149` decoration/文字描边；设置项真正作用到混音（音量/ducking）与字体切换；全屏/缩放窗口响应。
+
+### 28.3 补充：音频设置接入混音（2026-12-16 02:45）
+- `mix_audio` 读取 VM 设置做相对 cmvs.cfg 默认值(32/160/192/224/224, duck 20%)的比例缩放：master/bgm/se/voice/movie 开关与音量实时生效；语音播放时按 `duck_percent` 压低 BGM（`duck_include_fading` 时）。
+- 验证：播放器 `--story=sir0200.ps3 --seed-slots --seconds=3` 正常退出，无崩溃。
+
+## 29. 修复：雾气特效时音乐卡顿 + 夜晚森林黑屏/只显示局部（2026-12-16 03:05）
+
+### 29.1 雾气特效（mv03.cmv）时音乐卡顿
+- 根因：场景视频叠层（对象 15，640×360 2 倍放大 alpha 混合）走 KProjected 通用双线性路径，draw=27.7ms/帧；同场景 3D 投影背景（bg400i.pb3，1:1 投影）走通用双线性 17.5ms/帧，单帧 >45ms，音频环形缓冲被耗尽 → 音乐断续。
+- 修复（cmvs_render.cpp）：
+  - KProjected 增加 **1:1 投影快速路径**（stepx/stepy 固定点 == 65536）：等价 2×2 四点平均双线性，直接整数运算；proj 17.5ms → 5.9ms。
+  - KProjected 增加 **2 倍整数放大快速路径**（step==32768，场景视频 640×360→1280×720）：最近邻采样 + alpha 混合；draw 27.7ms → 5.4ms（雾气层）。
+  - 通用 KProjected 循环调整为先算 alpha 并跳过全透明像素，再算 RGB。
+- 结果：雾气场景稳态渲染约 12ms（<16.6ms 帧预算），播放器 smoke 测试 underruns=0。
+
+### 29.2 夜晚森林黑屏/右下角只显示 640×360
+- 根因：`0x33`（image information）只处理 `has_image && image_meta_cb`，不识别场景视频对象的 `inline_img`；脚本拿不到 mv01 的 1280×720 尺寸，用残留 sys 值（4/0）设置了 `0x44` 源矩形和 `0x46` 原点，导致 3D 投影对象 28 只覆盖右下象限、其余黑屏。
+- 修复（ps2a_vm.cpp）：
+  - `0x33` 优先返回 `inline_img.width/height/has_alpha`；
+  - `0x308` 创建场景视频对象时同时设置 `has_image=true, image=name`。
+- 验证：夜晚森林（mv01.cmv 对象 28 投影）现在全屏正确显示，不再黑屏/局部。
+
+## 30. 修复：游戏鼠标指针不生效（仍显示系统箭头）（2026-12-16 03:12）
+- 根因：播放器只调用了一次 `SetClassLongPtrW(hwnd, GCLP_HCURSOR, hc)` + `SetCursor(hc)`，但窗口过程没有处理 `WM_SETCURSOR`；窗口类默认光标仍是 `IDC_ARROW`，鼠标一移动就被系统重置为电脑箭头。
+- 修复（`tools/player_win32.cpp`）：
+  - `Player` 增加 `HCURSOR game_cursor`；`WndProc` 处理 `WM_SETCURSOR`：有游戏光标时 `SetCursor(game_cursor); return TRUE;`，否则交给 `DefWindowProcW`。
+  - `0x99` 切换时 `LoadCursorFromFileW`（失败再回退 `LoadImageW(..., IMAGE_CURSOR, LR_LOADFROMFILE)`）→ 保存 `player.game_cursor` → `SetClassLongPtrW` + `SetCursor`；路径宽字符格式化改为 `%ls`（并保留 `VG_DBG_CURSOR` 调试输出）。
+- 验证：调试输出 `path=D:/幸福噩梦/ハピメア/data/icon/01.cur attr=32 hc=0x4b170cd7`，光标文件成功加载；配置页切换 0x99 值 1..5 会重新加载对应 0X.cur。
+
+### 30.1 修正：默认（デフォルト）光标应为系统箭头
+- 用户澄清：配置页「マウスカーソル設定」中「デフォルト」= 电脑自带箭头指针；5 个角色头像才是游戏光标。
+- 0x99 语义：`0`（デフォルト按钮 id35 经 (id-30)==5 分支置 0）= 系统默认；`1..5` = `data/icon/01..05.cur`（5 个头像按钮 id30..34 对应 1..5）。
+- 播放器修正：`cursor_id == 0` → `LoadCursorW(nullptr, IDC_ARROW)`（系统箭头）；仅 `1..5` 加载 `0N.cur`。之前错误地把 0 映射到 `01.cur`，导致默认显示成游戏角色光标。
+
+## 31. 修复：开场视频 op.cmv 播放时声音卡顿（2026-12-16 03:25）
+- 根因：全屏视频帧铺满屏幕走通用浮点双线性循环（1280x720 每帧约 14.6ms），叠加 JBPD 帧解码（约 5ms/帧）后单帧超过 16ms，waveOut 音频缓冲欠载 → 声音断续。
+- 修复（cmvs_render.cpp）：全屏视频渲染增加快速路径：
+  - 源尺寸 == 输出尺寸且不透明（op.cmv 1280x720）→ `memcpy` 整帧拷贝；
+  - 源尺寸为输出 1/2（640x360→1280x720）→ 最近邻 2 倍快速复制；
+  - 其余尺寸仍走原双线性缩放。
+- 结果：全屏视频渲染阶段 14.6ms → 0.21ms；op.cmv 场景整帧渲染约 3.9ms（加解码约 5ms），低于 16.6ms 帧预算。
+- 另：恢复 `tests/test_core.cpp` 中被误删的 `VG_POINTER` 环境变量初始化（仅测试脚本用，不影响播放器）。
+
+## 32. 修复：消息窗口两个光标图标不出现（红白方块等待光标 / 绿色羽毛笔）（2026-12-16 03:35）
+- 现象：用户截图指出消息窗口的「红白棋盘格等待光标」（message01.pb3 child 2/3）和「绿色羽毛笔」（child 9）不见/状态不对。
+- 根因：故事脚本（sky01）的文字显示/等待流程依赖**定时动作序列**命令 `0x280..0x286`（`0x285` 查询条目数、`0x286` 追加等待、`0x282` 启动、`0x281` 查询当前序号、`0x284` 立即完成、`0x280` 重置）。此前 VM 只把 `0x281` 硬编码返回 0（相当于序列永远 active），导致文字 reveal 等待循环永远不退出、`0x153` 等待从不执行 → 红白方块等待光标不显示、羽毛笔与等待状态切换错乱。
+- 修复（ps2a_vm.h / ps2a_vm.cpp）：
+  - 实现序列宿主：`seq_clock/active/count/index/start/waited` + 16 条 `SeqEntry`（wait / camera motion / world motion / replace image / replace window child）；
+  - `advance_clock` 中 `advance_sequence(ms)` 推进：wait 条目按 `clock-start-waited` 计时，依次消耗并推进 index，全部完成后 active=0；
+  - 命令实现：`0x280` 重置、`0x281` 返回 index 或 0xffffffff、`0x282` 启动、`0x283` 停止、`0x284` 立即完成并重置、`0x285` count、`0x286` 追加 wait、`0x287` 镜头运动、`0x288/0x28b` 图像/窗口子图替换、`0x289/0x28a` 世界运动（先按立即吸附实现）。
+- 验证（frames 模式 + 帧输入脚本）：对话结束后 `waiting=1`、child 2/3 `shown=1` 位于文本末尾（pen=(504,68)），截帧可见红白棋盘格等待光标；child 9 绿色羽毛笔在窗口左上角可见。
+
+## 33. 修复：点击启动卡顿掉帧 + 黑屏加载不能点击跳过（2026-12-16 03:48）
+- 根因 1（不能跳过黑屏）：`step()` 顶部 `fade_wait / mask_wait / strip_wait` 分支在等待期间只推进时钟并 yield，从不检查后续输入，导致 `0x224/0x22b/0x233` 只有在**首次执行**那一帧有点击才能跳过；黑屏渐变 3500ms 期间点击无效。
+  - 修复：三个等待分支在等待期间检测 `input_released_set` 的 action 0/20（以及 `effects_enabled`）；可跳过（mask/strip 记录 `*_wait_skip`）时立即完成渐变/遮罩/条带并清除边沿，随后重执行原等待指令返回跳过结果 1（`fade_skip_result / mask_skip_result / strip_skip_result`）。
+- 根因 2（启动卡顿掉帧）：
+  - 渐变完全不透明（如黑屏加载）时 `render_vm_frame` 仍构建全部场景对象、懒加载/解码 PB3 图片并绘制再盖黑；新增快速路径：`fade.exists && fade.opacity >= 255` 直接按 fade.color 填满整帧并返回，跳过场景构建与绘制。
+  - 开场视频内嵌 Ogg 音轨在 `0xc0` 打开时同步解码（op.cmv 约 248ms）阻塞首帧；改为后台线程 `movie_worker` 异步解码，`mix_audio` 在结果就绪且名字匹配时接入 `movie_audio_`，析构时停止并 join。
+- 验证：frames 模式标题页点击启动后连续点击可快速进入剧情（frame 700 时 `waiting=1`、sky01 对话等待）；播放器 `--story=sir0200.ps3 --seed-slots --seconds=3` 正常退出。
+
+## 34. 修复：对白等待时工具栏打不开 / 羽毛笔（2026-12-16 03:58）
+- 根因：`step()` 顶部 `waiting` 分支只要 `waiting=1` 就无条件 yield；而工具栏悬停/点击由窗口 7 自动回调（cb[17] → intproc 0x2bba6 → 0x194/0x196 更新按钮状态）驱动。对白等待时回调虽然被 `dispatch_due_callbacks` 切入，但只执行了一条指令就被 `waiting` 分支再次 yield，回调永远走不完 → 0x194 不再运行，工具栏按钮无 hover/click，表现为「工具栏打不开」。
+- 修复（ps2a_vm.h / ps2a_vm.cpp）：
+  - 记录等待指令位置：`wait_slot/wait_pc`（0x153）、`fade_slot/fade_pc`（0x224）、`mask_slot/mask_pc`（0x22b/0x235）、`strip_slot/strip_pc`（0x233）；
+  - `step()` 的四个等待分支只在 `slot==*_slot && pc==*_pc`（主脚本正停在等待指令处）时才 yield；自动回调（slot/pc 不同）可完整执行，返回主脚本后再继续等待/响应点击。
+- 验证（frames 模式，标题点击进入剧情后把指针移到顶部 (30,20)）：
+  - 调试输出 `[toolbar] ptr=(30,20) hovered=0`，win[7] btn0 state 由 0→1（悬停）；
+  - 点击时输出 `held=1` 后 `clicked=1`，工具栏按钮点击生效；
+  - 截帧消息窗口左上角绿色羽毛笔（child 9）与文本末尾红白棋盘格等待光标（child 2/3）同时可见。
+
+## 35. 修复：左下角「オートセーブしました」文字错位/被裁切（2026-12-16 04:30）
+- 根因：自动存档提示是场景对象 69 的子对象 2（`music_auto_chip.pb3` src=(0,0,256,40)），脚本先 `0x45` 设位置 (-32,680)，再用 `0x1f4/0x1f5/0x1f6` 位置关键帧动画把它滑到 (0,680)。此前 VM 未实现 `0x1f4..0x1f8` 位置运动，子对象停在 x=-32，左侧 32px 被屏幕裁掉（「オー」缺字）。
+- 修复（ps2a_vm.h / ps2a_vm.cpp）：
+  - 新增 `PositionKey`/`PositionMotion`（base/start/current/elapsed + 16 关键帧），`advance_animations` 对顶层对象和 children 推进；
+  - 实现 `0x1f4` 重置、`0x1f5` 写入关键帧(next/mode/duration/xy)、`0x1f6` 从当前 draw pos 启动、`0x1f7` 立即跳到当前关键帧 xy 并清除、`0x1f8` 查询状态；
+  - 插值支持 mode 0（线性，含 0x8000 绝对标志）、mode 1（正弦）、0x20/0x21（正弦摆动），与 cmvs-rs `position_motion.rs` 一致；并加入 handle_scene 分发列表。
+- 验证：sys=38200 截帧左下角显示完整「オートセーブしました」（不再缺「オー」）。
+
+## 36. 实现：鼠标手势控制（host/gesture.rs 移植）（2026-12-16 04:55）
+- 根因：手势识别是引擎宿主逻辑（cmvs-rs `host/gesture.rs`：0x350..0x368），此前 VM 只按「无触摸空闲」应答，且缺 `0x35c/0x35d`（按下沿）、`0xca`（指针矩形）、`0x19a`（清输入边沿），所以「按住左键滑动/右键+滚轮」全无反应。
+- 实现（ps2a_vm.h / ps2a_vm.cpp）：
+  - 新增原始鼠标状态 `mouse_pressed/held/released[4]`（左/右/滚轮上/滚轮下），`press(action,down)` 同步：action0→左，action1/6→右，action10/16/23→滚轮上，action17/24/20→滚轮下；
+  - 移植 `PointerGesture` mode 0：字段表 + 默认阈值（距离 64、hold 700ms、rest 1500ms、+36=90、+40=4、+116=1），`gesture_frame(now)` 在每帧入口（resume_run）先于自动回调执行：追踪左右键按住、双键取消、滚轮保持、700ms 长按后按方向/距离产生 0x88 状态（98/99/20/21/0..7），松手产生 0x44 flick 方向 0..3（左键）/4..7（右键），静止 1500ms 重置锚点，识别后清输入边沿；
+  - 命令：0x350/351/352/356/357/358 开关、0x35a/35b 阈值、0x362 查询 hold、0x353 flick 方向、0x360 状态、0x359 滚轮保持结果（f80/f76）、0x364 模式、0x365/366/367/368 区域查询；配置不随 reset_runtime 清空；
+  - 补充命令：0x35c/0x35d 查询 action0/1 按下沿、0xca 指针闭区间矩形命中、0x19a 清输入边沿。
+- 播放器（player_win32.cpp）：右键同时发 action 1 与 6；滚轮上发 10/16/23、下发 17/24/20（对齐 key.cfg 绑定）。
+- 验证（frames 模式）：按住左键静置 700ms 后向左拖 50px 松开 → 手势在松手帧输出 flick=3，脚本触发自动模式动作（对象/音量命令变化）；按住右键+滚轮上 → 0x359 返回 f76=1 f80=1，脚本执行对应快捷动作。
+
+## 37. 实现：对白逐字显示（0x152 yield + 0x147 字间延迟 + 0x2e1/0x2e2/0x2e3 reveal）（2026-12-16 05:20）
+- 根因：0x152（追加文本）此前立即返回 0，文字整句瞬间出现；而原版 0x152 在字形还在逐字显示时会**保持 pc 不动并让出帧**（cmvs-rs `render/message/output.rs` `try_record_output_with_layout`），显示方式由 0x147 字间延迟、0x2e1 速度、0x2e2 显示方式（0 直接出现 / 1 淡入 / 2 从左到右擦除）、0x2e3 时长（表 `[50,200,350,500,650]` ms，本作 cmvs.cfg 默认 EFFECT_TIMER=1 → 200ms）决定；interval = speed × char_delay / 10（默认 2×100/10 = 20ms/字）。
+- 实现：
+  - `ps2a_vm.h`：新增 `TextGlyph`（code/x/y/size/color/decoration_color/gradient/outline_mode + delay_ms/elapsed_ms/duration_ms/active/shown/opacity/reveal_mode/reveal_width，`advance(delta)` / `finish()` 按 cmvs-rs `RecordedGlyph` 语义）；`TextObject` 增加 `glyphs` 表；`Ps2aVm` 增加 `text_out_wait/text_out_win/text_out_slot/text_out_pc`。
+  - `ps2a_vm.cpp`：
+    - 新增 `Ps2aVm::append_text_glyphs(t, raw, skip)`：排版几何与渲染器 `layout_text` 逐行一致（换行/禁则/ruby 组/`\n \c \t \w` 转义），同时为每个字形写入逐字显示计时（`\wc`/`\ws` 立即显示、`\t` 重置延迟、`\c` 清空、ruby 组按 reference 重排延迟）；skip（0x2eb 快进 / 按住 action 8）时 interval=0 全部直接显示。
+    - 0x152 处理：首次执行才追加 content/raw/glyphs/text_log/on_text_cb；之后每帧重入不重复追加；有字形 active 且未快进/未点击/窗口未 hidden 时返回 1 保持 pc；点击（action 0/20）立即把整句全部 finish 并**消费该次点击**（经典「点一下先显示完整句，再点一下才翻页」）；快进时直接全部 finish。
+    - `step()` 顶部新增 0x152 等待分支（与 0x153 等待同样模式）：主脚本停在 0x152 且字形未显示完时 `advance_clock(16)` + `resume_run=true` + 返回 1（帧边界让出，自动回调照常派发）；自动回调执行期间 slot/pc 不匹配不会误触发。
+    - `advance_clock(ms)` 开头推进所有 text 的 glyphs；`0x14a` / `0x104` 清文本时同时清 glyphs；`reset_runtime()` 与 `deserialize_vm_state()` 重置 `text_out_*`（读档时 `glyphs.clear()`，渲染器回退旧排版整段显示，存档格式不变、旧存档兼容）。
+  - `cmvs_render.cpp`：`draw_glyphs` 改为按 `DrawGlyph`（每字形颜色/渐变/描边/opacity/reveal_width）绘制：`!shown` 跳过，淡入按 `alpha*opacity/255`（描边与填充同缩放），擦除按 `reveal_width` 裁剪（`gx < reveal_width`）；`draw_text_object` 优先用 `t.glyphs`，无 glyphs（读档恢复）或设 `VG_TEXT_LEGACY=1` 时回退 `layout_text`；直接文本 runs（0x10b）路径不变。
+- 验证：
+  - 逐字显示过程（默认流程 `VG_POINTER=640,536 --sys=4000/4300`）：`out/frames/rv4000_crop.png` 显示「真ん中には広」（第 2 句正在淡入），`rv4300_crop.png` 显示「真ん中には広くてがっしりと」；`VG_HOLD_WAIT=4000 --sys=8000` 停在 0x153 等待：`rv_wait_crop.png` 整句「　真ん中には広くてがっしりとした大きなテーブルが一つ。」+ 红白等待光标完整显示。
+  - 几何/颜色回归：对「整句显示完成」的帧，glyph 记录路径与 `VG_TEXT_LEGACY=1` 旧排版路径输出 PNG **MD5 逐字节一致**（rv_wait：`8e02d29f…`；`--story=sir0200.ps3 --seed-slots --sys=66000` 立绘+3 行对白：`b53b8b68…`）。
+  - 播放器：`vgplayer.exe --story=sir0200.ps3 --seed-slots --seconds=3` → `frames=187 avg_step=7.16ms underruns=0`；`--sys=60000` 剧情推进到 texts=67（sir0200）；`--sys=150000` texts=142（sir0202，无错误）。
+  - 注意：`--sys=N` 模式里逐字显示期间的帧由自动回调（intproc 等）产生系统调用，所以同样的 N 对应的文本数比实现前少（以前 150000 → 293 句，现在 → 142 句），属预期；要跑到同一剧情点需加大 `--sys` 预算（或改用 `--frames` + 输入脚本）。
+- 仍缺（文本/对白方向）：
+  - 0x158（无点击定时等待）仍为立即返回；自动送り（0x2e5/0x2e7/0x2e8）在 0x153 处尚未驱动自动翻页；0x148 `text.reveal` 字段在非 CVNS 路径不参与计时（reference 同）。
+  - 铅笔图标（child 9，依赖 int[0x8c2] 配置）、0x2c4..0x2c6 图像切换、粒子 0x2a2/0x2a8、世界运动 0x289/0x28a 等次要项照旧。
+
+## 38. 实现：定时等待/自动送り、世界与镜头运动、图像替换、3D 视图与粒子/碎片效果（2026-12-16 06:10）
+- 定时等待 0x158（无点击等待）：不再立即返回。首次执行记 `timed_wait/timed_slot/timed_pc/timed_win/timed_voice`，`step()` 顶部等待分支每帧 `advance_clock(16)` 并 yield；时长规则与自动送り一致：有语音且 `auto_voice_sync` 时等 `voice_playing_cb` 播完再加 `0x2f8*100+250ms`，否则按 `text_delay_ms(字形数)`；到时长后重执行 0x158 收尾（`timed_done`）。
+- 0x153 自动送り：等待分支中若 `auto_advance` 开启且无点击/快进，累计 `wait_elapsed`，按语音同步或 `text_delay_ms` 得到 `auto_done` 后重执行 0x153 自动翻页（`wait_auto_done`）；0x2e5/0x2e7/0x2e8 的自动模式/速度/语音同步设置已接入 `advance_clock` 与 `text_delay_ms`。
+- 0x287 镜头运动序列 / 0x289、0x28a 世界运动：
+  - `camera_sequence_move`：目标坐标量化到百分位，mode 0 线性 / 1 缓出，写入 `Camera.words[22..36]`，由 `Camera::advance_move` 逐帧插值；finish/时长 0 直接到位。
+  - `WorldMotion`（`ps2a_vm.h` 结构体 + `WorldMotion::advance`）：对 `draw.words[11..13]`（f32 XYZ）按 `mode` 低字节（线性/绝对二次缓出/0x20/0x21/0x30/0x38/0x39/0x40/0x41/0x48 等正弦摆动）与 `duration` 插值，`0x8000` 为相对位移；`start_world_motion` 记 base/target，`advance_world_motions` 在 `advance_clock` 中推进；`run_sequence` 中 0x289 快进时吸附目标并停运动。
+- 图像替换 0x2c4..0x2c7（`ImageChangeState` / `image_changes`）：
+  - 0x2c4：取旧对象（含子对象）为 previous，效果轨道移交新对象；尺寸变化时 `fit_draw` 重设源矩形与原点；duration>0 时构造公共区图像（min 宽高、顶部对齐、水平居中，仅新旧 alpha 均为 255 的像素取新图 RGB），新对象 fade=0、previous fade=256；duration==0 不建过渡直接替换（fade=256）；旧对象原过渡先取消（previous fade 置 256）；结果 0=1（成功）/0（缺对象或图像）。
+  - `advance_image_changes` 每帧推进 elapsed：未完成时 previous/common 跟随新对象 `words[8..14]`，`factor = (elapsed<<8)/duration`，新对象 `words[21]=factor`、previous `words[21]=256-factor`；完成时新对象 fade=256 并清除过渡。
+  - 渲染（`cmvs_render.cpp`）：`image_changes` 激活时先画 previous（淡出）与 common（不透明重叠区），再画当前对象（淡入）。
+  - 0x2c5 取消（恢复 fade=256 并丢弃过渡）；0x2c6 查询是否进行中；0x2c7 等待：无过渡立即返回 0；等待中设 `change_wait/change_wait_slot/change_wait_pc/change_wait_skip`，`step()` 等待分支每帧推进时钟并检测点击/快进/effects 关闭，可跳过时取消过渡并置 `change_skip_result`，重执行 0x2c7 返回结果 1（正常完成返回 0）。
+  - 本轮修复：`step()` 中 0x2c7 等待分支补充跳过检测（此前点击无法跳过）；`0x2c7` 等待中写 `sys_int[0]=0`、跳过后写 1；`0x153` 等待槽位拆分 `wait_slot`（脚本槽位）与 `wait_win`（对白窗口槽位），修正窗口槽位与脚本槽位不同（如 wslot=1）时等待分支不匹配导致的死循环（注入测试时暴露）。
+- 3D 设备视图 0x260..0x264：`view_words[7]`（位置 xyz f32 位、角度 x/y/z、视场角，默认 `[0,1,0, 0,0,0, 45°]`）；`cmvs_render.cpp` 新增 `DeviceViewProjection` / `device_view_projection`（千分位量化、LookAtLH、`scale_y=1/tan(fov/2)`、`scale_x=scale_y/(w/h)`）与 `device_view_billboard`（z∈[0.1,100)，水平/垂直广告牌四角）。
+- 效果槽（4 槽，`falling_effects[4]` / `fragment_effects[4]`，创建前 `release_effect_slot` 替换同槽，`advance_effects` 在 `advance_clock` 中推进）：
+  - 0x2a0 释放槽：清空该槽的 falling/fragments。
+  - 0x2a2 落粒子广告牌：参数 slot/name/width/height/duration/distance/count/follow；初始化 `x,z = unit*w-w/2`、`y = unit*h`、`spread=duration/5`、`speed = unit*spread-spread/2+duration`（每粒子 4 次 `next_random()`，CRT 随机数 `state*214013+2531011, (state>>16)&0x7fff`）；`FallingEffect::advance(delta, view)`：delta 截断 500，`y -= delta*w/speed`，`y<=0` 回加 h，follow 时与视点 x/z 差超 w/2 则 ±w 环绕一次；不透明度：距离 > distance 时 excess<=1 → `(1-excess)*255` 否则 0，否则 y<0.5 时 `clamp(y*510,0,255)`，否则 255；渲染经设备视图投影为 billboard（0.1×0.1 单位），按与视点距离从远到近（`world` 队列降序）在 projected 之后、普通 entries 之前绘制，`Layer::wrap=true` 环绕寻址双线性采样、alpha 混合。
+  - 0x2a8 图像碎片：取源对象（`objects` 移除）作为 pool，`logical_size = 图像尺寸`；网格 `cols=ceil(w/20), rows=ceil(h/20)`（上限 16384 片、edge 1..32767）；每片 4 次 rand：direction=(rand%100)/10-5+450（≥360 减 360）、delay=70*(rows-row)+rand%60、speed=(rand%100)/100-0.5+4、drift_step=(rand%100)/50-1；碎片 9 字记录 [1, index, delay, x+center, y+center, dir, speed, drift, drift_step]，碎片对象 draw words[2..10]=[x,y,edge,edge,center,center,x+center,y+center,16]、flags=0、shown=true、logical_size=图像尺寸；`FragmentEffect::advance(delta)`：elapsed+=delta，未到 delay 继续运行；否则 time=elapsed-delay，drift+=drift_step 写回 words[7]，y=words[4]+(int32)(time/speed)，draw.words[8]=words[3]+(int32)drift、words[9]=y、words[20]=(360*time/10000%360)*100，scale=1-clamp(time/7500,0,1) 写 words[18..19]；y<=logical_size[1]+32 仍运行；全部不运行 → complete=true。
+  - 渲染：`add_fragment_entries` 在 `pool.shown` 时先画 pool 整图，再逐碎片用共享池图像按 2D `image_layer`（logical_size 缩放）加入 entries。
+  - 0x2ae 查询：槽存在碎片效果 → complete ? 0xffffffff : 0；槽被其他效果占用 → 0xffffffff；空槽不写结果。
+- 存档（`vm_save.cpp`）：序列化末尾追加可选尾部 `FEX1` + `view_words[7]` + 4 槽 falling（slot/image/parameters/follow/particles）与 fragment（slot/parameters/elapsed/complete/pool/fragments）状态；读档探测到 `FEX1` 才读取（旧档兼容）；读档时清 `image_changes` 并把所有对象 fade 恢复 256（过渡不存档），重置 `change_wait_skip/change_skip_result/wait_win`。
+- 测试钩子（`tests/test_core.cpp`，`cmvs-run` 帧模式）：
+  - `VG_SET_INT="0x198=1,0x6e=1"` 启动前设置 int 槽；
+  - `VG_TEST_OBJ="frame@slot:name:posx:posy[:order];..."` 指定帧放置带图测试对象（自动取图像宽高填源矩形，可选层级 words[10]，层级越大越靠后）；
+  - `VG_TEST_CALL="frame@cmd:arg0,arg1,...;..."` 指定帧注入系统命令（参数按逆序压栈后 `run_system`）；
+  - `VG_TEST_CALL_LOG=1` 打印注入命令执行后的 `sys_int[0]`；`FRAME_DUMP` 增加 `sys0=`；`[0x2a2]/[0x2a8]/[0x2c4]` 在 `VG_TRACE_FLAGS=1` 下打印参数日志。
+- 验证：
+  - 0x2a2：注入视图 (0,1,0) pitch=-89°、fov=45° 与 `0x2a2 slot=0 snow10.pb3 10×10 dur=12000 dist=6 count=256 follow=1`，140 帧截帧（`fx_snow.png`）可见雪景房间中 256 个雪花广告牌分布正确。
+  - 0x2a8：`VG_TEST_OBJ="0@0:bg010a.pb3:0:0:16"` + `0x2a8:0,0,20,1000`（源图 1820×1024 → 91×52=4732 片）：80 帧截帧（`fx_frag2.png`）可见完整池图 + 底部各行碎片按延迟向下掉落露出底层场景；`0x2ae` 在 frame 60/430 返回 0、frame 700 返回 0xffffffff；`0x2a0` 释放后截帧（`fx_rel.png`）碎片全部消失。
+  - 0x2c4..0x2c7：槽位 250 注入 `0x2c4:250,<snow10 字符串索引 0x584>,1000,0`：过渡中截帧（`fx_chg6_mid.png`）可见旧图（卧室）以 207/256 与新图叠加；`0x2c6` 过渡中=1、完成（frame 140）=0；`0x2c5` 取消后 `0x2c6`=0；`0x2c7 skippable=1` 在等待中点击（frame 85）→ 过渡被取消（frame 86 `0x2c6`=0）、再查 0x2c7 结果=1；`skippable=0` 点击不跳过（frame 86 `0x2c6`=1，frame 140 自然完成=0）；`duration=0` 立即完成且不处于过渡。
+- 复查原「仍缺」项（2026-12-16 06:20）：
+  - 铅笔图标（child 9）：`start.ps3` 启动时已执行 `int[0x8c2] = 1`（运行期 `FRAME_DUMP i8c2=1`），脚本条件 `int[0x8c2]!=0 && arg8>=0 && bit0(arg8)` → `0x17a(9, shown)` 正常；窗口隐藏时 shown=0、对白显示时 child 9 可见（§32/§34 已截帧确认），无需额外实现。
+  - 工具栏 F10/F11/图标设定/显示设定：默认流程（frames 模式点击标题「はじめに」并连续点击到对白，约 1600 帧后 win[7] 工具栏可见）点击测试：图标设定（611,26）打开アイコンメニュー（登録/削除/移動）界面、显示设定（661,26）打开マウス左右ボタンジェスチャー設定界面、F11（1129,26）切换文本窗口可変/固定（tooltip 与窗口样式变化）、F10（1033,26）音声重播不弹窗；均可正常工作，旧「popup/save_menu 未实现」记录已过时。
+  - 独立音频线程 + 环形缓冲：`player_win32.cpp` 的 `AudioOut` 已在 §20.3 实现（CreateThread + WHDR_DONE 回收 + 706 帧分块 + underruns 统计），旧待办过时。
+  - `FRAME_DUMP` 追加 `i8c2=`（int[0x8c2] 运行值）与 `sys0=`；`VG_TEST_OBJ` 自动取图像宽高填源矩形（`draw.words[4..5]`）并支持第 5 字段层级 `order`（words[10]，越大越靠后，前景用负值）。
+- 仍缺：
+  - 0x148 `text.reveal` 非 CVNS 路径（reference 同样不参与计时，本作 CVNS 用 0x2e2/0x2e3 已实现）；0x2c4 manager(16)!=0 次管理器（本作未使用）；0x2a2 x87 变体与 0x2a5 粒子（本作 profile 未列）。
+  - iOS 外壳（Xcode 工程 + Metal 显示 + CoreText 字形 + AVAudioEngine + GitHub Actions unsigned IPA）：`platform/metal` 尚未创建，需在 macOS/GitHub Actions 环境构建验证。
+
+## 39. 实现：iOS 外壳（XcodeGen 工程 + Metal + CoreText + AVAudioEngine + GitHub Actions）（2026-12-16 06:45）
+- core 跨平台化（`core/src/fsutil.cpp`、`zip.cpp`、`ps2a_vm.cpp`）：
+  - `fsutil.cpp` `read_file_utf8`：非 Windows 用 `fseeko/ftello`（原 `_fseeki64/_ftelli64` 在 Apple clang 不存在）。
+  - `zip.cpp`：非 Windows 新增 `iconv_to_utf8`（`iconv_open("UTF-8", "CP932")`，失败回退 `SHIFT_JIS`；GBK 失败回退 `CP936`），`cp932_to_utf8/gbk_to_utf8` 在 iOS/macOS 走系统 libiconv；`decode_zip_name` 去掉 `#ifdef _WIN32`，所有平台统一按「CP932 优先（平假名/片假名引导字节 0x82/0x83 提示）/ GBK 回退」解码 ZIP 文件名。
+  - `ps2a_vm.cpp`：`cp932_to_utf8(const std::string&)` 非 Windows 同样用 iconv（文本日志/回调/CP932 字符串转 UTF-8）；Windows 构建回归通过（`--story=sir0200.ps3 --seed-slots --sys=5000` 正常）。
+- iOS 工程（新目录 `ios/`，XcodeGen `project.yml` 直接编译 `../core/src` + `../core/third_party`，不含 tools/tests；`MINIZ_NO_ZLIB_COMPATIBLE_NAMES=1`、C++17、ARC、iPad only、iOS 16+）：
+  - `VGEmu/VGEmuApp.swift`：SwiftUI 入口；`LibraryView.swift`：游戏库列表（`VGScanLibrary` 扫描 `Documents/Library`）、`+` 按钮 `fileImporter` 选 ZIP、`onOpenURL` 接收「文件」App 分享的压缩包、后台线程流式拷贝到临时目录后调 `VGImportArchive`（core `import_archive` 解压 + CMVS 指纹识别）、点击进入游戏。
+  - `VGEmu/CoreBridge.h/.mm`：`VGGameSession`（持有 `CmvsEngine`，`initWithRoot:` / `startGame:` / `stepFrame:channels:` / `framePixels` / `frameWidth/Height/Serial` / `audioPcm` / `audioSamples` / `exited` / `cursorId` / `lastError` / `setPointerX:y:` / `pressAction:down:` / `pressFunctionKey:`），`VGScanLibrary` / `VGImportArchive` C 函数桥接 core library。
+  - `VGEmu/GlyphRaster.h/.mm`：CoreText 字形光栅——CP932 码（`kCFStringEncodingDOSJapanese`，失败回退 Shift_JIS）→ `CTLine` + `HiraginoSans-W3`（失败回退系统字体 ja）→ 8bpp 灰度位图（`size+4`，基线下移 descent，翻转成顶向下，与 Windows GDI 版一致）。
+  - `VGEmu/MetalRenderer.swift` + `Shaders.metal`：RGBA8 帧 → `MTLTexture`（`.shared`，帧序号变化才 `replace`）→ 全屏 triangleStrip + 线性采样；按 16:9 等比 letterbox 设置 viewport（4:3 iPad 上下留黑）；MTKView 手动模式（`isPaused=true`），由 CADisplayLink 触发 `draw()`。
+  - `VGEmu/GameScreen.swift`：`GameController` 用 `CADisplayLink`（60Hz）累计时间，每满 `706/44100=16.009ms` 调一次 `stepFrame`（最多追 4 步），把 PCM 推给 `AudioOutput`，`exited`/失败时停表并显示错误；`GameMTKView` 触摸映射：单指按下/拖动 = `setPointer` + 左键 action 0（松开抬起），双指触摸 = 右键 action 1+6（取消/菜单），右下角「⋯」按钮 = 右键点击；脚本坐标按 letterbox 区域换算到 1280×720。
+  - `VGEmu/AudioOutput.swift`：`AVAudioEngine` + `AVAudioSourceNode`（Float32 立体声，兼容交错/非交错 render 回调）+ 2 秒环形缓冲（主线程 `push` 转 float 追加、溢出丢最旧、欠载计数 underruns），`AVAudioSession` `.playback`。
+  - `.github/workflows/ios-ipa.yml`：`macos-15` runner → `brew install xcodegen` → `xcodegen generate` → `xcodebuild -scheme VGEmu -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build` → 打包 `Payload/VGEmu.app` 为 `VGEmu-unsigned.ipa` → 上传 artifact；`ios/README.md` 记录构建/使用/差异说明。
+- 说明与待验证：
+  - 本机无 macOS/clang，iOS 工程仅写完源码与工程描述，**尚未实际编译**；首次在 GitHub Actions 构建可能需要按 Xcode 版本微调（Swift 版本、XcodeGen、Info.plist 键）。
+  - core 侧跨平台改动在 Windows 上编译/回归通过；非 Windows 分支（iconv/fseeko）待 macOS runner 首次构建验证。

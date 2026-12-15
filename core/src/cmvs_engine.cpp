@@ -1,0 +1,579 @@
+// VGEmu core — CMVS 引擎实现（包挂载 + PS2A 脚本 VM + 软件光栅）
+#include "vgemu/cmvs_engine.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
+#include <algorithm>
+#include <cctype>
+
+#include "vgemu/cmvs_render.h"
+#include "vgemu/fsutil.h"
+
+namespace vgemu {
+
+static const char* kPackNames[] = {"balloon", "bg", "chip", "event", "ps", "script", "se",
+                                   "stand",   "up", "update", "video", "voice", "voice2"};
+// 查找优先级：update（补丁）优先，其次 script / chip / bg ...
+static const char* kSearchOrder[] = {"update", "script", "chip", "bg", "event", "stand",
+                                     "up",     "balloon", "ps", "video", "se",  "voice", "voice2"};
+
+static std::string lower_ascii(const std::string& s) {
+    std::string o = s;
+    for (auto& c : o) c = (char)std::tolower((unsigned char)c);
+    return o;
+}
+
+int CmvsEngine::probe(const GameSource& src) const {
+    auto has = [&src](const char* rel) {
+        uint64_t sz = 0;
+        return src.file_size && src.file_size(rel, sz);
+    };
+    if (!has("data/pack/script.cpz")) return 0;
+    int score = 60;
+    if (has("data/pack/ps.cpz")) score += 15;
+    if (has("data/pack/stand.cpz")) score += 15;
+    if (has("data/pack/bg.cpz")) score += 10;
+    return score;
+}
+
+bool CmvsEngine::start(const GameSource& src, std::string* err) {
+    // 停止上一次运行遗留的 BGM 解码线程（它可能正在访问 packs_）
+    {
+        std::lock_guard<std::mutex> lk(bgm_mu_);
+        bgm_quit_ = true;
+        bgm_req_pending_ = false;
+        bgm_ready_flag_ = false;
+    }
+    bgm_cv_.notify_all();
+    if (bgm_thread_.joinable()) bgm_thread_.join();
+    bgm_quit_ = false;
+    bgm_ = AudioTrack{};
+    packs_.clear();
+    img_cache_.clear();
+    img_missing_.clear();
+    vm_.reset();
+    exited_ = false;
+    root_ = src.root;
+    int opened = 0;
+    for (const char* name : kPackNames) {
+        std::string path = root_ + "/data/pack/" + name + ".cpz";
+        auto arc = std::make_unique<CpzArchive>();
+        std::string e;
+        if (arc->open(path, &e)) {
+            packs_[name] = std::move(arc);
+            ++opened;
+        }
+    }
+    if (opened == 0) {
+        err_ = "no cpz pack found under " + root_ + "/data/pack";
+        if (err) *err = err_;
+        return false;
+    }
+    // 读取 start.ps3 启动脚本
+    std::vector<uint8_t> raw;
+    if (!read_entry("start.ps3", raw)) {
+        err_ = "start.ps3 not found in packs";
+        if (err) *err = err_;
+        return false;
+    }
+    auto sc = std::make_shared<Ps2aScript>();
+    std::string e;
+    if (!sc->parse(raw.data(), raw.size(), &e)) {
+        err_ = "start.ps3 parse: " + e;
+        if (err) *err = err_;
+        return false;
+    }
+    vm_ = std::make_unique<Ps2aVm>(sc);
+    vm_->save_dir = root_ + "/save";
+    vm_->image_fetch_cb = [this](const std::string& n) { return fetch_image(n); };
+    vm_->movie_load_cb = [this](const std::string& n, std::vector<uint8_t>& out) {
+        if (read_entry(n, out)) return true;
+        return read_file_utf8(root_ + "/data/video/" + n, out);
+    };
+    vm_->frame_capture_cb = [this](std::vector<uint8_t>& rgba, int& w, int& h) {
+        // 按需渲染当前帧（仅存档缩略图时调用，避免每帧复制整帧）
+        Frame f;
+        render_vm_frame(*vm_, 1280, 720, f, [this](const std::string& n) { return fetch_image(n); }, glyph_);
+        rgba = std::move(f.rgba);
+        w = f.width;
+        h = f.height;
+        return w > 0 && h > 0;
+    };
+    // 语音是否正在播放（自动送り 0x2e6 语音同步用；当前引擎只有一条语音轨，通道 0..3 共用）
+    vm_->voice_playing_cb = [this](int ch) {
+        (void)ch;
+        return voice_.active && !voice_.pcm.pcm.empty() && voice_.pos < voice_.pcm.frames();
+    };
+    vm_->load_script_cb = [this](const std::string& name, std::vector<uint8_t>& out) {
+        return read_entry(name, out);
+    };
+    vm_->script_redirect_cb = [this](const std::string& name) {
+        if (!story_override_.empty()) {
+            std::string low = lower_ascii(name);
+            if (low == "main.ps3") return story_override_;
+        }
+        return name;
+    };
+    vm_->image_exists_cb = [this](const std::string& name) { return image_exists(name); };
+    vm_->image_meta_cb = [this](const std::string& name, int& w, int& h, bool& alpha) {
+        const Image* im = fetch_image(name);
+        if (!im) return false;
+        w = im->width;
+        h = im->height;
+        alpha = im->has_alpha;
+        return true;
+    };
+    err_.clear();
+    return true;
+}
+
+bool CmvsEngine::find_entry(const std::string& name, std::string* pack_out, const CpzEntry** entry_out,
+                            const std::string& only_pack) const {
+    std::string low = lower_ascii(name);
+    for (const char* pn : kSearchOrder) {
+        if (!only_pack.empty() && only_pack != pn) continue;
+        auto it = packs_.find(pn);
+        if (it == packs_.end()) continue;
+        const CpzArchive* arc = it->second.get();
+        for (const auto& dir : arc->dirs()) {
+            for (const auto& f : dir.files) {
+                if (f.name == name || lower_ascii(f.name) == low) {
+                    if (pack_out) *pack_out = pn;
+                    if (entry_out) *entry_out = &f;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool CmvsEngine::read_entry(const std::string& name, std::vector<uint8_t>& out,
+                            const std::string& only_pack) const {
+    std::string pn;
+    const CpzEntry* e = nullptr;
+    if (!find_entry(name, &pn, &e, only_pack)) return false;
+    auto it = packs_.find(pn);
+    if (it == packs_.end()) return false;
+    return it->second->extract(*e, out);
+}
+
+bool CmvsEngine::image_exists(const std::string& name) {
+    if (img_cache_.count(name)) return true;
+    if (img_missing_.count(name)) return false;
+    std::string pn;
+    const CpzEntry* e = nullptr;
+    return find_entry(name, &pn, &e);
+}
+
+const Image* CmvsEngine::fetch_image(const std::string& name) {
+    auto it = img_cache_.find(name);
+    if (it != img_cache_.end()) return it->second.get();
+    if (img_missing_.count(name)) return nullptr;
+    std::string pn;
+    const CpzEntry* e = nullptr;
+    if (!find_entry(name, &pn, &e)) {
+        img_missing_[name] = true;
+        return nullptr;
+    }
+    CpzArchive* arc = pack(pn);
+    std::vector<uint8_t> raw;
+    if (!arc || !arc->extract(*e, raw)) {
+        img_missing_[name] = true;
+        return nullptr;
+    }
+    auto img = std::make_unique<Image>();
+    std::string dir = e->dir;
+    Pb3BaseLoader loader = [arc, dir](const std::string& bname, std::vector<uint8_t>& bout) -> bool {
+        const CpzEntry* be = arc->find(bname, dir);
+        if (!be) be = arc->find(bname);
+        if (!be) return false;
+        return arc->extract(*be, bout);
+    };
+    std::string err;
+    if (!pb3_decode(raw.data(), raw.size(), *img, loader, &err)) {
+        img_missing_[name] = true;
+        return nullptr;
+    }
+    const Image* p = img.get();
+    img_cache_[name] = std::move(img);
+    return p;
+}
+
+void CmvsEngine::input(int key, bool down) {
+    if (!vm_) return;
+    // 键值先按 action 编号直传（0 = 确认/点击，20 = 取消/返回）
+    vm_->press(key, down);
+}
+
+bool CmvsEngine::load_audio(const std::string& name, OggPcm& out) {
+    out = OggPcm{};
+    if (name.empty()) return false;
+    std::vector<uint8_t> bytes;
+    if (read_entry(name, bytes) && !bytes.empty()) {
+        if (decode_ogg(bytes.data(), bytes.size(), out)) return true;
+    }
+    // 音乐文件在 data/music 目录
+    static const char* kDirs[] = {"/data/music/", "/data/pack/", "/data/", "/"};
+    for (const char* d : kDirs) {
+        if (decode_ogg_file(root_ + d + name, out)) return true;
+    }
+    return false;
+}
+
+CmvsEngine::~CmvsEngine() {
+    {
+        std::lock_guard<std::mutex> lk(bgm_mu_);
+        bgm_quit_ = true;
+        bgm_req_pending_ = false;
+    }
+    bgm_cv_.notify_all();
+    if (bgm_thread_.joinable()) bgm_thread_.join();
+    {
+        std::lock_guard<std::mutex> lk(movie_mu_);
+        movie_quit_ = true;
+    }
+    movie_cv_.notify_all();
+    if (movie_thread_.joinable()) movie_thread_.join();
+}
+
+void CmvsEngine::movie_worker() {
+    for (;;) {
+        std::string name;
+        std::vector<uint8_t> bytes;
+        {
+            std::unique_lock<std::mutex> lk(movie_mu_);
+            movie_cv_.wait(lk, [this] { return movie_quit_ || movie_job_pending_; });
+            if (movie_quit_) return;
+            name = std::move(movie_job_name_);
+            bytes = std::move(movie_job_bytes_);
+            movie_job_pending_ = false;
+        }
+        OggPcm pcm;
+        bool ok = decode_ogg(bytes.data(), bytes.size(), pcm);
+        {
+            std::lock_guard<std::mutex> lk(movie_mu_);
+            if (ok) {
+                movie_ready_pcm_ = std::move(pcm);
+                movie_ready_name_ = std::move(name);
+                movie_ready_ = true;
+            }
+        }
+    }
+}
+
+void CmvsEngine::bgm_worker() {
+    for (;;) {
+        BgmRequest req;
+        {
+            std::unique_lock<std::mutex> lk(bgm_mu_);
+            bgm_cv_.wait(lk, [this] { return bgm_quit_ || bgm_req_pending_; });
+            if (bgm_quit_) return;
+            req = bgm_req_;
+            bgm_req_pending_ = false;
+        }
+        AudioTrack track;
+        OggPcm first;
+        auto w0 = std::chrono::steady_clock::now();
+        bool ok = load_audio(req.primary, first);
+        double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+        if (std::getenv("VG_TRACE_AUDIO"))
+            std::fprintf(stderr, "[bgm_worker] primary='%s' ok=%d frames=%zu decode=%.0fms\n", req.primary.c_str(),
+                         (int)ok, first.frames(), wms);
+        if (ok) {
+            OggPcm second;
+            bool paired = !req.secondary.empty() && load_audio(req.secondary, second) &&
+                          second.channels == first.channels && second.sample_rate == first.sample_rate;
+            if (paired) {
+                track.loop_from = first.frames();
+                track.pcm = std::move(first);
+                track.pcm.pcm.insert(track.pcm.pcm.end(), second.pcm.begin(), second.pcm.end());
+            } else {
+                track.loop_from = 0;
+                track.pcm = std::move(first);
+            }
+            track.loop = req.loop;
+            track.active = true;
+        }
+        {
+            std::lock_guard<std::mutex> lk(bgm_mu_);
+            if (bgm_quit_) return;
+            if (std::getenv("VG_TRACE_AUDIO"))
+                std::fprintf(stderr, "[bgm_worker] done gen=%llu cur=%llu active=%d\n", (unsigned long long)req.gen,
+                             (unsigned long long)bgm_gen_, (int)track.active);
+            if (req.gen == bgm_gen_) {
+                bgm_ready_ = std::move(track);
+                bgm_ready_flag_ = true;
+            }
+        }
+    }
+}
+
+void CmvsEngine::request_bgm(const std::string& primary, const std::string& secondary, bool loop) {
+    {
+        std::lock_guard<std::mutex> lk(bgm_mu_);
+        if (!bgm_thread_.joinable()) {
+            bgm_quit_ = false;
+            bgm_thread_ = std::thread(&CmvsEngine::bgm_worker, this);
+        }
+        if (std::getenv("VG_TRACE_AUDIO"))
+            std::fprintf(stderr, "[request_bgm] primary='%s' sec='%s' loop=%d gen=%llu\n", primary.c_str(),
+                         secondary.c_str(), (int)loop, (unsigned long long)(bgm_gen_ + 1));
+        bgm_req_ = BgmRequest{++bgm_gen_, primary, secondary, loop};
+        bgm_req_pending_ = true;
+        bgm_ready_flag_ = false;
+        bgm_ready_ = AudioTrack{};
+    }
+    bgm_cv_.notify_one();
+    bgm_ = AudioTrack{};
+}
+
+void CmvsEngine::cancel_bgm() {
+    std::lock_guard<std::mutex> lk(bgm_mu_);
+    ++bgm_gen_;
+    bgm_req_pending_ = false;
+    bgm_ready_flag_ = false;
+    bgm_ready_ = AudioTrack{};
+    bgm_ = AudioTrack{};
+}
+
+void CmvsEngine::process_audio_events() {
+    if (!vm_) return;
+    for (const AudioEvent& e : vm_->audio_events) {
+        if (std::getenv("VG_TRACE_AUDIO")) {
+            std::fprintf(stderr, "[audio] cmd=%#x ch=%d name='%s' sec='%s' vol=%d loop=%d fade=%d\n", e.cmd,
+                         e.channel, e.name.c_str(), e.secondary.c_str(), e.volume, (int)e.loop, e.fade_ms);
+        }
+        switch (e.cmd) {
+            case 0xa0: case 0xa4: {
+                request_bgm(e.name, e.cmd == 0xa4 ? e.secondary : std::string(), e.loop);
+                break;
+            }
+            case 0xa1: case 0xa2:
+                cancel_bgm();
+                break;
+            case 0xb0: case 0xba: {
+                int ch = e.channel;
+                if (ch < 0 || ch >= 6) break;
+                se_[ch] = AudioTrack{};
+                if (load_audio(e.name, se_[ch].pcm)) {
+                    se_[ch].loop = e.loop;
+                    se_[ch].active = true;
+                }
+                break;
+            }
+            case 0xb1: case 0xb4: {
+                int ch = e.channel;
+                if (ch >= 0 && ch < 6 && !se_[ch].pcm.pcm.empty()) se_[ch].active = true;
+                break;
+            }
+            case 0xb3: case 0xb6: {
+                int ch = e.channel;
+                if (ch >= 0 && ch < 6) se_[ch].active = false;
+                break;
+            }
+            case 0xb5:
+                for (auto& t : se_) t.active = false;
+                break;
+            case 0xa6: case 0xaf: {
+                voice_ = AudioTrack{};
+                if (load_audio(e.name, voice_.pcm)) voice_.active = true;
+                break;
+            }
+            case 0xa8: case 0xa9:
+                voice_.active = false;
+                break;
+            default:
+                break;
+        }
+    }
+    vm_->audio_events.clear();
+}
+
+void CmvsEngine::mix_audio(AudioChunk& audio, int frames) {
+    {
+        std::lock_guard<std::mutex> lk(bgm_mu_);
+        if (bgm_ready_flag_) {
+            bgm_ = std::move(bgm_ready_);
+            bgm_ready_ = AudioTrack{};
+            bgm_ready_flag_ = false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(movie_mu_);
+        if (movie_ready_ && movie_ready_name_ == movie_audio_name_) {
+            movie_audio_ = AudioTrack{};
+            movie_audio_.pcm = std::move(movie_ready_pcm_);
+            movie_audio_.pos = 0;
+            movie_audio_.loop = false;
+            movie_audio_.active = true;
+            movie_audio_.gain = 1.0f;
+            movie_ready_ = false;
+        }
+    }
+    audio.sample_rate = 44100;
+    audio.channels = 2;
+    audio.pcm.assign((size_t)frames * 2, 0);
+    std::vector<int32_t> acc((size_t)frames * 2, 0);
+    auto add = [&](AudioTrack& t) {
+        if (!t.active || t.pcm.pcm.empty() || t.pcm.sample_rate <= 0) return;
+        const int ch = t.pcm.channels;
+        const size_t total = t.pcm.frames();
+        if (total == 0) { t.active = false; return; }
+        for (int i = 0; i < frames; ++i) {
+            if (t.pos >= total) {
+                if (t.loop && t.loop_from < total) {
+                    t.pos = t.loop_from;
+                } else {
+                    t.active = false;
+                    break;
+                }
+            }
+            const int16_t* s = &t.pcm.pcm[t.pos * (size_t)ch];
+            for (int c = 0; c < 2; ++c) {
+                int v = ch == 1 ? s[0] : s[c < ch ? c : 0];
+                acc[(size_t)i * 2 + c] += (int32_t)(v * t.gain);
+            }
+            ++t.pos;
+        }
+    };
+    // 设置项接入混音：相对 cmvs.cfg 默认值(32/160/192/224/224, duck 20%)做比例缩放，默认增益 1.0
+    if (vm_) {
+        auto clampf = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
+        float master = clampf((float)vm_->audio_master / 32.0f, 0.0f, 4.0f);
+        bgm_.gain = master * (vm_->audio_bgm_enabled ? (float)vm_->audio_bgm / 160.0f : 0.0f);
+        if (vm_->duck_include_fading && voice_.active && !voice_.pcm.pcm.empty() &&
+            voice_.pos < voice_.pcm.frames()) {
+            bgm_.gain *= clampf((float)vm_->duck_percent / 100.0f, 0.0f, 1.0f);
+        }
+        movie_audio_.gain = master * (float)vm_->audio_movie / 224.0f;
+        voice_.gain = master * (vm_->audio_voice_enabled ? (float)vm_->audio_voice / 224.0f : 0.0f);
+        float seGain = master * (vm_->audio_se_enabled ? (float)vm_->audio_se / 192.0f : 0.0f);
+        for (auto& t : se_) t.gain = seGain;
+    }
+    add(bgm_);
+    add(movie_audio_);
+    add(voice_);
+    for (auto& t : se_) add(t);
+    for (size_t i = 0; i < acc.size(); ++i) {
+        int32_t v = acc[i];
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        audio.pcm[i] = (int16_t)v;
+    }
+}
+
+bool CmvsEngine::step(Frame& frame, AudioChunk& audio) {
+    audio = AudioChunk{};
+    if (!vm_) {
+        err_ = "CMVS VM not started";
+        return false;
+    }
+    std::string err;
+    using clk = std::chrono::steady_clock;
+    auto t0 = clk::now();
+    // 推进 VM 直到一次 yield（SYSTEM 0000，脚本帧边界）
+    uint64_t guard = 0;
+    bool yielded = false;
+    while (guard++ < 5000000ULL) {
+        int r = vm_->step();
+        if (r < 0) {
+            err_ = "VM error: " + vm_->error;
+            return false;
+        }
+        if (r == 1) {
+            yielded = true;
+            break;
+        }
+        if (r == 2) {
+            uint16_t cmd = vm_->pending_cmd;
+            try {
+                vm_->run_system(vm_->pending_pc, cmd, vm_->pending_end, vm_->pending_nargs);
+            } catch (const std::exception& ex) {
+                err_ = std::string("VM sys error: ") + ex.what();
+                return false;
+            }
+            if (seed_slots_ && !seeded_ && vm_->img() && vm_->img()->name == story_override_) {
+                for (int i = 0; i < 8; ++i) vm_->set_int((uint32_t)(0xc8 + i * 0xa), -1);
+                seeded_ = true;
+            }
+            if (vm_->quit_requested) { exited_ = true; break; }
+        }
+        if (exited_) break;
+    }
+    (void)yielded;
+    // 全屏视频音轨：0xc0 打开时从 CMV 内嵌 Ogg 解码（同步一次），0xc1/播完即停
+    if (vm_->full_movie.active) {
+        if (movie_audio_name_ != vm_->full_movie.name) {
+            movie_audio_ = AudioTrack{};
+            movie_audio_name_ = vm_->full_movie.name;
+            uint32_t aoff = 0, alen = 0;
+            const auto& fm = vm_->full_movie;
+            if (fm.index.audio_entry(fm.data.data(), fm.data.size(), aoff, alen) &&
+                (size_t)aoff + alen <= fm.data.size() && alen > 0) {
+                if (!movie_thread_.joinable()) movie_thread_ = std::thread(&CmvsEngine::movie_worker, this);
+                std::lock_guard<std::mutex> lk(movie_mu_);
+                movie_ready_ = false;
+                movie_job_name_ = movie_audio_name_;
+                movie_job_bytes_.assign(fm.data.begin() + aoff, fm.data.begin() + aoff + alen);
+                movie_job_pending_ = true;
+                movie_cv_.notify_one();
+            }
+        }
+    } else if (!movie_audio_name_.empty()) {
+        movie_audio_ = AudioTrack{};
+        movie_audio_name_.clear();
+    }
+    auto t1 = clk::now();
+    process_audio_events();
+    auto t2 = clk::now();
+    render_vm_frame(*vm_, 1280, 720, frame, [this](const std::string& n) { return fetch_image(n); }, glyph_);
+    auto t3 = clk::now();
+    mix_audio(audio, 706);  // 16ms @ 44100Hz
+    auto t4 = clk::now();
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+    prof_vm += ms(t0, t1);
+    prof_events += ms(t1, t2);
+    prof_render += ms(t2, t3);
+    prof_mix += ms(t3, t4);
+    vm_->clear_input_edges();  // 一帧结束清 pressed/released 边沿，避免残留触发
+    return true;
+}
+
+CpzArchive* CmvsEngine::pack(const std::string& name) {
+    auto it = packs_.find(name);
+    return it == packs_.end() ? nullptr : it->second.get();
+}
+
+bool CmvsEngine::load_image(const std::string& pack_name, const std::string& entry_name, Image& out,
+                            std::string* err) {
+    CpzArchive* arc = pack(pack_name);
+    if (!arc) {
+        if (err) *err = "pack not mounted: " + pack_name;
+        return false;
+    }
+    const CpzEntry* e = arc->find(entry_name);
+    if (!e) {
+        if (err) *err = "entry not found: " + entry_name;
+        return false;
+    }
+    std::vector<uint8_t> raw;
+    if (!arc->extract(*e, raw)) {
+        if (err) *err = "extract failed: " + entry_name;
+        return false;
+    }
+    std::string dir = e->dir;
+    Pb3BaseLoader loader = [arc, dir](const std::string& bname, std::vector<uint8_t>& bout) -> bool {
+        const CpzEntry* be = arc->find(bname, dir);
+        if (!be) be = arc->find(bname);
+        if (!be) return false;
+        return arc->extract(*be, bout);
+    };
+    return pb3_decode(raw.data(), raw.size(), out, loader, err);
+}
+
+REGISTER_ENGINE(CmvsEngine, "cmvs", "CMVS (Purple Software)")
+
+}  // namespace vgemu

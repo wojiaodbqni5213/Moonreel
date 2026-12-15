@@ -1,0 +1,22 @@
+# 构建产物
+core/build/
+core/builddbg/
+ios/build/
+ios/VGEmu.xcodeproj/
+ios/VGEmu/Info.plist
+__pycache__/
+*.pyc
+
+# 本地游戏数据 / 逆向工作区（不入库，体积大且含游戏资源）
+out/
+ref/
+notes/
+save/
+*.exe
+*.dll
+*.zip
+
+# 根目录临时调试文件
+/*.txt
+/frame.png
+/core/frame.png
