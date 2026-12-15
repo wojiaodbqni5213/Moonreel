@@ -9,7 +9,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private var texture: MTLTexture?
     private var texW = 0
     private var texH = 0
-    private var lastSerial = -1
+    private var lastSerial: Int32 = -1
     weak var session: VGGameSession?
 
     init(view: MTKView) {
