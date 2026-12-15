@@ -27,9 +27,41 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         setupPipeline()
     }
 
+    // 着色器源码内嵌、运行时编译（device.makeLibrary(source:)）：
+    // 不依赖 Xcode 的离线 Metal Toolchain（部分 CI 机器未安装 metal 工具链）
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct VGOut {
+        float4 pos [[position]];
+        float2 uv;
+    };
+
+    vertex VGOut vg_vertex(uint vid [[vertex_id]]) {
+        const float2 p[4] = { float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0), float2(1.0, 1.0) };
+        const float2 t[4] = { float2(0.0, 1.0), float2(1.0, 1.0), float2(0.0, 0.0), float2(1.0, 0.0) };
+        VGOut o;
+        o.pos = float4(p[vid], 0.0, 1.0);
+        o.uv = t[vid];
+        return o;
+    }
+
+    fragment float4 vg_fragment(VGOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        return tex.sample(s, in.uv);
+    }
+    """
+
     private func setupPipeline() {
-        guard let lib = device.makeDefaultLibrary(),
-              let vfn = lib.makeFunction(name: "vg_vertex"),
+        let lib: MTLLibrary
+        do {
+            lib = try device.makeLibrary(source: MetalRenderer.shaderSource, options: nil)
+        } catch {
+            NSLog("VGEmu: Metal shader compile error: \(error)")
+            return
+        }
+        guard let vfn = lib.makeFunction(name: "vg_vertex"),
               let ffn = lib.makeFunction(name: "vg_fragment") else {
             NSLog("VGEmu: Metal shader functions missing")
             return
