@@ -1314,3 +1314,15 @@ vgtest library-scan <library_dir>
 - **0x11d（pixel text measurement，cmvs-rs font_cells::measure_text）**：青鸟开场特效脚本用 0x11d 的返回值（sys_int[1]=最大行宽 px、[2]=行数、[4]=末行宽 px）算 28px 瓦片网格循环上界；未实现→脏值→sn101.ps3 0x15c56 循环跑 32654+ 次、全黑卡死。已实现简化版像素测量（宽字符 size+sp、半角 size/2+sp、按 area 宽换行、`\n` 换行）。
 - 验证：`cpz-info` 青鸟 script.cpz → ver=7、86 个 code/*.ps3、update.cpz 738 项（update 优先查找已生效）；`probe`→cmvs 100 start OK；`--sys=60000` 跑通（texts=42）；frames=152 截帧：开场 CG + 对话框正常显示日文对白（青鸟是日文版脚本，汉化文本在 `Longinus.dat`/`Longinus.dll`/`Aoitori_uncen_cn.exe` 里，属另一套汉化 hook，待后续研究；`start.CHS` 只是带同款包列表的启动脚本，需 decrypt_ps2+LZSS 解包）。回归：ハピメア `--sys=4000`、sky01 `--sys=60000`(texts=77)、天津罪 `--sys=40000`(texts=27) 全部正常。
 - 产物：`core/build/vgtest.exe`、`core/build/vgplayer_new.exe`（含 CPZ7+0x11d+RAR 分卷）；iOS 需重新出包。
+
+## 64. CPZ7 归档支持 + 0x11d 像素文本测量（青鸟/アオイトリ 可运行）（2026-12-17 01:05）
+- 移植 cmvs-rs `format/cpz/cpz7.rs` 到 `core/src/cpz.cpp`（AOITORI 参数全 0：dir_step=0x10fb562a、file_step=0x0139fa9b、seed_add=0、resource_seed_xor=0）：
+  - 头 72 字节：`dir_count^0xfe3a53da / dir_bytes^0x37f298e8 / file_bytes^0x7a6f3a2d / enc_mode^0xfb73a956 / index_key_bytes = field(64)^0x65ef99f3`；`data_offset = 72 + dir + file + key_block`；
+  - `Keys::from_header_v7`（`c6_custom_digest(input,{0xc74a2b02,0xe7c8ab8f,0x38bebc4e,0x7531a4c3})` 再变换）；`outer_index_v7`（尾字节 shift = length-i 倒数）；目录/文件索引同 CPZ6 的 `c6_dir_index/c6_file_index`；
+  - index_key 块：`key_block[16..20]` 长度(0x3ff..65536)、`[20..24]` xor 掩码、`[24..]` Huffman 位流（0 叶子→8bit 字面、1→内部节点，节点号 = 256+序号）；解出后 `idx[i] ^= ikey[(i+3)%0x3ff]`；
+  - 文件记录比 CPZ6 多 4 字节：len/relative(4+8)/size(12)/0(16)/checksum(20)/file_key(24)/name(28)；
+  - 资源 seed：`c6_seed_ ^ (((c6_key_ ^ (dkey+fkey)) + dir_count) + 0xa3c61785)`（注意常数 0xa3c61785，CPZ6 是 0xa3d61785）；enc_mode=0 时资源不加密；解密仍 `c6_resource_decrypt`（CPZ67 共用）；后处理同 CPZ6（PS2A→decrypt_ps2+LZSS、PB3B→decrypt_pb3）。
+  - 修 open()：头部多读 8 字节以兼容 CPZ7，CPZ5/6 分支前 `fseek(fp_,0x40)` 回退（否则索引错位 → 全部包打不开，已回归修复）。
+- **0x11d（pixel text measurement，cmvs-rs font_cells::measure_text）**：青鸟开场特效脚本用 0x11d 的返回值（sys_int[1]=最大行宽 px、[2]=行数、[4]=末行宽 px）算 28px 瓦片网格循环上界；未实现→脏值→sn101.ps3 0x15c56 循环跑 32654+ 次、全黑卡死。已实现简化版像素测量（宽字符 size+sp、半角 size/2+sp、按 area 宽换行、`\n` 换行）。
+- 验证：`cpz-info` 青鸟 script.cpz → ver=7、86 个 code/*.ps3、update.cpz 738 项（update 优先查找已生效）；`probe`→cmvs 100 start OK；`--sys=60000` 跑通（texts=42）；frames=152 截帧：开场 CG + 对话框正常显示日文对白（青鸟是日文版脚本，汉化文本在 `Longinus.dat`/`Longinus.dll`/`Aoitori_uncen_cn.exe` 里，属另一套汉化 hook，待后续研究；`start.CHS` 只是带同款包列表的启动脚本，需 decrypt_ps2+LZSS 解包）。回归：ハピメア `--sys=4000`、sky01 `--sys=60000`(texts=77)、天津罪 `--sys=40000`(texts=27) 全部正常。
+- 产物：`core/build/vgtest.exe`、`core/build/vgplayer_new.exe`（含 CPZ7+0x11d+RAR 分卷）；iOS 需重新出包。
