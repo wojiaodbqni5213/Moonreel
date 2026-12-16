@@ -1193,3 +1193,15 @@ vgtest library-scan <library_dir>
   - **XP3Launcher**：只是给闭源 XP3Player（Kirikiroid2 内核）用的启动器 dylib，不是引擎。
 - 建议路径：① 先用 PocketKrKr 的 IPA 验证两版游戏真机可跑性；② 若要「在 VGEmu 里跑 krkr」，优先把 PocketKrKr 的 engine_api 静态库接进 VGEmu（或按 §54 移植 MIT 的 krkr2）。
 - 真机试跑（用户 20:25 截图）：PocketKrKr 两版都报 `Missing startup script in: .../Documents/Games/【KR】冥契的牧神节 (looked for startup.tjs, data/system/initialize.tjs, or any .xp3 archive in the game folder)`。查 PocketKrKr 源码（`apps/flutter_app/lib/pages/game_page.dart` `_preflightGamePath`/`_hasAnyXp3`）：iOS 端把 `Documents/Games/*` 每个一级子目录当一个游戏，且只在 `dir / dir/data / dir/scenario / dir/system` 这四层非递归找 `*.xp3`；用户解压出来是双层目录 `Games/【KR】冥契的牧神节/冥契的牧神节/data.xp3` → 多套了一层，不是兼容性问题。让用户把内层 `冥契的牧神节` 目录移到 `Games/` 下（改名区分 KR/PC）并删外层目录即可。
+
+## 56. PocketKrKr 真机跑 冥契的牧神节：定位到 JPEG 嗅探 bug + 补丁 + 构建工作流（2026-12-16 20:45）
+- 用户真机结果（截图 + `H:/新建文件夹 (10)/pocketkrkr_engine.log`）：
+  - 先按 §55 提示把双层目录改对（`Documents/Games/冥契的牧神节/` 直接含 data.xp3/patch.xp3）后，**PocketKrKr 引擎成功启动**：KAG 3.28 stable rev. 3、Kirikiri 2.32.2.426、AutoMountProjectXP3 挂载 data.xp3(2287)+patch.xp3(203)、startup.tjs 从 patch.xp3 加载、FlutterWindowLayer/ANGLE Metal IOSurface 已挂上。
+  - 失败点：KAG 报错 `ファイル: title.ks 行: 29 タグ: trans` / `Transition layer size mismatch 1x1 and 1920x1080`。title.ks 第 29 行是 `[haikei-c fn="ホワイトアウト" tm=1000]`（patch.xp3 的 `macro_haikei.ks` 里定义：`@backlay` + `@image storage="%fn" layer=base page=back` + `@trans layer=base method=crossfade`）。
+  - 日志关键行：`[warning] Unsupported image format (header ffd8ffdb), generating 1x1 transparent fallback` —— PocketKrKr `cpp/core/visual/GraphicsLoaderIntf.cpp` 的 `TVPLoadGraphicRouter`/`TVPLoadHeaderRouter` 判断 JPEG 写死为 `FF D8 FF` 且第 4 字节在 0xE0..0xEF（APP0..APP15）；`FF D8 FF DB`（SOI+DQT，无 APP0 段）是合法 JPEG 却被拒绝 → 返回 1x1 透明图 → base 层 1x1 → `@trans` 尺寸不匹配报错。
+  - 其它非致命日志：`krmovie.dll` 未内置（OP 视频可能播不了/被跳过）；`AutoMountXP3: opendir failed .../documents/games/ errno=2`（父目录路径被小写化，iOS 大小写敏感；本作 xp3 都在项目目录内，无影响）；`sys/voice01..07.xp3` 不在项目目录一层，没被自动挂载（语音可能没声，后续再看）。
+- 修复：`patches/pocketkrkr-jpeg-sniff.patch`（改两处 JPEG 嗅探为任意 `FF D8 FF` 开头即走 `TVPLoadJPEG`/`TVPLoadHeaderJPG`，libjpeg-turbo 本身能解 ffd8ffdb）。
+- 构建：`codemagic.yaml` 新增 workflow **`pocketkrkr-ios`**（"PocketKrKr iOS (patched)"）：克隆 FiresonZ/PocketKrKr @ `940a9e9c24f1ee8b8a07619e95b53729f39c390f` → `git apply patches/pocketkrkr-jpeg-sniff.patch` → `./build.sh ios release` → 打包 `out/PocketKrKr-patched-unsigned.ipa`（cache: ~/.cache/vcpkg、~/.cache/ccache；首次冷构建约 30+ 分钟）。
+- 另加 `.github/workflows/pocketkrkr-ios.yml`（同样步骤）但**用户的 GitHub 账号 Actions 被禁用**（API 返回 422 `Actions has been disabled for this user`），用不了。
+- **Codemagic API 从本机沙箱不可达**（`api.codemagic.io` 经本地代理 CONNECT 后 TLS 握手失败，curl 000 / python SSL EOF；`codemagic.io` 主站 301 正常）→ 无法代触发/查询，需要用户在 Codemagic 控制台 VGEmu 应用里选 workflow「PocketKrKr iOS (patched)」手动 Start new build，完成后下载 `PocketKrKr-patched-unsigned.ipa`。
+- 提交：`e44381d`（codemagic.yaml + patch）、`358772e`（gh workflow）。
