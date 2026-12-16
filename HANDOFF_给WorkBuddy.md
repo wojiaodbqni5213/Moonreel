@@ -1243,3 +1243,5 @@ vgtest library-scan <library_dir>
   - `GameController` 新增 `mouseEnabled/holdLeft` @Published、`setVirtualPointer/moveVirtualPointer/toggleMouse/leftClick/setHoldLeft/wheel`；`stop()` 时若左键仍按住会先松开。
 - VM 侧验证（vgtest ハピメア）：按住左键 88 帧(≈1.4s) → 指针左移 70px → 松开：拖拽中 `gf88=3`、松手帧 `gf44=3`（flick 左方向），识别链路正常（此前 `0x2ef` 占位导致某些等待循环不认 skip 的问题已在 §57 修复）。
 - 构建：改的是 iOS Swift（core 未动），需在 Codemagic 触发 `ios-unsigned` 出新 IPA（同时包含 §57 的 0xfc/0x2ef 与 §58 的 CPZ6/0x11f 修复）。
+
+- 2026-12-16 22:55：已删除 PocketKrKr 相关构建（codemagic.yaml 的 pocketkrkr-ios 工作流、patches/pocketkrkr-jpeg-sniff.patch、.github/workflows/pocketkrkr-ios.yml）——路线已放弃。
