@@ -1043,3 +1043,10 @@ vgtest library-scan <library_dir>
   - 第四次构建成功（buildId `6b21d4ebe1366b9ca7c63de7`）：所有步骤 success，产出 `VGEmu-unsigned.ipa`（324,209 字节，Payload/VGEmu.app/VGEmu 936,840 字节 arm64 Mach-O，Info.plist 正常：com.vgemu.app / MinimumOSVersion 16.0 / UIFileSharingEnabled / LSSupportsOpeningDocumentsInPlace / CFBundleDocumentTypes zip）。本地副本 `G:/VGEmu/out/ipa/VGEmu-unsigned.ipa` 与桌面 `VGEmu-unsigned.ipa`。
   - Codemagic API 用法（`x-auth-token` 头）：`GET /apps`、`POST /builds {appId,workflowId,branch}`、`GET /builds/{id}`；步骤日志在 `buildActions[].subactions[].logUrl`（带 token GET 返回纯文本），临时脚本 `C:/Temp/cm_build.py`（`build` / `status <id>` / `log <id>`）。
 - 待办/待验证：iPad 上用 iLoader 自签安装该 IPA 实机验证（文件导入 zip → 启动 → 触摸/音频/Metal 画面）；`UIDeviceFamily` 目前为 [1,2]（可改回仅 iPad 2）；GitHub 解封后可直接启用 Actions 跑同一 workflow。
+
+## 41. 修复：iOS 导入 >2GB zip 报 "invalid header or archive is corrupted"（2026-12-16 08:36）
+- 现象：iPad 实机导入 PC 上打包的 `VGEmu_game.zip`（3.26GB，`data/pack` + `data/video`，Python zipfile ZIP_STORED 生成）报 `导入失败：not a valid zip archive: invalid header or archive is corrupted`；同文件在 Windows 上用 core `ZipArchive::open` 也复现。
+- 根因：miniz 3.0.2 中央目录校验 bug——当条目本地头偏移超过 2GB 时 zip64 写法把 32 位字段置 `0xFFFFFFFF` 并把真实偏移放到 zip64 extra；miniz 的健全性检查直接用 32 位字段计算 `raw_lho + 30 + comp_size > archive_size` → 误判 archive corrupted。
+- 修复（`core/third_party/miniz.c`，标注 VGEmu patch）：该检查在 `raw_local_header_ofs == 0xFFFFFFFF` 时跳过（`mz_zip_reader_file_stat` 会从 zip64 extra 解析真实偏移）。Windows 验证：`VGEmu_game.zip` 17 个条目可打开，`data/video/op.cmv`（偏移 >3GB）等条目解压内容正常。
+- 已重新构建 IPA（Codemagic buildId `6b21dc6ca2119e23be12c3c4`，提交 `3b7f9ba`），桌面 `VGEmu-unsigned.ipa` 与 `out/ipa/` 已更新（324,222 字节）。
+- 备注：`VGEmu_game.zip` 由 PC 上已解压的 `D:/幸福噩梦/ハピメア` 生成（3.26GB，含 14 个 cpz + start.ps3 + 3 个 cmv）；原 `【PC】幸福噩梦.rar` 为 RAR 格式，App 不支持（会提示不是有效 zip）。
