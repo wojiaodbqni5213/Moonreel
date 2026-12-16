@@ -1062,3 +1062,9 @@ vgtest library-scan <library_dir>
 - 修复（`core/src/fsutil.cpp` 非 Windows 分支）：先从完整路径向上找最深的已存在目录前缀（`stat` 成功的目录），再从该前缀往下只创建缺失的尾部目录（逐级 `stat`→`mkdir`），完全不触碰系统前缀（提交 `bccd357`）。
 - 重建 IPA（Codemagic buildId `6b21df060b7b860eeddeef49`，324,490 字节），桌面 `VGEmu-unsigned.ipa` 与 `out/ipa/` 已更新。
 - 追加保险（提交 `693fc74`）：`LibraryView.swift` 在调用 `VGImportArchive` 前用 `FileManager.createDirectory(withIntermediateDirectories: true)` 确保 `Documents/Library` 存在；重建 IPA（Codemagic buildId `6b21df945fa9817f1fe9d430`，324,624 字节），桌面 `VGEmu-unsigned.ipa` 与 `out/ipa/` 已更新。
+
+## 44. 修复：iPad 点击游戏闪退（AudioOutput AVAudioSourceNode 交错格式崩溃）（2026-12-16 09:03）
+- 诊断：新增 `VGLog`（写 `Documents/vgemu.log`）+ CoreBridge C++ try/catch + `VGRunCatchingExceptions`（ObjC NSException 捕获）。真机日志停在 `startGame returned true` 之后、`audio started` 之前 → 崩溃发生在 `AudioOutput.start()` 内。
+- 根因：`AVAudioSourceNode(format:)` 使用了 `interleaved: true` 的 Float32 格式（AVAudioSourceNode 需要非交错格式），在 attach/connect/start 时抛 NSException/崩溃。
+- 修复（`AudioOutput.swift`）：改用 `interleaved: false`（render 回调已有双平面分支）；所有 AVAudioSession/节点创建/连接/启动包进 `VGRunCatchingExceptions` 并逐步写日志（session/format/attach/connect/start 异常都会落到 vgemu.log 而不是闪退）。
+- 已重建 IPA（Codemagic buildId `6b21e29dac7b9a0c26b08969`，330,230 字节），桌面与 `out/ipa/` 已更新。
