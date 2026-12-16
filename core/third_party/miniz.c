@@ -3873,7 +3873,11 @@ static mz_bool mz_zip_reader_read_central_dir(mz_zip_archive *pZip, mz_uint flag
 
             if (comp_size != MZ_UINT32_MAX)
             {
-                if (((mz_uint64)MZ_READ_LE32(p + MZ_ZIP_CDH_LOCAL_HEADER_OFS) + MZ_ZIP_LOCAL_DIR_HEADER_SIZE + comp_size) > pZip->m_archive_size)
+                /* VGEmu patch: 本地头偏移放在 zip64 extra 里时（32 位字段为 0xFFFFFFFF）跳过此检查，
+                   否则 >2GB 的 zip（如 Python zipfile 写出的 3.4GB 包）会误报 archive corrupted */
+                mz_uint32 raw_local_header_ofs = MZ_READ_LE32(p + MZ_ZIP_CDH_LOCAL_HEADER_OFS);
+                if ((raw_local_header_ofs != MZ_UINT32_MAX) &&
+                    (((mz_uint64)raw_local_header_ofs + MZ_ZIP_LOCAL_DIR_HEADER_SIZE + comp_size) > pZip->m_archive_size))
                     return mz_zip_set_error(pZip, MZ_ZIP_INVALID_HEADER_OR_CORRUPTED);
             }
 
