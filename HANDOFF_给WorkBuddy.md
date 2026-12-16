@@ -1089,3 +1089,12 @@ vgtest library-scan <library_dir>
   - `cmvs_render.cpp`：`draw_text_object` 开头 `set_glyph_cn_mode(t.cn)`。
 - Windows 验证：标题菜单显示中文（开始游戏/继续游戏/系统设置/结束游戏），sky01 对白显示中文（如「那是一间奢华的房间。」「不只是身体从僵硬中恢复，连我一直处于紧张状态的心也变得冷静了下来。」），羽毛笔+等待光标正常。
 - 重建 IPA（Codemagic buildId `6b21ed2595d9f7be6dd98e19`，363,980 字节），桌面 `VGEmu-unsigned.ipa` 已更新；`VGEmu_game.zip`（3.40GB，含 data/music 与 mai/）无需重打。
+
+## 47. 真机反馈第二批：文字渐变/退出黑屏/碎片效果/压缩包与启动项（2026-12-16 10:18）
+- 参考项目 hitode（https://github.com/hitode-project/hitode）：通用 x86-32→ARM64 JIT + Wine/NT 兼容层，目标是不针对引擎地跑原版 Windows galgame exe；README/ARCHITECTURE/iOS 文档确认**未针对 CMVS**（所以之前跑不了），iOS 需 JIT（iloader/LiveContainer/SideStore/配对文件）。可借鉴：游戏目录就地运行、每游戏启动配置（exe+数据目录+选项）、游戏库/存档同步、dirty-rect/帧抑制渲染；它只挂 ISO/UDF 光盘镜像，不做 zip/rar 导入。路线结论：继续原生 CMVS 模拟器，不切换 hitode。
+- 文字渐变加速：`ps2a_vm.cpp` `kDurations` 由 {50,200,350,500,650} 改为 {0,80,140,200,260}（0x2e3 EFFECT_TIMER）。
+- 退出返回：`GameScreen.swift` 引擎 `exited` 时调用 `onExit` → `dismiss()` 返回游戏库（不再黑屏停留）；左上角 ✕ 仍可随时退出。
+- 碎片效果（0x2a8）：根因是脚本用**屏幕捕获**命令准备碎片源图——0x304 请求捕获、0x305 释放、0x306 查询是否有图、0x3c 把捕获图交给对象、0x3d/0x3e 立即读当前帧；此前未实现导致对象 29 无图、0x2a8 空转。已在 `ps2a_vm.cpp` 实现全部捕获命令（`capture_requested/capture_valid/capture_image`、`offer_frame_for_capture`，`CmvsEngine::step` 渲染后提交帧），`0x3c` 把图写入对象 `inline_img`，`0x3d/0x3e` 用 `frame_capture_cb` 取当前帧。
+- 压缩包：`library.cpp` `find_game_root` 改 BFS（最多 5 层）自动找 `data/pack` 所在根目录（兼容多层嵌套/附带攻略等杂项目录）；RAR/7z 仍明确报不支持（用户下载的 `【PC】幸福噩梦.rar` 为加密头 RAR5，需密码）。
+- 启动方式选择：`CmvsEngine::set_cn_patch(bool)` 控制是否加载 mai/sc、mai/pic；`CoreBridge` `initWithRoot:useCnPatch:`；`LibraryView` 每游戏右侧 ⚙ 菜单切换「运行汉化版/运行原版（日文）」（UserDefaults `vgemu.useCn.<root>` 记忆）。
+- 构建：Codemagic buildId `6b21f473c6d4b32ed3edc85d`，IPA 375,109 字节，桌面 `VGEmu-unsigned.ipa` 已更新。
