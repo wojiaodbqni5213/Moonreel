@@ -1131,3 +1131,22 @@ vgtest library-scan <library_dir>
   - 新增调试：`VG_DUMP_VM=1` 时 `VG_DUMP_OBJS=1` 打印全部场景对象（shown/flags/img/inline/mode/src/org/pos/layer/op/fade/scale/rot）与 4 个碎片槽；`VG_TRACE_FLAGS=1` 增加 `[fade 0x220/0x221]`、`[cap taken]`（含 fade/strip/movie 状态）、`[0x2a0]`、`[0x2a8 created]`、`[fx release]`、`[frag]`（每帧池/碎片状态）日志。
 - 回归：默认启动 `--sys=4000`、`--story=sir0200.ps3 --seed-slots --sys=150000`（texts=186）、`vgplayer --story=sir0200.ps3 --seed-slots --seconds=3`（frames=187 avg_step 7.26ms underruns=0）、滤镜逐字节校验 全部通过。
 - 提交 `f07f400` 已推送 GitHub main；**IPA 尚未重打**（本会话没有 CM_TOKEN 环境变量，需重新提供 token 或手工在 Codemagic 触发 `ios-unsigned`）。
+
+## 52. 修复：存档后读档工具栏打不开 + 手势失效（2026-12-16 19:00）
+- 现象（用户反馈）：游戏内存档后再读档，顶部工具栏（F1..F12）悬停/点击无反应，手势控制也失效。
+- 根因：存/读档菜单打开期间脚本会把 `0x89`（自动回调开关）设为 0、`0x352`（手势启用 gf[8]）设为 0，关闭菜单时再恢复；但从菜单里点槽位读档（`0x2b5`）时 VM 状态被快照整体替换，菜单的恢复代码不会再执行。
+  - `callbacks_enabled` / `callbacks_suspended` / 回调表 `callbacks` 不在存档快照里 → 读档后 `callbacks_enabled=false`，`dispatch_due_callbacks` 只派发 cb[28]，工具栏回调 cb[17]（intproc 0x2bba6）与 intproc 的各种轮询回调（手势 0x353/0x360/0x359 等）全部不运行 → 工具栏无悬停/点击、手势无反应。
+  - `gesture_f[320]`（手势配置，含 gf[8]=0x352 启用位）也不在快照里 → 读档后 gf[8]=0，`gesture_frame` 直接 `gesture_idle()`，任何手势都不识别。
+- 修复（`core/src/vm_save.cpp`，快照尾部新增可选段 `CBX1`，旧存档无此段走兼容回退）：
+  - 保存 `callbacks_enabled`、`callbacks_suspended`、回调表（idx/slot/target/params/enabled）与 `gesture_f[320]`。
+  - 读档按 cmvs-rs `ScriptControl::restore_callbacks` 语义合并：公共脚本（slot != 0）回调保留当前活动表（intproc 启动时注册的 cb[17] 等）；主脚本（slot == 0）回调按快照恢复（target != -1 且是恢复后脚本的指令边界才启用）；快照里 slot != 0 但当前没有的以禁用形式保留。`callbacks_enabled/suspended` 取快照值。
+  - 读档恢复 `gesture_f` 后 `gesture_reset_tracking()`（保留配置、清瞬时跟踪）；旧存档回退：`callbacks_enabled=true`、`callbacks_suspended=false`、slot 0 回调仍禁用、`gesture_f[8]==0` 时置 1。
+  - 按 cmvs-rs `MessageFlags::clear_for_load`：读档清 `message_skip=false`、`auto_advance=false`；清 `input_held_set` 与 `mouse_pressed/held/released`。
+- 验证（vgtest frames 模式脚本化真实 UI，`VG_TRACE_CB=1` 打印 cb_en/cb_susp/popup/gf/win7 btn 状态）：
+  - 复现（修复前）：F3 读档菜单点 No.002 读档成功回到对白，但 `cb_en=0 popup=1 gf8=0`，悬停工具栏 `win7 btn0=0`。
+  - 修复后：F2 存档（新格式 save001.dat）→ 新进程 F3 读档 → `cb_en=1 cb_susp=0 popup=1 gf8=1`，指针移到 (30,20) 时 `win[7] btn0=1`（悬停生效）。
+  - 旧格式存档（无 CBX1，用测试前备份的 save000.dat 覆盖到 save001.dat）读档同样 `cb_en=1 gf8=1 popup=1`、悬停 `btn0=1`。
+  - 读档后手势：按住左键 700ms 后左拖 50px 松开 → 拖拽中 `gf88=3`、松开帧 `gf44=3` 且脚本把自动模式打开（`auto=1`），手势链路正常。
+  - 回归：默认启动 `--sys=4000`、`--story=sir0200.ps3 --seed-slots --sys=150000`（texts=186）、`vgplayer --story=sir0200.ps3 --seed-slots --seconds=3`（frames=187）全部正常；测试后已把 `D:/幸福噩梦/ハピメア/save` 从备份恢复原样（26 个文件）。
+- 测试辅助：`VG_TRACE_CB=1` 每 10 帧打印 `[cb] frame=.. cb_en=.. cb_susp=.. popup=.. win7(vis,btn0) gf0/24/28/8/12/16/20/44/88 held rel auto skip`；`VG_TRACE_CB_ALL=1` 从 frame 1780 起每帧打印。
+- 桌面 `vgplayer.exe` 已用新 core 重建（`core/build/vgplayer.exe`）；**iOS IPA 需重新在 Codemagic 触发 `ios-unsigned` 构建**。
