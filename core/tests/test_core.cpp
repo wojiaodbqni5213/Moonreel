@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "vgemu/archive.h"
 #include "vgemu/audio.h"
 #include "vgemu/cmvs_engine.h"
 #include "vgemu/cmvs_render.h"
@@ -996,10 +997,52 @@ static int run_cli(int argc, char** argv) {
         if (argc < 4) return 2;
         LibraryGame g;
         std::string err;
-        if (!import_archive(argv[2], argv[3], &g, &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        std::string pwd = argc >= 5 ? argv[4] : std::string();
+        ImportStatus st = import_archive(argv[2], argv[3], &g, &err, pwd);
+        if (st != ImportStatus::Ok) {
+            const char* tag = st == ImportStatus::NeedPassword ? "NEED_PASSWORD"
+                              : st == ImportStatus::BadPassword ? "BAD_PASSWORD"
+                              : st == ImportStatus::Unsupported ? "UNSUPPORTED" : "FAIL";
+            std::cout << tag << " " << err << "\n";
+            return 1;
+        }
         std::printf("OK title=%s engine=%s score=%d path=%s\n", g.title.c_str(),
                     g.engine.empty() ? "(unknown)" : g.engine.c_str(), g.score, g.path.c_str());
         return 0;
+    }
+    if (cmd == "arc-info") {
+        if (argc < 3) return 2;
+        std::string pwd = argc >= 4 ? argv[3] : std::string();
+        ArchiveProbe p;
+        std::string err;
+        ArchiveStatus st = archive_probe(argv[2], pwd, p, &err);
+        std::printf("status=%d format=%s entries=%zu total=%llu encrypted=%d need_password=%d err=%s\n", (int)st,
+                    archive_format_name(p.format), p.entries, (unsigned long long)p.total_size, (int)p.encrypted,
+                    (int)p.need_password, err.c_str());
+        return st == ArchiveStatus::Ok ? 0 : 1;
+    }
+    if (cmd == "arc-list") {
+        if (argc < 3) return 2;
+        std::string pwd = argc >= 4 ? argv[3] : std::string();
+        std::vector<std::string> names;
+        std::string err;
+        ArchiveStatus st = archive_list(argv[2], pwd, names, &err);
+        if (st != ArchiveStatus::Ok) {
+            std::printf("FAIL status=%d %s\n", (int)st, err.c_str());
+            return 1;
+        }
+        std::printf("OK entries=%zu\n", names.size());
+        for (size_t i = 0; i < names.size() && i < 40; ++i) std::printf("  %s\n", names[i].c_str());
+        return 0;
+    }
+    if (cmd == "arc-extract") {
+        if (argc < 4) return 2;
+        std::string pwd = argc >= 5 ? argv[4] : std::string();
+        std::string err;
+        int files = 0;
+        ArchiveStatus st = archive_extract_all(argv[2], argv[3], pwd, &err, &files);
+        std::printf("status=%d files=%d err=%s\n", (int)st, files, err.c_str());
+        return st == ArchiveStatus::Ok ? 0 : 1;
     }
     if (cmd == "library-scan") {
         if (argc < 3) return 2;

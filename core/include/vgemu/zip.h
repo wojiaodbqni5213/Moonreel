@@ -22,6 +22,8 @@ struct ZipEntry {
     bool is_dir = false;
     bool encrypted = false;
     bool supported = true;  // 压缩方式是否被支持
+    uint64_t local_header_ofs = 0;  // 本地文件头偏移（ZipCrypto 解密用）
+    uint16_t flags = 0;
 };
 
 class ZipArchive {
@@ -38,7 +40,10 @@ public:
     size_t size() const;
     const std::vector<ZipEntry>& entries() const;
     bool has_encrypted() const;
+    bool has_aes_encryption() const;     // 存在 WinZip AES 加密条目（不支持）
     uint64_t total_uncompressed() const;
+    void set_password(const std::string& pwd);  // ZipCrypto 密码
+    bool verify_password() const;               // 用密码校验第一个加密条目的 12 字节头
 
     // 按索引读出解压后的字节
     bool read(size_t index, std::vector<uint8_t>& out, std::string* err = nullptr) const;

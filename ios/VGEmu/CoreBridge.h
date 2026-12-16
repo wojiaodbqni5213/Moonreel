@@ -28,13 +28,25 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)pressFunctionKey:(int)key;
 @end
 
-// 游戏库：扫描 / 导入 ZIP（调用 core library）
+// 游戏库：扫描 / 导入压缩包（zip / rar / 7z / tar / gz / xz，调用 core library）
 // 注意：必须用 extern "C"，否则 ObjC++ 下按 C++ 名字修饰导出，Swift 找不到符号
 #ifdef __cplusplus
 extern "C" {
 #endif
 NSArray<NSDictionary<NSString *, id> *> *VGScanLibrary(NSString *libraryRoot);
 BOOL VGImportArchive(NSString *archivePath, NSString *libraryRoot, NSString *_Nullable *_Nullable errorOut);
+
+// 导入结果码（与 core ImportStatus 对应）
+typedef NS_ENUM(NSInteger, VGImportStatus) {
+    VGImportStatusOk = 0,
+    VGImportStatusFailed = 1,
+    VGImportStatusNeedPassword = 2,
+    VGImportStatusBadPassword = 3,
+    VGImportStatusUnsupported = 4,
+};
+// 支持密码的导入（加密 rar / zip ZipCrypto）；password 传 nil 或空串表示无密码
+VGImportStatus VGImportArchiveEx(NSString *archivePath, NSString *libraryRoot, NSString *_Nullable password,
+                                 NSString *_Nullable *_Nullable errorOut);
 // 捕获 ObjC 异常（Swift 的 try/catch 抓不到 NSException）
 BOOL VGRunCatchingExceptions(void (^block)(void), NSString *_Nullable *_Nullable errorOut);
 #ifdef __cplusplus

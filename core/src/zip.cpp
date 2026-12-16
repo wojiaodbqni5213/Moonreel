@@ -175,6 +175,24 @@ bool is_valid_utf8(const std::string& s) {
     return true;
 }
 
+static bool utf8_has_halfwidth_kana(const std::string& s) {
+    // U+FF61..U+FF9F（半角片假名）：UTF-8 为 EF BD A1..BF / EF BE 80..9F
+    for (size_t i = 0; i + 2 < s.size(); ++i) {
+        unsigned char a = (unsigned char)s[i], b = (unsigned char)s[i + 1], c = (unsigned char)s[i + 2];
+        if (a == 0xEF && b == 0xBD && c >= 0xA1 && c <= 0xBF) return true;
+        if (a == 0xEF && b == 0xBE && c >= 0x80 && c <= 0x9F) return true;
+    }
+    return false;
+}
+
+static bool utf8_has_cjk(const std::string& s) {
+    for (size_t i = 0; i + 2 < s.size(); ++i) {
+        unsigned char a = (unsigned char)s[i];
+        if (a >= 0xE4 && a <= 0xE9) return true;  // CJK 统一表意文字（常用汉字区）
+    }
+    return false;
+}
+
 std::string decode_zip_name(const std::string& raw, bool utf8_flag, bool prefer_gbk) {
     if (raw.empty()) return raw;
     bool ascii = true;
@@ -199,7 +217,15 @@ std::string decode_zip_name(const std::string& raw, bool utf8_flag, bool prefer_
     }
     if (sjis_hint || !prefer_gbk) {
         std::string u = cp932_to_utf8(raw, &ok);
-        if (ok) return u;
+        if (ok) {
+            // GBK 中文名被误按 CP932 解码时会变成半角片假名（如 D6D0→ﾖﾐ）：此时改试 GBK
+            if (utf8_has_halfwidth_kana(u)) {
+                bool gok = false;
+                std::string g = gbk_to_utf8(raw, &gok);
+                if (gok && utf8_has_cjk(g)) return g;
+            }
+            return u;
+        }
     }
     if (!prefer_gbk) {
         std::string u = gbk_to_utf8(raw, &ok);
@@ -271,7 +297,64 @@ struct ZipArchive::Impl {
     std::vector<ZipEntry> entries;
     bool has_encrypted = false;
     uint64_t total = 0;
+    std::string password;
 };
+
+namespace {
+
+// ---- ZipCrypto（传统 PKWARE 加密）----
+struct ZipCrypto {
+    uint32_t k0 = 0x12345678u, k1 = 0x23456789u, k2 = 0x34567890u;
+    static const uint32_t* table() {
+        static uint32_t t[256];
+        static bool init = false;
+        if (!init) {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                t[i] = c;
+            }
+            init = true;
+        }
+        return t;
+    }
+    static uint32_t crc_byte(uint32_t crc, uint8_t b) { return (crc >> 8) ^ table()[(crc ^ b) & 0xff]; }
+    void update(uint8_t c) {
+        k0 = crc_byte(k0, c);
+        k1 = (k1 + (k0 & 0xff)) * 134775813u + 1;
+        k2 = crc_byte(k2, (uint8_t)(k1 >> 24));
+    }
+    uint8_t decrypt_byte() const {
+        uint32_t t = (k2 | 2u) & 0xffffu;
+        return (uint8_t)((t * (t ^ 1u)) >> 8);
+    }
+    void init(const std::string& pwd) {
+        k0 = 0x12345678u; k1 = 0x23456789u; k2 = 0x34567890u;
+        for (unsigned char c : pwd) update(c);
+    }
+    void decrypt(uint8_t* data, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t c = (uint8_t)(data[i] ^ decrypt_byte());
+            update(c);
+            data[i] = c;
+        }
+    }
+};
+
+uint32_t zip_crc32(const uint8_t* data, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    const uint32_t* t = ZipCrypto::table();
+    for (size_t i = 0; i < n; ++i) c = (c >> 8) ^ t[(c ^ data[i]) & 0xff];
+    return c ^ 0xFFFFFFFFu;
+}
+
+#ifdef _WIN32
+int zip_seek(FILE* f, int64_t off, int whence) { return _fseeki64(f, off, whence); }
+#else
+int zip_seek(FILE* f, int64_t off, int whence) { return fseeko(f, (off_t)off, whence); }
+#endif
+
+}  // namespace
 
 ZipArchive::ZipArchive() : impl_(new Impl) {}
 ZipArchive::~ZipArchive() { close(); }
@@ -337,6 +420,8 @@ bool ZipArchive::open(const std::string& path, std::string* err) {
         if (!e.is_dir && !e.name.empty() && e.name.back() == '/') e.is_dir = true;
         e.encrypted = st.m_is_encrypted != 0 || (st.m_bit_flag & 1) != 0;
         e.supported = st.m_is_supported != 0;
+        e.local_header_ofs = st.m_local_header_ofs;
+        e.flags = (uint16_t)st.m_bit_flag;
         if (e.encrypted) impl_->has_encrypted = true;
         if (!e.is_dir) impl_->total += e.size;
         impl_->entries.push_back(std::move(e));
@@ -349,6 +434,42 @@ size_t ZipArchive::size() const { return impl_ ? impl_->entries.size() : 0; }
 const std::vector<ZipEntry>& ZipArchive::entries() const { return impl_->entries; }
 bool ZipArchive::has_encrypted() const { return impl_ && impl_->has_encrypted; }
 uint64_t ZipArchive::total_uncompressed() const { return impl_ ? impl_->total : 0; }
+
+void ZipArchive::set_password(const std::string& pwd) {
+    if (impl_) impl_->password = pwd;
+}
+
+bool ZipArchive::has_aes_encryption() const {
+    if (!impl_) return false;
+    for (const auto& e : impl_->entries)
+        if (e.encrypted && e.method == 99) return true;
+    return false;
+}
+
+bool ZipArchive::verify_password() const {
+    if (!impl_ || !impl_->opened || impl_->fp == nullptr || impl_->password.empty()) return false;
+    for (const auto& e : impl_->entries) {
+        if (!e.encrypted || e.is_dir) continue;
+        if (e.method == 99) return false;
+        if (e.compressed_size < 12) return false;
+        uint8_t lh[30];
+        if (zip_seek(impl_->fp, (int64_t)e.local_header_ofs, SEEK_SET) != 0 || fread(lh, 1, 30, impl_->fp) != 30)
+            return false;
+        if (lh[0] != 'P' || lh[1] != 'K' || lh[2] != 3 || lh[3] != 4) return false;
+        uint16_t dos_time = (uint16_t)(lh[10] | (lh[11] << 8));
+        uint16_t namelen = (uint16_t)(lh[26] | (lh[27] << 8));
+        uint16_t extralen = (uint16_t)(lh[28] | (lh[29] << 8));
+        int64_t data_off = (int64_t)e.local_header_ofs + 30 + namelen + extralen;
+        uint8_t hdr[12];
+        if (zip_seek(impl_->fp, data_off, SEEK_SET) != 0 || fread(hdr, 1, 12, impl_->fp) != 12) return false;
+        ZipCrypto zc;
+        zc.init(impl_->password);
+        zc.decrypt(hdr, 12);
+        uint8_t check = (e.flags & 8) ? (uint8_t)(dos_time >> 8) : (uint8_t)(e.crc32 >> 24);
+        return hdr[11] == check;
+    }
+    return true;  // 没有加密条目
+}
 
 int ZipArchive::find(const std::string& name) const {
     if (!impl_) return -1;
@@ -376,8 +497,86 @@ bool ZipArchive::read(size_t index, std::vector<uint8_t>& out, std::string* err)
     }
     const ZipEntry& e = impl_->entries[index];
     if (e.encrypted) {
-        if (err) *err = "entry is encrypted (unsupported): " + e.name;
-        return false;
+        if (impl_->password.empty()) {
+            if (err) *err = "entry is encrypted (need password): " + e.name;
+            return false;
+        }
+        if (e.method == 99) {
+            if (err) *err = "AES 加密条目暂不支持: " + e.name;
+            return false;
+        }
+        if (e.is_dir) {
+            out.clear();
+            return true;
+        }
+        if (!impl_->fp) {
+            if (err) *err = "archive file handle closed";
+            return false;
+        }
+        if (e.compressed_size < 12) {
+            if (err) *err = "bad encrypted entry: " + e.name;
+            return false;
+        }
+        uint8_t lh[30];
+        if (zip_seek(impl_->fp, (int64_t)e.local_header_ofs, SEEK_SET) != 0 || fread(lh, 1, 30, impl_->fp) != 30) {
+            if (err) *err = "cannot read local header: " + e.name;
+            return false;
+        }
+        if (lh[0] != 'P' || lh[1] != 'K' || lh[2] != 3 || lh[3] != 4) {
+            if (err) *err = "bad local header: " + e.name;
+            return false;
+        }
+        uint16_t dos_time = (uint16_t)(lh[10] | (lh[11] << 8));
+        uint16_t namelen = (uint16_t)(lh[26] | (lh[27] << 8));
+        uint16_t extralen = (uint16_t)(lh[28] | (lh[29] << 8));
+        int64_t data_off = (int64_t)e.local_header_ofs + 30 + namelen + extralen;
+        std::vector<uint8_t> buf((size_t)e.compressed_size);
+        if (zip_seek(impl_->fp, data_off, SEEK_SET) != 0 || fread(buf.data(), 1, buf.size(), impl_->fp) != buf.size()) {
+            if (err) *err = "cannot read entry data: " + e.name;
+            return false;
+        }
+        ZipCrypto zc;
+        zc.init(impl_->password);
+        zc.decrypt(buf.data(), 12);
+        uint8_t check = (e.flags & 8) ? (uint8_t)(dos_time >> 8) : (uint8_t)(e.crc32 >> 24);
+        if (buf[11] != check) {
+            if (err) *err = "zip 密码错误: " + e.name;
+            return false;
+        }
+        zc.decrypt(buf.data() + 12, buf.size() - 12);
+        out.assign((size_t)e.size, 0);
+        if (e.size == 0) return true;
+        if (e.method == 0) {
+            size_t n = std::min<size_t>(out.size(), buf.size() - 12);
+            if (n) std::memcpy(out.data(), buf.data() + 12, n);
+        } else if (e.method == 8) {
+            mz_stream s;
+            std::memset(&s, 0, sizeof(s));
+            if (mz_inflateInit2(&s, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) {
+                if (err) *err = "inflate init failed";
+                return false;
+            }
+            s.next_in = buf.data() + 12;
+            s.avail_in = (unsigned)(buf.size() - 12);
+            s.next_out = out.data();
+            s.avail_out = (unsigned)out.size();
+            int rc = mz_inflate(&s, MZ_FINISH);
+            size_t produced = (size_t)s.total_out;
+            mz_inflateEnd(&s);
+            if (rc != MZ_STREAM_END && !(produced == out.size() && rc == MZ_BUF_ERROR)) {
+                if (err) *err = "zip 解压失败（密码错误或数据损坏）: " + e.name;
+                return false;
+            }
+        } else {
+            if (err) *err = "unsupported encrypted compression method " + std::to_string(e.method) + ": " + e.name;
+            return false;
+        }
+        if (zip_crc32(out.data(), out.size()) != e.crc32) {
+            if (err) *err = "zip CRC 校验失败（密码错误或数据损坏）: " + e.name;
+            out.clear();
+            return false;
+        }
+        return true;
     }
     if (!e.supported) {
         if (err) *err = "unsupported compression method " + std::to_string(e.method) + ": " + e.name;

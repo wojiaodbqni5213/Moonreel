@@ -5,7 +5,9 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
+#include "vgemu/archive.h"
 #include "vgemu/engine.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/zip.h"
@@ -170,26 +172,36 @@ static std::string sanitize_dir_name(const std::string& s) {
     return o;
 }
 
-bool import_archive(const std::string& archive, const std::string& library_root, LibraryGame* out,
-                    std::string* err) {
+static std::string archive_stem_name(const std::string& p) {
+    size_t sl = p.find_last_of("/\\");
+    std::string base = sl == std::string::npos ? p : p.substr(sl + 1);
+    std::string low = to_lower(base);
+    for (const char* ext : {".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".txz", ".tbz2", ".zip", ".rar", ".7z", ".tar",
+                            ".gz", ".xz", ".bz2"}) {
+        size_t l = std::strlen(ext);
+        if (low.size() > l && low.compare(low.size() - l, l, ext) == 0) return base.substr(0, base.size() - l);
+    }
+    return zip_stem(p);
+}
+
+ImportStatus import_archive(const std::string& archive, const std::string& library_root, LibraryGame* out,
+                            std::string* err, const std::string& password) {
     auto fail = [&](const std::string& msg) {
         if (err) *err = msg;
-        return false;
+        return ImportStatus::Failed;
     };
-    if (!is_zip_archive(archive)) {
-        std::string low = to_lower(archive);
-        if (low.size() >= 4 && (low.compare(low.size() - 4, 4, ".rar") == 0 || low.compare(low.size() - 3, 3, "7z") == 0))
-            return fail("RAR/7z 暂不支持，请先手动解压后把目录放进游戏库");
-        return fail("不是有效的 zip 压缩包: " + archive);
+    if (!path_exists_utf8(archive)) return fail("压缩包不存在: " + archive);
+    ArchiveFormat fmt = detect_archive_format(archive);
+    if (fmt == ArchiveFormat::Unknown) {
+        return fail("不支持的压缩包格式（支持 zip / rar / 7z / tar / gz / xz）: " + archive);
     }
-    ZipArchive zip;
-    std::string e;
-    if (!zip.open(archive, &e)) return fail(e);
-    if (zip.has_encrypted()) return fail("压缩包带密码（zipcrypto/AES 暂不支持）");
-
+    if (fmt == ArchiveFormat::Bzip2) {
+        if (err) *err = "bzip2 压缩包暂不支持（请用 zip / rar / 7z / tar / gz / xz）";
+        return ImportStatus::Unsupported;
+    }
     if (!ensure_dir_utf8(library_root)) return fail("无法创建游戏库目录: " + library_root);
 
-    std::string stem = sanitize_dir_name(zip_stem(archive));
+    std::string stem = sanitize_dir_name(archive_stem_name(archive));
     std::string target = library_root + "/" + stem;
     for (int n = 2; path_exists_utf8(target); ++n) {
         target = library_root + "/" + stem + "_" + std::to_string(n);
@@ -199,7 +211,23 @@ bool import_archive(const std::string& archive, const std::string& library_root,
     std::string staging = library_root + "/.importing_" + stem;
     for (int n = 2; path_exists_utf8(staging); ++n) staging = library_root + "/.importing_" + stem + "_" + std::to_string(n);
     int files = 0;
-    if (!zip.extract_all(staging, &e, &files)) {
+    std::string e;
+    ArchiveStatus st = archive_extract_all(archive, staging, password, &e, &files);
+    if (st != ArchiveStatus::Ok) {
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::u8path(staging), ec);
+        if (st == ArchiveStatus::NeedPassword) {
+            if (err) *err = e.empty() ? "压缩包已加密，需要密码" : e;
+            return ImportStatus::NeedPassword;
+        }
+        if (st == ArchiveStatus::BadPassword) {
+            if (err) *err = e.empty() ? "密码错误" : e;
+            return ImportStatus::BadPassword;
+        }
+        if (st == ArchiveStatus::Unsupported) {
+            if (err) *err = e.empty() ? "不支持的压缩包格式" : e;
+            return ImportStatus::Unsupported;
+        }
         return fail("解压失败: " + e);
     }
     if (!rename_path(staging, target)) return fail("无法移动到游戏目录: " + target);
@@ -216,7 +244,7 @@ bool import_archive(const std::string& archive, const std::string& library_root,
     }
     if (out) *out = g;
     if (err) err->clear();
-    return true;
+    return ImportStatus::Ok;
 }
 
 }  // namespace vgemu

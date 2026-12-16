@@ -136,24 +136,37 @@ NSArray<NSDictionary<NSString *, id> *> *VGScanLibrary(NSString *libraryRoot) {
 }
 
 BOOL VGImportArchive(NSString *archivePath, NSString *libraryRoot, NSString * _Nullable * _Nullable errorOut) {
+    return VGImportArchiveEx(archivePath, libraryRoot, nil, errorOut) == VGImportStatusOk;
+}
+
+VGImportStatus VGImportArchiveEx(NSString *archivePath, NSString *libraryRoot, NSString * _Nullable password,
+                                 NSString * _Nullable * _Nullable errorOut) {
     if (!archivePath || !libraryRoot) {
         if (errorOut) *errorOut = @"invalid arguments";
-        return NO;
+        return VGImportStatusFailed;
     }
     try {
         std::string err;
+        std::string pwd = password ? std::string(password.UTF8String) : std::string();
         LibraryGame out;
-        bool ok = import_archive(std::string(archivePath.UTF8String), std::string(libraryRoot.UTF8String), &out, &err);
-        if (!ok) {
+        ImportStatus st = import_archive(std::string(archivePath.UTF8String), std::string(libraryRoot.UTF8String), &out,
+                                         &err, pwd);
+        if (st != ImportStatus::Ok) {
             if (errorOut) *errorOut = [NSString stringWithUTF8String:err.c_str()] ?: @"import failed";
         }
-        return ok ? YES : NO;
+        switch (st) {
+            case ImportStatus::Ok: return VGImportStatusOk;
+            case ImportStatus::NeedPassword: return VGImportStatusNeedPassword;
+            case ImportStatus::BadPassword: return VGImportStatusBadPassword;
+            case ImportStatus::Unsupported: return VGImportStatusUnsupported;
+            default: return VGImportStatusFailed;
+        }
     } catch (const std::exception &e) {
         if (errorOut) *errorOut = [NSString stringWithFormat:@"import exception: %s", e.what()];
-        return NO;
+        return VGImportStatusFailed;
     } catch (...) {
         if (errorOut) *errorOut = @"import unknown exception";
-        return NO;
+        return VGImportStatusFailed;
     }
 }
 

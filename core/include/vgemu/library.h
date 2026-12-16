@@ -19,9 +19,16 @@ bool find_game_root(const std::string& dir, std::string& root_out, std::string* 
 // 扫描游戏库根目录（只看一层子目录）
 std::vector<LibraryGame> scan_library(const std::string& library_root);
 
-// 导入压缩包（zip）到 library_root/<stem>，解压后探测游戏根。
-// rar/7z 或加密 zip 返回 false 并在 err 说明。
-bool import_archive(const std::string& archive, const std::string& library_root, LibraryGame* out,
-                    std::string* err);
+// 导入压缩包（zip / rar / 7z / tar / gz / xz）到 library_root/<stem>，解压后探测游戏根。
+// password 用于加密压缩包（rar 加密头/加密条目、zip ZipCrypto）；为空且需要密码时返回 NeedPassword。
+enum class ImportStatus { Ok, Failed, NeedPassword, BadPassword, Unsupported };
+ImportStatus import_archive(const std::string& archive, const std::string& library_root, LibraryGame* out,
+                            std::string* err, const std::string& password = std::string());
+
+// 兼容旧接口：只返回是否成功
+inline bool import_archive_ok(const std::string& archive, const std::string& library_root, LibraryGame* out,
+                              std::string* err) {
+    return import_archive(archive, library_root, out, err, std::string()) == ImportStatus::Ok;
+}
 
 }  // namespace vgemu
