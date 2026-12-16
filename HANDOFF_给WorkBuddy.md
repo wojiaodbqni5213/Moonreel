@@ -1267,3 +1267,9 @@ vgtest library-scan <library_dir>
   - `CmvsEngine`：`pkp_scripts_/pkp_graphic_/pkp_mosic_`；cn_patch 时 start.ps3 优先 PKP；`load_script_cb`：mai/sc→模式1，否则 PKP 脚本→模式2，否则 cpz→0；`fetch_image`/`image_exists`：cn_patch 时先查 `Pk/Graphic.pk`（名字原样或 `.pb3`→`.png`，PNG→png_decode）与 `Pk/Mosic.pk`（PB3B→decrypt_pb3→pb3_decode）。
   - 验证：天津罪 CN `--sys=30000` 文本「「……鸡蛋」/烈日炙烤之下，地面十分灼热。」等 mode=2 正确；frames=102 截帧对白「又或者说，一个蛋又可以孵出另一个蛋……」字形正确、CN 对话框（Graphic.pk dialog_chip.png）生效；`--sys=80000` 跑通（texts=56）。ハピメア回归：sky01 `--sys=60000` mode=1 正确（texts=77），默认 `--sys=150000` 正常（texts=95）。
   - 待做：天津罪「运行原版（日文）」模式（cn_patch=false）应仍走 cpz（未专门回归）；iOS 需重新触发 Codemagic `ios-unsigned` 出包（含本轮 core 改动 + 虚拟鼠标 + 上轮 0xfc/0x2ef/CPZ6/0x11f）。
+
+## 61. 修复：汉化文字底部被裁切（Windows GDI 光栅字体单元格过大）（2026-12-17 00:25）
+- 用户反馈（VGEmu Player 桌面版截图）：幸福噩梦汉化对白「给我戴上眼镜的女孩子坐在床上看着我。」每个字的下半部分被切掉一截（底部一条直线）。
+- 根因：Windows GDI 字形光栅（`core/tests/test_core.cpp` 与 `core/tools/player_win32.cpp` 的 `make_glyph_raster`）用 `CreateFontW(-size,…,"Microsoft YaHei")`，GDI 对微软雅黑在 lfHeight=-size 时实际单元格高度 `tmHeight` 明显大于 size（size=28 时约 36+），而位图固定 `dim = size+4`、`TextOutW` 画在 (2,2) → 字形墨迹行 8..35 超出位图底部 32 行被裁。实测字形 bitmap：修复前 ink_rows=8..31（顶到末行），修复后 8..28。天津罪 CN（size=30）同样有轻微裁切，一并修好。iOS CoreText 光栅按基线定位、截图正常，不受影响。
+- 修复：两种 GDI 光栅创建字体后 `GetTextMetricsW` 测 `tmHeight`，若 `> size` 则按比例重算字号 `adj = round(size*size/tmHeight)` 重建字体使单元格高度≈size（CN 用雅黑/SimSun，日文用 MS Gothic，逻辑相同）。验证：vgtest 默认流程跑到该句（frame 238）截帧文字完整；`VG_DBG_GLYPH=1` 打印字形 bitmap 墨迹行范围（`glyph[1] … bmp=32x32 ink_rows=8..28`）；天津罪 CN ink_rows 6..28/34 完整。`core/build/vgplayer.exe` 与 `core/build/vgtest.exe` 已重建。
+- 测试辅助：`VG_DUMP_OBJS=1` 现在还会打印 `win[i] exists/visible/hidden/text/shown/op` 与 `text[i] exists/visible/cn/size/glyphs/raw_len/content`；`VG_DBG_GLYPH=1` 打印前 4 个字形的 code/size/bitmap 尺寸/墨迹行范围/坐标。

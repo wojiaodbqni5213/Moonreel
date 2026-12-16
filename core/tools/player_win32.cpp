@@ -43,23 +43,41 @@ static GlyphRaster make_glyph_raster() {
         if (st.size != size || st.dim != dim || st.cn != (glyph_mode() != 0)) {
             if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
             if (st.font) { DeleteObject(st.font); st.font = nullptr; }
-            if ((glyph_mode() != 0)) {
-                // 汉化文本用简体中文字体（MS Gothic 会把部分汉字画成日文字形）
-                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                      DEFAULT_PITCH, L"Microsoft YaHei");
-                if (!st.font)
-                    st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            auto mkFont = [&](int h) -> HFONT {
+                if (glyph_mode() != 0) {
+                    // 汉化文本用简体中文字体（MS Gothic 会把部分汉字画成日文字形）
+                    HFONT f = CreateFontW(-h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                          DEFAULT_PITCH, L"SimSun");
-            } else {
-                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
+                                          DEFAULT_PITCH, L"Microsoft YaHei");
+                    if (!f)
+                        f = CreateFontW(-h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                        DEFAULT_PITCH, L"SimSun");
+                    return f;
+                }
+                HFONT f = CreateFontW(-h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                                       FIXED_PITCH | FF_MODERN, L"MS Gothic");
-                if (!st.font)
-                    st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                          DEFAULT_PITCH, L"MS Gothic");
+                if (!f)
+                    f = CreateFontW(-h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                    DEFAULT_PITCH, L"MS Gothic");
+                return f;
+            };
+            st.font = mkFont(size);
+            // GDI 字体（尤其微软雅黑）在 lfHeight=-size 时实际单元格高度 tmHeight 常明显大于 size，
+            // 按 (2,2) 画进 size+4 的位图会把字的底部裁掉一截 → 按比例缩小字号使单元格高度≈size
+            if (st.font) {
+                TEXTMETRICW tm{};
+                HGDIOBJ of = SelectObject(st.dc, st.font);
+                GetTextMetricsW(st.dc, &tm);
+                SelectObject(st.dc, of);
+                if (tm.tmHeight > size) {
+                    int adj = (int)((double)size * (double)size / (double)tm.tmHeight + 0.5);
+                    if (adj < 6) adj = 6;
+                    HFONT f2 = mkFont(adj);
+                    if (f2) { DeleteObject(st.font); st.font = f2; }
+                }
             }
             st.cn = (glyph_mode() != 0);
             BITMAPINFO bi;
