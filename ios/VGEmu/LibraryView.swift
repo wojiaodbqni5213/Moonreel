@@ -51,6 +51,8 @@ final class LibraryModel: ObservableObject {
                 // 拷贝失败（例如已在沙盒内）则直接使用原路径
             }
             if scoped { url.stopAccessingSecurityScopedResource() }
+            // 先用 Foundation 确保游戏库目录存在（避免 C++ 侧在沙盒里逐级创建目录出问题）
+            try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
             var err: NSString?
             let ok = VGImportArchive(archivePath, root, &err)
             if archivePath == tmp.path {
