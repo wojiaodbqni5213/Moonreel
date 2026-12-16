@@ -1056,3 +1056,8 @@ vgtest library-scan <library_dir>
 - 根因：`fsutil.cpp` 的 POSIX `ensure_dir_utf8` 对路径前缀逐级 `mkdir`，遇到已存在的 `/`、`/var` 等目录依赖 `errno == EEXIST`；iOS 沙盒对 `/` 等路径的 mkdir 返回 EPERM/EACCES 而非 EEXIST → 直接失败（`/var` 是符号链接同理）。
 - 修复：`ensure_dir_utf8` 非 Windows 分支改为先 `stat`，已存在且是目录则 continue，不存在才 `mkdir`（提交 `f62c2b8`）；Windows 分支不变，Windows 构建回归通过。
 - 已重建 IPA（Codemagic buildId `6b21ddbf8a6ff4bdbb1f479b`，324,320 字节），桌面 `VGEmu-unsigned.ipa` 与 `out/ipa/` 已更新。
+
+## 43. 修复：ensure_dir_utf8 在 iOS 仍失败（改为只创建缺失尾部目录）（2026-12-16 08:47）
+- §42 的 stat-first 方案在真机仍报「无法创建游戏库目录」：iOS 沙盒下对路径前缀 `/`、`/var` 等的 stat/mkdir 可能直接被拒（EPERM/EACCES），逐级检查前缀不可靠。
+- 修复（`core/src/fsutil.cpp` 非 Windows 分支）：先从完整路径向上找最深的已存在目录前缀（`stat` 成功的目录），再从该前缀往下只创建缺失的尾部目录（逐级 `stat`→`mkdir`），完全不触碰系统前缀（提交 `bccd357`）。
+- 重建 IPA（Codemagic buildId `6b21df060b7b860eeddeef49`，324,490 字节），桌面 `VGEmu-unsigned.ipa` 与 `out/ipa/` 已更新。
