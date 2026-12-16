@@ -343,6 +343,22 @@ std::string Ps2aVm::serialize_vm_state() {
             ser_object(w, f.object);
         }
     }
+    // 可选尾部 CBX1：回调表 + 回调开关（0x89/0x8c）+ 手势状态（gesture_f）。
+    // 存/读档菜单打开期间会把 0x89 设为 0、0x352（手势启用）设为 0，而 0x2b5 读档后菜单的
+    // 恢复代码不会再执行（VM 状态已被快照替换）；不从快照恢复的话，读档后自动回调
+    // （工具栏 cb[17]、intproc 轮询）和手势全部失效。
+    w.raw("CBX1", 4);
+    w.u8(callbacks_enabled ? 1 : 0);
+    w.u8(callbacks_suspended ? 1 : 0);
+    w.u32((uint32_t)callbacks.size());
+    for (const auto& kv : callbacks) {
+        w.u32(kv.first);
+        w.i32(kv.second.slot);
+        w.u32(kv.second.target);
+        for (int k = 0; k < 3; ++k) w.u32(kv.second.params[k]);
+        w.u8(kv.second.enabled ? 1 : 0);
+    }
+    w.raw(gesture_f, sizeof(gesture_f));
     return w.b;
 }
 
@@ -366,9 +382,6 @@ bool Ps2aVm::deserialize_vm_state(const std::string& data) {
         if (!im->build(names[i], sc, &e)) return false;
         images[i] = im;
     }
-    // 读档时停用 slot 0 注册的回调（与 replace_main 一致）
-    for (auto& kv : callbacks)
-        if (kv.second.slot == 0) { kv.second.enabled = false; kv.second.target = 0xffffffffu; }
     slot = r.i32();
     pc = r.u32();
     repeat_count = r.u32();
@@ -543,6 +556,64 @@ bool Ps2aVm::deserialize_vm_state(const std::string& data) {
         }
         if (!r.ok) return false;
     }
+    // 可选尾部 CBX1：回调表/回调开关/手势状态（见 serialize_vm_state 注释）
+    bool have_cbx = false;
+    if (r.p + 4 <= r.b.size() && std::memcmp(r.b.data() + r.p, "CBX1", 4) == 0) {
+        r.p += 4;
+        const bool en = r.u8() != 0;
+        const bool susp = r.u8() != 0;
+        uint32_t cn = r.u32();
+        if (cn > 64) r.ok = false;
+        std::map<uint32_t, Callback> saved;
+        for (uint32_t i = 0; i < cn && r.ok; ++i) {
+            uint32_t idx = r.u32() & 63;
+            Callback c;
+            c.slot = r.i32();
+            c.target = r.u32();
+            for (int k = 0; k < 3; ++k) c.params[k] = r.u32();
+            c.enabled = r.u8() != 0;
+            saved[idx] = c;
+        }
+        if (r.ok) r.raw(gesture_f, sizeof(gesture_f));
+        if (!r.ok) return false;
+        // 对应 cmvs-rs ScriptControl::restore_callbacks：
+        //  - 公共脚本（slot != 0）的回调保留当前活动表里的（它们由 intproc/intcode 启动时注册）
+        //  - 主脚本（slot == 0）的回调按快照恢复（target != -1 即启用）
+        //  - 快照里 slot != 0 但当前活动表没有的，以禁用形式保留（target = -1）
+        std::map<uint32_t, Callback> merged;
+        for (const auto& kv : callbacks)
+            if (kv.second.slot != 0) merged[kv.first] = kv.second;
+        for (const auto& kv : saved) {
+            if (merged.count(kv.first)) continue;
+            Callback c = kv.second;
+            const bool unused = c.slot == 0 && c.target == 0xffffffffu && c.params[0] == 0 && c.params[1] == 0 && c.params[2] == 0;
+            if (c.slot != 0) {
+                c.target = 0xffffffffu;
+                c.enabled = false;
+            } else {
+                c.enabled = c.target != 0xffffffffu;
+                // 目标 pc 必须是恢复后脚本里的指令边界，否则自动回调会报错退出
+                if (c.enabled && (c.slot < 0 || c.slot >= 4 || !images[c.slot] || !images[c.slot]->index.count(c.target)))
+                    c.enabled = false;
+            }
+            if (unused) continue;
+            merged[kv.first] = c;
+        }
+        callbacks = std::move(merged);
+        callbacks_enabled = en;
+        callbacks_suspended = susp;
+        gesture_reset_tracking();  // 配置（0x350..0x368）来自快照，瞬时跟踪状态清零
+        have_cbx = true;
+    }
+    if (!have_cbx) {
+        // 旧存档（无 CBX1 段）：按旧行为停用 slot 0 回调，并把被存/读档菜单关掉的开关恢复成正常游玩值
+        for (auto& kv : callbacks)
+            if (kv.second.slot == 0) { kv.second.enabled = false; kv.second.target = 0xffffffffu; }
+        callbacks_enabled = true;
+        callbacks_suspended = false;
+        if (gesture_f[8] == 0) gesture_f[8] = 1;  // 0x352 手势启用
+        gesture_reset_tracking();
+    }
     waiting = false;
     wait_auto_done = false;
     wait_elapsed = 0;
@@ -572,6 +643,11 @@ bool Ps2aVm::deserialize_vm_state(const std::string& data) {
     pending_cmd = 0;
     input_pressed_set.clear();
     input_released_set.clear();
+    input_held_set.clear();
+    // 读档清掉消息快进/自动推进（cmvs-rs MessageFlags::clear_for_load）与残留鼠标状态
+    message_skip = false;
+    auto_advance = false;
+    for (int i = 0; i < 4; ++i) mouse_pressed[i] = mouse_held[i] = mouse_released[i] = false;
     return true;
 }
 

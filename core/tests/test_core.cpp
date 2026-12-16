@@ -505,6 +505,16 @@ static int run_cli(int argc, char** argv) {
                     std::cerr << "step FAIL: " << cmvs->last_error() << "\n";
                     return 1;
                 }
+                if (std::getenv("VG_TRACE_CB") && (i % 10 == 0 || (std::getenv("VG_TRACE_CB_ALL") && i >= 1780))) {
+                    std::fprintf(stderr, "[cb] frame=%d cb_en=%d cb_susp=%d popup=%d i6e=%d win7(vis=%d btn0=%d) gf0=%d gf24=%d gf28=%d gf8=%d gf12=%d gf16=%d gf20=%d gf44=%d gf88=%d held=%zu rel=%zu auto=%d skip=%d\n",
+                                 i, (int)vm->callbacks_enabled, (int)vm->callbacks_suspended, (int)vm->popup_enabled, vm->get_int(0x6e),
+                                 (int)vm->windows[7].visible, (int)(vm->windows[7].buttons[0].state_word & 0xffff),
+                                 (int)(int32_t)vm->gesture_f[0], (int)(int32_t)vm->gesture_f[24], (int)(int32_t)vm->gesture_f[28],
+                                 (int)(int32_t)vm->gesture_f[8], (int)(int32_t)vm->gesture_f[12], (int)(int32_t)vm->gesture_f[16],
+                                 (int)(int32_t)vm->gesture_f[20], (int)(int32_t)vm->gesture_f[44], (int)(int32_t)vm->gesture_f[88],
+                                 vm->input_held_set.size(), vm->input_released_set.size(),
+                                 (int)vm->auto_advance, (int)vm->message_skip);
+                }
                 pcm_total += audio.pcm.size();
                 for (int16_t v : audio.pcm) if (v) ++nonzero;
                 if (dump_from >= 0 && i >= dump_from && i <= dump_to && ((i - dump_from) % dump_step == 0)) {
