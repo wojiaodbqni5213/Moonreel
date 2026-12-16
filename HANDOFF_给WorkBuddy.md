@@ -1192,3 +1192,4 @@ vgtest library-scan <library_dir>
   - **krkr2（2468785842）**：MIT、引擎核心更成熟，但 iOS 上游显式禁用、无 iOS 宿主代码，需要自己移植（见 §54）。
   - **XP3Launcher**：只是给闭源 XP3Player（Kirikiroid2 内核）用的启动器 dylib，不是引擎。
 - 建议路径：① 先用 PocketKrKr 的 IPA 验证两版游戏真机可跑性；② 若要「在 VGEmu 里跑 krkr」，优先把 PocketKrKr 的 engine_api 静态库接进 VGEmu（或按 §54 移植 MIT 的 krkr2）。
+- 真机试跑（用户 20:25 截图）：PocketKrKr 两版都报 `Missing startup script in: .../Documents/Games/【KR】冥契的牧神节 (looked for startup.tjs, data/system/initialize.tjs, or any .xp3 archive in the game folder)`。查 PocketKrKr 源码（`apps/flutter_app/lib/pages/game_page.dart` `_preflightGamePath`/`_hasAnyXp3`）：iOS 端把 `Documents/Games/*` 每个一级子目录当一个游戏，且只在 `dir / dir/data / dir/scenario / dir/system` 这四层非递归找 `*.xp3`；用户解压出来是双层目录 `Games/【KR】冥契的牧神节/冥契的牧神节/data.xp3` → 多套了一层，不是兼容性问题。让用户把内层 `冥契的牧神节` 目录移到 `Games/` 下（改名区分 KR/PC）并删外层目录即可。
