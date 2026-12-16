@@ -1068,3 +1068,11 @@ vgtest library-scan <library_dir>
 - 根因：`AVAudioSourceNode(format:)` 使用了 `interleaved: true` 的 Float32 格式（AVAudioSourceNode 需要非交错格式），在 attach/connect/start 时抛 NSException/崩溃。
 - 修复（`AudioOutput.swift`）：改用 `interleaved: false`（render 回调已有双平面分支）；所有 AVAudioSession/节点创建/连接/启动包进 `VGRunCatchingExceptions` 并逐步写日志（session/format/attach/connect/start 异常都会落到 vgemu.log 而不是闪退）。
 - 已重建 IPA（Codemagic buildId `6b21e29dac7b9a0c26b08969`，330,230 字节），桌面与 `out/ipa/` 已更新。
+
+## 45. 真机可用后的四项修复（文字颠倒 / BGM 缺失 / 拖拽返回 / 羽毛笔）（2026-12-16 09:23）
+- 文字颠倒：`GlyphRaster.mm` 里 CGBitmapContext 内存第 0 行已是图像顶部，之前又做了一次垂直翻转导致上下颠倒；改为基线 `dim-2-ascent`、直接 `out.alpha = std::move(buf)` 不翻转。
+- 缺 BGM：PC 游戏 `data/music/` 有 69.5MB 的 bgmXX.ogg（不在任何 cpz 包里，core `load_audio` 会回退读 `data/music/`），而之前打的 `VGEmu_game.zip` 只含 `data/pack` + `data/video`。重新打包 `VGEmu_game.zip`（桌面，3.40GB，339 文件）：`data/pack` + `data/video` + `data/music` + `mai/`（含汉化补丁的 mai/sc、mai/pic、word.mai，供后续汉化研究）。
+- 拖一下就返回：GameScreen 由 NavigationStack push 改为 `.fullScreenCover`（去掉系统返回手势与导航栏），左上角加 ✕ 关闭按钮（停止引擎+dismiss）；`GameMTKView` 触摸改为「位移 <14pt 才算点按并发送左键按下/抬起，拖动只更新指针不按键」，双指仍为右键（action 1+6）。
+- 导入目录名/清理：`LibraryView` 导入时临时 zip 用原文件名（库目录显示为 `VGEmu_game` 而非 `import_<UUID>`），启动时自动删除旧的 `import_*` 目录。
+- 汉化说明：PC 版 `汉化启动.exe`（= `cmvs32_cn.exe`）加载 `mai.dll`/`mai/sc`/`mai/pic`/`word.mai`，但 `mai/sc/*.ps3` 文本段仍是日文原版（151 个文件均无 GBK 中文），中文文本来自运行期注入/替换（未逆向），因此模拟器目前显示日文；后续可单独研究汉化机制。
+- 构建：Codemagic buildId `6b21e74409111b2fabe1df53`，IPA 338,941 字节，桌面 `VGEmu-unsigned.ipa` 已更新。
