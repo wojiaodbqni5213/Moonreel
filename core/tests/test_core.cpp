@@ -15,6 +15,7 @@
 #include "vgemu/cpz.h"
 #include "vgemu/engine.h"
 #include "vgemu/fsutil.h"
+#include "vgemu/image_filter.h"
 #include "vgemu/library.h"
 #include "vgemu/pb3.h"
 #include "vgemu/ps2a_vm.h"
@@ -471,13 +472,15 @@ static int run_cli(int argc, char** argv) {
             }
             // see vgemu::g_vg_frame
             const bool fast_click = std::getenv("VG_FASTCLICK") != nullptr;
+            int fast_click_until = -1;  // VG_FASTCLICK_UNTIL=N：只在前 N 帧自动点击（之后停止，用于观察转场/特效）
+            if (const char* u = std::getenv("VG_FASTCLICK_UNTIL")) fast_click_until = atoi(u);
             int dump_from = -1, dump_to = -1, dump_step = 10;
             if (const char* d = std::getenv("VG_DUMP_FROM")) dump_from = atoi(d);
             if (const char* d = std::getenv("VG_DUMP_TO")) dump_to = atoi(d);
             if (const char* d = std::getenv("VG_DUMP_STEP")) dump_step = atoi(d);
             for (int i = 0; i < frames; ++i) {
                 vgemu::set_vg_debug_frame(i);
-                if (fast_click) { vm->press(0, true); vm->press(0, false); }
+                if (fast_click && (fast_click_until < 0 || i < fast_click_until)) { vm->press(0, true); vm->press(0, false); }
                 for (const auto& to : test_objs) {
                     if (to.frame != i) continue;
                     vm->objects[to.slot] = to.obj;
@@ -518,6 +521,29 @@ static int run_cli(int argc, char** argv) {
                 std::fprintf(stderr, "FRAME_DUMP waiting=%d slot=%d pc=%#x img0=%s img1=%s fade(ex=%d fin=%d op=%d) ptr=(%d,%d) auto=%d skip=%d objs=%zu texts=%zu sys0=%#x i8c2=%d\n", (int)vm->waiting, vm->slot, vm->pc,
                     vm->images[0] ? vm->images[0]->name.c_str() : "-", vm->images[1] ? vm->images[1]->name.c_str() : "-",
                     (int)vm->fade.exists, (int)vm->fade.finished, vm->fade.opacity, vm->pointer[0], vm->pointer[1], (int)vm->auto_advance, (int)vm->message_skip, vm->objects.size(), (size_t)12, vm->sys_int[0], vm->get_int(0x8c2));
+                if (std::getenv("VG_DUMP_OBJS")) {
+                    auto fb = [](uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; };
+                    for (const auto& kv : vm->objects) {
+                        const auto& o = kv.second;
+                        if (!o.has_draw) {
+                            std::fprintf(stderr, " obj[%d] shown=%d draw=0 flags=%#x img='%s' inline=%dx%d\n", kv.first, (int)o.shown, o.flags, o.image.c_str(), o.inline_img.width, o.inline_img.height);
+                            continue;
+                        }
+                        const uint32_t* w = o.draw.words;
+                        std::fprintf(stderr, " obj[%d] shown=%d flags=%#x img='%s' inline=%dx%d mode=%u src=(%d,%d,%d,%d) org=(%d,%d) pos=(%d,%d) layer=%d op=%u fade=%u scale=(%.3f,%.3f) rot=%d\n",
+                                     kv.first, (int)o.shown, o.flags, o.image.c_str(), o.inline_img.width, o.inline_img.height, w[0],
+                                     (int)(int16_t)w[2], (int)(int16_t)w[3], (int)(int16_t)w[4], (int)(int16_t)w[5],
+                                     (int)(int16_t)w[6], (int)(int16_t)w[7], (int)(int32_t)w[8], (int)(int32_t)w[9], (int)(int32_t)w[10],
+                                     w[17], w[21], fb(w[18]), fb(w[19]), (int)(int32_t)w[20]);
+                    }
+                    for (int s = 0; s < 4; ++s) {
+                        const auto& fe = vm->fragment_effects[s];
+                        if (!fe.exists) continue;
+                        std::fprintf(stderr, " frag[%d] pool.shown=%d pool.draw=%d pool.img='%s' pool.inline=%dx%d frags=%zu elapsed=%u complete=%d\n",
+                                     s, (int)fe.pool.shown, (int)fe.pool.has_draw, fe.pool.image.c_str(), fe.pool.inline_img.width,
+                                     fe.pool.inline_img.height, fe.fragments.size(), fe.elapsed, (int)fe.complete);
+                    }
+                }
                 for (int w = 0; w < 8; ++w) {
                     const auto& win = vm->windows[w];
                     if (!win.exists) continue;
@@ -871,6 +897,12 @@ static int run_cli(int argc, char** argv) {
         auto* cmvs = static_cast<CmvsEngine*>(eng.get());
         Image img;
         if (!cmvs->load_image(argv[3], argv[4], img, &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        if (argc >= 9) {  // 可选滤镜参数：mode color extra（0x3b 调试）
+            uint32_t fm = (uint32_t)strtoul(argv[6], nullptr, 0);
+            uint32_t fc = (uint32_t)strtoul(argv[7], nullptr, 0);
+            uint32_t fe = (uint32_t)strtoul(argv[8], nullptr, 0);
+            if (!apply_image_filter(img, fm, fc, fe)) { std::cout << "FAIL filter mode " << fm << "\n"; return 1; }
+        }
         Frame f;
         f.width = img.width;
         f.height = img.height;

@@ -2,6 +2,7 @@
 // 移植自 tools/ps2a_vm.py（语义参考 cmvs-rs crates/cmvs-core/src/vm/*）
 #include "vgemu/ps2a_vm.h"
 #include "vgemu/fsutil.h"
+#include "vgemu/image_filter.h"
 
 #include <algorithm>
 #include <cmath>
@@ -958,6 +959,10 @@ void Ps2aVm::offer_frame_for_capture(const uint8_t* rgba, int w, int h) {
     }
     capture_valid = true;
     capture_requested = false;
+    if (std::getenv("VG_TRACE_FLAGS"))
+        std::fprintf(stderr, "[cap taken] frame=%d sys=%llu fade(ex=%d fin=%d op=%d) strip=%d movie=%d\n", g_vg_frame,
+                     (unsigned long long)sys_calls, (int)fade.exists, (int)fade.finished, fade.opacity,
+                     (int)strip.exists, (int)full_movie.active);
 }
 
 // ---- 状态访问 ----
@@ -2287,7 +2292,20 @@ void Ps2aVm::handle_scene(uint16_t cmd, int nargs) {
                 std::fprintf(stderr, "[img 0x3b] sys=%llu slot=%d name=%s mode=%u color=%#x extra=%u\n", (unsigned long long)sys_calls, slot_, name.c_str(), peek_u32(12), peek_u32(16), peek_u32(20));
             if (cmd != 0x35) {
                 SceneObject* t = find_obj(slot_);
-                if (t) { t->image = ok ? name : std::string(); t->has_image = ok; }
+                if (t) {
+                    t->image = ok ? name : std::string();
+                    t->has_image = ok;
+                    t->inline_img = Image{};  // 新图替换内联图（截屏/视频帧）
+                    if (cmd == 0x3b && ok) {
+                        // 图像滤镜：mode(12) color(16) extra(20)。像素过滤由引擎在 fetch_image 里按滤镜键完成并缓存。
+                        uint32_t fm = peek_u32(12), fc = peek_u32(16), fe = peek_u32(20);
+                        if (image_filter_supported(fm)) {
+                            t->image = encode_filtered_image_key(name, fm, fc, fe);
+                        } else if (std::getenv("VG_TRACE_FLAGS")) {
+                            std::fprintf(stderr, "[img 0x3b] unsupported filter mode=%u name=%s (kept unfiltered)\n", fm, name.c_str());
+                        }
+                    }
+                }
             }
             sys_int[0] = ok ? 1 : 0;
             break;
@@ -3266,6 +3284,10 @@ bool Ps2aVm::effect_slot_used(int slot) const {
 
 void Ps2aVm::release_effect_slot(int slot) {
     if (slot < 0 || slot >= 4) return;
+    if (std::getenv("VG_TRACE_FLAGS") && (falling_effects[slot].exists || fragment_effects[slot].exists))
+        std::fprintf(stderr, "[fx release] frame=%d sys=%llu slot=%d falling=%d fragment=%d\n", g_vg_frame,
+                     (unsigned long long)sys_calls, slot, (int)falling_effects[slot].exists,
+                     (int)fragment_effects[slot].exists);
     falling_effects[slot] = FallingEffect{};
     fragment_effects[slot] = FragmentEffect{};
 }
@@ -4221,6 +4243,11 @@ void Ps2aVm::create_fragment_effect(int slot, int source, uint32_t edge, uint32_
             pool.logical_size[1] = (int32_t)size1;
             eff.pool = std::move(pool);
             fragment_effects[slot] = std::move(eff);
+            if (std::getenv("VG_TRACE_FLAGS"))
+                std::fprintf(stderr, "[0x2a8 created] frame=%d sys=%llu slot=%d frags=%zu pool.shown=%d pool.draw=%d inline=%dx%d\n",
+                             g_vg_frame, (unsigned long long)sys_calls, slot, fragment_effects[slot].fragments.size(),
+                             (int)fragment_effects[slot].pool.shown, (int)fragment_effects[slot].pool.has_draw,
+                             fragment_effects[slot].pool.inline_img.width, fragment_effects[slot].pool.inline_img.height);
             return;
 }
 
@@ -4848,6 +4875,10 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             return 0;
         }
         case 0x220: {  // create fade：direction(0/1), color(0xRRGGBB), duration(ms), order
+            if (std::getenv("VG_TRACE_FLAGS"))
+                std::fprintf(stderr, "[fade 0x220] frame=%d sys=%llu dir=%u color=%#x dur=%u order=%d\n", g_vg_frame,
+                             (unsigned long long)sys_calls, peek_u32(4) & 1, peek_u32(8) & 0xffffffu, peek_u32(12),
+                             (int)s32(peek_u32(16)));
             fade.exists = true;
             fade.direction = peek_u32(4) & 1;
             fade.color = peek_u32(8) & 0xffffffu;
@@ -4860,6 +4891,9 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             return 0;
         }
         case 0x221:  // release fade
+            if (std::getenv("VG_TRACE_FLAGS"))
+                std::fprintf(stderr, "[fade 0x221] frame=%d sys=%llu release (ex=%d op=%d)\n", g_vg_frame,
+                             (unsigned long long)sys_calls, (int)fade.exists, fade.opacity);
             fade = FadeState{};
             fade_wait = false;
             return 0;
@@ -5393,6 +5427,9 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             return 0;
         case 0x2a0: {  // 释放效果槽：slot(4)
             int slot = (int)s32(peek_u32(4));
+            if (std::getenv("VG_TRACE_FLAGS"))
+                std::fprintf(stderr, "[0x2a0] frame=%d sys=%llu pc=%#x slot=%d\n", g_vg_frame,
+                             (unsigned long long)sys_calls, sys_pc, slot);
             release_effect_slot(slot);
             return 0;
         }
@@ -5469,7 +5506,15 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             if (it == objects.end() || !it->second.has_draw) { sys_int[0] = 0; return 0; }
             SceneObject& old = it->second;
             const Image* old_img = vm_obj_image(old);
-            const Image* new_img = (!name.empty() && image_fetch_cb) ? image_fetch_cb(name) : nullptr;
+            // 旧图带滤镜时新图继承同一滤镜（cmvs-rs change.rs: if let Some(filter) = old_image.filter）
+            std::string new_key = name;
+            {
+                std::string base;
+                uint32_t fm = 0, fc = 0, fe = 0;
+                if (decode_filtered_image_key(old.image, base, fm, fc, fe))
+                    new_key = encode_filtered_image_key(name, fm, fc, fe);
+            }
+            const Image* new_img = (!name.empty() && image_fetch_cb) ? image_fetch_cb(new_key) : nullptr;
             if (!old_img || old_img->width <= 0 || old_img->height <= 0 || !new_img || new_img->width <= 0 ||
                 new_img->height <= 0) {
                 sys_int[0] = 0;
@@ -5485,7 +5530,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             SceneObject previous = old;
             SceneObject replacement;
             replacement.shown = old.shown;
-            replacement.image = name;
+            replacement.image = new_key;
             replacement.has_image = true;
             replacement.has_draw = true;
             replacement.depth_bias = old.depth_bias;

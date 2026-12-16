@@ -885,12 +885,22 @@ bool device_view_billboard(const DeviceViewProjection& vp, const float pos[3], f
 // 图像碎片效果（0x2a8）渲染：池对象 + 每个碎片（共享池图像，按 draw.words 旋转/缩放/漂移）
 void add_fragment_entries(const Ps2aVm::FragmentEffect& eff, int width, const ImageFetch& fetch,
                           std::vector<Entry>& entries) {
-    if (!eff.exists || !eff.pool.shown) return;
+    if (!eff.exists || !eff.pool.shown) {
+        if (eff.exists && std::getenv("VG_TRACE_FLAGS"))
+            std::fprintf(stderr, "[frag] frame=%d skip: pool.shown=%d pool.has_draw=%d pool.img='%s' inline=%dx%d\n",
+                         g_vg_frame, (int)eff.pool.shown, (int)eff.pool.has_draw, eff.pool.image.c_str(),
+                         eff.pool.inline_img.width, eff.pool.inline_img.height);
+        return;
+    }
     const Image* pimg = nullptr;
     if (eff.pool.inline_img.width > 0)
         pimg = &eff.pool.inline_img;
     else if (eff.pool.has_image && !eff.pool.image.empty() && fetch)
         pimg = fetch(eff.pool.image);
+    if (std::getenv("VG_TRACE_FLAGS"))
+        std::fprintf(stderr, "[frag] frame=%d pool.shown=%d draw=%d pimg=%dx%d frags=%zu elapsed=%u complete=%d\n",
+                     g_vg_frame, (int)eff.pool.shown, (int)eff.pool.has_draw, pimg ? pimg->width : 0,
+                     pimg ? pimg->height : 0, eff.fragments.size(), eff.elapsed, (int)eff.complete);
     if (eff.pool.has_draw && pimg) {
         const uint32_t* w = eff.pool.draw.words;
         float screen_scale = eff.pool.logical_size[0] == 0 ? 1.0f : (float)width / (float)eff.pool.logical_size[0];
@@ -1341,6 +1351,11 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
     if (width <= 0 || height <= 0) return;
     // 全屏渐变完全不透明（如黑屏加载/转场）：直接输出渐变颜色，跳过场景构建与绘制
     if (vm.fade.exists && vm.fade.opacity >= 255) {
+        static const bool dbg_fade = getenv("VG_TRACE_FLAGS") != nullptr;
+        if (dbg_fade)
+            std::fprintf(stderr, "[render fast-fade] frame=%d color=%#x frags=%d/%d/%d/%d\n", g_vg_frame, vm.fade.color,
+                         (int)vm.fragment_effects[0].exists, (int)vm.fragment_effects[1].exists,
+                         (int)vm.fragment_effects[2].exists, (int)vm.fragment_effects[3].exists);
         uint32_t col = vm.fade.color;
         uint32_t px = 0xFF000000u | ((col & 0xff) << 16) | (col & 0xff00u) | ((col >> 16) & 0xffu);
         uint32_t* p32 = reinterpret_cast<uint32_t*>(out.rgba.data());

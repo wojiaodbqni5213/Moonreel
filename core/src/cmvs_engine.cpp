@@ -11,6 +11,7 @@
 
 #include "vgemu/cmvs_render.h"
 #include "vgemu/fsutil.h"
+#include "vgemu/image_filter.h"
 
 namespace vgemu {
 
@@ -182,6 +183,26 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
     auto it = img_cache_.find(name);
     if (it != img_cache_.end()) return it->second.get();
     if (img_missing_.count(name)) return nullptr;
+    // 图像滤镜键（0x3b）：name\x1f<mode>:<color>:<extra>，解码底图后过滤并缓存结果
+    {
+        std::string base;
+        uint32_t fm = 0, fc = 0, fe = 0;
+        if (decode_filtered_image_key(name, base, fm, fc, fe)) {
+            const Image* bi = fetch_image(base);
+            if (!bi || bi->width <= 0 || bi->height <= 0) {
+                img_missing_[name] = true;
+                return nullptr;
+            }
+            auto img = std::make_unique<Image>(*bi);
+            if (!apply_image_filter(*img, fm, fc, fe)) {
+                img_missing_[name] = true;
+                return nullptr;
+            }
+            const Image* p = img.get();
+            img_cache_[name] = std::move(img);
+            return p;
+        }
+    }
     // 汉化补丁：mai/pic/<name>.mai（PNG）替换图优先
     if (cn_patch_) {
         std::string pic = root_ + "/mai/pic/" + name + ".mai";
