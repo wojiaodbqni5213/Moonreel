@@ -1050,3 +1050,9 @@ vgtest library-scan <library_dir>
 - 修复（`core/third_party/miniz.c`，标注 VGEmu patch）：该检查在 `raw_local_header_ofs == 0xFFFFFFFF` 时跳过（`mz_zip_reader_file_stat` 会从 zip64 extra 解析真实偏移）。Windows 验证：`VGEmu_game.zip` 17 个条目可打开，`data/video/op.cmv`（偏移 >3GB）等条目解压内容正常。
 - 已重新构建 IPA（Codemagic buildId `6b21dc6ca2119e23be12c3c4`，提交 `3b7f9ba`），桌面 `VGEmu-unsigned.ipa` 与 `out/ipa/` 已更新（324,222 字节）。
 - 备注：`VGEmu_game.zip` 由 PC 上已解压的 `D:/幸福噩梦/ハピメア` 生成（3.26GB，含 14 个 cpz + start.ps3 + 3 个 cmv）；原 `【PC】幸福噩梦.rar` 为 RAR 格式，App 不支持（会提示不是有效 zip）。
+
+## 42. 修复：iOS 导入报 "无法创建游戏库目录"（2026-12-16 08:42）
+- 现象：新版（miniz 修复后）导入 zip 越过文件头校验，但报 `导入失败：无法创建游戏库目录: /var/mobile/.../Documents/Library`。
+- 根因：`fsutil.cpp` 的 POSIX `ensure_dir_utf8` 对路径前缀逐级 `mkdir`，遇到已存在的 `/`、`/var` 等目录依赖 `errno == EEXIST`；iOS 沙盒对 `/` 等路径的 mkdir 返回 EPERM/EACCES 而非 EEXIST → 直接失败（`/var` 是符号链接同理）。
+- 修复：`ensure_dir_utf8` 非 Windows 分支改为先 `stat`，已存在且是目录则 continue，不存在才 `mkdir`（提交 `f62c2b8`）；Windows 分支不变，Windows 构建回归通过。
+- 已重建 IPA（Codemagic buildId `6b21ddbf8a6ff4bdbb1f479b`，324,320 字节），桌面 `VGEmu-unsigned.ipa` 与 `out/ipa/` 已更新。
