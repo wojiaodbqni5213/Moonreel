@@ -1104,3 +1104,8 @@ vgtest library-scan <library_dir>
 - 修复：`GlyphRaster.mm` 汉化模式优先 `CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, CFSTR("zh-Hans"))`（系统简体中文字体 PingFang SC）；`cmvs_render.cpp` 字形缓存 key 增加 cn 模式位（`size<<33 | cn<<32 | code`）；Windows `player_win32.cpp`/`test_core.cpp` 汉化模式改用 Microsoft YaHei/SimSun。
 - 碎片效果：把 0x2a8 创建逻辑提取为 `Ps2aVm::create_fragment_effect(slot, source, edge, param)`；用桌面测试程序验证：捕获当前帧（capture_valid=1 1280x720）→ 写入对象 29 → `create_fragment_effect(0,29,20,1000)` 生成 2304 块碎片 → 渲染帧可见标题画面碎裂成小方块下落旋转（frag2_25/40.png）。屏幕捕获命令（0x304/0x306/0x3c 等）在正常流程中已被调用且返回有效图。
 - 构建：Codemagic buildId `6b21fb942264dc4e1359285f`，IPA 375,995 字节，桌面已更新。
+
+## 49. 快进中点击失效/停不下来修复（2026-12-16 10:54）
+- 原因：快进开关 `message_skip`（0x2eb，由游戏内“快进”按钮/菜单写入）在 0x153/0x152 等待处直接跳过，点击虽被识别但只消费点击事件、没有关闭 `message_skip`，导致一直快进停不下来，看起来点击失效。
+- 修复（ps2a_vm.cpp）：在 0x152 逐字等待、0x153 等待前置检查与处理函数、0x22b 遮罩等待、0x2c7 图像替换等待里，检测到左键/取消点击（action 0/20）时先 `message_skip = false` 取消快进；点击仍照常完成当前行/跳过转场，下一行恢复正常等待。
+- 构建：Codemagic buildId `6b21fce8b392a417bd72df7a`，IPA 376,015 字节，桌面已更新。
