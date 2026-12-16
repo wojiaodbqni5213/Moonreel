@@ -55,6 +55,7 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
     bgm_quit_ = false;
     bgm_ = AudioTrack{};
     packs_.clear();
+    cpz7_params_.clear();
     img_cache_.clear();
     img_missing_.clear();
     vm_.reset();
@@ -70,11 +71,8 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
             ++opened;
         }
     }
-    if (opened == 0) {
-        err_ = "no cpz pack found under " + root_ + "/data/pack";
-        if (err) *err = err_;
-        return false;
-    }
+    // 注意：CPZ7 带非 0 参数的包（REALIVE/SEISHUNF/KUNADO 等）此时还打不开——
+    // 参数由 start.ps3 的归档注册命令 0x2268..0x226e 提供，VM 执行到那里时再重开（见 archive_register_cb）
     // 汉化补丁（天津罪 Pk/*.pk = PKP 容器）：Scripts.pk 汉化脚本(GBK)、Graphic.pk 汉化 UI 图(PNG)、Mosic.pk CG(PB3B)
     pkp_scripts_.close();
     pkp_graphic_.close();
@@ -87,15 +85,36 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
         pkp_mosic_.open(root_ + "/Pk/Mosic.pk", &pe);
         longinus_.open(root_ + "/Longinus.dat", &pe);
     }
-    // 读取 start.ps3 启动脚本（汉化模式优先 Pk/Scripts.pk 里的汉化版 start.ps3）
+    // 读取 start.ps3 启动脚本：
+    //  1) 汉化补丁：天津罪 Pk/Scripts.pk、青鸟 Longinus.dat 里的汉化版 start.ps3（GBK → 模式 2）
+    //  2) 松散文件 data/pack/start.ps3（真实引擎就从磁盘读它；CPZ7 参数在脚本里注册）
+    //  3) CPZ 包内的 start.ps3（回退）
     std::vector<uint8_t> raw;
-    bool start_from_pkp = false;
+    uint8_t start_mode = 0;
+    bool have_start = false;
     if (cn_patch_ && pkp_scripts_.is_open()) {
         const PkpEntry* pe = pkp_scripts_.find("start.ps3");
-        if (pe && pkp_scripts_.extract(*pe, raw)) start_from_pkp = true;
+        if (pe && pkp_scripts_.extract(*pe, raw)) { have_start = true; start_mode = 2; }
     }
-    if (!start_from_pkp && !read_entry("start.ps3", raw)) {
-        err_ = "start.ps3 not found in packs";
+    if (!have_start && cn_patch_ && longinus_.is_open() && longinus_.find("start.ps3")) {
+        if (longinus_.extract("start.ps3", raw)) { have_start = true; start_mode = 2; }
+    }
+    if (!have_start) {
+        std::vector<uint8_t> loose;
+        if (read_file_utf8(root_ + "/data/pack/start.ps3", loose) && loose.size() >= 0x30 &&
+            memcmp(loose.data(), "PS2A", 4) == 0) {
+            unpack_ps2a_script(loose);
+            raw.swap(loose);
+            have_start = true;
+            start_mode = 0;
+        }
+    }
+    if (!have_start && read_entry("start.ps3", raw)) {
+        have_start = true;
+        start_mode = 0;
+    }
+    if (!have_start) {
+        err_ = opened == 0 ? ("no cpz pack found under " + root_ + "/data/pack") : "start.ps3 not found in packs";
         if (err) *err = err_;
         return false;
     }
@@ -107,7 +126,7 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
         return false;
     }
     vm_ = std::make_unique<Ps2aVm>(sc);
-    vm_->load_text_mode = start_from_pkp ? 2 : 0;
+    vm_->load_text_mode = start_mode;
     vm_->save_dir = root_ + "/save";
     vm_->image_fetch_cb = [this](const std::string& n) { return fetch_image(n); };
     vm_->movie_load_cb = [this](const std::string& n, std::vector<uint8_t>& out) {
@@ -162,6 +181,18 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
         }
         return name;
     };
+    vm_->archive_register_cb = [this](uint16_t cmd, int slot, const std::string& path, const uint32_t p[4]) {
+        (void)cmd;
+        (void)slot;
+        // 从注册路径取包名：basename 去 .cpz 小写（如 "data/pack/chip.cpz" → "chip"）
+        std::string base = path;
+        size_t sl = base.find_last_of("/\\");
+        if (sl != std::string::npos) base = base.substr(sl + 1);
+        std::string low = lower_ascii(base);
+        if (low.size() > 4 && low.compare(low.size() - 4, 4, ".cpz") == 0) low.resize(low.size() - 4);
+        if (low.empty()) return;
+        reopen_pack_with_params(low, Cpz7Params{p[0], p[1], p[2], p[3]});
+    };
     vm_->image_exists_cb = [this](const std::string& name) { return image_exists(name); };
     vm_->image_meta_cb = [this](const std::string& name, int& w, int& h, bool& alpha) {
         const Image* im = fetch_image(name);
@@ -175,25 +206,63 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
     return true;
 }
 
+static std::string base_name_lower(const std::string& s) {
+    size_t p = s.find_last_of("/\\");
+    return lower_ascii(p == std::string::npos ? s : s.substr(p + 1));
+}
+
 bool CmvsEngine::find_entry(const std::string& name, std::string* pack_out, const CpzEntry** entry_out,
                             const std::string& only_pack) const {
     std::string low = lower_ascii(name);
-    for (const char* pn : kSearchOrder) {
-        if (!only_pack.empty() && only_pack != pn) continue;
+    std::string base_low = base_name_lower(name);
+    auto scan_pack = [&](const char* pn) -> bool {
         auto it = packs_.find(pn);
-        if (it == packs_.end()) continue;
+        if (it == packs_.end()) return false;
         const CpzArchive* arc = it->second.get();
         for (const auto& dir : arc->dirs()) {
             for (const auto& f : dir.files) {
-                if (f.name == name || lower_ascii(f.name) == low) {
+                if (f.name == name || lower_ascii(f.name) == low ||
+                    (!base_low.empty() && base_name_lower(f.name) == base_low)) {
                     if (pack_out) *pack_out = pn;
                     if (entry_out) *entry_out = &f;
                     return true;
                 }
             }
         }
+        return false;
+    };
+    for (const char* pn : kSearchOrder) {
+        if (!only_pack.empty() && only_pack != pn) continue;
+        if (scan_pack(pn)) return true;
+    }
+    if (only_pack.empty()) {
+        // 额外包（非标准包名，经 CPZ7 注册命令动态加入）
+        for (const auto& kv : packs_) {
+            bool known = false;
+            for (const char* pn : kSearchOrder)
+                if (kv.first == pn) { known = true; break; }
+            if (!known && scan_pack(kv.first.c_str())) return true;
+        }
     }
     return false;
+}
+
+void CmvsEngine::reopen_pack_with_params(const std::string& name, const Cpz7Params& p7) {
+    auto it = cpz7_params_.find(name);
+    if (it != cpz7_params_.end() && it->second == p7 && packs_.count(name)) return;
+    if (p7 == Cpz7Params() && packs_.count(name)) {
+        cpz7_params_[name] = p7;
+        return;
+    }
+    cpz7_params_[name] = p7;
+    std::string path = root_ + "/data/pack/" + name + ".cpz";
+    auto arc = std::make_unique<CpzArchive>();
+    std::string e;
+    if (arc->open(path, &e, p7)) {
+        packs_[name] = std::move(arc);
+        img_cache_.clear();
+        img_missing_.clear();
+    }
 }
 
 bool CmvsEngine::read_entry(const std::string& name, std::vector<uint8_t>& out,

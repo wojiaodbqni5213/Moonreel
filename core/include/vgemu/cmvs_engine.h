@@ -85,6 +85,8 @@ private:
     void bgm_worker();
 
     std::map<std::string, std::unique_ptr<CpzArchive>> packs_;
+    std::map<std::string, Cpz7Params> cpz7_params_;  // 各包已生效的 CPZ7 参数（start.ps3 注册命令提供）
+    void reopen_pack_with_params(const std::string& name, const Cpz7Params& p7);
     // 汉化补丁（天津罪 Pk/ 下的 PKP 容器）：Scripts.pk = 汉化脚本（GBK 文本）、Graphic.pk = 汉化 UI 图（PNG）、Mosic.pk = CG（PB3B）
     PkpArchive pkp_scripts_, pkp_graphic_, pkp_mosic_;
     LonginusDat longinus_;   // 青鸟汉化：Longinus.dat（替换脚本 GBK 版 + CN UI 图原始像素）

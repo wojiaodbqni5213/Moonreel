@@ -274,10 +274,21 @@ static int run_cli(int argc, char** argv) {
         if (argc < 3) return 2;
         CpzArchive arc;
         std::string err;
-        if (!arc.open(argv[2], &err)) { std::cerr << "FAIL " << err << "\n"; return 1; }
+        Cpz7Params p7;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--p7=", 0) == 0) {
+                unsigned v[4] = {0, 0, 0, 0};
+                if (std::sscanf(a.c_str() + 5, "%i,%i,%i,%i", &v[0], &v[1], &v[2], &v[3]) == 4)
+                    p7 = Cpz7Params{v[0], v[1], v[2], v[3]};
+            }
+        }
+        if (!arc.open(argv[2], &err, p7)) { std::cerr << "FAIL " << err << "\n"; return 1; }
         auto& h = arc.header();
         std::cout << "ver=" << h.version << " dirs=" << h.dir_count << " files=" << arc.file_count()
-                  << " MK=0x" << std::hex << h.master_key << std::dec << "\n";
+                  << " MK=0x" << std::hex << h.master_key << std::dec;
+        if (h.version == 5) std::cout << " mode=" << arc.cpz5_mode();
+        std::cout << "\n";
         if (argc >= 4) {
             for (const auto& d : arc.dirs()) {
                 std::printf("  [dir] %s (%zu files)\n", d.name.c_str(), d.files.size());
@@ -293,7 +304,16 @@ static int run_cli(int argc, char** argv) {
         if (argc < 5) return 2;
         CpzArchive arc;
         std::string err;
-        if (!arc.open(argv[2], &err)) { std::cerr << "FAIL " << err << "\n"; return 1; }
+        Cpz7Params p7;
+        for (int i = 5; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--p7=", 0) == 0) {
+                unsigned v[4] = {0, 0, 0, 0};
+                if (std::sscanf(a.c_str() + 5, "%i,%i,%i,%i", &v[0], &v[1], &v[2], &v[3]) == 4)
+                    p7 = Cpz7Params{v[0], v[1], v[2], v[3]};
+            }
+        }
+        if (!arc.open(argv[2], &err, p7)) { std::cerr << "FAIL " << err << "\n"; return 1; }
         std::vector<uint8_t> out;
         if (!arc.extract_by_name(argv[3], out)) { std::cerr << "FAIL extract\n"; return 1; }
         if (!write_file_utf8(argv[4], out.data(), out.size())) { std::cerr << "FAIL write\n"; return 1; }

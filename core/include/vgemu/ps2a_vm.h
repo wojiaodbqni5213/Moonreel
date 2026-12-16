@@ -382,6 +382,8 @@ public:
 
     // ---- 宿主回调 ----
     std::function<bool(const std::string& name, std::vector<uint8_t>& out)> load_script_cb;
+    // 归档注册（0x2268..0x226e）：slot、路径、4 个 CPZ7 每包参数（directory_step_xor/file_step_xor/seed_add/resource_seed_xor）
+    std::function<void(uint16_t cmd, int slot, const std::string& path, const uint32_t params[4])> archive_register_cb;
     // 宿主 load_script_cb 最近一次加载的是否为汉化补丁脚本（mai/sc）
     uint8_t load_text_mode = 0;  // load_script_cb 最近一次加载的脚本文本模式（0/1/2）
     // 屏幕捕获（0x304 请求 / 0x305 释放 / 0x306 查询 / 0x3c 交给对象 / 0x3d/0x3e 立即读帧）

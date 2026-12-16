@@ -1336,3 +1336,25 @@ vgtest library-scan <library_dir>
   - `CmvsEngine`：cn_patch 时打开 `root/Longinus.dat`；`load_script_cb` 先查 Longinus（命中→取脚本、`load_text_mode=2` GBK）；`fetch_image` 在 CPZ 解码成功后 `apply_longinus_image`：dat 条目大小 == `w*h*4` 时直接替换 `img.bgra` 像素（通道顺序按 dat 原样，截帧颜色正常）。
   - `ps2a_vm.cpp` `Ps2aScript::parse`：Longinus 里 24 个汉化脚本的文本段声明长度比文件多 1~2 字节（末尾 NUL 省略）→ 容差放宽到 `len+8`，text 按实际可用字节截取。
 - 验证：青鸟 `--sys=40000` 文本 `mode=2` 简体中文（『呐』『为什么那时候，没有救我？』…，texts=30）；frames=152 截帧对白「她眼神迷离，嘴唇半张着。」黑体+描边正常、CN 对话框图正常；回归 ハピメア（`--sys=4000`、sky01 CN `--sys=60000` texts=77）、天津罪（`--sys=40000` texts=27）正常。产物 `core/build/vgtest.exe`、`core/build/vgplayer_new.exe`；iOS 需重新出包。
+
+## 66. CMVS 补全：CPZ1/CPZ2/CPZ3 + CPZ5 模式 5..8 + CPZ7 每包参数（2026-12-17 07:20）
+- 用户按推荐先做「CMVS 补全」，目标是 cmvs-rs 游戏档案覆盖的 2004–2022 全部 Purple/CMVS 作品（26 部）不用逐游戏逆向。本轮把剩余格式全部按 `ref/cmvs-rs-src/crates/cmvs-core/src/format/cpz/` 移植到 `core/src/cpz.cpp`。
+- **CPZ1/CPZ2/CPZ3（CVNS 2004–2009 平坦索引）**：`cpz1.rs/cpz2.rs/cpz3.rs` + `flat.rs` 移植：
+  - 头部 16/20 字节（CPZ2/3 字段掩码、+12 索引校验和、+16 索引密钥）；索引/资源各自从密钥下标 0 开始；
+  - CPZ1：逐字节 `(b ^ key[i&63]) - 108`，key = exe 内 64 字节 SJIS 短语逐字节 +10，无校验和；
+  - CPZ2：20 字节头，`table` = 短语(第 47 字节 0x41→0x63) 与 `55 - 41*i` 流异或出的 16 个小端字，32 位字 `rotr((w ^ (table+key)) - 0x15c3e7, shift)`，尾字节 `(b ^ ((table+key)>>4i)) + 55`，shift 由 key 8 个半字节与 5 异或取低 4 位 +8；每记录 key ^ 0x796c3afd；
+  - CPZ3：固定 16 字表，`rotl((w ^ (table+key)) + 0x6e58a5c2, shift)`，尾字节 `(b ^ (table>>4*(len-i))) + 0x52`，flag 起始 3，shift 半字节折叠起始 0xfd；记录 key ^ 0xc7f5da63；
+  - 校验和 `cpz3_checksum`：种子 0x78341256，小端字 + 尾字节累加；平坦记录 len/size/offset_lo/offset_hi/checksum/key/name@24；`CpzArchive::extract` 加 legacy_ver_ 1/2/3 分支。
+  - 注意：读 0x48 头字节后 CPZ1/2/3 分支必须 `fseek(fp_, 16/20)` 再读索引（否则索引错位）。
+- **CPZ5 打包模式 5..9 自动探测**（`cpz5.rs`）：`cpz5_digest(mode, …)`（各模式 initial + 摘要变换）、`Decoder::init(..., factor)`（mode9 0x1a740235，其余 0x1a743125）、`decrypt_index_stage1(..., tail_sub)`（mode9 0x73 其余 0x79）、外层表（mode<8 用 crypto::TABLE_BYTES=kC6TableBytes，8/9 用 LATE_TABLE=kSecret）、资源 `decrypt_entry` 参数化（table_bytes、init_key mode9 0x2547b39e 其余 0x2547a39e、tail_xor mode9 0xcb 其余 0xbc）。open 时按 9,8,7,6,5 逐个试解索引（拷贝 enc_index），通过 ds0/目录解析校验即锁定 `cpz5_mode_`。顺带：空目录允许（cur_size==0 && file_count==0，之前会误判失败）；`encryption_mode=0` 时资源不解密。
+- **CPZ7 每包参数**（`cpz7.rs` Cpz7Parameters：directory_step_xor / file_step_xor / seed_add / resource_seed_xor）：
+  - `CpzArchive::open(path, err, p7)`；`c6_seed_ += p7.seed_add`；`c6_dir_index/c6_file_index` 加 step 参数（`p7.*_xor ^ 0x10fb562a / 0x0139fa9b`）；资源 seed = `c6_seed_ ^ (((c6_key_ ^ (dkey+fkey)) + dircount) ^ resource_seed_xor) + 0xa3c61785`；
+  - `ps2a_vm`：新增 `archive_register_cb`，实现系统命令 **0x268..0x26e**（cmvs-rs bootstrap 归档注册：SP-4 slot、SP-8 path strref、SP-12/16/20/24 四个参数）；
+  - `CmvsEngine`：`reopen_pack_with_params(name, p7)`（按路径 basename 去 .cpz 小写匹配包名，非全 0 参数时用 p7 重开 cpz 并清空图片缓存）；`start()` 现在优先读**松散 `data/pack/start.ps3`**（真实引擎行为，PS2A 压缩则 `unpack_ps2a_script` = decrypt_ps2+LZSS；否则回退包内 start.ps3），这样 CPZ7 非 0 参数的包可以在 VM 跑 start.ps3 注册命令后再打开；`find_entry` 加 basename 匹配（CPZ1/2/3 记录名可能带目录）与额外动态包；
+  - `extract` 的 PS2A 后处理加条件（仅声明解压长度 > 实际且 comp<dec 的压缩条目才 decrypt_ps2+LZSS，未压缩条目原样保留）；新增导出 `unpack_ps2a_script`。
+- **验证**：
+  - 新增 `tools/cpz_testgen.py`（照 cmvs-rs `write/*.rs` 实现的合成封包生成器）：生成 CPZ1/2/3、CPZ5 模式 5~9、CPZ7 零参数/非零参数包，`vgtest cpz-extract` 逐条解出内容与预期完全一致；`cpz-info` 新增 `mode=` 与 `--p7=a,b,c,d` 参数；
+  - 合成最小游戏 `start.ps3`（手写 PS2A：push 参数 → SYSTEM 0x268 → replace_main("main.ps3")）+ 带参数 CPZ7 script.cpz：`cmvs-run` 正常加载 main.ps3（参数生效）；把某个参数改错后报 `script not found: main.ps3`（确认参数链路必需且正确）；
+  - 回归：ハピメア `--sys=4000`、sky01 CN `--sys=60000`(texts=77)、天津罪 `--sys=40000`(texts=27)、青鸟 CN `--sys=40000`(texts=30) 均正常（ハピメア现在读松散 start.ps3，与 cpz 内版本字节不同，steps 略变属正常）。
+  - 未实机验证：本地没有 CPZ1/2/3 游戏样本（まじぷり/秋色恋華/プリミティブ リンク等），格式完全按 cmvs-rs 移植并用合成包验证；如用户有这类游戏可直接试。
+- 产物：`core/build/vgtest.exe`、`core/build/vgplayer_new.exe`；iOS 需重新出包。

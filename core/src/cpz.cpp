@@ -3,6 +3,7 @@
 #include "vgemu/cpz.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 
@@ -75,8 +76,15 @@ void md5_compress(const uint32_t state[4], const uint32_t w[16], uint32_t out[4]
     out[0] = a + A; out[1] = b + B; out[2] = c + C; out[3] = d + D;
 }
 
-void cmvs_md5_b(const uint32_t data4[4], uint32_t out[4]) {
-    static const uint32_t init[4] = {0x53FE9B2C, 0xF2C93EA8, 0xEE81BA59, 0xA2C8973E};
+// CPZ5 打包模式 5..9 的摘要变换（cmvs-rs format/cpz/cpz5.rs Cpz5Mode::keys）
+void cpz5_digest(int mode, const uint32_t data4[4], uint32_t out[4]) {
+    static const uint32_t init_tab[5][4] = {
+        {0xC74A2B01, 0xE7C8AB8F, 0xD8BEDC4E, 0x7302A4C5},  // 5: HAROUSE / ASUNANA
+        {0xA79463F9, 0xB6E755C5, 0xC696AF21, 0x6983E978},  // 6: MEMORIA
+        {0x63FE9A7C, 0xC2B93E98, 0xEF91BA5C, 0x72C9A82E},  // 7: NATSUUTA
+        {0x64FE9A8C, 0xC2F93EA8, 0xEF81BA5D, 0x92C8A72F},  // 8: HASSAKU / MIRANOSU
+        {0x53FE9B2C, 0xF2C93EA8, 0xEE81BA59, 0xA2C8973E},  // 9: KAZOKUBU / HAPYMAHER
+    };
     uint8_t block[64] = {0};
     for (int i = 0; i < 4; ++i) wr32(block + 4 * i, data4[i]);
     block[16] = 0x80;
@@ -84,24 +92,36 @@ void cmvs_md5_b(const uint32_t data4[4], uint32_t out[4]) {
     uint32_t w[16];
     for (int i = 0; i < 16; ++i) w[i] = rd32(block + 4 * i);
     uint32_t s[4];
-    md5_compress(init, w, s);
-    out[0] = s[1] ^ 0x49875325;
-    out[1] = s[2] + 0x54F46D7D;
-    out[2] = s[3] ^ 0xAD7948B7;
-    out[3] = s[0] + 0x1D0638AD;
+    md5_compress(init_tab[mode - 5], w, s);
+    switch (mode) {
+        case 5: out[0] = s[3]; out[1] = s[1]; out[2] = s[2]; out[3] = s[0]; break;
+        case 6: out[0] = s[1]; out[1] = s[2]; out[2] = s[3]; out[3] = s[0]; break;
+        case 7:
+            out[0] = s[1] + 0x45876329u; out[1] = s[2] ^ 0x54F36D6Cu;
+            out[2] = s[3] + 0x4387A749u; out[3] = s[0] ^ 0xE3F9A742u;
+            break;
+        case 8:
+            out[0] = s[1] ^ 0x49876325u; out[1] = s[2] + 0x54F46D7Cu;
+            out[2] = s[3] ^ 0xAC7958B7u; out[3] = s[0] + 0x1C0638BDu;
+            break;
+        default:  // 9
+            out[0] = s[1] ^ 0x49875325u; out[1] = s[2] + 0x54F46D7Du;
+            out[2] = s[3] ^ 0xAD7948B7u; out[3] = s[0] + 0x1D0638ADu;
+            break;
+    }
 }
 
 // ---------------- Decoder ----------------
 struct Decoder {
     uint8_t table[256];
-    void init(uint32_t key, uint32_t summand) {
+    void init(uint32_t key, uint32_t summand, uint32_t factor = kDecoderFactor) {
         for (int i = 0; i < 256; ++i) table[i] = (uint8_t)i;
         for (int n = 0; n < 256; ++n) {
             int i0 = (key >> 16) & 0xFF, i1 = key & 0xFF;
             std::swap(table[i0], table[i1]);
             i0 = (key >> 8) & 0xFF; i1 = (key >> 24) & 0xFF;
             std::swap(table[i0], table[i1]);
-            key = summand + kDecoderFactor * rotr(key, 2);
+            key = summand + factor * rotr(key, 2);
         }
     }
     void decode(uint8_t* data, int length, uint8_t key) const {
@@ -109,9 +129,9 @@ struct Decoder {
     }
 };
 
-void decrypt_index_stage1(uint8_t* data, size_t length, uint32_t key) {
+void decrypt_index_stage1(uint8_t* data, size_t length, uint32_t key, uint8_t tail_sub, const uint8_t* table_bytes) {
     uint32_t sk[24];
-    for (int i = 0; i < 24; ++i) sk[i] = kSecret[i] - key;
+    for (int i = 0; i < 24; ++i) sk[i] = rd32(table_bytes + 4 * i) - key;
     int shift = (int)((((key >> 24) ^ (key >> 16) ^ (key >> 8) ^ key ^ 0xB) & 0xF) + 7);
     size_t n4 = length / 4;
     int i = 5;
@@ -124,7 +144,7 @@ void decrypt_index_stage1(uint8_t* data, size_t length, uint32_t key) {
     int m = (int)(length & 3);
     for (size_t n = 0; n < (length & 3); ++n) {
         size_t o = n4 * 4 + n;
-        data[o] = (uint8_t)((data[o] ^ ((sk[i] >> (m * 4)) & 0xFF)) - kIndexSub);
+        data[o] = (uint8_t)((data[o] ^ ((sk[i] >> (m * 4)) & 0xFF)) - tail_sub);
         i = (i + 1) % 24;
         --m;
     }
@@ -166,17 +186,18 @@ void decrypt_index_entry(uint8_t* data, size_t offset, size_t length, const uint
     }
 }
 
-// 条目解密（热循环）
-void decrypt_entry(uint8_t* data, size_t len, const uint32_t md5[4], uint32_t seed, const uint8_t table[256]) {
+// 条目解密（热循环）：table_bytes = 96 字节密钥表（模式 5..7 用 kC6TableBytes，8..9 用 kSecret）
+void decrypt_entry(uint8_t* data, size_t len, const uint32_t md5[4], uint32_t seed, const uint8_t table[256],
+                   const uint8_t table_bytes[96], uint32_t init_key, uint8_t tail_key) {
     uint32_t sk[16];
     uint32_t key0 = md5[1] >> 2;
     uint8_t kb[64];
-    for (int i = 0; i < 16; ++i) wr32(kb + i * 4, kSecret[i]);
+    memcpy(kb, table_bytes, 64);
     for (int i = 0; i < 64; ++i) kb[i] = (uint8_t)(key0 ^ table[kb[i]]);
     for (int i = 0; i < 16; ++i) sk[i] = rd32(kb + i * 4) ^ seed;
 
     int k = kEntryKeyPos;
-    uint32_t key = kEntryInitKey;
+    uint32_t key = init_key;
     size_t n4 = len >> 2;
     uint8_t* p = data;
     for (size_t n = 0; n < n4; ++n, p += 4) {
@@ -189,8 +210,125 @@ void decrypt_entry(uint8_t* data, size_t len, const uint32_t md5[4], uint32_t se
     }
     for (size_t n = 0; n < (len & 3); ++n) {
         uint8_t* q = data + n4 * 4 + n;
-        *q = table[*q ^ kEntryTailKey];
+        *q = table[*q ^ tail_key];
     }
+}
+
+// ---------------- CPZ1 / CPZ2 / CPZ3（CVNS 时代平坦索引；cmvs-rs cpz1.rs / cpz2.rs / cpz3.rs 移植） ----------------
+const uint8_t kCpz1Phrase[64] = {0x88, 0xc3, 0x8d, 0x86, 0x82, 0xcd, 0x82, 0xcb, 0x81, 0x41, 0x89, 0xf0, 0x90, 0xcd,
+                                 0x82, 0xb5, 0x82, 0xbf, 0x82, 0xe1, 0x83, 0x5f, 0x83, 0x81, 0x82, 0xc8, 0x82, 0xcc,
+                                 0x81, 0x63, 0x82, 0xd9, 0x82, 0xf1, 0x82, 0xc6, 0x82, 0xbe, 0x82, 0xe6, 0x81, 0xf4,
+                                 0x82, 0xa0, 0x82, 0xea, 0x81, 0x41, 0x92, 0x4e, 0x82, 0xc9, 0x8c, 0xbe, 0x82, 0xc1,
+                                 0x82, 0xc4, 0x82, 0xe9, 0x82, 0xcc, 0x81, 0x48};
+const uint8_t kCpz2Phrase[64] = {0x88, 0xc3, 0x8d, 0x86, 0x82, 0xcd, 0x82, 0xcb, 0x81, 0x41, 0x89, 0xf0, 0x90, 0xcd,
+                                 0x82, 0xb5, 0x82, 0xbf, 0x82, 0xe1, 0x83, 0x5f, 0x83, 0x81, 0x82, 0xc8, 0x82, 0xcc,
+                                 0x81, 0x63, 0x82, 0xd9, 0x82, 0xf1, 0x82, 0xc6, 0x82, 0xbe, 0x82, 0xe6, 0x81, 0xf4,
+                                 0x82, 0xa0, 0x82, 0xea, 0x81, 0x63, 0x92, 0x4e, 0x82, 0xc9, 0x8c, 0xbe, 0x82, 0xc1,
+                                 0x82, 0xc4, 0x82, 0xe9, 0x82, 0xcc, 0x81, 0x48};
+const uint32_t kCpz3Table[16] = {0x4d0d4a5eu, 0xb3abf3e1u, 0x3c37336du, 0x86c3f5f3u, 0x7d4f9b89u, 0x58d7de11u,
+                                 0x6367778du, 0xa5f34629u, 0x067fa4b5u, 0xed0ae742u, 0xb19450ccu, 0xe7204a5au,
+                                 0xd9af04f5u, 0x5d3b687fu, 0xc1c7a6fdu, 0xfc502289u};
+
+// CPZ1：索引与每个资源各自从密钥下标 0 开始，逐字节 (b ^ key[i&63]) - 108，key = 短语 + 10
+void cpz1_crypt(uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; ++i)
+        data[i] = (uint8_t)((data[i] ^ (uint8_t)(kCpz1Phrase[i & 63] + 10)) - 108);
+}
+
+const uint32_t* cpz2_table() {
+    static uint32_t t[16];
+    static bool init = false;
+    if (!init) {
+        for (int i = 0; i < 64; ++i) {
+            uint8_t byte = (uint8_t)(kCpz2Phrase[i] ^ (uint8_t)(55 - (uint8_t)(i * 41)));
+            t[i / 4] |= (uint32_t)byte << (8 * (i % 4));
+        }
+        init = true;
+    }
+    return t;
+}
+
+void cpz2_crypt(uint8_t* data, size_t len, uint32_t key) {
+    const uint32_t* base = cpz2_table();
+    uint32_t table[16];
+    for (int i = 0; i < 16; ++i) table[i] = base[i] + key;
+    uint32_t f = 5;
+    for (int n = 0; n < 8; ++n) f ^= key >> (4 * n);
+    int shift = (int)((f & 15) + 8);
+    size_t n4 = len / 4;
+    int flag = 0;
+    for (size_t n = 0; n < n4; ++n) {
+        uint8_t* p = data + n * 4;
+        uint32_t v = rotr((rd32(p) ^ table[flag]) - 0x0015C3E7u, shift);
+        wr32(p, v);
+        flag = (flag + 1) & 15;
+    }
+    for (size_t i = 0; i < (len & 3); ++i) {
+        size_t o = n4 * 4 + i;
+        uint8_t xr = (uint8_t)(table[flag] >> (4 * (int)i));
+        data[o] = (uint8_t)((data[o] ^ xr) + 55);
+        flag = (flag + 1) & 15;
+    }
+}
+
+void cpz3_crypt(uint8_t* data, size_t len, uint32_t key) {
+    uint32_t table[16];
+    for (int i = 0; i < 16; ++i) table[i] = kCpz3Table[i] + key;
+    uint32_t f = 0xfd;
+    for (int n = 0; n < 8; ++n) f ^= key >> (4 * n);
+    int shift = (int)((f & 15) + 8);
+    int flag = 3;
+    size_t n4 = len / 4;
+    for (size_t n = 0; n < n4; ++n) {
+        uint8_t* p = data + n * 4;
+        uint32_t v = rotl((rd32(p) ^ table[flag]) + 0x6E58A5C2u, shift);
+        wr32(p, v);
+        flag = (flag + 1) & 15;
+    }
+    size_t tl = len & 3;
+    for (size_t i = 0; i < tl; ++i) {
+        size_t o = n4 * 4 + i;
+        uint8_t xr = (uint8_t)(table[flag] >> (4 * (int)(tl - i)));
+        data[o] = (uint8_t)((data[o] ^ xr) + 0x52);
+        flag = (flag + 1) & 15;
+    }
+}
+
+// CPZ2/CPZ3 索引校验和：种子 0x78341256，小端 32 位字累加 + 尾部字节累加
+uint32_t cpz3_checksum(const uint8_t* data, size_t len) {
+    uint32_t sum = 0x78341256u;
+    size_t n4 = len / 4;
+    for (size_t i = 0; i < n4; ++i) sum += rd32(data + i * 4);
+    for (size_t i = n4 * 4; i < len; ++i) sum += data[i];
+    return sum;
+}
+
+// 平坦索引记录：len(0) size(4) offset_lo(8) offset_hi(12) checksum(16) key(20) name(24..)
+bool parse_flat_records(const uint8_t* idx, size_t idx_len, uint32_t file_count, uint64_t data_offset,
+                        uint64_t file_len, uint32_t key_mask, std::vector<CpzDir>& out_dirs) {
+    CpzDir cd;
+    size_t off = 0;
+    for (uint32_t i = 0; i < file_count; ++i) {
+        if (off + 25 > idx_len) return false;
+        uint32_t rl = rd32(idx + off);
+        if (rl < 25 || off + rl > idx_len) return false;
+        uint32_t size = rd32(idx + off + 4);
+        uint64_t abs_off = data_offset + (uint64_t)rd32(idx + off + 8);
+        if (abs_off + (uint64_t)size > file_len) return false;
+        size_t ne = off + 24;
+        while (ne < off + rl && idx[ne] != 0) ++ne;
+        if (ne == off + 24) return false;
+        CpzEntry e;
+        e.name.assign((const char*)idx + off + 24, ne - (off + 24));
+        e.offset = abs_off;
+        e.size = size;
+        e.checksum = rd32(idx + off + 16);
+        e.ekey = rd32(idx + off + 20) ^ key_mask;
+        cd.files.push_back(std::move(e));
+        off += rl;
+    }
+    out_dirs.push_back(std::move(cd));
+    return true;
 }
 
 // ---------------- 后处理：PS2A ----------------
@@ -253,6 +391,18 @@ void decrypt_pb3(uint8_t* data, size_t len) {
 }
 
 }  // namespace
+
+bool unpack_ps2a_script(std::vector<uint8_t>& data) {
+    if (data.size() < 0x30 || memcmp(data.data(), "PS2A", 4) != 0) return false;
+    uint32_t comp = rd32(data.data() + 0x24);
+    uint32_t dec = rd32(data.data() + 0x28);
+    if (dec == 0 || (uint64_t)0x30 + dec <= data.size() || comp >= dec) return false;  // 未压缩
+    decrypt_ps2(data.data(), data.size());
+    std::vector<uint8_t> unpacked;
+    if (!unpack_lzss_ps2(data, unpacked)) return false;
+    data.swap(unpacked);
+    return true;
+}
 
 // ---------------- CpzArchive ----------------
 CpzArchive::~CpzArchive() { close(); }
@@ -364,7 +514,7 @@ void c6_substitute(uint8_t* data, size_t len, uint32_t key, uint32_t seed, uint8
     for (size_t i = 0; i < len; ++i) data[i] = table[data[i] ^ x];
 }
 
-void c6_dir_index(uint8_t* data, size_t len, const uint32_t digest[4], uint32_t key) {
+void c6_dir_index(uint8_t* data, size_t len, const uint32_t digest[4], uint32_t key, uint32_t step = 0x10fb562au) {
     c6_substitute(data, len, key, digest[1], 0x3a);
     uint32_t dk[4] = {digest[0] ^ (key + 0x76a3bf29u), key ^ digest[1], digest[2] ^ (key + 0x10000000u), key ^ digest[3]};
     uint32_t seed = 0x76548aefu;
@@ -374,7 +524,7 @@ void c6_dir_index(uint8_t* data, size_t len, const uint32_t digest[4], uint32_t 
         uint8_t* p = data + n * 4;
         uint32_t v = rotl((rd32(p) ^ dk[flag]) - 0x4a91c262u, 3) - seed;
         wr32(p, v);
-        seed += 0x10fb562au;
+        seed += step;
         flag = (flag + 1) & 3;
     }
     for (size_t i = n4 * 4; i < len; ++i) {
@@ -383,7 +533,8 @@ void c6_dir_index(uint8_t* data, size_t len, const uint32_t digest[4], uint32_t 
     }
 }
 
-void c6_file_index(uint8_t* data, size_t len, uint32_t directory, const uint32_t digest[4], uint32_t key) {
+void c6_file_index(uint8_t* data, size_t len, uint32_t directory, const uint32_t digest[4], uint32_t key,
+                   uint32_t step = 0x0139fa9bu) {
     c6_substitute(data, len, key, digest[2], 0x7e);
     uint32_t fk[4] = {directory ^ digest[0], (directory + 0x11003322u) ^ digest[1], directory ^ digest[2],
                       (directory + 0x34216785u) ^ digest[3]};
@@ -394,7 +545,7 @@ void c6_file_index(uint8_t* data, size_t len, uint32_t directory, const uint32_t
         uint8_t* p = data + n * 4;
         uint32_t v = rotl((rd32(p) ^ fk[flag]) - seed, 2) + 0x37a19e8bu;
         wr32(p, v);
-        seed -= 0x0139fa9bu;
+        seed -= step;
         flag = (flag + 1) & 3;
     }
     for (size_t i = n4 * 4; i < len; ++i) {
@@ -433,16 +584,119 @@ void c6_resource_decrypt(uint8_t* data, size_t len, const uint32_t digest[4], co
 }
 
 
-bool CpzArchive::open(const std::string& path, std::string* err) {
+bool CpzArchive::open(const std::string& path, std::string* err, const Cpz7Params& p7) {
     close();
     fp_ = open_file_utf8(path, "rb");
     if (!fp_) { if (err) *err = "cannot open " + path; return false; }
     fseek(fp_, 0, SEEK_END);
     long file_len = ftell(fp_);
     fseek(fp_, 0, SEEK_SET);
-    uint8_t hb[0x48];
-    if (file_len < 0x40 || fread(hb, 1, 0x48, fp_) < 0x40) { if (err) *err = "short header"; close(); return false; }
-    if (memcmp(hb, "CPZ5", 4) != 0 && memcmp(hb, "CPZ6", 4) != 0 && memcmp(hb, "CPZ7", 4) != 0) { if (err) *err = "not CPZ"; close(); return false; }
+    uint8_t hb[0x48] = {0};
+    size_t got = fread(hb, 1, 0x48, fp_);
+    if (file_len < 0x10 || got < 0x10) { if (err) *err = "short header"; close(); return false; }
+    if (memcmp(hb, "CPZ1", 4) == 0) {
+        // ---- CPZ1（2004 CVNS）：16 字节明文头 + 平坦索引 + 逐字节 cipher，无校验和 ----
+        legacy_ver_ = 1;
+        hdr_.version = 1;
+        uint32_t file_count = rd32(hb + 4);
+        uint32_t index_bytes = rd32(hb + 8);
+        uint64_t data_offset = 16ull + index_bytes;
+        if (data_offset > (uint64_t)file_len || (uint64_t)file_count * 25 > (uint64_t)index_bytes || index_bytes > (1u << 30)) {
+            if (err) *err = "bad CPZ1 header";
+            close();
+            return false;
+        }
+        fseek(fp_, 16, SEEK_SET);
+        std::vector<uint8_t> idx(index_bytes);
+        if (index_bytes && fread(idx.data(), 1, index_bytes, fp_) != index_bytes) {
+            if (err) *err = "short CPZ1 index";
+            close();
+            return false;
+        }
+        cpz1_crypt(idx.data(), idx.size());
+        if (!parse_flat_records(idx.data(), idx.size(), file_count, data_offset, (uint64_t)file_len, 0, dirs_)) {
+            if (err) *err = "bad CPZ1 index";
+            close();
+            return false;
+        }
+        hdr_.dir_count = 1;
+        return true;
+    }
+    if (memcmp(hb, "CPZ2", 4) == 0) {
+        // ---- CPZ2（2005-2009 CVNS）：20 字节头（字段掩码/索引校验和/索引密钥）+ 平坦索引 ----
+        legacy_ver_ = 2;
+        hdr_.version = 2;
+        uint32_t file_count = rd32(hb + 4) ^ 0xe47c59f3u;
+        uint32_t index_bytes = rd32(hb + 8) ^ 0x3f71de2au;
+        uint32_t index_checksum_raw = rd32(hb + 12);
+        uint32_t index_key = rd32(hb + 16) ^ (0x77777777u ^ 0x37a9f45bu);
+        uint64_t data_offset = 20ull + index_bytes;
+        if (data_offset > (uint64_t)file_len || (uint64_t)file_count * 25 > (uint64_t)index_bytes || index_bytes > (1u << 30)) {
+            if (err) *err = "bad CPZ2 header";
+            close();
+            return false;
+        }
+        fseek(fp_, 20, SEEK_SET);
+        std::vector<uint8_t> idx(index_bytes);
+        if (index_bytes && fread(idx.data(), 1, index_bytes, fp_) != index_bytes) {
+            if (err) *err = "short CPZ2 index";
+            close();
+            return false;
+        }
+        if (cpz3_checksum(idx.data(), idx.size()) != index_checksum_raw) {
+            if (err) *err = "CPZ2 index checksum mismatch";
+            close();
+            return false;
+        }
+        cpz2_crypt(idx.data(), idx.size(), index_key);
+        if (!parse_flat_records(idx.data(), idx.size(), file_count, data_offset, (uint64_t)file_len, 0x796c3afdu, dirs_)) {
+            if (err) *err = "bad CPZ2 index";
+            close();
+            return false;
+        }
+        hdr_.dir_count = 1;
+        return true;
+    }
+    if (memcmp(hb, "CPZ3", 4) == 0) {
+        // ---- CPZ3（2007-2008 CVNS）：20 字节头 + 平坦索引（与 CPZ2 同结构，不同掩码/表）----
+        legacy_ver_ = 3;
+        hdr_.version = 3;
+        uint32_t file_count = rd32(hb + 4) ^ 0x5e9c4f37u;
+        uint32_t index_bytes = rd32(hb + 8) ^ 0xf32aed17u;
+        uint32_t index_checksum_raw = rd32(hb + 12);
+        uint32_t index_key = rd32(hb + 16) ^ (0xddddddddu ^ 0x7bf4a539u);
+        uint64_t data_offset = 20ull + index_bytes;
+        if (data_offset > (uint64_t)file_len || (uint64_t)file_count * 25 > (uint64_t)index_bytes || index_bytes > (1u << 30)) {
+            if (err) *err = "bad CPZ3 header";
+            close();
+            return false;
+        }
+        fseek(fp_, 20, SEEK_SET);
+        std::vector<uint8_t> idx(index_bytes);
+        if (index_bytes && fread(idx.data(), 1, index_bytes, fp_) != index_bytes) {
+            if (err) *err = "short CPZ3 index";
+            close();
+            return false;
+        }
+        if (cpz3_checksum(idx.data(), idx.size()) != index_checksum_raw) {
+            if (err) *err = "CPZ3 index checksum mismatch";
+            close();
+            return false;
+        }
+        cpz3_crypt(idx.data(), idx.size(), index_key);
+        if (!parse_flat_records(idx.data(), idx.size(), file_count, data_offset, (uint64_t)file_len, 0xc7f5da63u, dirs_)) {
+            if (err) *err = "bad CPZ3 index";
+            close();
+            return false;
+        }
+        hdr_.dir_count = 1;
+        return true;
+    }
+    if (memcmp(hb, "CPZ5", 4) != 0 && memcmp(hb, "CPZ6", 4) != 0 && memcmp(hb, "CPZ7", 4) != 0) {
+        if (err) *err = "not CPZ";
+        close();
+        return false;
+    }
     if (memcmp(hb, "CPZ7", 4) == 0) {
         // ---- CPZ7（cmvs-rs format/cpz/cpz7.rs 移植；AOITORI 参数全 0）----
         cpz6_ = true;
@@ -474,6 +728,8 @@ bool CpzArchive::open(const std::string& path, std::string* err) {
         c6_digest_[3] = st[3] ^ 0xf5c6a9a3u;
         c6_key_ = rd32(hb + 48) ^ 0xae7d39b7u;
         c6_seed_ = rotr(rd32(hb + 56) ^ 0x37acf832u, 5) * 0x7da8f173u + 0x13712765u;
+        c6_seed_ += p7.seed_add;
+        cpz7_params_ = p7;
         c6_dircount_ = dir_count;
         c6_table(c6_digest_[3], c6_key_, c6_table_);
         uint8_t kb[64];
@@ -570,7 +826,7 @@ bool CpzArchive::open(const std::string& path, std::string* err) {
         }
         uint8_t* dirs = idx.data();
         uint8_t* files = idx.data() + dir_bytes;
-        c6_dir_index(dirs, dir_bytes, c6_digest_, c6_key_);
+        c6_dir_index(dirs, dir_bytes, c6_digest_, c6_key_, p7.directory_step_xor ^ 0x10fb562au);
         struct D7 { uint32_t count, offset, key; std::string name; };
         std::vector<D7> ds;
         size_t off = 0;
@@ -599,7 +855,7 @@ bool CpzArchive::open(const std::string& path, std::string* err) {
             }
             uint8_t* block = files + start;
             size_t blen = (size_t)(end - start);
-            c6_file_index(block, blen, ds[di].key, c6_digest_, c6_key_);
+            c6_file_index(block, blen, ds[di].key, c6_digest_, c6_key_, p7.file_step_xor ^ 0x0139fa9bu);
             CpzDir cd;
             cd.name = ds[di].name;
             cd.key = ds[di].key;
@@ -703,7 +959,7 @@ bool CpzArchive::open(const std::string& path, std::string* err) {
             }
             uint8_t* block = files + start;
             size_t blen = (size_t)(end - start);
-            c6_file_index(block, blen, ds[di].key, c6_digest_, c6_key_);
+            c6_file_index(block, blen, ds[di].key, c6_digest_, c6_key_, p7.file_step_xor ^ 0x0139fa9bu);
             CpzDir cd;
             cd.name = ds[di].name;
             cd.key = ds[di].key;
@@ -732,8 +988,10 @@ bool CpzArchive::open(const std::string& path, std::string* err) {
         }
         return true;
     }
-    hdr_.version = hb[3] - '0';
-    if (memcmp(hb, "CPZ5", 4) == 0) fseek(fp_, 0x40, SEEK_SET);
+    // ---- CPZ5（打包模式 5..9 自动探测；cmvs-rs cpz5.rs 移植）----
+    legacy_ver_ = 5;
+    hdr_.version = 5;
+    fseek(fp_, 0x40, SEEK_SET);
     hdr_.dir_count = (-0x1C5AC27) ^ (uint32_t)(int32_t)rd32(hb + 4);
     hdr_.dir_entries_size = 0x37F298E7 ^ rd32(hb + 8);
     hdr_.file_entries_size = 0x7A6F3A2C ^ rd32(hb + 0x0C);
@@ -744,79 +1002,104 @@ bool CpzArchive::open(const std::string& path, std::string* err) {
     hdr_.cmvs_md5[2] = 0xD016A93C ^ rd32(hb + 0x28);
     hdr_.cmvs_md5[3] = 0x97A3BA9A ^ rd32(hb + 0x2C);
     uint32_t index_size = hdr_.dir_entries_size + hdr_.file_entries_size;
-    std::vector<uint8_t> index(index_size);
-    if (fread(index.data(), 1, index_size, fp_) != index_size) { if (err) *err = "short index"; close(); return false; }
-
-    cmvs_md5_b(hdr_.cmvs_md5, cmvs_);
+    if (index_size > (1u << 30)) { if (err) *err = "bad CPZ5 index size"; close(); return false; }
+    std::vector<uint8_t> enc_index(index_size);
+    if (index_size && fread(enc_index.data(), 1, index_size, fp_) != index_size) {
+        if (err) *err = "short index";
+        close();
+        return false;
+    }
     uint32_t MK = hdr_.master_key;
     uint32_t dir_count = hdr_.dir_count, dir_size = hdr_.dir_entries_size, file_size = hdr_.file_entries_size;
-
-    decrypt_index_stage1(index.data(), index.size(), MK ^ 0x3795B39A);
-    Decoder dec;
-    dec.init(MK, cmvs_[1]);
-    dec.decode(index.data(), (int)dir_size, 0x3A);
-
-    uint32_t key[4] = {
-        cmvs_[0] ^ (MK + 0x76A3BF29),
-        cmvs_[1] ^ MK,
-        cmvs_[2] ^ (MK + 0x10000000),
-        cmvs_[3] ^ MK,
-    };
-    decrypt_index_directory(index.data(), dir_size, key, 0);
-    int32_t ds0 = (int32_t)rd32(index.data());
-    if (ds0 < 0x11 || ds0 > 0x400) { if (err) *err = "index decrypt failed"; close(); return false; }
-    dec.init(MK, cmvs_[2]);
-
     uint64_t base = 0x40 + index_size;
-    size_t dir_offset = 0;
-    for (uint32_t di = 0; di < dir_count; ++di) {
-        if (dir_offset + 0x10 > dir_size) { if (err) *err = "bad dir offset"; close(); return false; }
-        int32_t dsz = (int32_t)rd32(index.data() + dir_offset);
-        int32_t file_count = (int32_t)rd32(index.data() + dir_offset + 4);
-        int32_t ent_off = (int32_t)rd32(index.data() + dir_offset + 8);
-        uint32_t dir_key = rd32(index.data() + dir_offset + 0xC);
-        if (dsz <= 0 || dir_offset + dsz > dir_size) { if (err) *err = "bad dir size"; close(); return false; }
-        // 目录名（Shift-JIS，按字节保存；本作目录名都是日文，保留原始字节）
-        size_t name_end = dir_offset + 0x10;
-        while (name_end < dir_offset + dsz && index[name_end] != 0) ++name_end;
-        std::string dir_name((const char*)index.data() + dir_offset + 0x10, name_end - dir_offset - 0x10);
 
-        int32_t nxt = (di + 1 == dir_count) ? (int32_t)file_size : (int32_t)rd32(index.data() + dir_offset + dsz + 8);
-        int32_t cur_size = nxt - ent_off;
-        size_t cur = dir_size + ent_off;
-        if (cur_size <= 0 || cur + cur_size > index.size()) { if (err) *err = "bad entry range"; close(); return false; }
-        dec.decode(index.data() + cur, cur_size, 0x7E);
-        for (int j = 0; j < 4; ++j) key[j] = cmvs_[j] ^ (dir_key + kDirKeyAdd[j]);
-        decrypt_index_entry(index.data(), cur, cur_size, key, kIndexSeed, 0);
+    static const int kModes[5] = {9, 8, 7, 6, 5};
+    bool ok = false;
+    for (int mi = 0; mi < 5 && !ok; ++mi) {
+        int mode = kModes[mi];
+        std::vector<uint8_t> index = enc_index;
+        uint32_t cmvs[4];
+        cpz5_digest(mode, hdr_.cmvs_md5, cmvs);
+        uint32_t factor = (mode == 9) ? 0x1A740235u : 0x1A743125u;
+        decrypt_index_stage1(index.data(), index.size(), MK ^ 0x3795B39A, mode == 9 ? 0x73 : 0x79,
+                             mode >= 8 ? reinterpret_cast<const uint8_t*>(kSecret) : kC6TableBytes);
+        Decoder dec;
+        dec.init(MK, cmvs[1], factor);
+        dec.decode(index.data(), (int)dir_size, 0x3A);
+        uint32_t key[4] = {
+            cmvs[0] ^ (MK + 0x76A3BF29),
+            cmvs[1] ^ MK,
+            cmvs[2] ^ (MK + 0x10000000),
+            cmvs[3] ^ MK,
+        };
+        decrypt_index_directory(index.data(), dir_size, key, 0);
+        int32_t ds0 = (int32_t)rd32(index.data());
+        if (std::getenv("VG_TRACE_CPZ"))
+            std::fprintf(stderr, "[cpz5] mode=%d cmvs=%08x,%08x,%08x,%08x ds0=%d head=%02x %02x %02x %02x\n", mode,
+                         cmvs[0], cmvs[1], cmvs[2], cmvs[3], ds0, index[0], index[1], index[2], index[3]);
+        if (ds0 < 0x11 || ds0 > 0x400) continue;
+        dec.init(MK, cmvs[2], factor);
 
-        CpzDir cd;
-        cd.name = dir_name;
-        cd.key = dir_key;
-        size_t c = cur;
-        for (int32_t j = 0; j < file_count; ++j) {
-            if (c + 0x18 > cur + cur_size) break;
-            int32_t esize = (int32_t)rd32(index.data() + c);
-            if (esize <= 0 || c + esize > cur + cur_size) break;
-            size_t nend = c + 0x18;
-            while (nend < c + esize && index[nend] != 0) ++nend;
-            CpzEntry e;
-            e.name.assign((const char*)index.data() + c + 0x18, nend - c - 0x18);
-            e.dir = dir_name;
-            e.offset = rd64(index.data() + c + 4) + base;
-            e.size = rd32(index.data() + c + 0xC);
-            e.checksum = rd32(index.data() + c + 0x10);
-            e.ekey = rd32(index.data() + c + 0x14) + dir_key;
-            cd.files.push_back(std::move(e));
-            c += esize;
+        std::vector<CpzDir> dirs;
+        size_t dir_offset = 0;
+        bool good = true;
+        for (uint32_t di = 0; di < dir_count && good; ++di) {
+            if (dir_offset + 0x10 > dir_size) { good = false; break; }
+            int32_t dsz = (int32_t)rd32(index.data() + dir_offset);
+            int32_t file_count = (int32_t)rd32(index.data() + dir_offset + 4);
+            int32_t ent_off = (int32_t)rd32(index.data() + dir_offset + 8);
+            uint32_t dir_key = rd32(index.data() + dir_offset + 0xC);
+            if (dsz <= 0 || dir_offset + dsz > dir_size || file_count < 0 || file_count > 1000000 || ent_off < 0) {
+                good = false;
+                break;
+            }
+            size_t name_end = dir_offset + 0x10;
+            while (name_end < dir_offset + dsz && index[name_end] != 0) ++name_end;
+            std::string dir_name((const char*)index.data() + dir_offset + 0x10, name_end - dir_offset - 0x10);
+
+            int32_t nxt = (di + 1 == dir_count) ? (int32_t)file_size : (int32_t)rd32(index.data() + dir_offset + dsz + 8);
+            int32_t cur_size = nxt - ent_off;
+            size_t cur = dir_size + ent_off;
+            if (cur_size < 0 || cur + cur_size > index.size() || (cur_size == 0 && file_count > 0)) { good = false; break; }
+            dec.decode(index.data() + cur, cur_size, 0x7E);
+            for (int j = 0; j < 4; ++j) key[j] = cmvs[j] ^ (dir_key + kDirKeyAdd[j]);
+            decrypt_index_entry(index.data(), cur, cur_size, key, kIndexSeed, 0);
+
+            CpzDir cd;
+            cd.name = dir_name;
+            cd.key = dir_key;
+            size_t c = cur;
+            for (int32_t j = 0; j < file_count; ++j) {
+                if (c + 0x18 > cur + cur_size) break;
+                int32_t esize = (int32_t)rd32(index.data() + c);
+                if (esize <= 0 || c + esize > cur + cur_size) break;
+                size_t nend = c + 0x18;
+                while (nend < c + esize && index[nend] != 0) ++nend;
+                CpzEntry e;
+                e.name.assign((const char*)index.data() + c + 0x18, nend - c - 0x18);
+                e.dir = dir_name;
+                e.offset = rd64(index.data() + c + 4) + base;
+                e.size = rd32(index.data() + c + 0xC);
+                e.checksum = rd32(index.data() + c + 0x10);
+                e.ekey = rd32(index.data() + c + 0x14) + dir_key;
+                cd.files.push_back(std::move(e));
+                c += esize;
+            }
+            dirs.push_back(std::move(cd));
+            dir_offset += dsz;
         }
-        dirs_.push_back(std::move(cd));
-        dir_offset += dsz;
+        if (!good) continue;
+        dirs_ = std::move(dirs);
+        memcpy(cmvs_, cmvs, sizeof(cmvs));
+        cpz5_mode_ = mode;
+        dec.init(cmvs_[3], MK, factor);
+        memcpy(entry_table_, dec.table, 256);
+        ok = true;
     }
-    if (hdr_.is_encrypted) {
-        dec.init(cmvs_[3], MK);
-        memcpy(entry_table_, dec.table, 256);
-    } else {
-        memcpy(entry_table_, dec.table, 256);
+    if (!ok) {
+        if (err) *err = "index decrypt failed";
+        close();
+        return false;
     }
     return true;
 }
@@ -828,23 +1111,39 @@ bool CpzArchive::extract(const CpzEntry& e, std::vector<uint8_t>& out) const {
     if (e.size && fread(out.data(), 1, e.size, fp_) != e.size) return false;
     if (cpz6_ && cpz7_) {
         if (c6_enc_mode_ == 1) {
-            uint32_t rk = ((c6_key_ ^ (e.dkey + e.ekey)) + c6_dircount_) + 0xa3c61785u;
-            uint32_t seed = c6_seed_ ^ rk;
+            uint32_t rk = ((c6_key_ ^ (e.dkey + e.ekey)) + c6_dircount_) ^ cpz7_params_.resource_seed_xor;
+            uint32_t seed = c6_seed_ ^ (rk + 0xa3c61785u);
             c6_resource_decrypt(out.data(), out.size(), c6_digest_, c6_table_, c6_base_, seed);
         }
     } else if (cpz6_) {
         uint32_t s = (c6_key_ ^ (e.dkey + e.ekey)) + c6_dircount_ + 0xa3d61785u;
         uint32_t seed = c6_seed_ ^ s;
         c6_resource_decrypt(out.data(), out.size(), c6_digest_, c6_table_, c6_base_, seed);
+    } else if (legacy_ver_ == 1) {
+        cpz1_crypt(out.data(), out.size());
+    } else if (legacy_ver_ == 2) {
+        cpz2_crypt(out.data(), out.size(), e.ekey);
+    } else if (legacy_ver_ == 3) {
+        cpz3_crypt(out.data(), out.size(), e.ekey);
     } else {
-        uint32_t k = (((hdr_.master_key ^ e.ekey) + hdr_.dir_count) - kEntrySubKey);
-        decrypt_entry(out.data(), out.size(), cmvs_, k, entry_table_);
+        if (hdr_.is_encrypted) {  // encryption_mode=0：资源不加密
+            uint32_t k = (((hdr_.master_key ^ e.ekey) + hdr_.dir_count) - kEntrySubKey);
+            bool mode9 = cpz5_mode_ == 9;
+            const uint8_t* tb = cpz5_mode_ >= 8 ? reinterpret_cast<const uint8_t*>(kSecret) : kC6TableBytes;
+            decrypt_entry(out.data(), out.size(), cmvs_, k, entry_table_, tb, mode9 ? 0x2547B39Eu : 0x2547A39Eu,
+                          mode9 ? 0xCB : 0xBC);
+        }
     }
     if (out.size() > 0x30 && memcmp(out.data(), "PS2A", 4) == 0) {
-        decrypt_ps2(out.data(), out.size());
-        std::vector<uint8_t> unpacked;
-        if (!unpack_lzss_ps2(out, unpacked)) return false;
-        out.swap(unpacked);
+        // 只有压缩存储的 PS2A（声明解压后长度 > 实际长度且 comp < dec）才做 decrypt_ps2 + LZSS；
+        // 未压缩条目（如合成/特殊包）直接使用
+        uint32_t comp = rd32(out.data() + 0x24), dec = rd32(out.data() + 0x28);
+        if (dec > 0 && (uint64_t)0x30 + dec > out.size() && comp < dec) {
+            decrypt_ps2(out.data(), out.size());
+            std::vector<uint8_t> unpacked;
+            if (!unpack_lzss_ps2(out, unpacked)) return false;
+            out.swap(unpacked);
+        }
     } else if (out.size() > 0x40 && memcmp(out.data(), "PB3B", 4) == 0) {
         decrypt_pb3(out.data(), out.size());
     }

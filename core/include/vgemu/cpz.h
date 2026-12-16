@@ -36,6 +36,20 @@ struct CpzHeader {
     uint32_t cmvs_md5[4] = {0};
 };
 
+// CPZ7 每包密钥参数（由 start.ps3 的归档注册命令 0x2268..0x226e 提供；青鸟/アオイトリ 为全 0，
+// リアライブ/青春フラジャイル/クナド国記 等非 0）
+struct Cpz7Params {
+    uint32_t directory_step_xor = 0;
+    uint32_t file_step_xor = 0;
+    uint32_t seed_add = 0;
+    uint32_t resource_seed_xor = 0;
+    bool operator==(const Cpz7Params& o) const {
+        return directory_step_xor == o.directory_step_xor && file_step_xor == o.file_step_xor &&
+               seed_add == o.seed_add && resource_seed_xor == o.resource_seed_xor;
+    }
+    bool operator!=(const Cpz7Params& o) const { return !(*this == o); }
+};
+
 class CpzArchive {
 public:
     CpzArchive() = default;
@@ -43,10 +57,11 @@ public:
     CpzArchive(const CpzArchive&) = delete;
     CpzArchive& operator=(const CpzArchive&) = delete;
 
-    bool open(const std::string& path, std::string* err = nullptr);
+    bool open(const std::string& path, std::string* err = nullptr, const Cpz7Params& p7 = Cpz7Params());
     void close();
     bool is_open() const { return fp_ != nullptr; }
     const CpzHeader& header() const { return hdr_; }
+    int cpz5_mode() const { return cpz5_mode_; }  // CPZ5 打包模式（5..9，自动探测）
     const std::vector<CpzDir>& dirs() const { return dirs_; }
     size_t file_count() const;
     const CpzEntry* find(const std::string& name, const std::string& dir = "") const;
@@ -61,9 +76,13 @@ private:
     std::vector<CpzDir> dirs_;
     uint32_t cmvs_[4] = {0};
     uint8_t entry_table_[256] = {0};  // 结尾 Init(cmvs[3], MasterKey) 的表，条目数据解密用
+    // ---- 早期格式（CPZ1/2/3 平坦索引 / CPZ5 模式 5..9）----
+    int legacy_ver_ = 5;         // 1=CPZ1 2=CPZ2 3=CPZ3 5=CPZ5
+    int cpz5_mode_ = 9;          // CPZ5 打包模式（5..9，自动探测；9=ハピメア 等）
     // ---- CPZ6（cmvs-rs format/cpz/cpz6.rs + crypto.rs）----
     bool cpz6_ = false;
     bool cpz7_ = false;          // CPZ7（青鸟/アオイトリ 等）：索引带 Huffman 压缩的 index_key + md5 校验
+    Cpz7Params cpz7_params_;     // CPZ7 每包参数
     uint32_t c6_enc_mode_ = 1;   // CPZ7 允许 encryption_mode 0（不加密资源）
     uint32_t c6_key_ = 0, c6_seed_ = 0, c6_digest_[4] = {0};
     uint32_t c6_dircount_ = 0;
@@ -71,6 +90,9 @@ private:
     uint32_t c6_base_[16] = {0};
 };
 
+
+// 解包松散的 PS2A 脚本文件（如 data/pack/start.ps3：PS2A 头 + decrypt_ps2 + LZSS 压缩流）；已解包返回 false
+bool unpack_ps2a_script(std::vector<uint8_t>& data);
 
 // ---- PKP 容器（CMVS 2016+ / 天津罪汉化补丁 Pk/Scripts.pk 等）：raw deflate 压缩的脚本/资源包 ----
 struct PkpEntry {

@@ -5357,6 +5357,22 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             sys_int[4] = lastw;
             return 0;
         }
+        case 0x268: case 0x269: case 0x26a: case 0x26b: case 0x26c: case 0x26d: case 0x26e: {
+            // 归档注册（cmvs-rs bootstrap 0x268..0x26e → 资源族 0x2010..0x2014/0x2019/0x201a）：
+            // SP-4 slot、SP-8 path(strref)、SP-12/16/20/24 = CPZ7 每包参数（REALIVE/SEISHUNF/KUNADO 非 0）
+            int rslot = (int)s32(peek_u32(4));
+            std::string path;
+            try { path = resolve_strref(peek_u32(8)); } catch (const std::exception&) { path.clear(); }
+            uint32_t p7[4] = {0, 0, 0, 0};
+            if (nargs >= 6) {
+                for (int k = 0; k < 4; ++k) p7[k] = peek_u32(12 + k * 4);
+            }
+            if (std::getenv("VG_TRACE_ALL"))
+                std::fprintf(stderr, "[archive reg cmd=%#x] slot=%d path='%s' p7=%08x,%08x,%08x,%08x\n", cmd, rslot,
+                             path.c_str(), p7[0], p7[1], p7[2], p7[3]);
+            if (archive_register_cb) archive_register_cb(cmd, rslot, path, p7);
+            return 0;
+        }
         case 0x11f: {  // text measurement：text(4), strref(8) → sys_int[0]=1, [1]=max, [2]=lines, [4]=last count
             int ti = (int)s32(peek_u32(4));
             std::string bytes;
