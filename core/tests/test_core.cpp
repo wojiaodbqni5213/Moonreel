@@ -23,6 +23,7 @@
 #include "vgemu/zip.h"
 #include "vgemu/xp3.h"
 #include "vgemu/krkr_engine.h"
+#include "vgemu/tjs2.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1055,6 +1056,65 @@ static int run_cli(int argc, char** argv) {
                         g.score, g.title.c_str(), g.path.c_str());
         }
         return 0;
+    }
+    if (cmd == "tjs-parse") {
+        if (argc < 3) return 2;
+        std::vector<uint8_t> raw;
+        if (!read_file_utf8(argv[2], raw)) { std::cout << "FAIL read\n"; return 1; }
+        try {
+            std::string src = vgemu::tjs2::decode_script_text(raw);
+            auto sc = vgemu::tjs2::parse_script(src);
+            std::printf("OK tokens=%zu stmts=%zu nodes=%zu\n", sc.token_count, sc.body.size(), vgemu::tjs2::count_nodes(sc));
+            return 0;
+        } catch (const vgemu::tjs2::TjsError& e) {
+            std::printf("FAIL line %d: %s\n", e.line, e.message.c_str());
+            return 1;
+        }
+    }
+    if (cmd == "tjs-dump") {
+        if (argc < 3) return 2;
+        std::vector<uint8_t> raw;
+        if (!read_file_utf8(argv[2], raw)) { std::cout << "FAIL read\n"; return 1; }
+        try {
+            std::string src = vgemu::tjs2::decode_script_text(raw);
+            auto sc = vgemu::tjs2::parse_script(src);
+            std::string d = vgemu::tjs2::dump_ast(sc);
+            if (argc >= 4) write_file_utf8(argv[3], (const uint8_t*)d.data(), d.size());
+            else std::fwrite(d.data(), 1, d.size(), stdout);
+            return 0;
+        } catch (const vgemu::tjs2::TjsError& e) {
+            std::printf("FAIL line %d: %s\n", e.line, e.message.c_str());
+            return 1;
+        }
+    }
+    if (cmd == "tjs-parse-xp3") {
+        if (argc < 3) return 2;
+        Xp3Archive arc;
+        std::string err;
+        if (!arc.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        int total = 0, ok = 0, fail = 0;
+        for (size_t i = 0; i < arc.size(); ++i) {
+            const Xp3Entry& e = arc.entries()[i];
+            size_t dot = e.name.find_last_of('.');
+            if (dot == std::string::npos) continue;
+            std::string ext = e.name.substr(dot + 1);
+            for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
+            if (ext != "tjs") continue;
+            ++total;
+            std::vector<uint8_t> raw;
+            if (!arc.read(i, raw, &err)) { ++fail; std::printf("FAIL read %s: %s\n", e.name.c_str(), err.c_str()); continue; }
+            try {
+                std::string src = vgemu::tjs2::decode_script_text(raw);
+                auto sc = vgemu::tjs2::parse_script(src);
+                ++ok;
+                if (argc >= 4 && std::string(argv[3]) == "-v") std::printf("OK %s stmts=%zu nodes=%zu\n", e.name.c_str(), sc.body.size(), vgemu::tjs2::count_nodes(sc));
+            } catch (const vgemu::tjs2::TjsError& ex) {
+                ++fail;
+                std::printf("FAIL %s line %d: %s\n", e.name.c_str(), ex.line, ex.message.c_str());
+            }
+        }
+        std::printf("tjs parse: total=%d ok=%d fail=%d\n", total, ok, fail);
+        return fail == 0 ? 0 : 1;
     }
     if (cmd == "xp3-info") {
         if (argc < 3) return 2;

@@ -72,18 +72,26 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
         return false;
     }
     std::string e;
-    for (const char* n : kXp3Candidates) {
-        std::string path = src.root + "/" + n;
+    auto mount = [&](const std::string& rel) {
+        std::string path = src.root + "/" + rel;
         uint64_t sz = 0;
-        if (!file_size_utf8(path, sz) || sz < 0x20) continue;
+        if (!file_size_utf8(path, sz) || sz < 0x20) return;
         auto arc = std::make_unique<Xp3Archive>();
         if (!arc->open(path, &e)) {
             // 不是合法 XP3（例如某些游戏把 exe 改名）就跳过
-            continue;
+            return;
         }
-        mounts_.push_back(n);
+        mounts_.push_back(rel);
         packs_.push_back(std::move(arc));
+    };
+    for (const char* n : kXp3Candidates) mount(n);
+    // 语音/附加资源包常放在子目录（如 sys/voice01.xp3 ... sys/voice07.xp3）
+    for (int i = 1; i <= 20; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "sys/voice%02d.xp3", i);
+        mount(buf);
     }
+    for (const char* sub : {"sys/se.xp3", "sys/bgm.xp3", "sys/patch.xp3", "sys/patch2.xp3", "sys/data.xp3"}) mount(sub);
     if (packs_.empty()) {
         err_ = "未找到可用的 XP3 资源包（data.xp3 等）";
         if (err) *err = err_;
@@ -122,6 +130,10 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
         if ((*it)->read((size_t)idx, data, &e)) {
             if (data.size() >= 4 && std::memcmp(data.data(), "TJS2", 4) == 0)
                 startup_kind = "TJS2 字节码(" + std::to_string(data.size()) + "B)";
+            else if (data.size() >= 2 && data[0] == 0xFF && data[1] == 0xFE)
+                startup_kind = "UTF-16LE 文本(" + std::to_string(data.size()) + "B)";
+            else if (data.size() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
+                startup_kind = "UTF-8 文本(" + std::to_string(data.size()) + "B)";
             else
                 startup_kind = "文本(" + std::to_string(data.size()) + "B)";
         } else {
