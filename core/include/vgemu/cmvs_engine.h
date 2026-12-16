@@ -84,6 +84,8 @@ private:
     void bgm_worker();
 
     std::map<std::string, std::unique_ptr<CpzArchive>> packs_;
+    // 汉化补丁（天津罪 Pk/ 下的 PKP 容器）：Scripts.pk = 汉化脚本（GBK 文本）、Graphic.pk = 汉化 UI 图（PNG）、Mosic.pk = CG（PB3B）
+    PkpArchive pkp_scripts_, pkp_graphic_, pkp_mosic_;
     std::string root_;
     std::string err_;
     std::unique_ptr<Ps2aVm> vm_;

@@ -67,4 +67,34 @@ private:
     uint32_t c6_base_[16] = {0};
 };
 
+
+// ---- PKP 容器（CMVS 2016+ / 天津罪汉化补丁 Pk/Scripts.pk 等）：raw deflate 压缩的脚本/资源包 ----
+struct PkpEntry {
+    std::string name;
+    uint32_t offset = 0;
+    uint32_t usize = 0;   // 解压后大小
+    uint32_t csize = 0;   // 存储大小（raw deflate）
+};
+
+class PkpArchive {
+public:
+    PkpArchive() = default;
+    ~PkpArchive();
+    PkpArchive(const PkpArchive&) = delete;
+    PkpArchive& operator=(const PkpArchive&) = delete;
+
+    bool open(const std::string& path, std::string* err = nullptr);
+    void close();
+    bool is_open() const { return fp_ != nullptr; }
+    const std::vector<PkpEntry>& entries() const { return entries_; }
+    const PkpEntry* find(const std::string& name) const;
+    // 解压条目；PS2A 脚本会再做 LZSS 解包（按需 decrypt_ps2）
+    bool extract(const PkpEntry& e, std::vector<uint8_t>& out, bool ps2_unpack = true) const;
+    bool extract_by_name(const std::string& name, std::vector<uint8_t>& out, bool ps2_unpack = true) const;
+
+private:
+    FILE* fp_ = nullptr;
+    std::vector<PkpEntry> entries_;
+};
+
 }  // namespace vgemu

@@ -40,10 +40,10 @@ static GlyphRaster make_glyph_raster() {
     return [](uint32_t code, int size, GlyphBitmap& out) -> bool {
         int dim = size + 4;
         if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
-        if (st.size != size || st.dim != dim || st.cn != glyph_cn_mode()) {
+        if (st.size != size || st.dim != dim || st.cn != (glyph_mode() != 0)) {
             if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
             if (st.font) { DeleteObject(st.font); st.font = nullptr; }
-            if (glyph_cn_mode()) {
+            if ((glyph_mode() != 0)) {
                 // 汉化文本用简体中文字体（MS Gothic 会把部分汉字画成日文字形）
                 st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
@@ -61,7 +61,7 @@ static GlyphRaster make_glyph_raster() {
                                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                                           DEFAULT_PITCH, L"MS Gothic");
             }
-            st.cn = glyph_cn_mode();
+            st.cn = (glyph_mode() != 0);
             BITMAPINFO bi;
             std::memset(&bi, 0, sizeof(bi));
             bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);

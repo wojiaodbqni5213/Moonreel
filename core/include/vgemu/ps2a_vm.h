@@ -78,21 +78,22 @@ struct Ps2aImage {
     std::vector<uint32_t> pcs;
     std::map<uint32_t, uint32_t> index;
     std::set<uint32_t> targets;
-    bool cn_text = false;  // 来自汉化补丁 mai/sc 的脚本：文本码按汉化映射表解码
+    uint8_t text_mode = 0;  // 文本解码模式：0=日文 CP932 / 1=汉化补丁 SJIS 映射表（ハピメア mai/sc）/ 2=GBK（天津罪 Pk/Scripts.pk）
 
     bool build(const std::string& n, std::shared_ptr<Ps2aScript> sc, std::string* err = nullptr);
 };
 
 // Shift-JIS -> UTF-8（Windows 用代码页 932；其他平台暂原样返回）
 std::string cp932_to_utf8(const std::string& in);
+std::string gbk_to_utf8(const std::string& in);
 void set_vg_debug_frame(int f);
 extern int g_vg_frame;  // 测试用：vgtest 帧号（仅调试日志）
 
 // 汉化补丁映射：Shift-JIS 码 -> Unicode（从 PC 汉化版内存导出的 65536 项表）
 std::string cn_code_to_utf8(uint32_t code);
 // 字形光栅器当前是否处于汉化文本模式（渲染器在绘制汉化 TextObject 前设置）
-void set_glyph_cn_mode(bool cn);
-bool glyph_cn_mode();
+void set_glyph_mode(int mode);
+int glyph_mode();
 // 字形码 -> UTF-8（汉化模式下查表，否则按 CP932）
 std::string glyph_code_to_utf8(uint32_t code);
 
@@ -331,7 +332,7 @@ struct TextObject {
     int ruby_size = 12, ruby_spacing = 0;
     uint32_t glyph_capacity = 196;
     uint32_t scale_bits = 0x3f800000u;
-    bool cn = false;      // 文本来自汉化脚本（按汉化映射表解码/光栅化）
+    uint8_t cn = 0;       // 文本解码/光栅模式：0=日文 CP932 / 1=汉化映射表 / 2=GBK
     std::string content;  // 通过 0x152 追加的文本（UTF-8）
     std::string raw;      // 通过 0x152 追加的原始 CP932 字节（供排版）
     // 0x152 追加时记录的字形表（含逐字显示计时）；为空时渲染器回退到 layout_text（如读档恢复的文本）
@@ -382,7 +383,7 @@ public:
     // ---- 宿主回调 ----
     std::function<bool(const std::string& name, std::vector<uint8_t>& out)> load_script_cb;
     // 宿主 load_script_cb 最近一次加载的是否为汉化补丁脚本（mai/sc）
-    bool load_was_cn = false;
+    uint8_t load_text_mode = 0;  // load_script_cb 最近一次加载的脚本文本模式（0/1/2）
     // 屏幕捕获（0x304 请求 / 0x305 释放 / 0x306 查询 / 0x3c 交给对象 / 0x3d/0x3e 立即读帧）
     bool capture_requested = false;
     bool capture_valid = false;
@@ -395,7 +396,7 @@ public:
     std::function<std::string(const std::string& name)> script_redirect_cb;
 
     explicit Ps2aVm(std::shared_ptr<Ps2aScript> entry_script);
-    bool current_image_cn() const;
+    int current_text_mode() const;
 
     // ---- 执行接口 ----
     // step() 返回值：0 = 正常；1 = yield(SYSTEM 0000)；2 = 待处理系统命令；-1 = 错误

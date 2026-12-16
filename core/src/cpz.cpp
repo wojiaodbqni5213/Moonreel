@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "vgemu/fsutil.h"
+#include "../third_party/miniz.h"
 
 namespace vgemu {
 namespace {
@@ -660,6 +661,112 @@ bool CpzArchive::extract_by_name(const std::string& name, std::vector<uint8_t>& 
     const CpzEntry* e = find(name);
     if (!e) return false;
     return extract(*e, out);
+}
+
+
+// ================= PKP 容器（raw deflate；记录 0xB0 字节：+0x0C offset / +0x10 usize / +0x14 csize / +0x3C UTF-16LE 名字） =================
+PkpArchive::~PkpArchive() { close(); }
+
+void PkpArchive::close() {
+    if (fp_) { fclose(fp_); fp_ = nullptr; }
+    entries_.clear();
+}
+
+bool PkpArchive::open(const std::string& path, std::string* err) {
+    close();
+    fp_ = open_file_utf8(path, "rb");
+    if (!fp_) { if (err) *err = "cannot open " + path; return false; }
+    uint8_t hdr[12];
+    if (fread(hdr, 1, 12, fp_) != 12 || memcmp(hdr, "PKP", 3) != 0) {
+        if (err) *err = "not PKP";
+        close();
+        return false;
+    }
+    uint32_t count = rd32(hdr + 8);
+    if (count == 0 || count > 100000) { if (err) *err = "bad PKP count"; close(); return false; }
+    std::vector<uint8_t> recs((size_t)count * 0xb0);
+    fseek(fp_, 0, SEEK_SET);
+    if (fread(recs.data(), 1, recs.size(), fp_) != recs.size()) { if (err) *err = "short PKP index"; close(); return false; }
+    fseek(fp_, 0, SEEK_END);
+    long file_len = ftell(fp_);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* r = recs.data() + (size_t)i * 0xb0;
+        PkpEntry e;
+        e.offset = rd32(r + 0x0c);
+        e.usize = rd32(r + 0x10);
+        e.csize = rd32(r + 0x14);
+        std::string nm;
+        for (int k = 0; k < 0x60 / 2; ++k) {
+            uint16_t ch = (uint16_t)(r[0x3c + k * 2] | (r[0x3c + k * 2 + 1] << 8));
+            if (!ch) break;
+            if (ch < 0x80) nm.push_back((char)ch);
+            else if (ch < 0x800) { nm.push_back((char)(0xC0 | (ch >> 6))); nm.push_back((char)(0x80 | (ch & 0x3F))); }
+            else { nm.push_back((char)(0xE0 | (ch >> 12))); nm.push_back((char)(0x80 | ((ch >> 6) & 0x3F))); nm.push_back((char)(0x80 | (ch & 0x3F))); }
+        }
+        e.name = nm;
+        if (e.name.empty() || (uint64_t)e.offset + e.csize > (uint64_t)file_len) continue;
+        entries_.push_back(std::move(e));
+    }
+    return !entries_.empty();
+}
+
+const PkpEntry* PkpArchive::find(const std::string& name) const {
+    for (const auto& e : entries_)
+        if (e.name == name) return &e;
+    return nullptr;
+}
+
+bool PkpArchive::extract(const PkpEntry& e, std::vector<uint8_t>& out, bool ps2_unpack) const {
+    if (!fp_ || e.csize == 0 || e.csize > (1u << 30)) return false;
+    std::vector<uint8_t> comp(e.csize);
+    fseek(fp_, (long)e.offset, SEEK_SET);
+    if (fread(comp.data(), 1, comp.size(), fp_) != comp.size()) return false;
+    // raw deflate 解压
+    mz_stream st;
+    std::memset(&st, 0, sizeof(st));
+    if (mz_inflateInit2(&st, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) return false;
+    st.next_in = comp.data();
+    st.avail_in = (unsigned)comp.size();
+    out.clear();
+    out.reserve(e.usize ? e.usize : 1024);
+    std::vector<uint8_t> chunk(1 << 16);
+    int rc = MZ_OK;
+    for (;;) {
+        st.next_out = chunk.data();
+        st.avail_out = (unsigned)chunk.size();
+        rc = mz_inflate(&st, MZ_NO_FLUSH);
+        size_t got = chunk.size() - st.avail_out;
+        if (got) out.insert(out.end(), chunk.data(), chunk.data() + got);
+        if (rc == MZ_STREAM_END) break;
+        if (rc != MZ_OK) break;
+        if (st.avail_in == 0 && st.avail_out != 0) break;
+    }
+    mz_inflateEnd(&st);
+    if (out.size() < 0x30) return false;
+    if (ps2_unpack && out.size() > 0x40 && memcmp(out.data(), "PB3B", 4) == 0) {
+        decrypt_pb3(out.data(), out.size());
+        return true;
+    }
+    if (ps2_unpack && memcmp(out.data(), "PS2A", 4) == 0) {
+        // PKP 里的脚本仍是「PS2A 头 + LZSS 压缩流」：先试直接解包，失败再按 CPZ 的方式先 decrypt_ps2
+        uint32_t decoded = rd32(out.data() + 0x28);
+        if (decoded > 0x30 && out.size() < (size_t)decoded + 0x30) {
+            std::vector<uint8_t> plain = out, unpacked;
+            if (unpack_lzss_ps2(plain, unpacked) && unpacked.size() == (size_t)decoded + 0x30) {
+                out.swap(unpacked);
+            } else {
+                decrypt_ps2(plain.data(), plain.size());
+                if (unpack_lzss_ps2(plain, unpacked) && unpacked.size() == (size_t)decoded + 0x30) out.swap(unpacked);
+            }
+        }
+    }
+    return true;
+}
+
+bool PkpArchive::extract_by_name(const std::string& name, std::vector<uint8_t>& out, bool ps2_unpack) const {
+    const PkpEntry* e = find(name);
+    if (!e) return false;
+    return extract(*e, out, ps2_unpack);
 }
 
 }  // namespace vgemu

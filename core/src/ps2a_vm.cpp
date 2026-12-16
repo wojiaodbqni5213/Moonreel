@@ -26,12 +26,18 @@ namespace vgemu {
 
 #include "cn_sjis_map.inc"
 
-static bool g_glyph_cn_mode = false;
+static int g_glyph_mode = 0;  // 0=日文 CP932 / 1=汉化映射表 / 2=GBK
 int g_vg_frame = 0;  // 测试用：当前 vgtest 帧号（仅调试日志）
 void set_vg_debug_frame(int f) { g_vg_frame = f; }
 
-void set_glyph_cn_mode(bool cn) { g_glyph_cn_mode = cn; }
-bool glyph_cn_mode() { return g_glyph_cn_mode; }
+void set_glyph_mode(int mode) { g_glyph_mode = mode; }
+int glyph_mode() { return g_glyph_mode; }
+
+// 文本双字节首字节判断：SJIS（0x81-0x9F / 0xE0-0xFC）或 GBK（0x81-0xFE，模式 2）
+static inline bool text_lead(uint8_t b, int mode) {
+    if (mode == 2) return b >= 0x81;
+    return (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc);
+}
 
 static void append_utf8(std::string& out, uint32_t cp) {
     if (cp < 0x80) {
@@ -71,17 +77,32 @@ static std::string cp932_code_to_utf8(uint32_t code) {
     return cp932_to_utf8(b);
 }
 
+static std::string gbk_code_to_utf8(uint32_t code) {
+    std::string b;
+    if (code <= 0xFF) {
+        b.push_back((char)code);
+    } else {
+        b.push_back((char)((code >> 8) & 0xFF));
+        b.push_back((char)(code & 0xFF));
+    }
+    return gbk_to_utf8(b);
+}
+
 std::string glyph_code_to_utf8(uint32_t code) {
-    if (g_glyph_cn_mode && code <= 0xFFFF) {
+    if (g_glyph_mode == 1 && code <= 0xFFFF) {
         std::string s = cn_code_to_utf8(code);
+        if (!s.empty()) return s;
+    } else if (g_glyph_mode == 2) {
+        std::string s = gbk_code_to_utf8(code);
         if (!s.empty()) return s;
     }
     return cp932_code_to_utf8(code);
 }
 
-// 按字节串解码文本：cn=true 时用汉化映射表（ASCII 与单字节按 CP932，双字节查表）
-static std::string decode_text_bytes(const std::string& bytes, bool cn) {
-    if (!cn) return cp932_to_utf8(bytes);
+// 按字节串解码文本：mode 0=日文 CP932；1=汉化映射表（ASCII 与单字节按 CP932，双字节查表）；2=GBK
+static std::string decode_text_bytes(const std::string& bytes, int mode) {
+    if (mode == 0) return cp932_to_utf8(bytes);
+    if (mode == 2) return gbk_to_utf8(bytes);
     std::string out;
     for (size_t i = 0; i < bytes.size();) {
         uint8_t b = (uint8_t)bytes[i];
@@ -138,7 +159,7 @@ int32_t trunc_i32(float v) {
 
 // 计算窗口文本追加后的笔位终点（与 cmvs-rs append 末尾 text.cursor = [x,y] 对应，供等待光标定位）
 void compute_text_pen(const TextObject& t, const std::string& raw, int out_pen[2]) {
-    auto lead = [](uint8_t b) { return (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc); };
+    auto lead = [&](uint8_t b) { return text_lead(b, t.cn); };
     auto no_break = [](uint32_t code) {
         return code == 0x8141 || code == 0x8142 || code == 0x8176 || code == 0x8178;
     };
@@ -256,7 +277,7 @@ void compute_text_pen(const TextObject& t, const std::string& raw, int out_pen[2
 // 几何与渲染器 layout_text 完全一致；同时按 0x147 字间延迟 / 0x2e1 速度 / 0x2e2 显示方式 / 0x2e3 时长
 // 为每个字形写入逐字显示计时（隐藏 → 淡入/擦除 → 显示）。
 void Ps2aVm::append_text_glyphs(TextObject& t, const std::string& raw, bool skip) {
-    auto lead = [](uint8_t b) { return (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc); };
+    auto lead = [&](uint8_t b) { return text_lead(b, t.cn); };
     auto no_break = [](uint32_t code) {
         return code == 0x8141 || code == 0x8142 || code == 0x8176 || code == 0x8178;
     };
@@ -498,13 +519,13 @@ size_t Ps2aVm::message_glyph_count(const MessageWindow* win) const {
                 uint8_t c = (uint8_t)t.raw[i];
                 if (c == '/') { ++i; continue; }
                 if (c == '}') break;
-                if ((c >= 0x81 && c <= 0x9f) || (c >= 0xe0 && c <= 0xfc)) { ++n; i += 2; }
+                if (text_lead(c, t.cn)) { ++n; i += 2; }
                 else ++i;
             }
             if (i < t.raw.size()) ++i;
             continue;
         }
-        if ((b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc)) { ++n; i += 2; }
+        if (text_lead(b, t.cn)) { ++n; i += 2; }
         else { ++n; ++i; }
     }
     return n;
@@ -844,6 +865,52 @@ std::string cp932_to_utf8(const std::string& in) {
 #endif
 }
 
+// GBK（CP936）→ UTF-8：天津罪汉化补丁 Pk/Scripts.pk 的中文文本段用 GBK 编码
+std::string gbk_to_utf8(const std::string& in) {
+#ifdef _WIN32
+    if (in.empty()) return {};
+    int wn = MultiByteToWideChar(936, 0, in.data(), (int)in.size(), nullptr, 0);
+    if (wn <= 0) return in;
+    std::wstring w((size_t)wn, L'\0');
+    MultiByteToWideChar(936, 0, in.data(), (int)in.size(), &w[0], wn);
+    int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, nullptr, 0, nullptr, nullptr);
+    if (un <= 0) return in;
+    std::string out((size_t)un, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, &out[0], un, nullptr, nullptr);
+    return out;
+#elif defined(__APPLE__)
+    if (in.empty()) return {};
+    CFStringRef str = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8*)in.data(), (CFIndex)in.size(),
+                                              kCFStringEncodingGB_18030_2000, false);
+    if (!str) return in;
+    CFIndex len = CFStringGetLength(str);
+    CFIndex maxBytes = len * 4 + 1;
+    std::string out((size_t)maxBytes, '\0');
+    CFIndex used = 0;
+    Boolean res = CFStringGetBytes(str, CFRangeMake(0, len), kCFStringEncodingUTF8, 0, false,
+                                   (UInt8*)&out[0], maxBytes, &used);
+    CFRelease(str);
+    if (!res) return in;
+    out.resize((size_t)used);
+    return out;
+#else
+    if (in.empty()) return {};
+    iconv_t cd = iconv_open("UTF-8", "GBK");
+    if (cd == (iconv_t)-1) cd = iconv_open("UTF-8", "GB18030");
+    if (cd == (iconv_t)-1) return in;
+    std::string out(in.size() * 4 + 16, '\0');
+    char* inbuf = const_cast<char*>(in.data());
+    size_t inleft = in.size();
+    char* outbuf = &out[0];
+    size_t outleft = out.size();
+    size_t r = iconv(cd, &inbuf, &inleft, &outbuf, &outleft);
+    iconv_close(cd);
+    if (r == (size_t)-1 && inleft != 0) return in;
+    out.resize(out.size() - outleft);
+    return out;
+#endif
+}
+
 // ---------------- Ps2aScript ----------------
 bool Ps2aScript::parse(const uint8_t* raw, size_t len, std::string* err) {
     auto bad = [&](const char* m) {
@@ -930,7 +997,7 @@ Ps2aVm::Ps2aVm(std::shared_ptr<Ps2aScript> entry_script) {
     auto im = std::make_shared<Ps2aImage>();
     std::string e;
     im->build("entry.ps3", std::move(entry_script), &e);
-    im->cn_text = false;
+    im->text_mode = 0;
     images[0] = im;
     slot = 0;
     pc = images[0]->script->entry_pc;
@@ -939,9 +1006,9 @@ Ps2aVm::Ps2aVm(std::shared_ptr<Ps2aScript> entry_script) {
     gesture_reset();
 }
 
-bool Ps2aVm::current_image_cn() const {
-    if (slot < 0 || slot >= 4) return false;
-    return images[slot] && images[slot]->cn_text;
+int Ps2aVm::current_text_mode() const {
+    if (slot < 0 || slot >= 4) return 0;
+    return images[slot] ? (int)images[slot]->text_mode : 0;
 }
 
 void Ps2aVm::offer_frame_for_capture(const uint8_t* rgba, int w, int h) {
@@ -1468,7 +1535,7 @@ void Ps2aVm::enter_common(uint32_t slot_arg, const std::string& name) {
     if (!sc->parse(raw.data(), raw.size(), &e)) fail("parse " + name + ": " + e);
     auto im = std::make_shared<Ps2aImage>();
     if (!im->build(name, sc, &e)) fail("decode " + name + ": " + e);
-    im->cn_text = load_was_cn;
+    im->text_mode = load_text_mode;
     discard(8);
     push_u32(repeat_count);
     push_u32(pc + 2);
@@ -1491,7 +1558,7 @@ void Ps2aVm::replace_main(const std::string& name_in) {
     if (!sc->parse(raw.data(), raw.size(), &e)) fail("parse " + name + ": " + e);
     auto im = std::make_shared<Ps2aImage>();
     if (!im->build(name, sc, &e)) fail("decode " + name + ": " + e);
-    im->cn_text = load_was_cn;
+    im->text_mode = load_text_mode;
     if (std::getenv("VG_TRACE_VM"))
         std::fprintf(stderr, "[VM replace_main] req=%s -> name=%s bytes=%zu entry=%#x code=%#x labels=%u\n",
                      name_in.c_str(), name.c_str(), raw.size(), sc->entry_pc, sc->code_size, sc->label_count);
@@ -3045,9 +3112,9 @@ bool Ps2aVm::handle_text_object(uint16_t cmd, int nargs) {
                 run.y = t.cursor[1];
                 run.raw = bytes;
                 t.runs.push_back(std::move(run));
-                bool cn = current_image_cn();
-                t.cn = cn;
-                t.content += decode_text_bytes(bytes, cn);
+                int cmode = current_text_mode();
+                t.cn = (uint8_t)cmode;
+                t.content += decode_text_bytes(bytes, cmode);
             }
             return true;
         }
@@ -3067,7 +3134,8 @@ bool Ps2aVm::handle_text_object(uint16_t cmd, int nargs) {
             uint32_t ref = peek_u32(8);
             std::string bytes;
             try { bytes = resolve_strref(ref); } catch (const std::exception&) { bytes.clear(); }
-            auto lead = [](uint8_t b) { return (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc); };
+            int tmode = current_text_mode();
+            auto lead = [&](uint8_t b) { return text_lead(b, tmode); };
             uint32_t count = 0;
             size_t i = 0, n = bytes.size();
             while (i < n && bytes[i] != 0) {
@@ -3107,7 +3175,7 @@ bool Ps2aVm::handle_text_object(uint16_t cmd, int nargs) {
             try { bytes = resolve_strref(ref); } catch (const std::exception&) { bytes.clear(); }
             if (idx < 0 || idx >= 12 || !texts[idx].exists) return true;
             const TextObject& t = texts[idx];
-            auto lead = [](uint8_t b) { return (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc); };
+            auto lead = [&](uint8_t b) { return text_lead(b, t.cn); };
             uint32_t size = t.glyph_size > 0 ? (uint32_t)t.glyph_size : 27u;
             uint32_t spx = t.spacing[0] > 0 ? (uint32_t)t.spacing[0] : 0u;
             uint32_t ax = (uint32_t)t.area[0];
@@ -5013,9 +5081,10 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             int copied = 0;
             if (start >= 0 && count > 0) {
                 int pos = start, end = start + count;
+                int smode = current_text_mode();
                 while (pos < end && pos < (int)bytes.size()) {
                     uint8_t b = (uint8_t)bytes[(size_t)pos];
-                    int w = ((b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc)) ? 2 : 1;
+                    int w = text_lead(b, smode) ? 2 : 1;
                     if (pos + w > (int)bytes.size()) break;
                     out.append(bytes, (size_t)pos, (size_t)w);
                     pos += w;
@@ -5086,9 +5155,9 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                 if (t.raw.empty() && t.runs.empty()) {
                     std::string bytes;
                     try { bytes = resolve_strref(peek_u32(12)); } catch (const std::exception&) { bytes.clear(); }
-                    bool cn = current_image_cn();
-                    t.cn = cn;
-                    t.content += decode_text_bytes(bytes, cn);
+                    int cmode = current_text_mode();
+                    t.cn = (uint8_t)cmode;
+                    t.content += decode_text_bytes(bytes, cmode);
                     t.raw += bytes;
                     compute_text_pen(t, t.raw, t.pen);
                 }
@@ -5244,6 +5313,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             uint32_t maxc = 0, lines = 1, lastc = 0;
             if (ti >= 0 && ti < 12 && texts[ti].exists) {
                 const TextObject& t = texts[ti];
+                int cmode = (int)t.cn;
                 int size = t.glyph_size > 0 ? t.glyph_size : 30;
                 int sp = t.spacing[0];
                 int limit = t.area[0] + t.area[2] - sp - size;
@@ -5260,7 +5330,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                         if (c == 'c' || c == 't') { i += 2; continue; }
                         if (c == 'w') { i += 3; continue; }
                     }
-                    bool lead = (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc);
+                    bool lead = text_lead(b, cmode);
                     if (lead) {
                         if (x >= limit) nl();
                         count += 2;
@@ -5293,13 +5363,13 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             if (!resume) {
                 std::string bytes;
                 try { bytes = resolve_strref(raw); } catch (const std::exception&) { bytes.clear(); }
-                bool cn = current_image_cn();
-                std::string txt = decode_text_bytes(bytes, cn);
-                if (std::getenv("VG_TRACE_ALL")) std::fprintf(stderr, "[text 0x152] slot=%u text=%s\n", wslot, txt.c_str());
+                int cmode = current_text_mode();
+                std::string txt = decode_text_bytes(bytes, cmode);
+                if (std::getenv("VG_TRACE_ALL")) std::fprintf(stderr, "[text 0x152] frame=%d cur_slot=%d mode=%d text=%s\n", (int)g_vg_frame, slot, cmode, txt.c_str());
                 text_log.emplace_back((int)wslot, txt);
                 if (ti >= 0 && ti < 12) {
                     TextObject& t = texts[ti];
-                    t.cn = cn;
+                    t.cn = (uint8_t)cmode;
                     t.content += txt;
                     t.raw += bytes;
                     append_text_glyphs(t, bytes, message_skip || input_held(7) || input_held(8));

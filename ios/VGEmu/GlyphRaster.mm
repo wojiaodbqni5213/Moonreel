@@ -29,7 +29,7 @@ GlyphRaster make_ios_glyph_raster() {
         CFStringRef str = glyph_string(code);
         if (!str) return false;
         CTFontRef font = nullptr;
-        if (vgemu::glyph_cn_mode()) {
+        if (vgemu::glyph_mode() != 0) {
             // 简体中文必须用中文字体（系统 UI 字体 zh-Hans = PingFang SC）；用日文字体会出现 寛/広/結/実 等日文字形
             font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("zh-Hans"));
             if (!font) font = CTFontCreateWithName(CFSTR("PingFangSC-Regular"), (CGFloat)size, nullptr);

@@ -359,6 +359,10 @@ std::string Ps2aVm::serialize_vm_state() {
         w.u8(kv.second.enabled ? 1 : 0);
     }
     w.raw(gesture_f, sizeof(gesture_f));
+    // 可选尾部 CNT1：各文本对象的汉化解码标志（读档后恢复的文字用 raw 里的 SJIS 码位重新光栅化，
+    // 必须知道该用汉化映射表还是 CP932，否则会把汉化字画成 CP932 同码位的错字）
+    w.raw("CNT1", 4);
+    for (int i = 0; i < 12; ++i) w.u8(texts[i].cn);
     return w.b;
 }
 
@@ -380,6 +384,7 @@ bool Ps2aVm::deserialize_vm_state(const std::string& data) {
         if (!sc->parse(raw.data(), raw.size(), &e)) return false;
         auto im = std::make_shared<Ps2aImage>();
         if (!im->build(names[i], sc, &e)) return false;
+        im->text_mode = load_text_mode;  // 保留脚本的文本解码模式（汉化映射表 / GBK / 日文）
         images[i] = im;
     }
     slot = r.i32();
@@ -604,6 +609,17 @@ bool Ps2aVm::deserialize_vm_state(const std::string& data) {
         callbacks_suspended = susp;
         gesture_reset_tracking();  // 配置（0x350..0x368）来自快照，瞬时跟踪状态清零
         have_cbx = true;
+    }
+    // 可选尾部 CNT1：文本对象的汉化标志
+    if (r.p + 4 <= r.b.size() && std::memcmp(r.b.data() + r.p, "CNT1", 4) == 0) {
+        r.p += 4;
+        for (int i = 0; i < 12 && r.p < r.b.size(); ++i) { uint8_t m = r.u8(); texts[i].cn = m <= 2 ? m : 1; }
+    } else if (have_cbx) {
+        // 旧存档（无 CNT1）：按当前运行脚本是否汉化推断（汉化版读档后屏幕上/后续都是汉化文本）
+        int tm = current_text_mode();
+        if (tm)
+            for (int i = 0; i < 12; ++i)
+                if (texts[i].exists) texts[i].cn = (uint8_t)tm;
     }
     if (!have_cbx) {
         // 旧存档（无 CBX1 段）：按旧行为停用 slot 0 回调，并把被存/读档菜单关掉的开关恢复成正常游玩值

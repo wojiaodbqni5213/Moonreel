@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 #include <algorithm>
@@ -74,9 +75,24 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
         if (err) *err = err_;
         return false;
     }
-    // 读取 start.ps3 启动脚本
+    // 汉化补丁（天津罪 Pk/*.pk = PKP 容器）：Scripts.pk 汉化脚本(GBK)、Graphic.pk 汉化 UI 图(PNG)、Mosic.pk CG(PB3B)
+    pkp_scripts_.close();
+    pkp_graphic_.close();
+    pkp_mosic_.close();
+    if (cn_patch_) {
+        std::string pe;
+        pkp_scripts_.open(root_ + "/Pk/Scripts.pk", &pe);
+        pkp_graphic_.open(root_ + "/Pk/Graphic.pk", &pe);
+        pkp_mosic_.open(root_ + "/Pk/Mosic.pk", &pe);
+    }
+    // 读取 start.ps3 启动脚本（汉化模式优先 Pk/Scripts.pk 里的汉化版 start.ps3）
     std::vector<uint8_t> raw;
-    if (!read_entry("start.ps3", raw)) {
+    bool start_from_pkp = false;
+    if (cn_patch_ && pkp_scripts_.is_open()) {
+        const PkpEntry* pe = pkp_scripts_.find("start.ps3");
+        if (pe && pkp_scripts_.extract(*pe, raw)) start_from_pkp = true;
+    }
+    if (!start_from_pkp && !read_entry("start.ps3", raw)) {
         err_ = "start.ps3 not found in packs";
         if (err) *err = err_;
         return false;
@@ -89,6 +105,7 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
         return false;
     }
     vm_ = std::make_unique<Ps2aVm>(sc);
+    vm_->load_text_mode = start_from_pkp ? 2 : 0;
     vm_->save_dir = root_ + "/save";
     vm_->image_fetch_cb = [this](const std::string& n) { return fetch_image(n); };
     vm_->movie_load_cb = [this](const std::string& n, std::vector<uint8_t>& out) {
@@ -110,13 +127,23 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
         return voice_.active && !voice_.pcm.pcm.empty() && voice_.pos < voice_.pcm.frames();
     };
     vm_->load_script_cb = [this](const std::string& name, std::vector<uint8_t>& out) {
-        // 汉化补丁：优先加载 mai/sc/<name>（松散 PS2A 脚本，文本按汉化映射表解码）
-        std::string cn_path = root_ + "/mai/sc/" + name;
-        if (cn_patch_ && path_exists_utf8(cn_path) && read_file_utf8(cn_path, out)) {
-            vm_->load_was_cn = true;
-            return true;
+        if (cn_patch_) {
+            // 汉化补丁（ハピメア）：优先加载 mai/sc/<name>（松散 PS2A 脚本，文本按汉化映射表解码 → 模式 1）
+            std::string cn_path = root_ + "/mai/sc/" + name;
+            if (path_exists_utf8(cn_path) && read_file_utf8(cn_path, out)) {
+                vm_->load_text_mode = 1;
+                return true;
+            }
+            // 汉化补丁（天津罪）：Pk/Scripts.pk（PKP，GBK 文本 → 模式 2）
+            if (pkp_scripts_.is_open()) {
+                const PkpEntry* pe = pkp_scripts_.find(name);
+                if (pe && pkp_scripts_.extract(*pe, out)) {
+                    vm_->load_text_mode = 2;
+                    return true;
+                }
+            }
         }
-        vm_->load_was_cn = false;
+        vm_->load_text_mode = 0;
         return read_entry(name, out);
     };
     vm_->script_redirect_cb = [this](const std::string& name) {
@@ -175,6 +202,13 @@ bool CmvsEngine::image_exists(const std::string& name) {
     if (img_missing_.count(name)) return false;
     // 汉化补丁：mai/pic/<name>.mai（PNG）替换图优先
     if (cn_patch_ && path_exists_utf8(root_ + "/mai/pic/" + name + ".mai")) return true;
+    if (cn_patch_) {
+        if (pkp_graphic_.is_open() && pkp_graphic_.find(name)) return true;
+        if (pkp_graphic_.is_open() && name.size() > 4 && name.compare(name.size() - 4, 4, ".pb3") == 0 &&
+            pkp_graphic_.find(name.substr(0, name.size() - 4) + ".png"))
+            return true;
+        if (pkp_mosic_.is_open() && pkp_mosic_.find(name)) return true;
+    }
     std::string pn;
     const CpzEntry* e = nullptr;
     return find_entry(name, &pn, &e);
@@ -217,6 +251,47 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
                 const Image* p = img.get();
                 img_cache_[name] = std::move(img);
                 return p;
+            }
+        }
+    }
+    // 汉化补丁（天津罪）：Pk/Graphic.pk（.png，脚本里写 xxx.pb3 时按基名找 xxx.png）与 Pk/Mosic.pk（PB3B CG）优先
+    if (cn_patch_ && (pkp_graphic_.is_open() || pkp_mosic_.is_open())) {
+        PkpArchive* src = nullptr;
+        const PkpEntry* pe = nullptr;
+        if (pkp_graphic_.is_open()) {
+            pe = pkp_graphic_.find(name);
+            if (!pe && name.size() > 4 && name.compare(name.size() - 4, 4, ".pb3") == 0) {
+                std::string alt = name.substr(0, name.size() - 4) + ".png";
+                pe = pkp_graphic_.find(alt);
+            }
+            if (pe) src = &pkp_graphic_;
+        }
+        if (!pe && pkp_mosic_.is_open()) {
+            pe = pkp_mosic_.find(name);
+            if (pe) src = &pkp_mosic_;
+        }
+        if (pe && src) {
+            std::vector<uint8_t> praw;
+            if (src->extract(*pe, praw, true)) {
+                auto img = std::make_unique<Image>();
+                std::string perr;
+                bool ok = false;
+                if (praw.size() > 8 && praw[0] == 0x89 && praw[1] == 'P' && praw[2] == 'N' && praw[3] == 'G') {
+                    ok = png_decode(praw.data(), praw.size(), *img, &perr);
+                } else if (praw.size() > 4 && memcmp(praw.data(), "PB3", 3) == 0) {
+                    Pb3BaseLoader ploader = [this, src](const std::string& bname, std::vector<uint8_t>& bout) -> bool {
+                        const PkpEntry* be = src->find(bname);
+                        if (!be) return false;
+                        return src->extract(*be, bout, true);
+                    };
+                    ok = pb3_decode(praw.data(), praw.size(), *img, ploader, &perr);
+                }
+                if (ok) {
+                    if (trace_img) std::fprintf(stderr, "[img] ok '%s' %dx%d (pkp)\n", name.c_str(), img->width, img->height);
+                    const Image* p = img.get();
+                    img_cache_[name] = std::move(img);
+                    return p;
+                }
             }
         }
     }

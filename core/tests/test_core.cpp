@@ -43,16 +43,16 @@ static GlyphRaster make_glyph_raster() {
         HBITMAP bmp = nullptr;
         void* bits = nullptr;
         int size = -1, dim = 0;
-        bool cn = false;
+        int mode = 0;
     };
     static GdiState st;
     return [](uint32_t code, int size, GlyphBitmap& out) -> bool {
         int dim = size + 4;
         if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
-        if (st.size != size || st.dim != dim || st.cn != glyph_cn_mode()) {
+        if (st.size != size || st.dim != dim || st.mode != glyph_mode()) {
             if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
             if (st.font) { DeleteObject(st.font); st.font = nullptr; }
-            if (glyph_cn_mode()) {
+            if (glyph_mode() != 0) {
                 // 汉化文本用简体中文字体（MS Gothic 会把部分汉字画成日文字形）
                 st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
@@ -70,7 +70,7 @@ static GlyphRaster make_glyph_raster() {
                                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                                           DEFAULT_PITCH, L"MS Gothic");
             }
-            st.cn = glyph_cn_mode();
+            st.mode = glyph_mode();
             BITMAPINFO bi;
             std::memset(&bi, 0, sizeof(bi));
             bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -280,6 +280,27 @@ static int run_cli(int argc, char** argv) {
         if (!arc.open(argv[2], &err)) { std::cerr << "FAIL " << err << "\n"; return 1; }
         std::vector<uint8_t> out;
         if (!arc.extract_by_name(argv[3], out)) { std::cerr << "FAIL extract\n"; return 1; }
+        if (!write_file_utf8(argv[4], out.data(), out.size())) { std::cerr << "FAIL write\n"; return 1; }
+        std::cout << "OK " << out.size() << "\n";
+        return 0;
+    }
+    if (cmd == "pkp-info") {
+        if (argc < 3) return 2;
+        PkpArchive pk;
+        std::string err;
+        if (!pk.open(argv[2], &err)) { std::cerr << "FAIL " << err << "\n"; return 1; }
+        std::cout << "entries=" << pk.entries().size() << "\n";
+        if (argc >= 4)
+            for (const auto& e : pk.entries()) std::printf("  %8u/%8u %s\n", e.usize, e.csize, e.name.c_str());
+        return 0;
+    }
+    if (cmd == "pkp-extract") {
+        if (argc < 5) return 2;
+        PkpArchive pk;
+        std::string err;
+        if (!pk.open(argv[2], &err)) { std::cerr << "FAIL " << err << "\n"; return 1; }
+        std::vector<uint8_t> out;
+        if (!pk.extract_by_name(argv[3], out)) { std::cerr << "FAIL extract\n"; return 1; }
         if (!write_file_utf8(argv[4], out.data(), out.size())) { std::cerr << "FAIL write\n"; return 1; }
         std::cout << "OK " << out.size() << "\n";
         return 0;
