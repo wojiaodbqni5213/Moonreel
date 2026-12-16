@@ -1116,3 +1116,18 @@ vgtest library-scan <library_dir>
 - 修复：`cmvs_render.cpp` 把碎片条目单独收集，在所有场景对象/窗口之后绘制（之前按 order=16 排序可能被 order 更小的新场景图盖住而不可见）；渲染层测试程序验证 0x2a8 生成 2304 块碎片可正常碎裂渲染。
 - 另发现：脚本大量使用图像滤镜 `0x3b`（mode 256/512 横向模糊，extra=0x20010，用于梦境/回忆），core 目前忽略滤镜参数，后续可补。
 - 本轮改动已提交推送（commit "render: draw fragment effect entries on top..."），尚未重新打 IPA；下次继续时先构建验证。
+
+## 51. 图像滤镜 0x3b 实现 + 碎片转场复核（2026-12-16 12:30）
+- **0x3b 图像滤镜已实现**（§50 遗留项）：
+  - 新模块 `core/include/vgemu/image_filter.h` / `core/src/image_filter.cpp`：移植 cmvs-rs `render/scene.rs` 的 `filter_rows`（mode 256 三角权重 / 512 均匀权重横向模糊，radius=extra&0xffff、step=extra>>16，uint32 回绕累加 + 前缀和 O(1)/像素）与 `filter_color_tail`（mode 1/2/17，BGRA，alpha 不变）。
+  - 滤镜以「滤镜键」形式存在 `SceneObject::image` 里：`name\x1f<mode>:<color>:<extra>`；`CmvsEngine::fetch_image` 解析键→解码底图→过滤→缓存（不把 3.7MB 像素拷进 VM/存档，存档格式不变）。`image_meta_cb`/`0x33` 走 fetch_image 自动兼容。
+  - `ps2a_vm.cpp`：`0x3b` 成功时写入滤镜键（不支持的 mode 退回未过滤图并打日志）；`0x2c4` 图像替换继承旧图滤镜（cmvs-rs `change.rs` 语义：`if let Some(filter) = old_image.filter`）。
+  - 验证：`tools/test_image_filter.py`（按 Rust 源码独立实现的 Python 参考版，逐像素比对）——mode 2(0x404040)@st-ma_d150、mode 17@bg401a1、mode 512(extra 0x20010)@message01/bg400h、mode 256(extra 0x20010 与 0x10008)@message01 **全部逐字节一致**；`vgtest cmvs-img-png <game> <pack> <name> <out.png> <mode> <color> <extra>` 支持带滤镜导出。
+  - 实机流程：默认流程 sys=34014 `st-ma_d150.pb3 mode=2`（餐厅变暗/剪影）；sir0200 sys=60909 `bg400h.pb3 mode=512 extra=0x20010`（梦境横向模糊，前后截帧 `out/frames` 对照明显）；快进流程里 `up-al_d321.pb3 mode=256`、`black.pb3 mode=512` 均正常。
+- **碎片转场（0x2a8）复核**（§50 的“女孩坐床上 CG 转场”）：
+  - 自动点击（VG_FASTCLICK）会立刻跳过碎片：intproc 转场等待循环（pc 0x28430..0x284fc）里 `0x1a0/0x1a2/0x1a3` 检测到点击→跳 0x284f0→`0x2a0` 释放效果槽，所以之前的自动流程只看到“黑色 0x2a8”（§50 的判断过时：捕获帧并不黑，是点击后立刻释放了）。
+  - 新增 `VG_FASTCLICK_UNTIL=N`（只在前 N 帧自动点击）：`VG_FASTCLICK=1 VG_FASTCLICK_UNTIL=4221 --frames=4300` 可见捕获帧 4220（餐厅）在 frame 4221 建 2304 块碎片后**正常旋转/缩小/下落**（碎片内容是捕获的餐厅画面）。
+  - 碎片下落时背景是黑的：正常行为——intproc 转场管理器（`CALL 5 -> 0x2899e`）在捕获之后、建碎片之前已销毁旧场景对象（frame 4272 dump：`objs=1`，仅剩 obj[69]），碎片播完（0x2ae 完成）后新场景才出现。
+  - 新增调试：`VG_DUMP_VM=1` 时 `VG_DUMP_OBJS=1` 打印全部场景对象（shown/flags/img/inline/mode/src/org/pos/layer/op/fade/scale/rot）与 4 个碎片槽；`VG_TRACE_FLAGS=1` 增加 `[fade 0x220/0x221]`、`[cap taken]`（含 fade/strip/movie 状态）、`[0x2a0]`、`[0x2a8 created]`、`[fx release]`、`[frag]`（每帧池/碎片状态）日志。
+- 回归：默认启动 `--sys=4000`、`--story=sir0200.ps3 --seed-slots --sys=150000`（texts=186）、`vgplayer --story=sir0200.ps3 --seed-slots --seconds=3`（frames=187 avg_step 7.26ms underruns=0）、滤镜逐字节校验 全部通过。
+- 提交 `f07f400` 已推送 GitHub main；**IPA 尚未重打**（本会话没有 CM_TOKEN 环境变量，需重新提供 token 或手工在 Codemagic 触发 `ios-unsigned`）。
