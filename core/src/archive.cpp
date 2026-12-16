@@ -257,8 +257,21 @@ int rar_callback(VG_RAR_UINT msg, VG_RAR_LPARAM user, VG_RAR_LPARAM p1, VG_RAR_L
             return 0;
         }
         case UCM_CHANGEVOLUME:
-        case UCM_CHANGEVOLUMEW:
-            return -1;  // 分卷需要外部先合并/解压第一分卷
+        case UCM_CHANGEVOLUMEW: {
+            // 分卷切换（RARDLL）：p1 = 下一卷文件名缓冲区（unrar 已按 .partN.rar / .rNN 规则填好），
+            // p2 = 模式（RAR_VOL_ASK=0 需要提供名字 / RAR_VOL_NOTIFY=1 仅通知）。返回 0 表示接受该卷名。
+            const int mode = (int)p2;
+            if (mode == 0) {
+                if (msg == UCM_CHANGEVOLUMEW) {
+                    wchar_t* name = (wchar_t*)(intptr_t)p1;
+                    if (!name || !*name) return -1;
+                } else {
+                    char* name = (char*)(intptr_t)p1;
+                    if (!name || !*name) return -1;
+                }
+            }
+            return 0;
+        }
         case UCM_LARGEDICT:
             return 1;
         default:

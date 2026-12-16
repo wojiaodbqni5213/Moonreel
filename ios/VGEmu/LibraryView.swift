@@ -125,6 +125,7 @@ final class LibraryModel: ObservableObject {
     @Published var passwordError: String?
     let libraryRoot: String
     private var lastArchive: String?
+    private var lastArchiveURLs: [URL] = []   // 上次导入的压缩包（分卷时包含全部 part）
     private var lastPassword: String = ""
 
     init() {
@@ -172,41 +173,89 @@ final class LibraryModel: ObservableObject {
         reload()
     }
 
+    /// 从多选/单选的压缩包里找出「主卷」：xxx.part1.rar（part 序号最小）/ 老式 xxx.rar（非 partN）
+    static func volumeMain(_ urls: [URL]) -> URL? {
+        if urls.isEmpty { return nil }
+        var best: (Int, Int)? = nil
+        for (i, u) in urls.enumerated() {
+            let n = u.lastPathComponent.lowercased()
+            if let r = n.range(of: "part[0-9]+", options: .regularExpression) {
+                if let num = Int(n[r].dropFirst(4)) {
+                    if best == nil || num < best!.0 { best = (num, i) }
+                }
+            }
+        }
+        if let b = best { return urls[b.1] }
+        for u in urls {
+            let n = u.lastPathComponent.lowercased()
+            if n.hasSuffix(".rar") && !n.contains(".part") { return u }
+        }
+        return urls.first
+    }
+
     func importArchive(_ url: URL, password: String = "") {
-        if importing { return }
+        importArchives([url], password: password)
+    }
+
+    /// 导入压缩包（支持分卷：把所有 part 一起传入，拷贝到同一临时目录后由 unrar 自动切卷）
+    func importArchives(_ urls: [URL], password: String = "") {
+        if importing || urls.isEmpty { return }
         importing = true
         status = nil
         passwordError = nil
         needPassword = nil
-        lastArchive = url.path
+        lastArchiveURLs = urls
+        lastArchive = (LibraryModel.volumeMain(urls) ?? urls[0]).path
         lastPassword = password
-        importProgress = password.isEmpty ? "正在导入 \(url.lastPathComponent)…" : "正在用密码解压 \(url.lastPathComponent)…"
+        let mainName = (LibraryModel.volumeMain(urls) ?? urls[0]).lastPathComponent
+        importProgress = password.isEmpty ? "正在导入 \(mainName)…" : "正在用密码解压 \(mainName)…"
         let root = libraryRoot
-        let ext = url.pathExtension.isEmpty ? "zip" : url.pathExtension
         DispatchQueue.global(qos: .userInitiated).async {
-            let scoped = url.startAccessingSecurityScopedResource()
-            // 先拷贝到临时目录（流式拷贝，避免把大压缩包读进内存），用原文件名命名以便游戏库显示正确标题
-            let stem = url.deletingPathExtension().lastPathComponent
-            let safe = stem.isEmpty ? "game" : stem
-            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe).\(ext)")
-            var archivePath = url.path
-            do {
-                try? FileManager.default.removeItem(at: tmp)
-                try FileManager.default.copyItem(at: url, to: tmp)
-                archivePath = tmp.path
-            } catch {
-                // 拷贝失败（例如已在沙盒内）则直接使用原路径
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent("VGImport-\(UUID().uuidString)")
+            try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            var localURLs: [URL] = []
+            for u in urls {
+                let scoped = u.startAccessingSecurityScopedResource()
+                let dst = tmpDir.appendingPathComponent(u.lastPathComponent)
+                do {
+                    try fm.copyItem(at: u, to: dst)
+                    localURLs.append(dst)
+                } catch {
+                    // 拷贝失败（例如已在沙盒内）则直接使用原路径
+                    localURLs.append(u)
+                }
+                if scoped { u.stopAccessingSecurityScopedResource() }
             }
-            if scoped { url.stopAccessingSecurityScopedResource() }
-            // 先用 Foundation 确保游戏库目录存在（避免 C++ 侧在沙盒里逐级创建目录出问题）
-            try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+            // 只选了一个分卷 part 时，尝试把同目录下的其它 part 也拷进来（能读到该目录时才有效）
+            if localURLs.count == 1, let only = urls.first {
+                let name = only.lastPathComponent.lowercased()
+                if let r = name.range(of: "part[0-9]+", options: .regularExpression) {
+                    let prefix = String(name[..<r.lowerBound])
+                    let suffix = String(name[r.upperBound...])
+                    let dir = only.deletingLastPathComponent()
+                    let scopedDir = dir.startAccessingSecurityScopedResource()
+                    if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                        for it in items {
+                            let n = it.lastPathComponent.lowercased()
+                            if n == name || !n.hasPrefix(prefix) || !n.hasSuffix(suffix) { continue }
+                            let dst = tmpDir.appendingPathComponent(it.lastPathComponent)
+                            if !fm.fileExists(atPath: dst.path), (try? fm.copyItem(at: it, to: dst)) != nil {
+                                localURLs.append(dst)
+                            }
+                        }
+                    }
+                    if scopedDir { dir.stopAccessingSecurityScopedResource() }
+                }
+            }
+            let mainLocal = LibraryModel.volumeMain(localURLs) ?? localURLs[0]
+            let archivePath = mainLocal.path
+            try? fm.createDirectory(atPath: root, withIntermediateDirectories: true)
             var err: NSString?
-            VGLog.write("import: start \(archivePath) -> \(root) pwd=\(password.isEmpty ? "no" : "yes")")
+            VGLog.write("import: start \(archivePath) parts=\(localURLs.count) -> \(root) pwd=\(password.isEmpty ? "no" : "yes")")
             let st = VGImportArchiveEx(archivePath, root, password.isEmpty ? nil : password, &err)
             VGLog.write("import: done status=\(st.rawValue) err=\((err as String?) ?? "")")
-            if archivePath == tmp.path {
-                try? FileManager.default.removeItem(at: tmp)
-            }
+            try? fm.removeItem(at: tmpDir)
             DispatchQueue.main.async {
                 self.importing = false
                 switch st {
@@ -214,12 +263,15 @@ final class LibraryModel: ObservableObject {
                     self.status = nil
                     self.reload()
                 case .needPassword, .badPassword:
-                    // 弹出密码框（记住上次路径，用户输入后重试）
-                    self.needPassword = url.path
-                    self.lastArchive = url.path
+                    // 弹出密码框（记住上次的压缩包列表，用户输入后重试）
+                    self.needPassword = urls.first?.path ?? archivePath
                     self.passwordError = (st == .badPassword) ? "密码不正确，请重试" : nil
                 default:
-                    self.status = "导入失败：\((err as String?) ?? "未知错误")"
+                    var msg = (err as String?) ?? "未知错误"
+                    if msg.contains("分卷") || msg.contains("EOPEN") {
+                        msg += "（分卷压缩包请把所有 part 一起选中导入）"
+                    }
+                    self.status = "导入失败：\(msg)"
                 }
             }
         }
@@ -227,6 +279,10 @@ final class LibraryModel: ObservableObject {
 
     // 密码框确认后调用
     func retryWithPassword(_ pwd: String) {
+        if !lastArchiveURLs.isEmpty {
+            importArchives(lastArchiveURLs, password: pwd)
+            return
+        }
         guard let path = lastArchive else { return }
         importArchive(URL(fileURLWithPath: path), password: pwd)
     }
@@ -448,9 +504,9 @@ struct LibraryView: View {
         .fullScreenCover(item: $activeGame) { a in
             GameScreen(game: a.game, useCn: a.useCn)
         }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.importTypes, allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let u = urls.first {
-                model.importArchive(u)
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.importTypes, allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result, !urls.isEmpty {
+                model.importArchives(urls)
             }
         }
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
