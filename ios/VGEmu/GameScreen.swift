@@ -138,6 +138,9 @@ final class GameMTKView: MTKView {
     weak var controller: GameController?
     private var multiTouch = false
     private var trackingTouch = false
+    private var startPoint: CGPoint = .zero
+    private var moved = false
+    private let dragThreshold: CGFloat = 14
 
     // 视图坐标 → 脚本坐标 1280×720（按 Metal 渲染的等比 letterbox 区域换算）
     private func scriptPoint(_ p: CGPoint) -> (Int32, Int32) {
@@ -170,10 +173,12 @@ final class GameMTKView: MTKView {
             return
         }
         if let t = touches.first {
-            let (x, y) = scriptPoint(t.location(in: self))
-            controller?.setPointer(x, y)
-            controller?.press(0, down: true)
+            let p = t.location(in: self)
+            startPoint = p
+            moved = false
             trackingTouch = true
+            let (x, y) = scriptPoint(p)
+            controller?.setPointer(x, y)
         }
     }
 
@@ -181,7 +186,11 @@ final class GameMTKView: MTKView {
         super.touchesMoved(touches, with: event)
         if multiTouch || !trackingTouch { return }
         if let t = touches.first {
-            let (x, y) = scriptPoint(t.location(in: self))
+            let p = t.location(in: self)
+            if !moved && hypot(p.x - startPoint.x, p.y - startPoint.y) > dragThreshold {
+                moved = true
+            }
+            let (x, y) = scriptPoint(p)
             controller?.setPointer(x, y)
         }
     }
@@ -208,11 +217,14 @@ final class GameMTKView: MTKView {
         }
         if trackingTouch {
             trackingTouch = false
-            if let t = touches.first {
+            // 只有「点按」（位移小于阈值）才发送左键点击；拖动只移动指针，不触发游戏手势/点击，
+            // 避免滑动时误触游戏的 flick 手势或触发返回
+            if !moved, let t = touches.first {
                 let (x, y) = scriptPoint(t.location(in: self))
                 controller?.setPointer(x, y)
+                controller?.press(0, down: true)
+                controller?.press(0, down: false)
             }
-            controller?.press(0, down: false)
         }
     }
 }
@@ -236,6 +248,7 @@ struct MetalGameView: UIViewRepresentable {
 struct GameScreen: View {
     let game: LibraryItem
     @StateObject private var controller: GameController
+    @Environment(\.dismiss) private var dismiss
 
     init(game: LibraryItem) {
         self.game = game
@@ -270,6 +283,19 @@ struct GameScreen: View {
                 .padding(.trailing, 18)
                 .padding(.bottom, 18)
             }
+        }
+        .overlay(alignment: .topLeading) {
+            Button {
+                VGLog.write("close button tapped")
+                controller.stop()
+                dismiss()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 26))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            .padding(.leading, 18)
+            .padding(.top, 14)
         }
         .background(Color.black.ignoresSafeArea())
         .statusBarHidden(true)

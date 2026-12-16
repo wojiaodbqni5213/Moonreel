@@ -75,9 +75,10 @@ GlyphRaster make_ios_glyph_raster() {
         CGContextSetGrayFillColor(ctx, 0.0, 1.0);
         CGContextFillRect(ctx, CGRectMake(0, 0, dim, dim));
         CGContextSetGrayFillColor(ctx, 1.0, 1.0);
-        // 基线下移到 descent 处：字形主体落在 (2..2+size) 行，翻转后与 Windows GDI 版一致（顶向下）
-        CGFloat descent = CTFontGetDescent(font);
-        CGContextSetTextPosition(ctx, 2.0, 2.0 + descent);
+        // CGBitmapContext 内存第 0 行是图像顶部；把基线放到 dim-2-ascent 处让字形落在顶部 2..2+size 行，
+        // 与 Windows GDI 版（顶向下位图）一致，不再翻转行
+        CGFloat ascent = CTFontGetAscent(font);
+        CGContextSetTextPosition(ctx, 2.0, (CGFloat)dim - 2.0 - ascent);
         CTLineDraw(line, ctx);
         CGContextFlush(ctx);
         CGContextRelease(ctx);
@@ -85,12 +86,7 @@ GlyphRaster make_ios_glyph_raster() {
         CFRelease(font);
         out.width = dim;
         out.height = dim;
-        out.alpha.resize((size_t)dim * (size_t)dim);
-        for (int y = 0; y < dim; ++y) {
-            const uint8_t* src = buf.data() + (size_t)(dim - 1 - y) * (size_t)dim;
-            uint8_t* dst = out.alpha.data() + (size_t)y * (size_t)dim;
-            std::memcpy(dst, src, (size_t)dim);
-        }
+        out.alpha = std::move(buf);
         return true;
     };
 }

@@ -19,6 +19,12 @@ final class LibraryModel: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         libraryRoot = docs.appendingPathComponent("Library").path
         try? FileManager.default.createDirectory(atPath: libraryRoot, withIntermediateDirectories: true)
+        // 清理旧版本按临时文件名 import_<UUID> 导入留下的目录
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: libraryRoot) {
+            for n in names where n.hasPrefix("import_") {
+                try? FileManager.default.removeItem(atPath: libraryRoot + "/" + n)
+            }
+        }
         reload()
     }
 
@@ -40,11 +46,13 @@ final class LibraryModel: ObservableObject {
         let root = libraryRoot
         DispatchQueue.global(qos: .userInitiated).async {
             let scoped = url.startAccessingSecurityScopedResource()
-            // 先拷贝到临时目录（流式拷贝，避免把大压缩包读进内存），后台解压期间不依赖安全作用域
-            let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("import_\(UUID().uuidString).zip")
+            // 先拷贝到临时目录（流式拷贝，避免把大压缩包读进内存），用原文件名命名以便游戏库显示正确标题
+            let stem = url.deletingPathExtension().lastPathComponent
+            let safe = stem.isEmpty ? "game" : stem
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe).zip")
             var archivePath = url.path
             do {
+                try? FileManager.default.removeItem(at: tmp)
                 try FileManager.default.copyItem(at: url, to: tmp)
                 archivePath = tmp.path
             } catch {
@@ -76,10 +84,10 @@ final class LibraryModel: ObservableObject {
 struct LibraryView: View {
     @StateObject private var model = LibraryModel()
     @State private var showImporter = false
-    @State private var path: [LibraryItem] = []
+    @State private var activeGame: LibraryItem?
 
     var body: some View {
-        NavigationStack(path: $path) {
+        NavigationStack {
             List {
                 if model.games.isEmpty {
                     Section {
@@ -89,7 +97,7 @@ struct LibraryView: View {
                 }
                 ForEach(model.games) { g in
                     Button {
-                        path.append(g)
+                        activeGame = g
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
@@ -140,6 +148,9 @@ struct LibraryView: View {
             .navigationDestination(for: LibraryItem.self) { g in
                 GameScreen(game: g)
             }
+        }
+        .fullScreenCover(item: $activeGame) { g in
+            GameScreen(game: g)
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.zip], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let u = urls.first {
