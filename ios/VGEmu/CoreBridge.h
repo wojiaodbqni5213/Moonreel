@@ -33,6 +33,8 @@ extern "C" {
 #endif
 NSArray<NSDictionary<NSString *, id> *> *VGScanLibrary(NSString *libraryRoot);
 BOOL VGImportArchive(NSString *archivePath, NSString *libraryRoot, NSString *_Nullable *_Nullable errorOut);
+// 捕获 ObjC 异常（Swift 的 try/catch 抓不到 NSException）
+BOOL VGRunCatchingExceptions(void (^block)(void), NSString *_Nullable *_Nullable errorOut);
 #ifdef __cplusplus
 }
 #endif

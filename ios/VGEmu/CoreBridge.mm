@@ -135,11 +135,29 @@ BOOL VGImportArchive(NSString *archivePath, NSString *libraryRoot, NSString * _N
         if (errorOut) *errorOut = @"invalid arguments";
         return NO;
     }
-    std::string err;
-    LibraryGame out;
-    bool ok = import_archive(std::string(archivePath.UTF8String), std::string(libraryRoot.UTF8String), &out, &err);
-    if (!ok) {
-        if (errorOut) *errorOut = [NSString stringWithUTF8String:err.c_str()] ?: @"import failed";
+    try {
+        std::string err;
+        LibraryGame out;
+        bool ok = import_archive(std::string(archivePath.UTF8String), std::string(libraryRoot.UTF8String), &out, &err);
+        if (!ok) {
+            if (errorOut) *errorOut = [NSString stringWithUTF8String:err.c_str()] ?: @"import failed";
+        }
+        return ok ? YES : NO;
+    } catch (const std::exception &e) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"import exception: %s", e.what()];
+        return NO;
+    } catch (...) {
+        if (errorOut) *errorOut = @"import unknown exception";
+        return NO;
     }
-    return ok ? YES : NO;
+}
+
+BOOL VGRunCatchingExceptions(void (^block)(void), NSString * _Nullable * _Nullable errorOut) {
+    @try {
+        block();
+        return YES;
+    } @catch (NSException *e) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"%@: %@", e.name, e.reason ?: @""];
+        return NO;
+    }
 }

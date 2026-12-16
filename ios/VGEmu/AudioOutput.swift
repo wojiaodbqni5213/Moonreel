@@ -20,29 +20,42 @@ final class AudioOutput {
     }
 
     func start(sampleRate: Double = 44100) {
+        VGLog.write("audio: configure session")
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [])
-        try? session.setActive(true)
+        do {
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+            VGLog.write("audio: session active")
+        } catch {
+            VGLog.write("audio: session error \(error)")
+        }
         guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
-                                      channels: 2, interleaved: true) else {
+                                      channels: 2, interleaved: false) else {
+            VGLog.write("audio: format create failed")
             NSLog("VGEmu: AVAudioFormat create failed")
             return
         }
         format = fmt
-        let node = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, abl -> OSStatus in
-            guard let self else { return noErr }
-            return self.render(frameCount: Int(frameCount), abl: abl)
-        }
-        engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: fmt)
-        sourceNode = node
-        engine.prepare()
-        do {
-            try engine.start()
-            VGLog.write("audio: engine started")
-        } catch {
-            VGLog.write("audio: engine start failed \(error)")
-            NSLog("VGEmu: AVAudioEngine start failed: \(error)")
+        VGLog.write("audio: format ok sr=\(fmt.sampleRate) ch=\(fmt.channelCount) interleaved=\(fmt.isInterleaved)")
+        var nsErr: NSString?
+        let ok = VGRunCatchingExceptions({
+            let node = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, abl -> OSStatus in
+                guard let self else { return noErr }
+                return self.render(frameCount: Int(frameCount), abl: abl)
+            }
+            self.engine.attach(node)
+            self.engine.connect(node, to: self.engine.mainMixerNode, format: fmt)
+            self.sourceNode = node
+            self.engine.prepare()
+            do {
+                try self.engine.start()
+                VGLog.write("audio: engine started")
+            } catch {
+                VGLog.write("audio: engine start error \(error)")
+            }
+        }, &nsErr)
+        if !ok {
+            VGLog.write("audio: exception \((nsErr as String?) ?? "")")
         }
     }
 
