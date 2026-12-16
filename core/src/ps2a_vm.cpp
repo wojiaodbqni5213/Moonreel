@@ -1682,6 +1682,7 @@ int Ps2aVm::step() {
             for (const auto& g : texts[i].glyphs)
                 if (g.active) { glyph_active = true; break; }
         bool click = input_released_set.count(0) || input_released_set.count(20);
+        if (click && message_skip) message_skip = false;  // 快进中点击：取消快进
         bool skip = message_skip || input_held(7) || input_held(8);
         if (glyph_active && !click && !skip) {
             advance_clock(16);
@@ -1693,6 +1694,7 @@ int Ps2aVm::step() {
     // 点击/快进/自动送り完成时落到下面重新执行 0x153 收尾
     if (waiting && slot == wait_slot && pc == wait_pc) {
         bool click = input_released_set.count(0) || input_released_set.count(20);
+        if (click && message_skip) message_skip = false;  // 快进中点击：取消快进并停在本行
         bool skip = input_held(7) || ((message_skip || input_held(8)) && read_skip);
         bool auto_done = false;
         if (!click && !skip && auto_advance) {
@@ -4644,6 +4646,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                 }
                 bool immediate = !effects_enabled;
                 bool released = input_released_set.count(0) != 0 || input_released_set.count(20) != 0;
+                if (released && message_skip) message_skip = false;
                 if (skippable && (immediate || released)) {
                     if (released) {
                         input_released_set.erase(0);
@@ -5258,6 +5261,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             int voice = (int)s32(peek_u32(12));
             MessageWindow* win = (wslot >= 0 && wslot < 8) ? &windows[wslot] : nullptr;
             bool click = input_released_set.count(0) != 0 || input_released_set.count(20) != 0;
+            if (click && message_skip) message_skip = false;  // 快进中点击：取消快进（不再继续跳过）
             // 快进：按住 action 7/8（skip_held），或 0x2eb 快进且允许已读跳过（read_skip）
             bool skip = input_held(7) || ((message_skip || input_held(8)) && read_skip);
             bool done = wait_auto_done || click || skip;
@@ -5567,6 +5571,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                 return 0;
             }
             bool click = input_released_set.count(0) || input_released_set.count(20);
+            if (click && message_skip) message_skip = false;
             bool skip = !effects_enabled || message_skip || input_held(7) || input_held(8);
             if (skippable && (skip || click)) {
                 cancel_image_change(obj_slot);
