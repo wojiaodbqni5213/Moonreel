@@ -1098,3 +1098,9 @@ vgtest library-scan <library_dir>
 - 压缩包：`library.cpp` `find_game_root` 改 BFS（最多 5 层）自动找 `data/pack` 所在根目录（兼容多层嵌套/附带攻略等杂项目录）；RAR/7z 仍明确报不支持（用户下载的 `【PC】幸福噩梦.rar` 为加密头 RAR5，需密码）。
 - 启动方式选择：`CmvsEngine::set_cn_patch(bool)` 控制是否加载 mai/sc、mai/pic；`CoreBridge` `initWithRoot:useCnPatch:`；`LibraryView` 每游戏右侧 ⚙ 菜单切换「运行汉化版/运行原版（日文）」（UserDefaults `vgemu.useCn.<root>` 记忆）。
 - 构建：Codemagic buildId `6b21f473c6d4b32ed3edc85d`，IPA 375,109 字节，桌面 `VGEmu-unsigned.ipa` 已更新。
+
+## 48. 汉化字体日文字形修复 + 碎片效果验证（2026-12-16 10:50）
+- 真机截图显示中文被画成日文字形（宽→寛、广→広、结→結、实→実）：解码用的是汉化表（Unicode 正确），但 iOS 字形光栅仍用 Hiragino（PingFangSC-Regular 查找失败/回退），且字形缓存 key 未区分汉化模式。
+- 修复：`GlyphRaster.mm` 汉化模式优先 `CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, CFSTR("zh-Hans"))`（系统简体中文字体 PingFang SC）；`cmvs_render.cpp` 字形缓存 key 增加 cn 模式位（`size<<33 | cn<<32 | code`）；Windows `player_win32.cpp`/`test_core.cpp` 汉化模式改用 Microsoft YaHei/SimSun。
+- 碎片效果：把 0x2a8 创建逻辑提取为 `Ps2aVm::create_fragment_effect(slot, source, edge, param)`；用桌面测试程序验证：捕获当前帧（capture_valid=1 1280x720）→ 写入对象 29 → `create_fragment_effect(0,29,20,1000)` 生成 2304 块碎片 → 渲染帧可见标题画面碎裂成小方块下落旋转（frag2_25/40.png）。屏幕捕获命令（0x304/0x306/0x3c 等）在正常流程中已被调用且返回有效图。
+- 构建：Codemagic buildId `6b21fb942264dc4e1359285f`，IPA 375,995 字节，桌面已更新。
