@@ -5306,6 +5306,52 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
         case 0x2ef:  // query skipping（cmvs-rs host::input::handle_skipping）：skip 标志或按住 action 7/8
             sys_int[0] = (message_skip || input_held(7) || input_held(8)) ? 1u : 0u;
             return 0;
+        case 0x11d: {  // pixel text measurement：text(4), strref(8) → sys_int[0]=1, [1]=max 行宽(px), [2]=行数, [4]=末行宽(px)
+            int ti = (int)s32(peek_u32(4));
+            std::string bytes;
+            try { bytes = resolve_strref(peek_u32(8)); } catch (const std::exception&) { bytes.clear(); }
+            uint32_t maxw = 0, lines = 1, lastw = 0;
+            if (ti >= 0 && ti < 12 && texts[ti].exists) {
+                const TextObject& t = texts[ti];
+                int cmode = (int)t.cn;
+                int size = t.glyph_size > 0 ? t.glyph_size : 30;
+                int sp = t.spacing[0];
+                int limit = t.area[0] + t.area[2] - sp - size;
+                int x = t.area[0];
+                uint32_t cur = 0;
+                auto nl = [&]() { ++lines; x = t.area[0]; cur = 0; };
+                size_t i = 0;
+                while (i < bytes.size()) {
+                    uint8_t b = (uint8_t)bytes[i];
+                    if (b == 0) break;
+                    if (b == '\\' && i + 1 < bytes.size()) {
+                        char c = bytes[i + 1];
+                        if (c == 'n') { nl(); i += 2; continue; }
+                        if (c == 'c' || c == 't') { i += 2; continue; }
+                        if (c == 'w') { i += 3; continue; }
+                    }
+                    if (text_lead(b, cmode)) {
+                        if (x >= limit) nl();
+                        cur += (uint32_t)(size + sp);
+                        x += size + sp;
+                        if (cur > maxw) maxw = cur;
+                        i += 2;
+                    } else {
+                        if (x >= limit) nl();
+                        cur += (uint32_t)((size >> 1) + sp);
+                        x += (size >> 1) + sp;
+                        if (cur > maxw) maxw = cur;
+                        i += 1;
+                    }
+                }
+                lastw = cur;
+            }
+            sys_int[0] = 1;
+            sys_int[1] = maxw;
+            sys_int[2] = lines;
+            sys_int[4] = lastw;
+            return 0;
+        }
         case 0x11f: {  // text measurement：text(4), strref(8) → sys_int[0]=1, [1]=max, [2]=lines, [4]=last count
             int ti = (int)s32(peek_u32(4));
             std::string bytes;

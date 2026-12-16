@@ -61,6 +61,8 @@ private:
     uint8_t entry_table_[256] = {0};  // 结尾 Init(cmvs[3], MasterKey) 的表，条目数据解密用
     // ---- CPZ6（cmvs-rs format/cpz/cpz6.rs + crypto.rs）----
     bool cpz6_ = false;
+    bool cpz7_ = false;          // CPZ7（青鸟/アオイトリ 等）：索引带 Huffman 压缩的 index_key + md5 校验
+    uint32_t c6_enc_mode_ = 1;   // CPZ7 允许 encryption_mode 0（不加密资源）
     uint32_t c6_key_ = 0, c6_seed_ = 0, c6_digest_[4] = {0};
     uint32_t c6_dircount_ = 0;
     uint8_t c6_table_[256] = {0};
