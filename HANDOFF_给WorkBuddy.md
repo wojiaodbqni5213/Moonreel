@@ -1076,3 +1076,16 @@ vgtest library-scan <library_dir>
 - 导入目录名/清理：`LibraryView` 导入时临时 zip 用原文件名（库目录显示为 `VGEmu_game` 而非 `import_<UUID>`），启动时自动删除旧的 `import_*` 目录。
 - 汉化说明：PC 版 `汉化启动.exe`（= `cmvs32_cn.exe`）加载 `mai.dll`/`mai/sc`/`mai/pic`/`word.mai`，但 `mai/sc/*.ps3` 文本段仍是日文原版（151 个文件均无 GBK 中文），中文文本来自运行期注入/替换（未逆向），因此模拟器目前显示日文；后续可单独研究汉化机制。
 - 构建：Codemagic buildId `6b21e74409111b2fabe1df53`，IPA 338,941 字节，桌面 `VGEmu-unsigned.ipa` 已更新。
+
+## 46. 汉化支持 + 羽毛笔修复（2026-12-16 09:48）
+- 羽毛笔缺失根因：脚本 `intproc` 在等待点击时按 `int[0x8c2]!=0 && bit[arg8]!=0` 调 `0x17a` 设置窗口 child 9（绿色羽毛笔）显示；移植版 VM 中该条件位未命中（a=0）。修复：`set_window_wait_cursor()` 在等待时（`shown=true`）且 `int[0x8c2]!=0` 时直接把 child 9 设为 shown，离开等待隐藏（`ps2a_vm.cpp`）。Windows 渲染验证羽毛笔出现。
+- 汉化原理（逆向 PC 汉化版）：`mai/sc/*.ps3` 是汉化脚本（PS2A，151 个，文本段含原日文 + 追加的中文串，中文用 SJIS 码位表示）；PC 汉化版运行时内存中有一张 65536 项 uint16 的 **SJIS 码→Unicode 映射表**（把约 3000 个码位重映射成简体字，如 0x9388→间、0x899E→华），由 `汉化启动.exe`(cmvs32_cn.exe)/`mai.dll` 使用；`mai/pic/*.pb3.mai` 是 111 张 8bit RGBA PNG 替换图（标题/配置/图标等 UI 汉化）；`word.mai` 为 0/1 标志表（换行/词表，未用）。
+- 实现（core）：
+  - `core/src/cn_sjis_map.inc`：从 PC 进程内存地址 0x5cb20248 导出的 65536 项映射表。
+  - `ps2a_vm.h/.cpp`：`Ps2aImage.cn_text`（load_script_cb 标记 `load_was_cn`）、`TextObject.cn`、`decode_text_bytes`（cn 时按映射表解码）、`glyph_code_to_utf8` + `set_glyph_cn_mode/glyph_cn_mode`。
+  - `cmvs_engine.cpp`：`load_script_cb` 优先读 `root/mai/sc/<name>`；`image_exists/fetch_image` 优先读 `root/mai/pic/<name>.mai`（PNG）。
+  - `core/src/png.cpp` + `include/vgemu/png.h`：最小 PNG 解码器（8bit 非交错，tinfl + 5 种 filter），注意 `TINFL_FLAG_PARSE_ZLIB_HEADER`。
+  - 字形光栅：`player_win32.cpp`/`test_core.cpp`/`ios/VGEmu/GlyphRaster.mm` 改用 `glyph_code_to_utf8`；iOS 汉化模式用 PingFangSC-Regular 字体。
+  - `cmvs_render.cpp`：`draw_text_object` 开头 `set_glyph_cn_mode(t.cn)`。
+- Windows 验证：标题菜单显示中文（开始游戏/继续游戏/系统设置/结束游戏），sky01 对白显示中文（如「那是一间奢华的房间。」「不只是身体从僵硬中恢复，连我一直处于紧张状态的心也变得冷静了下来。」），羽毛笔+等待光标正常。
+- 重建 IPA（Codemagic buildId `6b21ed2595d9f7be6dd98e19`，363,980 字节），桌面 `VGEmu-unsigned.ipa` 已更新；`VGEmu_game.zip`（3.40GB，含 data/music 与 mai/）无需重打。
