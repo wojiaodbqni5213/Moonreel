@@ -33,64 +33,62 @@ static GlyphRaster make_glyph_raster() {
         HFONT font = nullptr;
         HBITMAP bmp = nullptr;
         void* bits = nullptr;
-        int size = -1, dim = 0;
-        bool cn = false;
+        int size = -1, dim_w = 0, dim_h = 0;
+        int mode = 0;
     };
     static GdiState st;
     return [](uint32_t code, int size, GlyphBitmap& out) -> bool {
-        int dim = size + 4;
         if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
-        if (st.size != size || st.dim != dim || st.cn != (glyph_mode() != 0)) {
+        if (st.size != size || st.mode != glyph_mode() || !st.bmp) {
             if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
             if (st.font) { DeleteObject(st.font); st.font = nullptr; }
-            auto mkFont = [&](int h) -> HFONT {
-                if (glyph_mode() != 0) {
-                    // 汉化文本用简体中文字体（MS Gothic 会把部分汉字画成日文字形）
-                    HFONT f = CreateFontW(-h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            if (glyph_mode() != 0) {
+                // 汉化文本用黑体（SimHei）：与汉化补丁 mai.dll / amatsu.dll 的字体一致（原版截图即黑体）
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      DEFAULT_PITCH, L"SimHei");
+                if (!st.font)
+                    st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                                           DEFAULT_PITCH, L"Microsoft YaHei");
-                    if (!f)
-                        f = CreateFontW(-h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                        DEFAULT_PITCH, L"SimSun");
-                    return f;
-                }
-                HFONT f = CreateFontW(-h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
+                if (!st.font)
+                    st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                          DEFAULT_PITCH, L"SimSun");
+            } else {
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                                       FIXED_PITCH | FF_MODERN, L"MS Gothic");
-                if (!f)
-                    f = CreateFontW(-h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                    DEFAULT_PITCH, L"MS Gothic");
-                return f;
-            };
-            st.font = mkFont(size);
-            // GDI 字体（尤其微软雅黑）在 lfHeight=-size 时实际单元格高度 tmHeight 常明显大于 size，
-            // 按 (2,2) 画进 size+4 的位图会把字的底部裁掉一截 → 按比例缩小字号使单元格高度≈size
+                if (!st.font)
+                    st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                          DEFAULT_PITCH, L"MS Gothic");
+            }
+            // GDI 字体（尤其微软雅黑）在 lfHeight=-size 时实际单元格高度 tmHeight 明显大于 size（如 -28 → 36+），
+            // 位图高度按 tmHeight+4 给足，字形大小与原版一致（不再缩字号）；宽度仍按 size+4
+            int tm_h = size;
             if (st.font) {
                 TEXTMETRICW tm{};
                 HGDIOBJ of = SelectObject(st.dc, st.font);
                 GetTextMetricsW(st.dc, &tm);
                 SelectObject(st.dc, of);
-                if (tm.tmHeight > size) {
-                    int adj = (int)((double)size * (double)size / (double)tm.tmHeight + 0.5);
-                    if (adj < 6) adj = 6;
-                    HFONT f2 = mkFont(adj);
-                    if (f2) { DeleteObject(st.font); st.font = f2; }
-                }
+                if (tm.tmHeight > tm_h) tm_h = tm.tmHeight;
             }
-            st.cn = (glyph_mode() != 0);
+            int dim_w = size + 4;
+            int dim_h = tm_h + 4;
+            st.mode = glyph_mode();
             BITMAPINFO bi;
             std::memset(&bi, 0, sizeof(bi));
             bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bi.bmiHeader.biWidth = dim;
-            bi.bmiHeader.biHeight = -dim;
+            bi.bmiHeader.biWidth = dim_w;
+            bi.bmiHeader.biHeight = -dim_h;
             bi.bmiHeader.biPlanes = 1;
             bi.bmiHeader.biBitCount = 32;
             bi.bmiHeader.biCompression = BI_RGB;
             st.bmp = CreateDIBSection(st.dc, &bi, DIB_RGB_COLORS, &st.bits, nullptr, 0);
             st.size = size;
-            st.dim = dim;
+            st.dim_w = dim_w;
+            st.dim_h = dim_h;
         }
         if (!st.bmp) return false;
         wchar_t wc[8] = {0};
@@ -100,18 +98,18 @@ static GlyphRaster make_glyph_raster() {
         if (wn <= 0) return false;
         HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
         HGDIOBJ oldfont = SelectObject(st.dc, st.font);
-        RECT rc = {0, 0, dim, dim};
+        RECT rc = {0, 0, st.dim_w, st.dim_h};
         HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
         FillRect(st.dc, &rc, black);
         SetBkMode(st.dc, TRANSPARENT);
         SetTextColor(st.dc, RGB(255, 255, 255));
         TextOutW(st.dc, 2, 2, wc, wn);
         GdiFlush();
-        out.width = dim;
-        out.height = dim;
-        out.alpha.resize((size_t)dim * (size_t)dim);
+        out.width = st.dim_w;
+        out.height = st.dim_h;
+        out.alpha.resize((size_t)st.dim_w * (size_t)st.dim_h);
         const uint8_t* px = (const uint8_t*)st.bits;
-        for (int i = 0; i < dim * dim; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
+        for (int i = 0; i < st.dim_w * st.dim_h; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
         SelectObject(st.dc, oldfont);
         SelectObject(st.dc, oldbmp);
         return true;

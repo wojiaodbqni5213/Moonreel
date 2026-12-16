@@ -1273,3 +1273,12 @@ vgtest library-scan <library_dir>
 - 根因：Windows GDI 字形光栅（`core/tests/test_core.cpp` 与 `core/tools/player_win32.cpp` 的 `make_glyph_raster`）用 `CreateFontW(-size,…,"Microsoft YaHei")`，GDI 对微软雅黑在 lfHeight=-size 时实际单元格高度 `tmHeight` 明显大于 size（size=28 时约 36+），而位图固定 `dim = size+4`、`TextOutW` 画在 (2,2) → 字形墨迹行 8..35 超出位图底部 32 行被裁。实测字形 bitmap：修复前 ink_rows=8..31（顶到末行），修复后 8..28。天津罪 CN（size=30）同样有轻微裁切，一并修好。iOS CoreText 光栅按基线定位、截图正常，不受影响。
 - 修复：两种 GDI 光栅创建字体后 `GetTextMetricsW` 测 `tmHeight`，若 `> size` 则按比例重算字号 `adj = round(size*size/tmHeight)` 重建字体使单元格高度≈size（CN 用雅黑/SimSun，日文用 MS Gothic，逻辑相同）。验证：vgtest 默认流程跑到该句（frame 238）截帧文字完整；`VG_DBG_GLYPH=1` 打印字形 bitmap 墨迹行范围（`glyph[1] … bmp=32x32 ink_rows=8..28`）；天津罪 CN ink_rows 6..28/34 完整。`core/build/vgplayer.exe` 与 `core/build/vgtest.exe` 已重建。
 - 测试辅助：`VG_DUMP_OBJS=1` 现在还会打印 `win[i] exists/visible/hidden/text/shown/op` 与 `text[i] exists/visible/cn/size/glyphs/raw_len/content`；`VG_DBG_GLYPH=1` 打印前 4 个字形的 code/size/bitmap 尺寸/墨迹行范围/坐标。
+
+## 62. 修正汉化字体：Windows 改用黑体 SimHei + 位图高度给足（与原版一致，不再缩字号）（2026-12-17 00:35）
+- 用户对比截图（原版汉化启动.exe vs VGEmu Player，同一句「那是一间奢华的房间。」）：我们的字更小、更细（像雅黑 Regular），原版是**黑体（SimHei）**、笔画粗、字更大。
+- 依据：汉化补丁 `mai.dll` 里有 `SimHei / @SimHei / 微软雅黑 / 黑体 / 宋体`；天津罪 `amatsu.dll` 内嵌字体串 `RegularSimHeiEx … FontCreator` → 两个汉化组的正文都是黑体。
+- 改动（`core/tests/test_core.cpp`、`core/tools/player_win32.cpp` 的 GDI 光栅）：
+  - CN 模式字体改 `CreateFontW(-size,…,L"SimHei")`（回退 Microsoft YaHei → SimSun）；日文模式仍 MS Gothic。
+  - 撤销上一节的「按 tmHeight 缩小字号」：恢复 `-size` 原字号（与原版一致），改为**把字形位图高度给足** `dim_h = max(size, tmHeight) + 4`（SimHei 在 -28 时 tmHeight=28 → 位图 32×32，墨迹行 3..28 完整；雅黑若被回退使用则 tmHeight≈36 → 32×40 不裁切）。宽度仍 `size+4`；渲染器按 `pg.x-2, pg.y-2` 贴图不变。
+- 验证：ハピメア汉化「给我戴上眼镜的女孩子坐在床上看着我。」截帧为黑体、字高≈26px（原版 38px@1922 宽 ÷1.5 ≈ 25.3px ✓）、墨迹 3..28 完整；天津罪汉化「又或者说，一个蛋又可以孵出另一个蛋……」黑体完整。
+- 产物：`core/build/vgtest.exe`、`core/build/vgplayer_new.exe`（旧 `vgplayer.exe` 当时正被用户运行占用无法覆盖，关闭播放器后改名替换即可）。iOS 端仍用系统 PingFang（iOS 无 SimHei；如需更接近可后续打包字体）。
