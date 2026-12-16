@@ -1177,7 +1177,7 @@ static void draw_glyphs(const std::vector<DrawGlyph>& glyphs, int pos_x, int pos
                         const GlyphRaster& glyph, std::unordered_map<uint64_t, GlyphBitmap>& cache) {
     if (glyphs.empty()) return;
     auto fetch_glyph = [&](uint32_t code, int size) -> const GlyphBitmap& {
-        uint64_t key = ((uint64_t)(uint32_t)size << 32) | code;
+        uint64_t key = ((uint64_t)(uint32_t)size << 33) | ((uint64_t)(glyph_cn_mode() ? 1u : 0u) << 32) | code;
         auto it = cache.find(key);
         if (it == cache.end()) {
             GlyphBitmap gb;

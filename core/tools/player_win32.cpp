@@ -34,21 +34,34 @@ static GlyphRaster make_glyph_raster() {
         HBITMAP bmp = nullptr;
         void* bits = nullptr;
         int size = -1, dim = 0;
+        bool cn = false;
     };
     static GdiState st;
     return [](uint32_t code, int size, GlyphBitmap& out) -> bool {
         int dim = size + 4;
         if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
-        if (st.size != size || st.dim != dim) {
+        if (st.size != size || st.dim != dim || st.cn != glyph_cn_mode()) {
             if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
             if (st.font) { DeleteObject(st.font); st.font = nullptr; }
-            st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
-                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                  FIXED_PITCH | FF_MODERN, L"MS Gothic");
-            if (!st.font)
+            if (glyph_cn_mode()) {
+                // 汉化文本用简体中文字体（MS Gothic 会把部分汉字画成日文字形）
                 st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                      DEFAULT_PITCH, L"MS Gothic");
+                                      DEFAULT_PITCH, L"Microsoft YaHei");
+                if (!st.font)
+                    st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                          DEFAULT_PITCH, L"SimSun");
+            } else {
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      FIXED_PITCH | FF_MODERN, L"MS Gothic");
+                if (!st.font)
+                    st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                          DEFAULT_PITCH, L"MS Gothic");
+            }
+            st.cn = glyph_cn_mode();
             BITMAPINFO bi;
             std::memset(&bi, 0, sizeof(bi));
             bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);

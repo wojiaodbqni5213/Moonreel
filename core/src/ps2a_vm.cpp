@@ -4149,6 +4149,75 @@ bool Ps2aVm::handle_button_input(uint16_t cmd, int nargs) {
     return true;
 }
 
+void Ps2aVm::create_fragment_effect(int slot, int source, uint32_t edge, uint32_t param) {
+            if (slot < 0 || slot >= 4) return;
+            auto it = (source >= 0 && source <= 255) ? objects.find(source) : objects.end();
+            if (it == objects.end()) return;
+            const Image* img = vm_obj_image(it->second);
+            uint32_t size0 = (img && img->width > 0) ? (uint32_t)img->width : 0u;
+            uint32_t size1 = (img && img->height > 0) ? (uint32_t)img->height : 0u;
+            uint32_t cols = (size0 + 19) / 20, rows = (size1 + 19) / 20;
+            if (std::getenv("VG_TRACE_FLAGS"))
+                std::fprintf(stderr, "[0x2a8] sys=%llu slot=%d source=%d edge=%u param=%u img=%dx%d\n",
+                             (unsigned long long)sys_calls, slot, source, edge, param, (int)size0, (int)size1);
+            if ((uint64_t)cols * (uint64_t)rows > 16384 || edge == 0 || edge > 32767 || size0 > 32767 ||
+                size1 > 32767) {
+                return;
+            }
+            Ps2aVm::FragmentEffect eff;
+            eff.exists = true;
+            eff.parameters[0] = edge;
+            eff.parameters[1] = param;
+            eff.fragments.reserve((size_t)cols * (size_t)rows);
+            int32_t center = (int32_t)(edge >> 1);
+            for (uint32_t row = 0; row < rows; ++row) {
+                for (uint32_t col = 0; col < cols; ++col) {
+                    uint32_t x = col * edge, y = row * edge;
+                    float direction = (float)(next_random() % 100) / 10.0f - 5.0f + 180.0f + 270.0f;
+                    if (direction >= 360.0f) direction -= 360.0f;
+                    uint32_t delay = 70u * (rows - row) + next_random() % 60u;
+                    float speed = (float)(next_random() % 100) / 100.0f - 0.5f + 4.0f;
+                    float drift_step = (float)(next_random() % 100) / 50.0f - 1.0f;
+                    Ps2aVm::Fragment f;
+                    f.words[0] = 1;
+                    f.words[1] = (uint32_t)eff.fragments.size();
+                    f.words[2] = delay;
+                    f.words[3] = (uint32_t)((int32_t)x + center);
+                    f.words[4] = (uint32_t)((int32_t)y + center);
+                    f.words[5] = f32_bits(direction);
+                    f.words[6] = f32_bits(speed);
+                    f.words[7] = 0;
+                    f.words[8] = f32_bits(drift_step);
+                    f.object = SceneObject{};
+                    f.object.shown = true;
+                    f.object.flags = 0;
+                    f.object.has_draw = true;
+                    ObjDrawState d;
+                    d.words[2] = x;
+                    d.words[3] = y;
+                    d.words[4] = edge;
+                    d.words[5] = edge;
+                    d.words[6] = (uint32_t)center;
+                    d.words[7] = (uint32_t)center;
+                    d.words[8] = (uint32_t)((int32_t)x + center);
+                    d.words[9] = (uint32_t)((int32_t)y + center);
+                    d.words[10] = 16;
+                    f.object.draw = d;
+                    f.object.logical_size[0] = (int32_t)size0;
+                    f.object.logical_size[1] = (int32_t)size1;
+                    eff.fragments.push_back(std::move(f));
+                }
+            }
+            release_effect_slot(slot);
+            SceneObject pool = std::move(it->second);
+            objects.erase(it);
+            pool.logical_size[0] = (int32_t)size0;
+            pool.logical_size[1] = (int32_t)size1;
+            eff.pool = std::move(pool);
+            fragment_effects[slot] = std::move(eff);
+            return;
+}
+
 int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
     if (std::getenv("VG_TRACE_ALL")) {
         std::fprintf(stderr, "[ALL %llu pc=%#x] cmd=%#x n=%d", (unsigned long long)sys_calls, sys_pc, cmd, nargs);
@@ -4601,6 +4670,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
         }
         // ---- 屏幕捕获（0x304 请求 / 0x305 释放 / 0x306 查询 / 0x3c 交给对象 / 0x3d,0x3e 立即读当前帧）----
         case 0x304:
+            if (std::getenv("VG_TRACE_FLAGS")) std::fprintf(stderr, "[cap 0x304] sys=%llu pc=%#x request\n", (unsigned long long)sys_calls, sys_pc);
             capture_requested = true;
             return 0;
         case 0x305:
@@ -4610,11 +4680,13 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             return 0;
         case 0x306:
             sys_int[0] = capture_valid ? 1u : 0u;
+            if (std::getenv("VG_TRACE_FLAGS")) std::fprintf(stderr, "[cap 0x306] sys=%llu pc=%#x valid=%d\n", (unsigned long long)sys_calls, sys_pc, (int)capture_valid);
             return 0;
         case 0x3c: {
             int sl = (int)s32(peek_u32(4));
             int child = (int)s32(peek_u32(8));
             auto it = objects.find(sl);
+            if (std::getenv("VG_TRACE_FLAGS")) std::fprintf(stderr, "[cap 0x3c] sys=%llu pc=%#x slot=%d child=%d obj=%d cap=%d\n", (unsigned long long)sys_calls, sys_pc, sl, child, (int)(it != objects.end()), (int)capture_valid);
             if (child < 0 && it != objects.end() && capture_valid && capture_image.width > 0) {
                 it->second.inline_img = capture_image;
                 it->second.has_image = false;
@@ -5363,74 +5435,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
         }
         case 0x2a8: {  // 图像碎片：slot(4), source(8), edge(12), param(16)
             auto arg = [&](int k) { return nargs > k ? peek_u32(4 + k * 4) : 0u; };
-            int slot = (int)s32(arg(0));
-            int source = (int)s32(arg(1));
-            uint32_t edge = arg(2), param = arg(3);
-            if (slot < 0 || slot >= 4) return 0;
-            auto it = (source >= 0 && source <= 255) ? objects.find(source) : objects.end();
-            if (it == objects.end()) return 0;
-            const Image* img = vm_obj_image(it->second);
-            uint32_t size0 = (img && img->width > 0) ? (uint32_t)img->width : 0u;
-            uint32_t size1 = (img && img->height > 0) ? (uint32_t)img->height : 0u;
-            uint32_t cols = (size0 + 19) / 20, rows = (size1 + 19) / 20;
-            if (std::getenv("VG_TRACE_FLAGS"))
-                std::fprintf(stderr, "[0x2a8] sys=%llu slot=%d source=%d edge=%u param=%u img=%dx%d\n",
-                             (unsigned long long)sys_calls, slot, source, edge, param, (int)size0, (int)size1);
-            if ((uint64_t)cols * (uint64_t)rows > 16384 || edge == 0 || edge > 32767 || size0 > 32767 ||
-                size1 > 32767) {
-                return 0;
-            }
-            Ps2aVm::FragmentEffect eff;
-            eff.exists = true;
-            eff.parameters[0] = edge;
-            eff.parameters[1] = param;
-            eff.fragments.reserve((size_t)cols * (size_t)rows);
-            int32_t center = (int32_t)(edge >> 1);
-            for (uint32_t row = 0; row < rows; ++row) {
-                for (uint32_t col = 0; col < cols; ++col) {
-                    uint32_t x = col * edge, y = row * edge;
-                    float direction = (float)(next_random() % 100) / 10.0f - 5.0f + 180.0f + 270.0f;
-                    if (direction >= 360.0f) direction -= 360.0f;
-                    uint32_t delay = 70u * (rows - row) + next_random() % 60u;
-                    float speed = (float)(next_random() % 100) / 100.0f - 0.5f + 4.0f;
-                    float drift_step = (float)(next_random() % 100) / 50.0f - 1.0f;
-                    Ps2aVm::Fragment f;
-                    f.words[0] = 1;
-                    f.words[1] = (uint32_t)eff.fragments.size();
-                    f.words[2] = delay;
-                    f.words[3] = (uint32_t)((int32_t)x + center);
-                    f.words[4] = (uint32_t)((int32_t)y + center);
-                    f.words[5] = f32_bits(direction);
-                    f.words[6] = f32_bits(speed);
-                    f.words[7] = 0;
-                    f.words[8] = f32_bits(drift_step);
-                    f.object = SceneObject{};
-                    f.object.shown = true;
-                    f.object.flags = 0;
-                    f.object.has_draw = true;
-                    ObjDrawState d;
-                    d.words[2] = x;
-                    d.words[3] = y;
-                    d.words[4] = edge;
-                    d.words[5] = edge;
-                    d.words[6] = (uint32_t)center;
-                    d.words[7] = (uint32_t)center;
-                    d.words[8] = (uint32_t)((int32_t)x + center);
-                    d.words[9] = (uint32_t)((int32_t)y + center);
-                    d.words[10] = 16;
-                    f.object.draw = d;
-                    f.object.logical_size[0] = (int32_t)size0;
-                    f.object.logical_size[1] = (int32_t)size1;
-                    eff.fragments.push_back(std::move(f));
-                }
-            }
-            release_effect_slot(slot);
-            SceneObject pool = std::move(it->second);
-            objects.erase(it);
-            pool.logical_size[0] = (int32_t)size0;
-            pool.logical_size[1] = (int32_t)size1;
-            eff.pool = std::move(pool);
-            fragment_effects[slot] = std::move(eff);
+            create_fragment_effect((int)s32(arg(0)), (int)s32(arg(1)), arg(2), arg(3));
             return 0;
         }
         case 0x2ae: {  // 查询碎片效果是否完成：slot(4)；结果 0=未完成 / 0xffffffff=完成

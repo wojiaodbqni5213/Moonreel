@@ -658,6 +658,8 @@ public:
     FallingEffect falling_effects[4];
     FragmentEffect fragment_effects[4];
     void advance_effects(uint32_t ms);
+    // 0x2a8 图像碎片效果创建（从 source 对象取图切碎；供 handle_system 与测试调用）
+    void create_fragment_effect(int slot, int source, uint32_t edge, uint32_t param);
     void release_effect_slot(int slot);
     bool effect_slot_used(int slot) const;
     uint32_t next_random() {
