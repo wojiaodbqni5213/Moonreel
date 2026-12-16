@@ -276,6 +276,161 @@ const CpzEntry* CpzArchive::find(const std::string& name, const std::string& dir
     return nullptr;
 }
 
+// ================= CPZ6（cmvs-rs format/cpz/cpz6.rs + crypto.rs 移植） =================
+const uint8_t kC6TableBytes[96] = {
+    0x89, 0xf0, 0x90, 0xcd, 0x82, 0xb7, 0x82, 0xe9, 0x88, 0xab, 0x82, 0xa2, 0x8e, 0x71, 0x82, 0xcd,
+    0x83, 0x8a, 0x83, 0x52, 0x82, 0xaa, 0x82, 0xa8, 0x8e, 0x64, 0x92, 0x75, 0x82, 0xab, 0x82, 0xb5,
+    0x82, 0xbf, 0x82, 0xe1, 0x82, 0xa2, 0x82, 0xdc, 0x82, 0xb7, 0x81, 0x42, 0x8e, 0xf4, 0x82, 0xed,
+    0x82, 0xea, 0x82, 0xbf, 0x82, 0xe1, 0x82, 0xa2, 0x82, 0xdc, 0x82, 0xb7, 0x82, 0xe6, 0x81, 0x60,
+    0x81, 0x41, 0x82, 0xc6, 0x82, 0xa2, 0x82, 0xa4, 0x82, 0xa9, 0x82, 0xe0, 0x82, 0xa4, 0x8e, 0xf4,
+    0x82, 0xc1, 0x82, 0xbf, 0x82, 0xe1, 0x82, 0xa2, 0x82, 0xdc, 0x82, 0xb5, 0x82, 0xbd, 0x81, 0xf4,
+};
+
+void c6_compress(const uint32_t init[4], const uint32_t block[16], uint32_t out[4]) {
+    static const uint32_t K[64] = {
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    };
+    static const int S1[4] = {7, 12, 17, 22}, S2[4] = {5, 9, 14, 20}, S3[4] = {4, 11, 16, 23}, S4[4] = {6, 10, 15, 21};
+    uint32_t a = init[0], b = init[1], c = init[2], d = init[3];
+    for (int i = 0; i < 64; ++i) {
+        uint32_t f;
+        int g, sh;
+        if (i < 16) { f = d ^ (b & (c ^ d)); g = i; sh = S1[i & 3]; }
+        else if (i < 32) { f = c ^ (d & (b ^ c)); g = (5 * i + 1) & 15; sh = S2[i & 3]; }
+        else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) & 15; sh = S3[i & 3]; }
+        else { f = c ^ (b | ~d); g = (7 * i) & 15; sh = S4[i & 3]; }
+        uint32_t next = rotl(a + f + K[i] + block[g], sh) + b;
+        a = d; d = c; c = b; b = next;
+    }
+    out[0] = a + init[0]; out[1] = b + init[1]; out[2] = c + init[2]; out[3] = d + init[3];
+}
+
+void c6_custom_digest(const uint32_t input[4], const uint32_t init[4], uint32_t out[4]) {
+    uint32_t block[16] = {0};
+    for (int i = 0; i < 4; ++i) block[i] = input[i];
+    block[4] = 0x80;
+    block[14] = 128;
+    c6_compress(init, block, out);
+}
+
+void c6_digest(const uint32_t input[4], uint32_t out[4]) {
+    static const uint32_t init[4] = {0xc74a2b01, 0xe7c8ab8f, 0xd8bedc4e, 0x7302a4c5};
+    uint32_t st[4];
+    c6_custom_digest(input, init, st);
+    out[0] = st[3]; out[1] = st[1]; out[2] = st[2]; out[3] = st[0];
+}
+
+void c6_table(uint32_t key, uint32_t seed, uint8_t table[256]) {
+    for (int i = 0; i < 256; ++i) table[i] = (uint8_t)i;
+    for (int n = 0; n < 256; ++n) {
+        std::swap(table[(key >> 16) & 255], table[key & 255]);
+        std::swap(table[(key >> 8) & 255], table[(key >> 24) & 255]);
+        key = rotr(key, 2) * 0x1a74f195u + seed;
+    }
+}
+
+void c6_outer_index(uint8_t* data, size_t len, uint32_t key) {
+    key ^= 0x3795b39au;
+    uint32_t table[24];
+    for (int i = 0; i < 24; ++i) table[i] = rd32(kC6TableBytes + 4 * i) - key;
+    int shift = (int)(((key ^ (key >> 8) ^ (key >> 16) ^ (key >> 24) ^ 0xfffffffbu) & 15) + 7);
+    int flag = 5;
+    size_t n4 = len / 4;
+    for (size_t n = 0; n < n4; ++n) {
+        uint8_t* p = data + n * 4;
+        uint32_t v = rotr((rd32(p) ^ table[flag]) + 0x784c5062u, shift) + 0x01010101u;
+        wr32(p, v);
+        flag = (flag + 1) % 24;
+    }
+    for (size_t i = n4 * 4; i < len; ++i) {
+        int sh = (int)(i % 4);
+        data[i] = (uint8_t)((data[i] ^ ((table[flag] >> (4 * sh)) & 0xff)) - 0x7d);
+        flag = (flag + 1) % 24;
+    }
+}
+
+void c6_substitute(uint8_t* data, size_t len, uint32_t key, uint32_t seed, uint8_t x) {
+    uint8_t table[256];
+    c6_table(key, seed, table);
+    for (size_t i = 0; i < len; ++i) data[i] = table[data[i] ^ x];
+}
+
+void c6_dir_index(uint8_t* data, size_t len, const uint32_t digest[4], uint32_t key) {
+    c6_substitute(data, len, key, digest[1], 0x3a);
+    uint32_t dk[4] = {digest[0] ^ (key + 0x76a3bf29u), key ^ digest[1], digest[2] ^ (key + 0x10000000u), key ^ digest[3]};
+    uint32_t seed = 0x76548aefu;
+    int flag = 0;
+    size_t n4 = len / 4;
+    for (size_t n = 0; n < n4; ++n) {
+        uint8_t* p = data + n * 4;
+        uint32_t v = rotl((rd32(p) ^ dk[flag]) - 0x4a91c262u, 3) - seed;
+        wr32(p, v);
+        seed += 0x10fb562au;
+        flag = (flag + 1) & 3;
+    }
+    for (size_t i = n4 * 4; i < len; ++i) {
+        data[i] = (uint8_t)((data[i] ^ (uint8_t)(dk[flag] >> 6)) + 0x37);
+        flag = (flag + 1) & 3;
+    }
+}
+
+void c6_file_index(uint8_t* data, size_t len, uint32_t directory, const uint32_t digest[4], uint32_t key) {
+    c6_substitute(data, len, key, digest[2], 0x7e);
+    uint32_t fk[4] = {directory ^ digest[0], (directory + 0x11003322u) ^ digest[1], directory ^ digest[2],
+                      (directory + 0x34216785u) ^ digest[3]};
+    uint32_t seed = 0x2a65cb4fu;
+    int flag = 0;
+    size_t n4 = len / 4;
+    for (size_t n = 0; n < n4; ++n) {
+        uint8_t* p = data + n * 4;
+        uint32_t v = rotl((rd32(p) ^ fk[flag]) - seed, 2) + 0x37a19e8bu;
+        wr32(p, v);
+        seed -= 0x0139fa9bu;
+        flag = (flag + 1) & 3;
+    }
+    for (size_t i = n4 * 4; i < len; ++i) {
+        data[i] = (uint8_t)((data[i] ^ (uint8_t)(fk[flag] >> 4)) + 3);
+        flag = (flag + 1) & 3;
+    }
+}
+
+void c6_resource_decrypt(uint8_t* data, size_t len, const uint32_t digest[4], const uint8_t table[256],
+                         const uint32_t base[16], uint32_t seed) {
+    uint32_t dec[16], dec_shr[16];
+    for (int i = 0; i < 16; ++i) dec[i] = base[i] ^ seed;
+    for (int i = 0; i < 16; ++i) dec_shr[i] = dec[(i + 10) & 15] >> 1;
+    uint32_t key = 0x2748c39eu;
+    size_t n64 = len / 64;
+    for (size_t b = 0; b < n64; ++b) {
+        uint8_t* blk = data + b * 64;
+        for (int i = 0; i < 16; ++i) {
+            uint8_t* p = blk + i * 4;
+            uint32_t raw = rd32(p);
+            uint32_t v = ((dec_shr[i] ^ dec[(key >> 6) & 15] ^ raw) - seed) ^ digest[key & 3];
+            wr32(p, v);
+            key = key + seed + v;
+        }
+    }
+    size_t off = n64 * 64;
+    size_t nw = (len - off) / 4;
+    for (size_t i = 0; i < nw; ++i) {
+        uint8_t* p = data + off + i * 4;
+        uint32_t raw = rd32(p);
+        uint32_t v = ((dec_shr[i] ^ dec[(key >> 6) & 15] ^ raw) - seed) ^ digest[key & 3];
+        wr32(p, v);
+        key = key + seed + v;
+    }
+    for (size_t i = off + nw * 4; i < len; ++i) data[i] = table[data[i] ^ 0xae];
+}
+
+
 bool CpzArchive::open(const std::string& path, std::string* err) {
     close();
     fp_ = open_file_utf8(path, "rb");
@@ -286,6 +441,109 @@ bool CpzArchive::open(const std::string& path, std::string* err) {
     uint8_t hb[0x40];
     if (file_len < 0x40 || fread(hb, 1, 0x40, fp_) != 0x40) { if (err) *err = "short header"; close(); return false; }
     if (memcmp(hb, "CPZ5", 4) != 0 && memcmp(hb, "CPZ6", 4) != 0) { if (err) *err = "not CPZ"; close(); return false; }
+    if (memcmp(hb, "CPZ6", 4) == 0) {
+        cpz6_ = true;
+        hdr_.version = 6;
+        uint32_t dir_count = rd32(hb + 4) ^ 0xfe3a53dau;
+        uint32_t dir_bytes = rd32(hb + 8) ^ 0x37f298e8u;
+        uint32_t file_bytes = rd32(hb + 12) ^ 0x7a6f3a2du;
+        uint32_t enc_mode = rd32(hb + 52) ^ 0xfb73a956u;
+        uint64_t data_off = 64ull + (uint64_t)dir_bytes + (uint64_t)file_bytes;
+        if (enc_mode != 1 || data_off > (uint64_t)file_len || dir_bytes > (1u << 30) || file_bytes > (1u << 30) ||
+            (uint64_t)dir_count * 17 > (uint64_t)dir_bytes) {
+            if (err) *err = "bad CPZ6 header";
+            close();
+            return false;
+        }
+        static const uint32_t masks[4] = {0x43de7c1au, 0xcc65f416u, 0xd016a93du, 0x97a3ba9bu};
+        uint32_t input[4];
+        for (int i = 0; i < 4; ++i) input[i] = rd32(hb + 32 + 4 * i) ^ masks[i];
+        uint32_t hash[4];
+        c6_digest(input, hash);
+        std::swap(hash[0], hash[2]);
+        std::swap(hash[2], hash[3]);
+        hash[0] ^= 0x45a76c2fu;
+        hash[1] -= 0x5ba17fcbu;
+        hash[2] ^= 0x79abe8adu;
+        hash[3] -= 0x1c08561bu;
+        c6_key_ = rd32(hb + 48) ^ 0xae7d39b7u;
+        c6_seed_ = rotr(rd32(hb + 56) ^ 0x37acf832u, 5) * 0x7da8f173u + 0x13712765u;
+        for (int i = 0; i < 4; ++i) c6_digest_[i] = hash[i];
+        c6_dircount_ = dir_count;
+        c6_table(c6_digest_[3], c6_key_, c6_table_);
+        uint8_t key_bytes[64];
+        uint8_t shift_byte = (uint8_t)(c6_digest_[1] >> 2);
+        for (int i = 0; i < 64; ++i) key_bytes[i] = (uint8_t)(shift_byte ^ c6_table_[kC6TableBytes[i]]);
+        for (int i = 0; i < 16; ++i) c6_base_[i] = rd32(key_bytes + 4 * i);
+
+        std::vector<uint8_t> idx((size_t)dir_bytes + (size_t)file_bytes);
+        if (!idx.empty() && fread(idx.data(), 1, idx.size(), fp_) != idx.size()) {
+            if (err) *err = "short CPZ6 index";
+            close();
+            return false;
+        }
+        c6_outer_index(idx.data(), idx.size(), c6_key_);
+        uint8_t* dirs = idx.data();
+        uint8_t* files = idx.data() + dir_bytes;
+        c6_dir_index(dirs, dir_bytes, c6_digest_, c6_key_);
+
+        struct D6 { uint32_t count, offset, key; std::string name; };
+        std::vector<D6> ds;
+        size_t off = 0;
+        for (uint32_t i = 0; i < dir_count; ++i) {
+            if (off + 16 > dir_bytes) { if (err) *err = "bad CPZ6 dir"; close(); return false; }
+            uint32_t rl = rd32(dirs + off);
+            if (rl < 17 || off + rl > dir_bytes) { if (err) *err = "bad CPZ6 dir record"; close(); return false; }
+            D6 d;
+            d.count = rd32(dirs + off + 4);
+            d.offset = rd32(dirs + off + 8);
+            d.key = rd32(dirs + off + 12);
+            size_t ne = off + 16;
+            while (ne < off + rl && dirs[ne] != 0) ++ne;
+            d.name.assign((const char*)dirs + off + 16, ne - (off + 16));
+            ds.push_back(std::move(d));
+            off += rl;
+        }
+        if (off != dir_bytes) { if (err) *err = "bad CPZ6 dir size"; close(); return false; }
+        for (size_t di = 0; di < ds.size(); ++di) {
+            uint32_t start = ds[di].offset;
+            uint32_t end = (di + 1 < ds.size()) ? ds[di + 1].offset : file_bytes;
+            if (start > end || end > file_bytes || (uint64_t)ds[di].count * 25 > (uint64_t)(end - start)) {
+                if (err) *err = "bad CPZ6 file index";
+                close();
+                return false;
+            }
+            uint8_t* block = files + start;
+            size_t blen = (size_t)(end - start);
+            c6_file_index(block, blen, ds[di].key, c6_digest_, c6_key_);
+            CpzDir cd;
+            cd.name = ds[di].name;
+            cd.key = ds[di].key;
+            size_t co = 0;
+            for (uint32_t j = 0; j < ds[di].count; ++j) {
+                if (co + 25 > blen) { if (err) *err = "bad CPZ6 entry"; close(); return false; }
+                uint32_t rl = rd32(block + co);
+                if (rl < 25 || co + rl > blen) { if (err) *err = "bad CPZ6 entry record"; close(); return false; }
+                CpzEntry e;
+                size_t ne = co + 24;
+                while (ne < co + rl && block[ne] != 0) ++ne;
+                e.name.assign((const char*)block + co + 24, ne - (co + 24));
+                uint64_t rel = (uint64_t)rd32(block + co + 4) | ((uint64_t)rd32(block + co + 8) << 32);
+                e.size = rd32(block + co + 12);
+                e.checksum = rd32(block + co + 16);
+                e.ekey = rd32(block + co + 20);
+                e.dkey = ds[di].key;
+                e.offset = data_off + rel;
+                e.dir = cd.name;
+                if (e.offset + (uint64_t)e.size > (uint64_t)file_len) { if (err) *err = "CPZ6 entry out of range"; close(); return false; }
+                cd.files.push_back(std::move(e));
+                co += rl;
+            }
+            if (co != blen) { if (err) *err = "bad CPZ6 file count"; close(); return false; }
+            dirs_.push_back(std::move(cd));
+        }
+        return true;
+    }
     hdr_.version = hb[3] - '0';
     hdr_.dir_count = (-0x1C5AC27) ^ (uint32_t)(int32_t)rd32(hb + 4);
     hdr_.dir_entries_size = 0x37F298E7 ^ rd32(hb + 8);
@@ -379,8 +637,14 @@ bool CpzArchive::extract(const CpzEntry& e, std::vector<uint8_t>& out) const {
     out.resize(e.size);
     if (fseek(fp_, (long)e.offset, SEEK_SET) != 0) return false;
     if (e.size && fread(out.data(), 1, e.size, fp_) != e.size) return false;
-    uint32_t k = (((hdr_.master_key ^ e.ekey) + hdr_.dir_count) - kEntrySubKey);
-    decrypt_entry(out.data(), out.size(), cmvs_, k, entry_table_);
+    if (cpz6_) {
+        uint32_t s = (c6_key_ ^ (e.dkey + e.ekey)) + c6_dircount_ + 0xa3d61785u;
+        uint32_t seed = c6_seed_ ^ s;
+        c6_resource_decrypt(out.data(), out.size(), c6_digest_, c6_table_, c6_base_, seed);
+    } else {
+        uint32_t k = (((hdr_.master_key ^ e.ekey) + hdr_.dir_count) - kEntrySubKey);
+        decrypt_entry(out.data(), out.size(), cmvs_, k, entry_table_);
+    }
     if (out.size() > 0x30 && memcmp(out.data(), "PS2A", 4) == 0) {
         decrypt_ps2(out.data(), out.size());
         std::vector<uint8_t> unpacked;

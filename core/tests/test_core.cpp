@@ -262,6 +262,15 @@ static int run_cli(int argc, char** argv) {
         auto& h = arc.header();
         std::cout << "ver=" << h.version << " dirs=" << h.dir_count << " files=" << arc.file_count()
                   << " MK=0x" << std::hex << h.master_key << std::dec << "\n";
+        if (argc >= 4) {
+            for (const auto& d : arc.dirs()) {
+                std::printf("  [dir] %s (%zu files)\n", d.name.c_str(), d.files.size());
+                for (const auto& f : d.files) {
+                    if (argc >= 5 && (size_t)argc < 6) break;
+                    std::printf("    %8u %s/%s\n", f.size, d.name.c_str(), f.name.c_str());
+                }
+            }
+        }
         return 0;
     }
     if (cmd == "cpz-extract") {
@@ -508,6 +517,7 @@ static int run_cli(int argc, char** argv) {
                     else if (ev.mode == 'r') vm->press(ev.a, false);
                     else if (ev.mode == 'k') vm->press_function_key(ev.a);
                 }
+                if (std::getenv("VG_TRACE_FRAME")) std::fprintf(stderr, "[frame] %d\n", i);
                 if (!cmvs->step(frame, audio)) {
                     std::cerr << "step FAIL: " << cmvs->last_error() << "\n";
                     return 1;

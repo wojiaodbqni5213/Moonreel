@@ -14,6 +14,7 @@
 #include "vgemu/image_filter.h"
 
 namespace vgemu {
+void ps2a_dump_ring(FILE* f);
 
 static const char* kPackNames[] = {"balloon", "bg", "chip", "event", "ps", "script", "se",
                                    "stand",   "up", "update", "video", "voice", "voice2"};
@@ -180,8 +181,10 @@ bool CmvsEngine::image_exists(const std::string& name) {
 }
 
 const Image* CmvsEngine::fetch_image(const std::string& name) {
+    static const bool trace_img = std::getenv("VG_TRACE_IMG") != nullptr;
     auto it = img_cache_.find(name);
     if (it != img_cache_.end()) return it->second.get();
+    if (trace_img) std::fprintf(stderr, "[img] fetch '%s'\n", name.c_str());
     if (img_missing_.count(name)) return nullptr;
     // 图像滤镜键（0x3b）：name\x1f<mode>:<color>:<extra>，解码底图后过滤并缓存结果
     {
@@ -239,9 +242,11 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
     };
     std::string err;
     if (!pb3_decode(raw.data(), raw.size(), *img, loader, &err)) {
+        if (trace_img) std::fprintf(stderr, "[img] FAIL '%s' %s\n", name.c_str(), err.c_str());
         img_missing_[name] = true;
         return nullptr;
     }
+    if (trace_img) std::fprintf(stderr, "[img] ok '%s' %dx%d\n", name.c_str(), img->width, img->height);
     const Image* p = img.get();
     img_cache_[name] = std::move(img);
     return p;
@@ -548,6 +553,13 @@ bool CmvsEngine::step(Frame& frame, AudioChunk& audio) {
         }
         if (exited_) break;
     }
+    if (guard >= 5000000ULL) {
+        std::fprintf(stderr, "[step] VM guard exceeded pc=%#x slot=%d img=%s; last sys calls://n", vm_->pc, vm_->slot,
+                     vm_->img() ? vm_->img()->name.c_str() : "-");
+        ps2a_dump_ring(stderr);
+    } else if (std::getenv("VG_TRACE_FRAME")) {
+        std::fprintf(stderr, "[step] vm loop done guard=%llu yielded=%d pc=%#x slot=%d waiting=%d img=%s\n", (unsigned long long)guard, (int)yielded, vm_->pc, vm_->slot, (int)vm_->waiting, vm_->img() ? vm_->img()->name.c_str() : "-");
+    }
     (void)yielded;
     // 全屏视频音轨：0xc0 打开时从 CMV 内嵌 Ogg 解码（同步一次），0xc1/播完即停
     if (vm_->full_movie.active) {
@@ -572,9 +584,12 @@ bool CmvsEngine::step(Frame& frame, AudioChunk& audio) {
         movie_audio_name_.clear();
     }
     auto t1 = clk::now();
+    if (std::getenv("VG_TRACE_FRAME")) std::fprintf(stderr, "[step] audio events begin\n");
     process_audio_events();
     auto t2 = clk::now();
+    if (std::getenv("VG_TRACE_FRAME")) std::fprintf(stderr, "[step] render begin\n");
     render_vm_frame(*vm_, 1280, 720, frame, [this](const std::string& n) { return fetch_image(n); }, glyph_);
+    if (std::getenv("VG_TRACE_FRAME")) std::fprintf(stderr, "[step] render end\n");
     if (vm_) vm_->offer_frame_for_capture(frame.rgba.data(), frame.width, frame.height);
     auto t3 = clk::now();
     mix_audio(audio, 706);  // 16ms @ 44100Hz

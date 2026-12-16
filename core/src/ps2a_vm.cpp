@@ -5237,6 +5237,52 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
         case 0x2ef:  // query skipping（cmvs-rs host::input::handle_skipping）：skip 标志或按住 action 7/8
             sys_int[0] = (message_skip || input_held(7) || input_held(8)) ? 1u : 0u;
             return 0;
+        case 0x11f: {  // text measurement：text(4), strref(8) → sys_int[0]=1, [1]=max, [2]=lines, [4]=last count
+            int ti = (int)s32(peek_u32(4));
+            std::string bytes;
+            try { bytes = resolve_strref(peek_u32(8)); } catch (const std::exception&) { bytes.clear(); }
+            uint32_t maxc = 0, lines = 1, lastc = 0;
+            if (ti >= 0 && ti < 12 && texts[ti].exists) {
+                const TextObject& t = texts[ti];
+                int size = t.glyph_size > 0 ? t.glyph_size : 30;
+                int sp = t.spacing[0];
+                int limit = t.area[0] + t.area[2] - sp - size;
+                int x = t.area[0];
+                uint32_t count = 0;
+                auto nl = [&]() { ++lines; x = t.area[0]; count = 0; };
+                size_t i = 0;
+                while (i < bytes.size()) {
+                    uint8_t b = (uint8_t)bytes[i];
+                    if (b == 0) break;
+                    if (b == '\\' && i + 1 < bytes.size()) {
+                        char c = bytes[i + 1];
+                        if (c == 'n') { nl(); i += 2; continue; }
+                        if (c == 'c' || c == 't') { i += 2; continue; }
+                        if (c == 'w') { i += 3; continue; }
+                    }
+                    bool lead = (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc);
+                    if (lead) {
+                        if (x >= limit) nl();
+                        count += 2;
+                        x += size + sp;
+                        if (count > maxc) maxc = count;
+                        i += 2;
+                    } else {
+                        if (x >= limit) nl();
+                        count += 1;
+                        x += (size >> 1) + sp;
+                        if (count > maxc) maxc = count;
+                        i += 1;
+                    }
+                }
+                lastc = count;
+            }
+            sys_int[0] = 1;
+            sys_int[1] = maxc;
+            sys_int[2] = lines;
+            sys_int[4] = lastc;
+            return 0;
+        }
         case 0x152: {
             uint32_t wslot = peek_u32(4);
             uint32_t raw = peek_u32(12);
@@ -5737,8 +5783,22 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
     return 0;
 }
 
+struct SysRingEntry { uint32_t pc; uint32_t cmd; int slot; };
+static SysRingEntry g_sys_ring[256];
+static int g_sys_ring_n = 0;
+
+void ps2a_dump_ring(FILE* f) {
+    int n = g_sys_ring_n < 256 ? g_sys_ring_n : 256;
+    for (int i = 0; i < n; ++i) {
+        const SysRingEntry& e = g_sys_ring[(g_sys_ring_n - n + i) & 255];
+        std::fprintf(f, "  slot=%d pc=%#x cmd=%#x\n", e.slot, e.pc, e.cmd);
+    }
+}
+
 void Ps2aVm::run_system(uint32_t sys_pc, uint16_t cmd, uint32_t end, int nargs) {
     ++sys_calls;
+    g_sys_ring[g_sys_ring_n & 255] = SysRingEntry{sys_pc, cmd, slot};
+    ++g_sys_ring_n;
     int before_slot = slot;
     uint32_t before_pc = pc;
     int r = handle_system(sys_pc, cmd, nargs);

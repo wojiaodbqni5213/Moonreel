@@ -14,7 +14,8 @@ struct CpzEntry {
     uint64_t offset = 0;
     uint32_t size = 0;
     uint32_t checksum = 0;
-    uint32_t ekey = 0;
+    uint32_t ekey = 0;   // CPZ5: ekey(+dir_key)；CPZ6: file_key
+    uint32_t dkey = 0;   // CPZ6: 目录 key
 };
 
 struct CpzDir {
@@ -58,6 +59,12 @@ private:
     std::vector<CpzDir> dirs_;
     uint32_t cmvs_[4] = {0};
     uint8_t entry_table_[256] = {0};  // 结尾 Init(cmvs[3], MasterKey) 的表，条目数据解密用
+    // ---- CPZ6（cmvs-rs format/cpz/cpz6.rs + crypto.rs）----
+    bool cpz6_ = false;
+    uint32_t c6_key_ = 0, c6_seed_ = 0, c6_digest_[4] = {0};
+    uint32_t c6_dircount_ = 0;
+    uint8_t c6_table_[256] = {0};
+    uint32_t c6_base_[16] = {0};
 };
 
 }  // namespace vgemu
