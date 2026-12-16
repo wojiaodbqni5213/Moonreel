@@ -10,7 +10,7 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude
 LDFLAGS  ?= -lgdi32 -lpowrprof -municode
 
 BUILD    := build
-SRC      := src/cpz.cpp src/pb3.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp
+SRC      := src/cpz.cpp src/pb3.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/krkr_engine.cpp
 CSRC     := third_party/stb_vorbis.c third_party/miniz.c
 HDR      := $(wildcard include/vgemu/*.h)
 # 第三方解压库：7-Zip LZMA SDK（7z/xz）与 unrar 7.0.9（rar，RARDLL 接口）

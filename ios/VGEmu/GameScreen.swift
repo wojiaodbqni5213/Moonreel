@@ -43,7 +43,7 @@ final class GameController: NSObject, ObservableObject {
         guard let s = VGGameSession(root: root, useCnPatch: useCn) else {
             VGLog.write("controller.start: session init failed")
             failed = true
-            errorText = "无法创建 CMVS 引擎"
+            errorText = "无法创建游戏引擎（未识别的游戏目录？）"
             return
         }
         var err: NSString?

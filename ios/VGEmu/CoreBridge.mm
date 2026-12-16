@@ -10,6 +10,7 @@
 #include "vgemu/engine.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/library.h"
+#include "vgemu/krkr_engine.h"
 #include "vgemu/ps2a_vm.h"
 
 using namespace vgemu;
@@ -32,34 +33,50 @@ using namespace vgemu;
     self = [super init];
     if (!self) return nil;
     _root = std::string(root.UTF8String ?: "");
-    auto eng = EngineRegistry::instance().create("cmvs");
-    if (!eng) {
-        _lastError = @"cmvs engine not registered";
+    // 遍历已注册引擎按 probe 选最佳（cmvs / krkr / ...）
+    GameSource src = make_dir_source(_root);
+    std::string best_id;
+    int best = 0;
+    std::unique_ptr<IEngine> best_eng;
+    for (const auto &id : EngineRegistry::instance().ids()) {
+        auto e = EngineRegistry::instance().create(id);
+        if (!e) continue;
+        int sc = e->probe(src);
+        if (sc > best) {
+            best = sc;
+            best_id = id;
+            best_eng = std::move(e);
+        }
+    }
+    if (!best_eng) {
+        _lastError = @"未识别的游戏引擎";
         return nil;
     }
-    _cmvs = static_cast<CmvsEngine *>(eng.get());
-    _holder = std::move(eng);
-    _cmvs->set_cn_patch(useCnPatch != NO);
-    _cmvs->set_glyph_raster(make_ios_glyph_raster());
+    _holder = std::move(best_eng);
+    _cmvs = dynamic_cast<CmvsEngine *>(_holder.get());
+    if (_cmvs) {
+        _cmvs->set_cn_patch(useCnPatch != NO);
+        _cmvs->set_glyph_raster(make_ios_glyph_raster());
+    }
     _serial = 0;
     return self;
 }
 
 - (BOOL)startGame:(NSString * _Nullable * _Nullable)errorOut {
-    if (!_cmvs) {
+    if (!_holder) {
         if (errorOut) *errorOut = @"engine not created";
         return NO;
     }
     try {
         GameSource src = make_dir_source(_root);
         std::string err;
-        if (!_cmvs->start(src, &err)) {
+        if (!_holder->start(src, &err)) {
             _lastError = [NSString stringWithUTF8String:err.c_str()] ?: @"start failed";
             if (errorOut) *errorOut = _lastError;
             return NO;
         }
         // 真实交互：关闭自动点击
-        if (_cmvs->vm()) _cmvs->vm()->auto_click = false;
+        if (_cmvs && _cmvs->vm()) _cmvs->vm()->auto_click = false;
         _lastError = @"";
         return YES;
     } catch (const std::exception &e) {
@@ -74,12 +91,12 @@ using namespace vgemu;
 }
 
 - (BOOL)stepFrame:(int * _Nullable)rateOut channels:(int * _Nullable)channelsOut {
-    if (!_cmvs) return NO;
+    if (!_holder) return NO;
     try {
         _frame = Frame{};
         _audio = AudioChunk{};
-        if (!_cmvs->step(_frame, _audio)) {
-            std::string e = _cmvs->last_error();
+        if (!_holder->step(_frame, _audio)) {
+            std::string e = _holder->last_error();
             _lastError = [NSString stringWithUTF8String:e.c_str()] ?: @"step failed";
             return NO;
         }

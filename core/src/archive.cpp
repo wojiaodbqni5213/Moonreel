@@ -36,6 +36,20 @@
 // unrar 的 isnt.cpp 用 COM/WMI 检测系统版本；我们只编 DLL 接口用到的两个函数，给简单实现避免链接 COM
 DWORD WinNT() { return 0x0a00; }  // WNT_W10
 bool IsWindows11OrGreater() { return false; }
+typedef HANDLE VG_RAR_HANDLE;
+typedef LPARAM VG_RAR_LPARAM;
+typedef UINT VG_RAR_UINT;
+#else
+// dll.hpp 在非 Windows 下把 UINT/LONG/HANDLE/LPARAM 定义成宏，会和 LZMA SDK 的 typedef 冲突：用完即撤
+#undef UINT
+#undef LONG
+#undef HANDLE
+#undef LPARAM
+#undef PASCAL
+#undef CALLBACK
+typedef void* VG_RAR_HANDLE;
+typedef long VG_RAR_LPARAM;
+typedef unsigned int VG_RAR_UINT;
 #endif
 
 extern "C" {
@@ -215,7 +229,7 @@ struct RarPwdCtx {
     bool has_pwd = false;
 };
 
-int CALLBACK rar_callback(UINT msg, LPARAM user, LPARAM p1, LPARAM p2) {
+int rar_callback(VG_RAR_UINT msg, VG_RAR_LPARAM user, VG_RAR_LPARAM p1, VG_RAR_LPARAM p2) {
     RarPwdCtx* ctx = (RarPwdCtx*)(intptr_t)user;
     switch (msg) {
         case UCM_NEEDPASSWORDW: {
@@ -278,7 +292,7 @@ ArchiveStatus rar_map_error(int rc, bool had_pwd, std::string* err) {
     }
 }
 
-ArchiveStatus rar_open_common(const std::string& path, const std::string& password, unsigned open_mode, HANDLE& h,
+ArchiveStatus rar_open_common(const std::string& path, const std::string& password, unsigned open_mode, VG_RAR_HANDLE& h,
                               RarPwdCtx& ctx, std::wstring& wpath, std::string* err) {
     ctx.has_pwd = !password.empty();
     ctx.pwd = utf8_to_wide(password);
@@ -289,7 +303,7 @@ ArchiveStatus rar_open_common(const std::string& path, const std::string& passwo
     d.ArcNameW = wpath.empty() ? nullptr : &wpath[0];
     d.OpenMode = open_mode;
     d.Callback = rar_callback;
-    d.UserData = (LPARAM)(intptr_t)&ctx;
+    d.UserData = (VG_RAR_LPARAM)(intptr_t)&ctx;
     h = RAROpenArchiveEx(&d);
     if (!h) return rar_map_error((int)d.OpenResult, ctx.has_pwd, err);
     return ArchiveStatus::Ok;
@@ -297,7 +311,7 @@ ArchiveStatus rar_open_common(const std::string& path, const std::string& passwo
 
 ArchiveStatus rar_probe(const std::string& path, const std::string& password, ArchiveProbe& out,
                         std::vector<std::string>* names, std::string* err) {
-    HANDLE h = nullptr;
+    VG_RAR_HANDLE h = nullptr;
     RarPwdCtx ctx;
     std::wstring wpath;
     ArchiveStatus st = rar_open_common(path, password, RAR_OM_LIST, h, ctx, wpath, err);
@@ -329,7 +343,7 @@ ArchiveStatus rar_probe(const std::string& path, const std::string& password, Ar
 
 ArchiveStatus rar_extract(const std::string& path, const std::string& out_dir, const std::string& password,
                           std::string* err, int* files_out) {
-    HANDLE h = nullptr;
+    VG_RAR_HANDLE h = nullptr;
     RarPwdCtx ctx;
     std::wstring wpath;
     ArchiveStatus st = rar_open_common(path, password, RAR_OM_EXTRACT, h, ctx, wpath, err);

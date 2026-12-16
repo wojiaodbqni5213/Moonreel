@@ -21,6 +21,8 @@
 #include "vgemu/pb3.h"
 #include "vgemu/ps2a_vm.h"
 #include "vgemu/zip.h"
+#include "vgemu/xp3.h"
+#include "vgemu/krkr_engine.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1054,18 +1056,62 @@ static int run_cli(int argc, char** argv) {
         }
         return 0;
     }
+    if (cmd == "xp3-info") {
+        if (argc < 3) return 2;
+        Xp3Archive arc;
+        std::string err;
+        if (!arc.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        std::printf("OK entries=%zu\n", arc.size());
+        size_t shown = 0;
+        for (size_t i = 0; i < arc.size() && shown < 30; ++i, ++shown) {
+            const Xp3Entry& e = arc.entries()[i];
+            std::printf("  %10llu %s%s\n", (unsigned long long)e.size, e.name.c_str(), e.encrypted ? " [enc]" : "");
+        }
+        return 0;
+    }
+    if (cmd == "xp3-extract") {
+        if (argc < 5) return 2;
+        Xp3Archive arc;
+        std::string err;
+        if (!arc.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        int idx = arc.find(argv[3]);
+        if (idx < 0) { std::cout << "FAIL entry not found: " << argv[3] << "\n"; return 1; }
+        std::vector<uint8_t> data;
+        if (!arc.read((size_t)idx, data, &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        if (!write_file_utf8(argv[4], data.data(), data.size())) { std::cout << "FAIL write\n"; return 1; }
+        std::printf("OK %zu bytes -> %s\n", data.size(), argv[4]);
+        return 0;
+    }
     if (cmd == "probe" || cmd == "cmvs-image") {
         if (argc < 3) return 2;
         GameSource src = make_dir_source(argv[2]);
-        auto eng = EngineRegistry::instance().create("cmvs");
-        if (!eng) { std::cerr << "no cmvs engine registered\n"; return 1; }
         if (cmd == "probe") {
-            std::cout << "probe=" << eng->probe(src) << "\n";
+            // 遍历所有已注册引擎，打印各自 probe 得分与最佳引擎的 start 结果
+            std::string best_id;
+            int best = 0;
+            std::unique_ptr<IEngine> best_eng;
+            for (const auto& id : EngineRegistry::instance().ids()) {
+                auto e = EngineRegistry::instance().create(id);
+                if (!e) continue;
+                int sc = e->probe(src);
+                std::printf("engine=%s probe=%d\n", id.c_str(), sc);
+                if (sc > best) { best = sc; best_id = id; best_eng = std::move(e); }
+            }
+            if (!best_eng) { std::cout << "start=FAIL no engine matched\n"; return 1; }
             std::string err;
-            bool ok = eng->start(src, &err);
-            std::cout << "start=" << (ok ? "OK" : "FAIL " + err) << "\n";
+            bool ok = best_eng->start(src, &err);
+            std::cout << "best=" << best_id << " probe=" << best << " start=" << (ok ? "OK" : "FAIL " + err) << "\n";
+            if (ok) {
+                Frame f; AudioChunk au;
+                bool first = best_eng->step(f, au);
+                std::cout << "step1=" << (first ? "frame" : "none") << (first ? " " + std::to_string(f.width) + "x" + std::to_string(f.height) : "") << "\n";
+                bool second = best_eng->step(f, au);
+                if (!second) std::cout << "step2=none last_error=" << best_eng->last_error() << "\n";
+            }
             return ok ? 0 : 1;
         }
+        auto eng = EngineRegistry::instance().create("cmvs");
+        if (!eng) { std::cerr << "no cmvs engine registered\n"; return 1; }
         if (argc < 5) return 2;
         std::string err;
         if (!eng->start(src, &err)) { std::cerr << "FAIL start: " << err << "\n"; return 1; }
