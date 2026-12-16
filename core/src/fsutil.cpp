@@ -92,23 +92,43 @@ bool ensure_dir_utf8(const std::string& dir) {
     }
     return true;
 #else
-    std::string cur;
-    for (size_t i = 0; i < dir.size(); ++i) {
-        cur.push_back(dir[i]);
-        if (dir[i] == '/' || i + 1 == dir.size()) {
-            while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
-            if (cur.empty() || cur == "/") continue;
-            // iOS 沙盒下对 "/" 等已存在目录直接 mkdir 会返回 EPERM/EACCES（而非 EEXIST），
-            // 所以先 stat 判断是否已存在
-            struct stat st;
-            if (stat(cur.c_str(), &st) == 0) {
-                if (S_ISDIR(st.st_mode)) continue;
-                return false;
+    // POSIX / iOS：先从完整路径向上找最深的已存在目录前缀，再只创建缺失的尾部目录。
+    // 不触碰 "/"、"/var" 等系统前缀（iOS 沙盒对它们的 stat/mkdir 可能返回 EPERM/EACCES 而非 EEXIST）。
+    auto is_dir = [](const std::string& p) {
+        struct stat st;
+        return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    };
+    if (is_dir(dir)) return true;
+    size_t start = 0;
+    {
+        size_t pos = dir.size();
+        while (pos > 0) {
+            std::string prefix = dir.substr(0, pos);
+            while (prefix.size() > 1 && prefix.back() == '/') prefix.pop_back();
+            if (is_dir(prefix)) {
+                start = pos;
+                break;
             }
-            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+            size_t cut = dir.rfind('/', pos - 1);
+            if (cut == std::string::npos) {
+                start = 0;
+                break;
+            }
+            pos = cut;
         }
     }
-    return true;
+    size_t i = start;
+    while (i < dir.size()) {
+        size_t j = dir.find('/', i);
+        if (j == std::string::npos) j = dir.size();
+        std::string cur = dir.substr(0, j);
+        while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+        if (!cur.empty() && !is_dir(cur)) {
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+        }
+        i = j + 1;
+    }
+    return is_dir(dir);
 #endif
 }
 
