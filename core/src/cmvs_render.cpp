@@ -1371,6 +1371,10 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
         const Ps2aVm::MaskTransition* mk = nullptr;
         for (const auto& m : vm.masks)
             if (m.exists && m.slot == kv.first) { mk = &m; break; }
+        if (mk && getenv("VG_TRACE_MASK"))
+            std::fprintf(stderr, "[render mask] frame=%d slot=%d shown=%d has_draw=%d put=%d elapsed=%u dur=%u mask=%dx%d\n",
+                         (int)g_vg_frame, kv.first, (int)kv.second.shown, (int)kv.second.has_draw, (int)mk->put,
+                         mk->elapsed, mk->duration, mk->mask.width, mk->mask.height);
         // 定时图像替换过渡：先画旧对象（淡出）与公共区（不透明重叠区），再画新对象（淡入）
         auto cit = vm.image_changes.find(kv.first);
         if (cit != vm.image_changes.end() && cit->second.active) {

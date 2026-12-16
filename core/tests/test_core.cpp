@@ -478,12 +478,15 @@ static int run_cli(int argc, char** argv) {
             const bool fast_click = std::getenv("VG_FASTCLICK") != nullptr;
             int fast_click_until = -1;  // VG_FASTCLICK_UNTIL=N：只在前 N 帧自动点击（之后停止，用于观察转场/特效）
             if (const char* u = std::getenv("VG_FASTCLICK_UNTIL")) fast_click_until = atoi(u);
+            int auto_click_until = -1;  // VG_AUTOCLICK_UNTIL=N：第 N 帧起关闭 auto_click（模拟真实玩家输入）
+            if (const char* u = std::getenv("VG_AUTOCLICK_UNTIL")) auto_click_until = atoi(u);
             int dump_from = -1, dump_to = -1, dump_step = 10;
             if (const char* d = std::getenv("VG_DUMP_FROM")) dump_from = atoi(d);
             if (const char* d = std::getenv("VG_DUMP_TO")) dump_to = atoi(d);
             if (const char* d = std::getenv("VG_DUMP_STEP")) dump_step = atoi(d);
             for (int i = 0; i < frames; ++i) {
                 vgemu::set_vg_debug_frame(i);
+                if (auto_click_until >= 0 && i >= auto_click_until) vm->auto_click = false;
                 if (fast_click && (fast_click_until < 0 || i < fast_click_until)) { vm->press(0, true); vm->press(0, false); }
                 for (const auto& to : test_objs) {
                     if (to.frame != i) continue;

@@ -1205,3 +1205,12 @@ vgtest library-scan <library_dir>
 - 另加 `.github/workflows/pocketkrkr-ios.yml`（同样步骤）但**用户的 GitHub 账号 Actions 被禁用**（API 返回 422 `Actions has been disabled for this user`），用不了。
 - **Codemagic API 从本机沙箱不可达**（`api.codemagic.io` 经本地代理 CONNECT 后 TLS 握手失败，curl 000 / python SSL EOF；`codemagic.io` 主站 301 正常）→ 无法代触发/查询，需要用户在 Codemagic 控制台 VGEmu 应用里选 workflow「PocketKrKr iOS (patched)」手动 Start new build，完成后下载 `PocketKrKr-patched-unsigned.ipa`。
 - 提交：`e44381d`（codemagic.yaml + patch）、`358772e`（gh workflow）。
+
+## 57. 修复：马赛克过场缺失（0xfc 格式化字符串）+ 快进停不下来（0x2ef 跳过查询）（2026-12-16 21:45）
+- 用户实测反馈（第一章刚出森林、卧室 CG 画面「给我戴上眼镜的女孩子坐在床上看着我」）：① 进该画面的过场马赛克效果没有；② 点加速后多次点击也停不下来；③ 手势控制有问题（建议加模拟鼠标）。
+- 该 CG 在 `sky01.ps3`（文本偏移 0x250f「俺に眼鏡をかけてくれた女の子が、ベッドの上に座ってこっちを見下ろしていた。」），过场是 `0x22a` 遮罩转场（`mask002a.pb3` 等方块网格 mask，dur=1500 put=1）——与 §38 的 0x2a8 碎片效果无关。
+- **根因 1：`0xfc`（format string，cmvs-rs vm/text.rs `sprintf`）未实现**。脚本在 `0x2a3f8..0x2a416` 调用 `0xfc(str[49], "mask%z3a.pb3", value)`（`%z3` 零填充 3 位；另有 `mask%z3b.pb3`）生成 mask 名；未实现 → `str[49]` 为空 → `0x22a` 的 name 解析为空、mask 图取不到 → 遮罩转场无效果（画面直接切换）。修复：在 ps2a_vm.cpp 实现 `case 0xfc`（dest/pattern/value；支持 `%%`、`%z[+/-][w<=2]` 零填充、`%d/%u/%x`；写回 strings[off]）。实测：修复前 `[mask 0x22a] name='' img=0x0`；修复后 `mask012a/013a/018a/019a/001a/002a.pb3` 全部 1280x720 加载，frame 216 起 `[render mask] slot=29 put=1 elapsed=16..` 正常渲染，截帧可见方块网格渐显（马赛克过场恢复）。
+- **根因 2：`0x2ef`（query skipping，cmvs-rs host/input.rs handle_skipping）是占位 `return 0`**。sky01/sky021 等的点击等待循环（如 sky01 0x29dd4：`0x2ef != 0 → 跳出循环`）依赖它判断快进；恒 0 → skip 开着时循环不退出，点击走 `0x1a0/0x1a1` 被消费但不清 `message_skip` → 停不下来。修复：`0x2ef = (message_skip || input_held(7) || input_held(8)) ? 1 : 0`（0x153 等待里点击仍会清 message_skip）。
+- 其它：`0xfc`/`0x22a`/`0x22b`/`finish_mask`/renderer mask 调试输出（VG_TRACE_FLAGS / VG_TRACE_MASK）；test_core 加 `VG_AUTOCLICK_UNTIL=N`（第 N 帧起关 auto_click，配合 VG_FASTCLICK_UNTIL 做真实输入测试）。
+- 注意测试陷阱：fast-click / auto_click 的点击会让 `0x22b` mask 等待（skippable=1）和 0x2a8 循环被点击立刻跳过——验证过场效果必须停掉点击。
+- 待办：③ 手势问题 + iOS「模拟鼠标」浮层（可拖动指针 + 左键/右键/按住 按钮，用于精确点工具栏与按住拖动 flick 手势）；以及把本轮修复构建进 IPA（Codemagic API 本机仍不可达，需用户手动触发 `ios-unsigned` 或等网络恢复）。

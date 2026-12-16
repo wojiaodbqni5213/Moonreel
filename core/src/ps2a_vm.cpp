@@ -1689,7 +1689,7 @@ int Ps2aVm::step() {
             for (const auto& g : texts[i].glyphs)
                 if (g.active) { glyph_active = true; break; }
         bool click = input_released_set.count(0) || input_released_set.count(20);
-        if (click && message_skip) message_skip = false;  // 快进中点击：取消快进
+        if (click && message_skip) { message_skip = false; if (std::getenv("VG_TRACE_FLAGS")) std::fprintf(stderr, "[skip off] text_out_wait click\n"); }
         bool skip = message_skip || input_held(7) || input_held(8);
         if (glyph_active && !click && !skip) {
             advance_clock(16);
@@ -1701,7 +1701,7 @@ int Ps2aVm::step() {
     // 点击/快进/自动送り完成时落到下面重新执行 0x153 收尾
     if (waiting && slot == wait_slot && pc == wait_pc) {
         bool click = input_released_set.count(0) || input_released_set.count(20);
-        if (click && message_skip) message_skip = false;  // 快进中点击：取消快进并停在本行
+        if (click && message_skip) { message_skip = false; if (std::getenv("VG_TRACE_FLAGS")) std::fprintf(stderr, "[skip off] wait153-loop click\n"); }
         bool skip = input_held(7) || ((message_skip || input_held(8)) && read_skip);
         bool auto_done = false;
         if (!click && !skip && auto_advance) {
@@ -3472,6 +3472,9 @@ void Ps2aVm::advance_sequence(uint32_t ms) {
 
 void Ps2aVm::finish_mask(int channel) {
     if (channel < 0 || channel >= 2) return;
+    if (std::getenv("VG_TRACE_MASK"))
+        std::fprintf(stderr, "[finish_mask] frame=%d ch=%d exists=%d put=%d slot=%d elapsed=%u dur=%u\n", (int)g_vg_frame, channel,
+                     (int)masks[channel].exists, (int)masks[channel].put, masks[channel].slot, masks[channel].elapsed, masks[channel].duration);
     if (masks[channel].exists && !masks[channel].put) {
         auto it = objects.find(masks[channel].slot);
         if (it != objects.end()) objects.erase(it);
@@ -3947,6 +3950,8 @@ int Ps2aVm::handle_input_query(uint16_t cmd) {
 void Ps2aVm::handle_input_consume(uint16_t cmd) {
     int action = action_of((uint16_t)(cmd - 1));
     if (action >= 0) {
+        if (std::getenv("VG_TRACE_FLAGS"))
+            std::fprintf(stderr, "[consume] action=%d slot=%d pc=%#x\n", action, slot, pc);
         input_released_set.erase(action);
         input_pressed_set.erase(action);
     }
@@ -4387,7 +4392,10 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
         case 0x8c: callbacks_suspended = peek_u32(4) != 0; return 0;
         case 0x83: return 0;  // script control words（仅存设置，CMVS 流程用不到）
         case 0x42a: return 0;
-        case 0x2cd: popup_enabled = peek_u32(4) != 0; return 0;
+        case 0x2cd:
+            if (std::getenv("VG_TRACE_FLAGS")) std::fprintf(stderr, "[popup] %u slot=%d pc=%#x\n", peek_u32(4), slot, pc);
+            popup_enabled = peek_u32(4) != 0;
+            return 0;
         case 0x2ce: sys_int[0] = popup_enabled ? 1 : 0; return 0;
         // 功能键上报（对应 cmvs-rs host/input.rs 0x34d..0x34f）：
         // 0x34d 开启；0x34e 读本帧功能键（1..12 = F1..F12，无则 0）；0x34f 清除。
@@ -4650,7 +4658,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                 bool put = peek_u32(20) != 0;
                 const Image* img = image_fetch_cb ? image_fetch_cb(name) : nullptr;
                 if (std::getenv("VG_TRACE_MASK"))
-                    std::fprintf(stderr, "[mask 0x22a] ch=%d name='%s' slot=%d dur=%u put=%d img=%p %dx%d\n", channel,
+                    std::fprintf(stderr, "[mask 0x22a] frame=%d ch=%d name='%s' slot=%d dur=%u put=%d img=%p %dx%d\n", (int)g_vg_frame, channel,
                                  name.c_str(), slot, duration, (int)put, (const void*)img, img ? img->width : 0,
                                  img ? img->height : 0);
                 if (!img || img->width <= 0 || img->height <= 0) {
@@ -4670,6 +4678,10 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             if (offset == 1) {  // 等待：skippable(4)
                 bool skippable = peek_u32(4) != 0;
                 MaskTransition& m = masks[channel];
+                if (std::getenv("VG_TRACE_MASK"))
+                    std::fprintf(stderr, "[mask 0x22b] frame=%d ch=%d exists=%d skippable=%d elapsed=%u dur=%u released=%d\n", (int)g_vg_frame, channel,
+                                 (int)m.exists, (int)skippable, m.elapsed, m.duration,
+                                 (int)(input_released_set.count(0) || input_released_set.count(20)));
                 if (!m.exists) {
                     sys_int[0] = mask_skip_result ? 1 : 0;
                     mask_skip_result = false;
@@ -4677,7 +4689,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                 }
                 bool immediate = !effects_enabled;
                 bool released = input_released_set.count(0) != 0 || input_released_set.count(20) != 0;
-                if (released && message_skip) message_skip = false;
+                if (released && message_skip) { message_skip = false; if (std::getenv("VG_TRACE_FLAGS")) std::fprintf(stderr, "[skip off] mask-wait click\n"); }
                 if (skippable && (immediate || released)) {
                     if (released) {
                         input_released_set.erase(0);
@@ -5018,6 +5030,53 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             sys_int[0] = (uint32_t)copied;
             return 0;
         }
+        case 0xfc: {  // format string：dest_strref(4), pattern(8), value(12)（cmvs-rs vm/text.rs sprintf）
+            uint32_t dest = peek_u32(4), pat = peek_u32(8), val = peek_u32(12);
+            std::string p;
+            try { p = resolve_strref(pat); } catch (const std::exception&) { p.clear(); }
+            std::string out;
+            for (size_t i = 0; i < p.size(); ++i) {
+                char c = p[i];
+                if (c != '%') { out.push_back(c); continue; }
+                if (i + 1 >= p.size()) break;
+                char spec = p[++i];
+                if (spec == '%') { out.push_back('%'); continue; }
+                if (spec == 'z') {
+                    if (i + 1 < p.size() && (p[i + 1] == '+' || p[i + 1] == '-')) ++i;
+                    int width = 0;
+                    for (int k = 0; k < 2 && i + 1 < p.size() && p[i + 1] >= '0' && p[i + 1] <= '9'; ++k)
+                        width = width * 10 + (p[++i] - '0');
+                    if (width > 0) {
+                        std::string digits((size_t)width, '0');
+                        uint32_t power = 1;
+                        for (int d = width - 1; d >= 0; --d) {
+                            digits[(size_t)d] = (val < power) ? '0' : (char)('0' + (val / power) % 10);
+                            power *= 10;
+                        }
+                        out += digits;
+                    }
+                    continue;
+                }
+                if (spec == 'd' || spec == 'u' || spec == 'x' || spec == 'X') {
+                    char buf[32];
+                    if (spec == 'x') std::snprintf(buf, sizeof(buf), "%x", val);
+                    else if (spec == 'X') std::snprintf(buf, sizeof(buf), "%X", val);
+                    else if (spec == 'd') std::snprintf(buf, sizeof(buf), "%d", (int32_t)val);
+                    else std::snprintf(buf, sizeof(buf), "%u", val);
+                    out += buf;
+                    continue;
+                }
+                out.push_back(spec);
+            }
+            if ((dest >> 30) == 2) {
+                uint32_t off = dest & 0x3fffffffu;
+                if (off < strings.size()) strings[off] = out;
+            }
+            if (std::getenv("VG_TRACE_FLAGS"))
+                std::fprintf(stderr, "[fmt 0xfc] pc=%#x pattern='%s' val=%u -> '%s'\n", sys_pc, p.c_str(), val, out.c_str());
+            sys_int[0] = 0;
+            return 0;
+        }
         case 0x159: {  // 预览窗口文字轮询（font-cell poll）：arg16==0 时追加文本，直接视为完成
             int slot = (int)s32(peek_u32(4));
             MessageWindow* win = (slot >= 0 && slot < 8) ? &windows[slot] : nullptr;
@@ -5175,7 +5234,9 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
         case 0x366: case 0x367: case 0x368:
             if (handle_gesture_cmd(cmd, nargs)) return 0;
             return 0;
-        case 0x2ef: sys_int[0] = 0; return 0;
+        case 0x2ef:  // query skipping（cmvs-rs host::input::handle_skipping）：skip 标志或按住 action 7/8
+            sys_int[0] = (message_skip || input_held(7) || input_held(8)) ? 1u : 0u;
+            return 0;
         case 0x152: {
             uint32_t wslot = peek_u32(4);
             uint32_t raw = peek_u32(12);
@@ -5299,7 +5360,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             int voice = (int)s32(peek_u32(12));
             MessageWindow* win = (wslot >= 0 && wslot < 8) ? &windows[wslot] : nullptr;
             bool click = input_released_set.count(0) != 0 || input_released_set.count(20) != 0;
-            if (click && message_skip) message_skip = false;  // 快进中点击：取消快进（不再继续跳过）
+            if (click && message_skip) { message_skip = false; if (std::getenv("VG_TRACE_FLAGS")) std::fprintf(stderr, "[skip off] 0x153 click\n"); }
             // 快进：按住 action 7/8（skip_held），或 0x2eb 快进且允许已读跳过（read_skip）
             bool skip = input_held(7) || ((message_skip || input_held(8)) && read_skip);
             bool done = wait_auto_done || click || skip;
@@ -5620,7 +5681,7 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                 return 0;
             }
             bool click = input_released_set.count(0) || input_released_set.count(20);
-            if (click && message_skip) message_skip = false;
+            if (click && message_skip) { message_skip = false; if (std::getenv("VG_TRACE_FLAGS")) std::fprintf(stderr, "[skip off] 0x2c7 click\n"); }
             bool skip = !effects_enabled || message_skip || input_held(7) || input_held(8);
             if (skippable && (skip || click)) {
                 cancel_image_change(obj_slot);
