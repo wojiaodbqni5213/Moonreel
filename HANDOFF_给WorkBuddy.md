@@ -1109,3 +1109,10 @@ vgtest library-scan <library_dir>
 - 原因：快进开关 `message_skip`（0x2eb，由游戏内“快进”按钮/菜单写入）在 0x153/0x152 等待处直接跳过，点击虽被识别但只消费点击事件、没有关闭 `message_skip`，导致一直快进停不下来，看起来点击失效。
 - 修复（ps2a_vm.cpp）：在 0x152 逐字等待、0x153 等待前置检查与处理函数、0x22b 遮罩等待、0x2c7 图像替换等待里，检测到左键/取消点击（action 0/20）时先 `message_skip = false` 取消快进；点击仍照常完成当前行/跳过转场，下一行恢复正常等待。
 - 构建：Codemagic buildId `6b21fce8b392a417bd72df7a`，IPA 376,015 字节，桌面已更新。
+
+## 50. 碎片效果排查进展 + 渲染层级修复（2026-12-16 11:35，已保存）
+- 用 vgtest 新增调试手段（VG_FASTCLICK 每帧点击、VG_DUMP_FROM/TO/STEP 导出帧、0x2a8 日志带帧号、0x3b 滤镜参数日志）跑到 sky01 后段：确认正常流程里 `0x2a8` 会被触发（frame=4221, slot=0, source=29, edge=20, param=1000, img=1280x720），捕获命令 0x304/0x306/0x3c 均返回有效图。
+- 该次 0x2a8 抓到的画面是全黑（fade 中），碎片为黑色所以不可见；用户所指的“女孩坐在床上”CG 转场（sky01 文本段 part 5291 / offset 84085）在更后面，当前自动流程还没跑到。
+- 修复：`cmvs_render.cpp` 把碎片条目单独收集，在所有场景对象/窗口之后绘制（之前按 order=16 排序可能被 order 更小的新场景图盖住而不可见）；渲染层测试程序验证 0x2a8 生成 2304 块碎片可正常碎裂渲染。
+- 另发现：脚本大量使用图像滤镜 `0x3b`（mode 256/512 横向模糊，extra=0x20010，用于梦境/回忆），core 目前忽略滤镜参数，后续可补。
+- 本轮改动已提交推送（commit "render: draw fragment effect entries on top..."），尚未重新打 IPA；下次继续时先构建验证。
