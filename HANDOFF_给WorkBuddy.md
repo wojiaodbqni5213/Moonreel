@@ -1292,3 +1292,13 @@ vgtest library-scan <library_dir>
   - `importArchives`：把所有选中的 part 流式拷贝到同一个临时目录 `VGImport-<uuid>/`（保持原文件名）再对主卷调 `VGImportArchiveEx`，结束后删临时目录；只选了单个 part 时尝试扫描原目录把同前缀的其它 part 一起拷来（能读目录时才有效）；密码重试记住整个 urls 列表（`lastArchiveURLs`）；失败信息含「分卷」时追加提示「分卷压缩包请把所有 part 一起选中导入」。
   - 备选：iOS 开了 `UIFileSharingEnabled`+`LSSupportsOpeningDocumentsInPlace`，解压好的游戏文件夹也可直接从「文件」App 拷进 VGEmu/Documents/Library。
 - 另：青鸟（アオイトリ）是 CMVS 但 `data/pack/*.cpz` 魔数为 **CPZ7**（cmvs-rs 有 `format/cpz/cpz7.rs`；共享 cpz6 的 crypto 但 `Keys::from_header_v7`、`outer_index_v7` 尾字节倒数计数、md5 索引校验、目录/文件索引 step 常数、资源 seed 等不同）→ 目前 `cpz-info` 报 not CPZ、引擎报 no cpz pack；待实现 CPZ7。另外其 `data/pack/start.CHS` 是汉化启动脚本线索。
+
+## 63. 分卷压缩包（RAR 多卷）支持：unrar 分卷回调 + iOS 多选导入（2026-12-17 00:45）
+- 用户问分卷压缩包怎么处理（附件 `E:/新建文件夹 (16)/【PC】青鸟.part1.rar` 4.19GB + `.part2.rar` 1.06GB，解压出的是 CMVS 游戏 アオイトリ/青鸟）。
+- 核心：`core/src/archive.cpp` 的 `rar_callback` 里 `UCM_CHANGEVOLUME(W)` 原来恒返回 -1（不支持分卷）。按 unrar `volume.cpp` 的 RARDLL 约定（unrar 已把下一卷名填进 NameBuf，回调返回 0 接受 / -1 取消）：ASK 模式校验 NameBuf 非空后返回 0，NOTIFY 返回 0 → unrar 自动按 `.partN.rar` / `.rar+.r00` 规则切卷（要求所有分卷在同一目录、文件名规范）。实测 `arc-info 青鸟.part1.rar` 能打开并报「RAR 需要密码」（该包加密）。
+- iOS：`ios/VGEmu/LibraryView.swift`
+  - `fileImporter` 导入改为 `allowsMultipleSelection: true` → `model.importArchives(urls)`；
+  - `LibraryModel.volumeMain(urls)` 找主卷（part 序号最小者；否则非 partN 的 `.rar`；否则第一个）；
+  - `importArchives`：把所有选中的 part 流式拷贝到同一个临时目录 `VGImport-<uuid>/`（保持原文件名）再对主卷调 `VGImportArchiveEx`，结束后删临时目录；只选了单个 part 时尝试扫描原目录把同前缀的其它 part 一起拷来（能读目录时才有效）；密码重试记住整个 urls 列表（`lastArchiveURLs`）；失败信息含「分卷」时追加提示「分卷压缩包请把所有 part 一起选中导入」。
+  - 备选：iOS 开了 `UIFileSharingEnabled`+`LSSupportsOpeningDocumentsInPlace`，解压好的游戏文件夹也可直接从「文件」App 拷进 VGEmu/Documents/Library。
+- 另：青鸟（アオイトリ）是 CMVS 但 `data/pack/*.cpz` 魔数为 **CPZ7**（cmvs-rs 有 `format/cpz/cpz7.rs`；共享 cpz6 的 crypto 但 `Keys::from_header_v7`、`outer_index_v7` 尾字节倒数计数、md5 索引校验、目录/文件索引 step 常数、资源 seed 等不同）→ 目前 `cpz-info` 报 not CPZ、引擎报 no cpz pack；待实现 CPZ7。另外其 `data/pack/start.CHS` 是汉化启动脚本线索。
