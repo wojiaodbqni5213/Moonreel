@@ -97,6 +97,14 @@ bool ensure_dir_utf8(const std::string& dir) {
         cur.push_back(dir[i]);
         if (dir[i] == '/' || i + 1 == dir.size()) {
             while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+            if (cur.empty() || cur == "/") continue;
+            // iOS 沙盒下对 "/" 等已存在目录直接 mkdir 会返回 EPERM/EACCES（而非 EEXIST），
+            // 所以先 stat 判断是否已存在
+            struct stat st;
+            if (stat(cur.c_str(), &st) == 0) {
+                if (S_ISDIR(st.st_mode)) continue;
+                return false;
+            }
             if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
         }
     }
