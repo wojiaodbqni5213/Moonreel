@@ -321,7 +321,8 @@ void Ps2aVm::append_text_glyphs(TextObject& t, const std::string& raw, bool skip
         y += size + spy;
     };
     uint32_t interval = skip ? 0u : (uint32_t)((uint64_t)text_speed * (uint64_t)std::max(0, t.char_delay) / 10);
-    static const uint32_t kDurations[5] = {50, 200, 350, 500, 650};
+    // 逐字渐变时长（ms）：比原实现更短，文字更快变实（0x2e3 EFFECT_TIMER 0..4）
+    static const uint32_t kDurations[5] = {0, 80, 140, 200, 260};
     uint32_t duration_ms = kDurations[reveal_duration <= 4 ? reveal_duration : 2];
     uint32_t mode = reveal_mode <= 2 ? reveal_mode : 0;
     uint32_t delay = 0;
@@ -938,6 +939,23 @@ Ps2aVm::Ps2aVm(std::shared_ptr<Ps2aScript> entry_script) {
 bool Ps2aVm::current_image_cn() const {
     if (slot < 0 || slot >= 4) return false;
     return images[slot] && images[slot]->cn_text;
+}
+
+void Ps2aVm::offer_frame_for_capture(const uint8_t* rgba, int w, int h) {
+    if (!capture_requested || capture_valid || !rgba || w <= 0 || h <= 0) return;
+    size_t n = (size_t)w * (size_t)h;
+    capture_image.width = w;
+    capture_image.height = h;
+    capture_image.has_alpha = false;
+    capture_image.bgra.resize(n * 4);
+    for (size_t i = 0; i < n; ++i) {
+        capture_image.bgra[i * 4 + 0] = rgba[i * 4 + 2];
+        capture_image.bgra[i * 4 + 1] = rgba[i * 4 + 1];
+        capture_image.bgra[i * 4 + 2] = rgba[i * 4 + 0];
+        capture_image.bgra[i * 4 + 3] = 255;
+    }
+    capture_valid = true;
+    capture_requested = false;
 }
 
 // ---- 状态访问 ----
@@ -4529,6 +4547,10 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                 uint32_t duration = peek_u32(12);
                 bool put = peek_u32(20) != 0;
                 const Image* img = image_fetch_cb ? image_fetch_cb(name) : nullptr;
+                if (std::getenv("VG_TRACE_MASK"))
+                    std::fprintf(stderr, "[mask 0x22a] ch=%d name='%s' slot=%d dur=%u put=%d img=%p %dx%d\n", channel,
+                                 name.c_str(), slot, duration, (int)put, (const void*)img, img ? img->width : 0,
+                                 img ? img->height : 0);
                 if (!img || img->width <= 0 || img->height <= 0) {
                     sys_int[0] = 0;
                     return 0;
@@ -4575,6 +4597,65 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                 if (mask_wait == channel) mask_wait = -1;
                 return 0;
             }
+            return 0;
+        }
+        // ---- 屏幕捕获（0x304 请求 / 0x305 释放 / 0x306 查询 / 0x3c 交给对象 / 0x3d,0x3e 立即读当前帧）----
+        case 0x304:
+            capture_requested = true;
+            return 0;
+        case 0x305:
+            capture_requested = false;
+            capture_valid = false;
+            capture_image = Image{};
+            return 0;
+        case 0x306:
+            sys_int[0] = capture_valid ? 1u : 0u;
+            return 0;
+        case 0x3c: {
+            int sl = (int)s32(peek_u32(4));
+            int child = (int)s32(peek_u32(8));
+            auto it = objects.find(sl);
+            if (child < 0 && it != objects.end() && capture_valid && capture_image.width > 0) {
+                it->second.inline_img = capture_image;
+                it->second.has_image = false;
+                it->second.image.clear();
+                capture_valid = false;
+                capture_image = Image{};
+                sys_int[0] = 1;
+            } else {
+                sys_int[0] = 0;
+            }
+            return 0;
+        }
+        case 0x3d:
+        case 0x3e: {
+            int sl = (int)s32(peek_u32(4));
+            int child = (int)s32(peek_u32(8));
+            auto it = objects.find(sl);
+            if (child < 0 && it != objects.end() && frame_capture_cb) {
+                std::vector<uint8_t> rgba;
+                int fw = 0, fh = 0;
+                if (frame_capture_cb(rgba, fw, fh) && fw > 0 && fh > 0 && rgba.size() >= (size_t)fw * (size_t)fh * 4) {
+                    Image im;
+                    im.width = fw;
+                    im.height = fh;
+                    im.has_alpha = false;
+                    size_t n = (size_t)fw * (size_t)fh;
+                    im.bgra.resize(n * 4);
+                    for (size_t i = 0; i < n; ++i) {
+                        im.bgra[i * 4 + 0] = rgba[i * 4 + 2];
+                        im.bgra[i * 4 + 1] = rgba[i * 4 + 1];
+                        im.bgra[i * 4 + 2] = rgba[i * 4 + 0];
+                        im.bgra[i * 4 + 3] = 255;
+                    }
+                    it->second.inline_img = std::move(im);
+                    it->second.has_image = false;
+                    it->second.image.clear();
+                    sys_int[0] = 1;
+                    return 0;
+                }
+            }
+            sys_int[0] = 0;
             return 0;
         }
         case 0x2b2: captured_snapshot = serialize_vm_state(); return 0;  // 捕获剧情快照（供 0x2b6 写档）

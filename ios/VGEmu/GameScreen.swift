@@ -6,6 +6,8 @@ import UIKit
 
 final class GameController: NSObject, ObservableObject {
     let root: String
+    let useCn: Bool
+    var onExit: (() -> Void)?
     private var session: VGGameSession?
     private let audio = AudioOutput()
     private var displayLink: CADisplayLink?
@@ -20,8 +22,9 @@ final class GameController: NSObject, ObservableObject {
     @Published var failed = false
     @Published var errorText = ""
 
-    init(root: String) {
+    init(root: String, useCn: Bool = true) {
         self.root = root
+        self.useCn = useCn
         super.init()
     }
 
@@ -37,7 +40,7 @@ final class GameController: NSObject, ObservableObject {
     func start() {
         guard session == nil, !ended else { return }
         VGLog.write("controller.start root=\(root)")
-        guard let s = VGGameSession(root: root) else {
+        guard let s = VGGameSession(root: root, useCnPatch: useCn) else {
             VGLog.write("controller.start: session init failed")
             failed = true
             errorText = "无法创建 CMVS 引擎"
@@ -100,9 +103,10 @@ final class GameController: NSObject, ObservableObject {
                 VGLog.write("tick #\(tickCount) serial=\(s.frameSerial) size=\(s.frameWidth)x\(s.frameHeight) audio=\(s.audioSamples)")
             }
             if s.exited {
-                VGLog.write("tick: engine exited")
+                VGLog.write("tick: engine exited -> back to library")
                 ended = true
                 stop()
+                DispatchQueue.main.async { [weak self] in self?.onExit?() }
                 return
             }
         }
@@ -247,12 +251,14 @@ struct MetalGameView: UIViewRepresentable {
 
 struct GameScreen: View {
     let game: LibraryItem
+    let useCn: Bool
     @StateObject private var controller: GameController
     @Environment(\.dismiss) private var dismiss
 
-    init(game: LibraryItem) {
+    init(game: LibraryItem, useCn: Bool = true) {
         self.game = game
-        _controller = StateObject(wrappedValue: GameController(root: game.root))
+        self.useCn = useCn
+        _controller = StateObject(wrappedValue: GameController(root: game.root, useCn: useCn))
     }
 
     var body: some View {
@@ -300,7 +306,10 @@ struct GameScreen: View {
         .background(Color.black.ignoresSafeArea())
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
-        .onAppear { controller.start() }
+        .onAppear {
+            controller.onExit = { dismiss() }
+            controller.start()
+        }
         .onDisappear { controller.stop() }
     }
 }

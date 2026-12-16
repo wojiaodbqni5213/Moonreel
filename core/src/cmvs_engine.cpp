@@ -110,7 +110,7 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
     vm_->load_script_cb = [this](const std::string& name, std::vector<uint8_t>& out) {
         // 汉化补丁：优先加载 mai/sc/<name>（松散 PS2A 脚本，文本按汉化映射表解码）
         std::string cn_path = root_ + "/mai/sc/" + name;
-        if (path_exists_utf8(cn_path) && read_file_utf8(cn_path, out)) {
+        if (cn_patch_ && path_exists_utf8(cn_path) && read_file_utf8(cn_path, out)) {
             vm_->load_was_cn = true;
             return true;
         }
@@ -172,7 +172,7 @@ bool CmvsEngine::image_exists(const std::string& name) {
     if (img_cache_.count(name)) return true;
     if (img_missing_.count(name)) return false;
     // 汉化补丁：mai/pic/<name>.mai（PNG）替换图优先
-    if (path_exists_utf8(root_ + "/mai/pic/" + name + ".mai")) return true;
+    if (cn_patch_ && path_exists_utf8(root_ + "/mai/pic/" + name + ".mai")) return true;
     std::string pn;
     const CpzEntry* e = nullptr;
     return find_entry(name, &pn, &e);
@@ -183,7 +183,7 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
     if (it != img_cache_.end()) return it->second.get();
     if (img_missing_.count(name)) return nullptr;
     // 汉化补丁：mai/pic/<name>.mai（PNG）替换图优先
-    {
+    if (cn_patch_) {
         std::string pic = root_ + "/mai/pic/" + name + ".mai";
         std::vector<uint8_t> raw;
         if (path_exists_utf8(pic) && read_file_utf8(pic, raw) && !raw.empty()) {
@@ -554,6 +554,7 @@ bool CmvsEngine::step(Frame& frame, AudioChunk& audio) {
     process_audio_events();
     auto t2 = clk::now();
     render_vm_frame(*vm_, 1280, 720, frame, [this](const std::string& n) { return fetch_image(n); }, glyph_);
+    if (vm_) vm_->offer_frame_for_capture(frame.rgba.data(), frame.width, frame.height);
     auto t3 = clk::now();
     mix_audio(audio, 706);  // 16ms @ 44100Hz
     auto t4 = clk::now();

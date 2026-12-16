@@ -381,6 +381,11 @@ public:
     std::function<bool(const std::string& name, std::vector<uint8_t>& out)> load_script_cb;
     // 宿主 load_script_cb 最近一次加载的是否为汉化补丁脚本（mai/sc）
     bool load_was_cn = false;
+    // 屏幕捕获（0x304 请求 / 0x305 释放 / 0x306 查询 / 0x3c 交给对象 / 0x3d/0x3e 立即读帧）
+    bool capture_requested = false;
+    bool capture_valid = false;
+    Image capture_image;
+    void offer_frame_for_capture(const uint8_t* rgba, int w, int h);
     std::function<bool(const std::string& name)> image_exists_cb;
     std::function<bool(const std::string& name, int& w, int& h, bool& alpha)> image_meta_cb;
     std::function<void(int slot, const std::string& text)> on_text_cb;

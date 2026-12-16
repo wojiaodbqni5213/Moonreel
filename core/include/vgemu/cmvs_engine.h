@@ -43,6 +43,9 @@ public:
     // 测试用：把 main.ps3 重定向到指定剧情脚本，并在进入该脚本时预置 8 个槽位为空闲
     // 平台层注入字形光栅器（Windows GDI / iOS CoreText）；未设置时不绘制文本
     void set_glyph_raster(GlyphRaster gr) { glyph_ = std::move(gr); }
+    // 是否启用汉化补丁（mai/sc 脚本 + mai/pic PNG 替换图）；false = 原版日文
+    void set_cn_patch(bool on) { cn_patch_ = on; }
+    bool cn_patch() const { return cn_patch_; }
     void set_story_override(const std::string& story, bool seed_slots) {
         story_override_ = story;
         seed_slots_ = seed_slots;
@@ -90,6 +93,7 @@ private:
     bool seed_slots_ = false;
     bool seeded_ = false;
     bool exited_ = false;
+    bool cn_patch_ = true;
     GlyphRaster glyph_;
     AudioTrack bgm_;
     AudioTrack movie_audio_;      // 全屏视频内嵌 Ogg 音轨

@@ -25,6 +25,10 @@ using namespace vgemu;
 }
 
 - (nullable instancetype)initWithRoot:(NSString *)root {
+    return [self initWithRoot:root useCnPatch:YES];
+}
+
+- (nullable instancetype)initWithRoot:(NSString *)root useCnPatch:(BOOL)useCnPatch {
     self = [super init];
     if (!self) return nil;
     _root = std::string(root.UTF8String ?: "");
@@ -35,6 +39,7 @@ using namespace vgemu;
     }
     _cmvs = static_cast<CmvsEngine *>(eng.get());
     _holder = std::move(eng);
+    _cmvs->set_cn_patch(useCnPatch != NO);
     _cmvs->set_glyph_raster(make_ios_glyph_raster());
     _serial = 0;
     return self;

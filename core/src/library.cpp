@@ -97,25 +97,36 @@ static int probe_dir(const std::string& dir, std::string* engine_out) {
 }
 
 bool find_game_root(const std::string& dir, std::string& root_out, std::string* engine_out, int* score_out) {
-    std::string cur = dir;
-    for (int depth = 0; depth < 5; ++depth) {
+    // 广度优先向下搜索（最多 5 层）：支持压缩包内多套一层目录、带攻略/说明等杂项目录的情况
+    struct Cand { std::string path; int depth; };
+    std::vector<Cand> queue;
+    queue.push_back({dir, 0});
+    int best_score = 0;
+    std::string best_path, best_engine;
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+        const std::string cur = queue[qi].path;
+        const int depth = queue[qi].depth;
         std::string eng;
         int score = probe_dir(cur, &eng);
-        if (score > 0) {
-            root_out = cur;
-            if (engine_out) *engine_out = eng;
-            if (score_out) *score_out = score;
-            return true;
+        if (score > best_score) {
+            best_score = score;
+            best_path = cur;
+            best_engine = eng;
+            if (score >= 50) break;  // 明确命中引擎，不再继续
         }
-        std::vector<std::string> subs;
+        if (depth >= 5) continue;
         for (const auto& s : list_subdirs(cur)) {
             std::string low = to_lower(s);
-            if (low == "__macosx" || low == "system volume information" || low == "$recycle.bin") continue;
+            if (low == "__macosx" || low == "system volume information" || low == "$recycle.bin" || low == "save") continue;
             if (!s.empty() && s[0] == '.') continue;
-            subs.push_back(s);
+            queue.push_back({cur + "/" + s, depth + 1});
         }
-        if (subs.size() != 1) break;
-        cur += "/" + subs[0];
+    }
+    if (best_score > 0) {
+        root_out = best_path;
+        if (engine_out) *engine_out = best_engine;
+        if (score_out) *score_out = best_score;
+        return true;
     }
     if (engine_out) engine_out->clear();
     if (score_out) *score_out = 0;

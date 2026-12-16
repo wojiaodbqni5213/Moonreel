@@ -9,6 +9,24 @@ struct LibraryItem: Identifiable, Hashable {
     let engine: String
 }
 
+struct ActiveGame: Identifiable {
+    let id = UUID()
+    let game: LibraryItem
+    let useCn: Bool
+}
+
+enum GameLaunchMode {
+    // 每个游戏单独记住启动方式：true = 汉化版（mai/sc + mai/pic），false = 原版日文
+    static func useCn(for root: String) -> Bool {
+        let key = "vgemu.useCn." + root
+        if UserDefaults.standard.object(forKey: key) == nil { return true }
+        return UserDefaults.standard.bool(forKey: key)
+    }
+    static func setUseCn(_ v: Bool, for root: String) {
+        UserDefaults.standard.set(v, forKey: "vgemu.useCn." + root)
+    }
+}
+
 final class LibraryModel: ObservableObject {
     @Published var games: [LibraryItem] = []
     @Published var importing = false
@@ -84,7 +102,7 @@ final class LibraryModel: ObservableObject {
 struct LibraryView: View {
     @StateObject private var model = LibraryModel()
     @State private var showImporter = false
-    @State private var activeGame: LibraryItem?
+    @State private var activeGame: ActiveGame?
 
     var body: some View {
         NavigationStack {
@@ -96,25 +114,49 @@ struct LibraryView: View {
                     }
                 }
                 ForEach(model.games) { g in
-                    Button {
-                        activeGame = g
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(g.title)
-                                    .font(.headline)
-                                Text(g.engine.isEmpty ? "未识别引擎" : "引擎：\(g.engine)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Button {
+                            activeGame = ActiveGame(game: g, useCn: GameLaunchMode.useCn(for: g.root))
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(g.title)
+                                        .font(.headline)
+                                    Text(g.engine.isEmpty ? "未识别引擎" : "引擎：\(g.engine)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if g.engine.isEmpty {
+                                    Image(systemName: "exclamationmark.triangle")
+                                        .foregroundStyle(.orange)
+                                } else {
+                                    Image(systemName: "play.circle.fill")
+                                        .font(.title2)
+                                }
                             }
-                            Spacer()
-                            if g.engine.isEmpty {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .foregroundStyle(.orange)
-                            } else {
-                                Image(systemName: "play.circle.fill")
-                                    .font(.title2)
+                        }
+                        .buttonStyle(.plain)
+                        Menu {
+                            Button {
+                                GameLaunchMode.setUseCn(true, for: g.root)
+                                model.objectWillChange.send()
+                            } label: {
+                                Label("运行汉化版（汉化补丁）", systemImage: GameLaunchMode.useCn(for: g.root) ? "checkmark" : "")
                             }
+                            Button {
+                                GameLaunchMode.setUseCn(false, for: g.root)
+                                model.objectWillChange.send()
+                            } label: {
+                                Label("运行原版（日文）", systemImage: GameLaunchMode.useCn(for: g.root) ? "" : "checkmark")
+                            }
+                        } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: "gearshape")
+                                Text(GameLaunchMode.useCn(for: g.root) ? "汉化" : "原版")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -145,12 +187,9 @@ struct LibraryView: View {
                     }
                 }
             }
-            .navigationDestination(for: LibraryItem.self) { g in
-                GameScreen(game: g)
-            }
         }
-        .fullScreenCover(item: $activeGame) { g in
-            GameScreen(game: g)
+        .fullScreenCover(item: $activeGame) { a in
+            GameScreen(game: a.game, useCn: a.useCn)
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.zip], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let u = urls.first {

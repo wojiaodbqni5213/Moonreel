@@ -6,6 +6,8 @@ NS_ASSUME_NONNULL_BEGIN
 // 单个游戏会话：持有 CmvsEngine，主线程调用 step，输入事件也由主线程调用
 @interface VGGameSession : NSObject
 - (nullable instancetype)initWithRoot:(NSString *)root;
+// useCnPatch=NO 时按原版日文运行（不加载 mai/sc 与 mai/pic）
+- (nullable instancetype)initWithRoot:(NSString *)root useCnPatch:(BOOL)useCnPatch;
 - (BOOL)startGame:(NSString *_Nullable *_Nullable)errorOut;
 
 // 推进一帧（同时产生 framePixels 与 audioPcm）
