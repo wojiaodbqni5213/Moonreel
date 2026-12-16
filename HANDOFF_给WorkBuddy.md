@@ -1031,3 +1031,15 @@ vgtest library-scan <library_dir>
 - 说明与待验证：
   - 本机无 macOS/clang，iOS 工程仅写完源码与工程描述，**尚未实际编译**；首次在 GitHub Actions 构建可能需要按 Xcode 版本微调（Swift 版本、XcodeGen、Info.plist 键）。
   - core 侧跨平台改动在 Windows 上编译/回归通过；非 Windows 分支（iconv/fseeko）待 macOS runner 首次构建验证。
+
+## 40. iOS 首次云端构建成功：Codemagic 出 unsigned IPA（2026-12-16 08:05）
+- GitHub 情况：`wojiaodbqni5213/VGEmu` 已创建并推送（含 README、core、ios、workflow、codemagic.yaml），但该账号被 GitHub 风控（网页/raw 匿名 404、API 配额 60/h、仓库无法启用 Actions），已提交 Support 工单申诉；本地 `G:/VGEmu` 也初始化为 git 仓库（main：`2f50e3c` 等）。
+- 改用 **Codemagic** 构建（应用 `VGEmu`，appId `6b21cf8e8cb3e895e2c9b5dd`，工作流 `ios-unsigned`，仓库 `https://github.com/wojiaodbqni5213/VGEmu.git`，公开仓库匿名 clone 可用）：
+  - 新增 `codemagic.yaml`（mac_mini_m2，brew install xcodegen → xcodegen generate → xcodebuild CODE_SIGNING_ALLOWED=NO → 打包 `VGEmu-unsigned.ipa`，artifacts 含 ipa 与 app.zip）。
+  - 迭代修复（每次 push 到 main 后 API 触发构建）：
+    1. 首次失败：Xcode 27.2 机器缺离线 Metal Toolchain（`cannot execute tool 'metal'`）→ 删除 `Shaders.metal`，着色器源码内嵌 `MetalRenderer.swift`，改用 `device.makeLibrary(source:)` 运行时编译（提交 `8d76c0c`）。
+    2. 第二次失败：`MetalRenderer.swift:111` `lastSerial` 推断为 Int 而 `frameSerial` 为 Int32 → 声明改为 `Int32`（提交 `3fe6c72`）。
+    3. 第三次失败：链接错误 `Undefined symbols _VGImportArchive/_VGScanLibrary`（ObjC++ 按 C++ 修饰导出）与 `_iconv*`（iOS 未自动链 libiconv）→ `CoreBridge.h` 的 C 函数加 `extern "C"`；`zip.cpp` / `ps2a_vm.cpp` 在 `__APPLE__` 下改用 CoreFoundation（`CFStringCreateWithBytes`：CP932 用 `kCFStringEncodingDOSJapanese`→回退 `ShiftJIS`，GBK 用 `kCFStringEncodingGB_18030_2000`）替代 iconv，其他非 Windows 平台保留 iconv（提交 `2f50e3c`）。
+  - 第四次构建成功（buildId `6b21d4ebe1366b9ca7c63de7`）：所有步骤 success，产出 `VGEmu-unsigned.ipa`（324,209 字节，Payload/VGEmu.app/VGEmu 936,840 字节 arm64 Mach-O，Info.plist 正常：com.vgemu.app / MinimumOSVersion 16.0 / UIFileSharingEnabled / LSSupportsOpeningDocumentsInPlace / CFBundleDocumentTypes zip）。本地副本 `G:/VGEmu/out/ipa/VGEmu-unsigned.ipa` 与桌面 `VGEmu-unsigned.ipa`。
+  - Codemagic API 用法（`x-auth-token` 头）：`GET /apps`、`POST /builds {appId,workflowId,branch}`、`GET /builds/{id}`；步骤日志在 `buildActions[].subactions[].logUrl`（带 token GET 返回纯文本），临时脚本 `C:/Temp/cm_build.py`（`build` / `status <id>` / `log <id>`）。
+- 待办/待验证：iPad 上用 iLoader 自签安装该 IPA 实机验证（文件导入 zip → 启动 → 触摸/音频/Metal 画面）；`UIDeviceFamily` 目前为 [1,2]（可改回仅 iPad 2）；GitHub 解封后可直接启用 Actions 跑同一 workflow。
