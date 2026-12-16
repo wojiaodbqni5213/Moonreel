@@ -1,0 +1,131 @@
+name: PocketKrKr iOS (patched)
+
+# 构建 PocketKrKr（FiresonZ/PocketKrKr，KiriKiri2 的 iOS 运行时）修复版未签名 IPA：
+# 上游 v0.0.2 的 JPEG 嗅探只认 FF D8 FF E0..EF，冥契的牧神节里有 FF D8 FF DB（无 APP0）的 JPEG
+# 会被当成 1x1 透明图，KAG [trans] 报 "Transition layer size mismatch 1x1 and 1920x1080"。
+# 这里克隆上游固定提交 + 打 patches/pocketkrkr-jpeg-sniff.patch 后出 IPA。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "patches/pocketkrkr-jpeg-sniff.patch"
+      - ".github/workflows/pocketkrkr-ios.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pocketkrkr-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 240
+    env:
+      PK_COMMIT: "940a9e9c24f1ee8b8a07619e95b53729f39c390f"
+      BUILD_TYPE: release
+      JOBS: 4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install build dependencies
+        run: |
+          brew install cmake ninja bison autoconf automake autoconf-archive libtool gettext pkg-config ccache || true
+          export PATH="/opt/homebrew/opt/bison/bin:$PATH"
+          flutter --version
+          cmake --version | head -1
+          ninja --version
+          bison --version | head -1
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        id: ccache
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-pk-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-pk-
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache/restore@v4
+        id: vcpkg
+        with:
+          path: ~/.cache/vcpkg
+          key: vcpkg-pk-${{ runner.os }}-${{ env.PK_COMMIT }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-pk-${{ runner.os }}-${{ env.PK_COMMIT }}-
+            vcpkg-pk-${{ runner.os }}-
+
+      - name: Clone PocketKrKr and apply JPEG sniff patch
+        run: |
+          set -e
+          cd "$RUNNER_TEMP"
+          rm -rf pk
+          git clone --depth 1 https://github.com/FiresonZ/PocketKrKr.git pk
+          cd pk
+          if [ "$(git rev-parse HEAD)" != "$PK_COMMIT" ]; then
+            git fetch --depth 1 origin "$PK_COMMIT" || true
+            git checkout "$PK_COMMIT" || true
+          fi
+          echo "PocketKrKr HEAD: $(git rev-parse HEAD)"
+          git apply --verbose "$GITHUB_WORKSPACE/patches/pocketkrkr-jpeg-sniff.patch"
+          git diff --stat
+
+      - name: Build C++ engine and Flutter iOS app
+        run: |
+          set -e
+          cd "$RUNNER_TEMP/pk"
+          chmod +x build.sh
+          export PATH="/opt/homebrew/opt/bison/bin:$PATH"
+          export VCPKG_BINARY_SOURCES="files,${HOME}/.cache/vcpkg,readwrite"
+          export CCACHE_DIR="${HOME}/.cache/ccache"
+          ./build.sh ios "$BUILD_TYPE"
+
+      - name: Save ccache
+        if: ${{ always() && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-pk-${{ github.run_id }}
+
+      - name: Save vcpkg binary cache
+        if: ${{ always() && steps.vcpkg.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/vcpkg
+          key: vcpkg-pk-${{ runner.os }}-${{ env.PK_COMMIT }}-${{ github.run_id }}
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          cd "$RUNNER_TEMP/pk"
+          APP="apps/flutter_app/build/ios/iphoneos/Runner.app"
+          if [ ! -d "$APP" ]; then
+            echo "Runner.app not found"
+            find apps/flutter_app/build/ios -maxdepth 3 -name "*.app" || true
+            exit 1
+          fi
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry PocketKrKr-patched-unsigned.ipa Payload/
+          ls -lh PocketKrKr-patched-unsigned.ipa
+          mkdir -p "$GITHUB_WORKSPACE/out-pk"
+          cp PocketKrKr-patched-unsigned.ipa "$GITHUB_WORKSPACE/out-pk/"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketKrKr-patched-unsigned-ipa
+          path: out-pk/PocketKrKr-patched-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
