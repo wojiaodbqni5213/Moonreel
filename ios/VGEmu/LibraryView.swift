@@ -54,7 +54,9 @@ final class LibraryModel: ObservableObject {
             // 先用 Foundation 确保游戏库目录存在（避免 C++ 侧在沙盒里逐级创建目录出问题）
             try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
             var err: NSString?
+            VGLog.write("import: start \(archivePath) -> \(root)")
             let ok = VGImportArchive(archivePath, root, &err)
+            VGLog.write("import: done ok=\(ok) err=\((err as String?) ?? "")")
             if archivePath == tmp.path {
                 try? FileManager.default.removeItem(at: tmp)
             }

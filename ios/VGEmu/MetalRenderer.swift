@@ -57,12 +57,15 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         let lib: MTLLibrary
         do {
             lib = try device.makeLibrary(source: MetalRenderer.shaderSource, options: nil)
+            VGLog.write("metal: shader library compiled")
         } catch {
+            VGLog.write("metal: shader compile error \(error)")
             NSLog("VGEmu: Metal shader compile error: \(error)")
             return
         }
         guard let vfn = lib.makeFunction(name: "vg_vertex"),
               let ffn = lib.makeFunction(name: "vg_fragment") else {
+            VGLog.write("metal: shader functions missing")
             NSLog("VGEmu: Metal shader functions missing")
             return
         }
@@ -72,7 +75,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         desc.colorAttachments[0].pixelFormat = .bgra8Unorm
         do {
             pipeline = try device.makeRenderPipelineState(descriptor: desc)
+            VGLog.write("metal: pipeline ready")
         } catch {
+            VGLog.write("metal: pipeline error \(error)")
             NSLog("VGEmu: Metal pipeline error: \(error)")
         }
     }

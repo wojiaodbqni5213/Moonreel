@@ -45,26 +45,44 @@ using namespace vgemu;
         if (errorOut) *errorOut = @"engine not created";
         return NO;
     }
-    GameSource src = make_dir_source(_root);
-    std::string err;
-    if (!_cmvs->start(src, &err)) {
-        _lastError = [NSString stringWithUTF8String:err.c_str()] ?: @"start failed";
+    try {
+        GameSource src = make_dir_source(_root);
+        std::string err;
+        if (!_cmvs->start(src, &err)) {
+            _lastError = [NSString stringWithUTF8String:err.c_str()] ?: @"start failed";
+            if (errorOut) *errorOut = _lastError;
+            return NO;
+        }
+        // 真实交互：关闭自动点击
+        if (_cmvs->vm()) _cmvs->vm()->auto_click = false;
+        _lastError = @"";
+        return YES;
+    } catch (const std::exception &e) {
+        _lastError = [NSString stringWithFormat:@"start exception: %s", e.what()];
+        if (errorOut) *errorOut = _lastError;
+        return NO;
+    } catch (...) {
+        _lastError = @"start unknown exception";
         if (errorOut) *errorOut = _lastError;
         return NO;
     }
-    // 真实交互：关闭自动点击
-    if (_cmvs->vm()) _cmvs->vm()->auto_click = false;
-    _lastError = @"";
-    return YES;
 }
 
 - (BOOL)stepFrame:(int * _Nullable)rateOut channels:(int * _Nullable)channelsOut {
     if (!_cmvs) return NO;
-    _frame = Frame{};
-    _audio = AudioChunk{};
-    if (!_cmvs->step(_frame, _audio)) {
-        std::string e = _cmvs->last_error();
-        _lastError = [NSString stringWithUTF8String:e.c_str()] ?: @"step failed";
+    try {
+        _frame = Frame{};
+        _audio = AudioChunk{};
+        if (!_cmvs->step(_frame, _audio)) {
+            std::string e = _cmvs->last_error();
+            _lastError = [NSString stringWithUTF8String:e.c_str()] ?: @"step failed";
+            return NO;
+        }
+    } catch (const std::exception &e) {
+        _lastError = [NSString stringWithFormat:@"step exception: %s", e.what()];
+        return NO;
+    } catch (...) {
+        _lastError = @"step unknown exception";
         return NO;
     }
     if (rateOut) *rateOut = _audio.sample_rate > 0 ? _audio.sample_rate : 44100;

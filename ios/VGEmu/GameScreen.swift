@@ -15,6 +15,7 @@ final class GameController: NSObject, ObservableObject {
     private let frameSec: Double = 706.0 / 44100.0
     private var renderer: MetalRenderer?
     private var ended = false
+    private var tickCount = 0
 
     @Published var failed = false
     @Published var errorText = ""
@@ -25,6 +26,7 @@ final class GameController: NSObject, ObservableObject {
     }
 
     func attach(view: MTKView) {
+        VGLog.write("controller.attach")
         if renderer == nil {
             renderer = MetalRenderer(view: view)
         }
@@ -34,13 +36,18 @@ final class GameController: NSObject, ObservableObject {
 
     func start() {
         guard session == nil, !ended else { return }
+        VGLog.write("controller.start root=\(root)")
         guard let s = VGGameSession(root: root) else {
+            VGLog.write("controller.start: session init failed")
             failed = true
             errorText = "无法创建 CMVS 引擎"
             return
         }
         var err: NSString?
-        guard s.startGame(&err) else {
+        VGLog.write("controller.start: calling startGame")
+        let started = s.startGame(&err)
+        VGLog.write("controller.start: startGame returned \(started) err=\((err as String?) ?? "")")
+        guard started else {
             failed = true
             errorText = (err as String?) ?? "游戏启动失败"
             return
@@ -48,11 +55,13 @@ final class GameController: NSObject, ObservableObject {
         session = s
         renderer?.session = s
         audio.start(sampleRate: 44100)
+        VGLog.write("controller.start: audio started")
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
         link.add(to: .main, forMode: .common)
         displayLink = link
         lastTime = CACurrentMediaTime()
+        VGLog.write("controller.start: displaylink added")
     }
 
     func stop() {
@@ -76,6 +85,7 @@ final class GameController: NSObject, ObservableObject {
             var rate: Int32 = 44100
             var ch: Int32 = 2
             if !s.stepFrame(&rate, channels: &ch) {
+                VGLog.write("tick: stepFrame failed err=\(s.lastError)")
                 failed = true
                 errorText = s.lastError
                 stop()
@@ -85,7 +95,12 @@ final class GameController: NSObject, ObservableObject {
                 audio.push(pcm: pcm.assumingMemoryBound(to: Int16.self), count: Int(s.audioSamples),
                            sampleRate: Int(rate), channels: Int(ch))
             }
+            tickCount += 1
+            if tickCount <= 5 || tickCount % 120 == 0 {
+                VGLog.write("tick #\(tickCount) serial=\(s.frameSerial) size=\(s.frameWidth)x\(s.frameHeight) audio=\(s.audioSamples)")
+            }
             if s.exited {
+                VGLog.write("tick: engine exited")
                 ended = true
                 stop()
                 return

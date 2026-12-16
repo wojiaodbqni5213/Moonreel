@@ -39,7 +39,9 @@ final class AudioOutput {
         engine.prepare()
         do {
             try engine.start()
+            VGLog.write("audio: engine started")
         } catch {
+            VGLog.write("audio: engine start failed \(error)")
             NSLog("VGEmu: AVAudioEngine start failed: \(error)")
         }
     }
