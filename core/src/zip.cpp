@@ -21,6 +21,9 @@
 #endif
 #include <direct.h>
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <unistd.h>
 #else
 #include <iconv.h>
 #include <unistd.h>
@@ -53,8 +56,33 @@ static std::string mb_to_utf8(const std::string& s, unsigned cp, bool* ok) {
     MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), &w[0], n);
     return wide_to_utf8(w);
 }
+#elif defined(__APPLE__)
+// Apple 平台（iOS/macOS）：用 CoreFoundation 做代码页转换，避免额外链接 libiconv
+static std::string cf_to_utf8(const std::string& s, CFStringEncoding enc, bool* ok) {
+    if (ok) *ok = true;
+    if (s.empty()) return {};
+    CFStringRef str = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8*)s.data(), (CFIndex)s.size(),
+                                              enc, false);
+    if (!str) {
+        if (ok) *ok = false;
+        return {};
+    }
+    CFIndex len = CFStringGetLength(str);
+    CFIndex maxBytes = len * 4 + 1;
+    std::string out((size_t)maxBytes, '\0');
+    CFIndex used = 0;
+    Boolean res = CFStringGetBytes(str, CFRangeMake(0, len), kCFStringEncodingUTF8, 0, false, (UInt8*)&out[0],
+                                   maxBytes, &used);
+    CFRelease(str);
+    if (!res) {
+        if (ok) *ok = false;
+        return {};
+    }
+    out.resize((size_t)used);
+    return out;
+}
 #else
-// 非 Windows（iOS/macOS/Linux）：用 iconv 做 CP932/GBK → UTF-8（系统自带 libiconv）
+// 其他非 Windows 平台（Linux 等）：用 iconv 做 CP932/GBK → UTF-8
 static std::string iconv_to_utf8(const std::string& s, const char* encoding, bool* ok) {
     if (ok) *ok = true;
     if (s.empty()) return {};
@@ -82,6 +110,14 @@ static std::string iconv_to_utf8(const std::string& s, const char* encoding, boo
 std::string cp932_to_utf8(const std::string& bytes, bool* ok) {
 #ifdef _WIN32
     return mb_to_utf8(bytes, 932, ok);
+#elif defined(__APPLE__)
+    bool local = true;
+    std::string r = cf_to_utf8(bytes, kCFStringEncodingDOSJapanese, &local);
+    if (local) {
+        if (ok) *ok = true;
+        return r;
+    }
+    return cf_to_utf8(bytes, kCFStringEncodingShiftJIS, ok);
 #else
     bool local = true;
     std::string r = iconv_to_utf8(bytes, "CP932", &local);
@@ -96,6 +132,8 @@ std::string cp932_to_utf8(const std::string& bytes, bool* ok) {
 std::string gbk_to_utf8(const std::string& bytes, bool* ok) {
 #ifdef _WIN32
     return mb_to_utf8(bytes, 936, ok);
+#elif defined(__APPLE__)
+    return cf_to_utf8(bytes, kCFStringEncodingGB_18030_2000, ok);
 #else
     bool local = true;
     std::string r = iconv_to_utf8(bytes, "GBK", &local);

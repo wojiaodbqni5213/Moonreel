@@ -15,6 +15,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
 #else
 #include <iconv.h>
 #endif
@@ -703,6 +705,26 @@ std::string cp932_to_utf8(const std::string& in) {
     std::string out((size_t)un, '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, &out[0], un, nullptr, nullptr);
     return out;
+#elif defined(__APPLE__)
+    if (in.empty()) return {};
+    auto cf = [&](CFStringEncoding enc) -> std::string {
+        CFStringRef str = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8*)in.data(), (CFIndex)in.size(),
+                                                  enc, false);
+        if (!str) return {};
+        CFIndex len = CFStringGetLength(str);
+        CFIndex maxBytes = len * 4 + 1;
+        std::string out((size_t)maxBytes, '\0');
+        CFIndex used = 0;
+        Boolean res = CFStringGetBytes(str, CFRangeMake(0, len), kCFStringEncodingUTF8, 0, false,
+                                       (UInt8*)&out[0], maxBytes, &used);
+        CFRelease(str);
+        if (!res) return {};
+        out.resize((size_t)used);
+        return out;
+    };
+    std::string out = cf(kCFStringEncodingDOSJapanese);
+    if (out.empty()) out = cf(kCFStringEncodingShiftJIS);
+    return out.empty() ? in : out;
 #else
     if (in.empty()) return {};
     iconv_t cd = iconv_open("UTF-8", "CP932");

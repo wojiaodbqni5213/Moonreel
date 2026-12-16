@@ -27,7 +27,14 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 // 游戏库：扫描 / 导入 ZIP（调用 core library）
+// 注意：必须用 extern "C"，否则 ObjC++ 下按 C++ 名字修饰导出，Swift 找不到符号
+#ifdef __cplusplus
+extern "C" {
+#endif
 NSArray<NSDictionary<NSString *, id> *> *VGScanLibrary(NSString *libraryRoot);
 BOOL VGImportArchive(NSString *archivePath, NSString *libraryRoot, NSString *_Nullable *_Nullable errorOut);
+#ifdef __cplusplus
+}
+#endif
 
 NS_ASSUME_NONNULL_END
