@@ -1232,3 +1232,14 @@ vgtest library-scan <library_dir>
   - 验证：`probe`→cmvs 100 start OK；`--sys=80000/150000` 正常跑到 sn1001 剧情（texts=98）；`frames=800` + fastclick 截帧可见开场森林/村庄/教室/水边等场景与人物对话框；ハピメア回归 `--sys=4000`、`--sys=150000`(texts=186) 不变。
   - 调试辅助：`VG_TRACE_IMG`（fetch_image 名/尺寸）、`VG_TRACE_FRAME`（帧号 + step 阶段 + vm guard）、`ps2a_dump_ring`（guard 超限时打印最后 256 个系统调用）、`cpz-info <cpz> -v`（列目录/文件）。
 - **C 盘**：238G 用 202G（85%），可用 37G。主要占用：pagefile.sys 15G、hiberfil.sys 13.7G（系统）、C:/Temp 7.7G（多为其它工具：zt 4.1G、AzurPromilia 491M、DeepSeek Harness.DMP 577M、dsh-bili-eyes 293M、filt 126M）、AppData/Local/Temp 3.7G、ProgramData/Package Cache 913M、Windows/SoftwareDistribution 294M。已删除本会话产生的临时文件（C:/Temp/seq_*.raw 等约 1.7G + vend/PocketKrKr/arc 等）。可进一步清理：Windows 磁盘清理（Temp/SoftwareDistribution）、`powercfg /h off` 关休眠（省 13.7G）、按需删 C:/Temp 下其它工具目录——非我产生的不擅自删除。
+
+## 59. iOS 虚拟鼠标浮层（手势/精确点击）（2026-12-16 22:50）
+- 需求：用户反馈手势控制有问题（iOS 触摸只能「点按=左键、拖动=只移指针」，无法做「按住→拖动→松开」的 flick 手势），建议加模拟鼠标。
+- 实现：`ios/VGEmu/VirtualMouse.swift`（新文件，XcodeGen 自动纳入）+ `GameScreen.swift`：
+  - 右上角新增鼠标开关（`cursorarrow` / 选中 `cursorarrow.rays` 橙色），点开底部弹出 `VirtualMousePanel`：
+    - **触控板**（`MouseTrackpad`，150×96）：手指拖动 → 相对移动游戏内指针（每 pt 2.4 脚本像素，1280×720 坐标，clamp 0..1279/0..719）。
+    - **左键**（按下+抬起一次）、**右键**（action 1 + 6，同「…」按钮）、**按住/松开**（切换式锁住左键 down/up：按住后在触控板拖动 ≥64px、保持 ≥700ms 再松开 = flick 手势，正是 VM `gesture_track` 的识别条件）、**滚轮▲/▼**（action 2/3）。
+    - **功能键快捷**：设置F1 / 存档F2 / 读档F3 / 自动F6 / 快进F7（`pressFunctionKey`，与游戏工具栏等价）。
+  - `GameController` 新增 `mouseEnabled/holdLeft` @Published、`setVirtualPointer/moveVirtualPointer/toggleMouse/leftClick/setHoldLeft/wheel`；`stop()` 时若左键仍按住会先松开。
+- VM 侧验证（vgtest ハピメア）：按住左键 88 帧(≈1.4s) → 指针左移 70px → 松开：拖拽中 `gf88=3`、松手帧 `gf44=3`（flick 左方向），识别链路正常（此前 `0x2ef` 占位导致某些等待循环不认 skip 的问题已在 §57 修复）。
+- 构建：改的是 iOS Swift（core 未动），需在 Codemagic 触发 `ios-unsigned` 出新 IPA（同时包含 §57 的 0xfc/0x2ef 与 §58 的 CPZ6/0x11f 修复）。

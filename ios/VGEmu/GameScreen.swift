@@ -22,6 +22,12 @@ final class GameController: NSObject, ObservableObject {
     @Published var failed = false
     @Published var errorText = ""
 
+    // 虚拟鼠标（触摸屏没有鼠标：精确操作工具栏、右键、滚轮与「按住→拖动→松开」flick 手势）
+    @Published var mouseEnabled = false
+    @Published var holdLeft = false
+    private var virtualX: Int32 = 640
+    private var virtualY: Int32 = 360
+
     init(root: String, useCn: Bool = true) {
         self.root = root
         self.useCn = useCn
@@ -68,6 +74,10 @@ final class GameController: NSObject, ObservableObject {
     }
 
     func stop() {
+        if holdLeft {
+            holdLeft = false
+            session?.pressAction(0, down: false)
+        }
         displayLink?.invalidate()
         displayLink = nil
         audio.stop()
@@ -135,6 +145,46 @@ final class GameController: NSObject, ObservableObject {
         s.pressAction(6, down: true)
         s.pressAction(1, down: false)
         s.pressAction(6, down: false)
+    }
+
+    // ---- 虚拟鼠标（脚本坐标 1280×720）----
+    func setVirtualPointer(_ x: Int32, _ y: Int32) {
+        virtualX = max(0, min(1279, x))
+        virtualY = max(0, min(719, y))
+        session?.setPointerX(virtualX, y: virtualY)
+    }
+
+    func moveVirtualPointer(dx: Double, dy: Double) {
+        setVirtualPointer(Int32(Double(virtualX) + dx), Int32(Double(virtualY) + dy))
+    }
+
+    func toggleMouse() {
+        mouseEnabled.toggle()
+        if mouseEnabled {
+            setVirtualPointer(virtualX, virtualY)
+        } else if holdLeft {
+            setHoldLeft(false)
+        }
+    }
+
+    func leftClick() {
+        guard let s = session else { return }
+        s.pressAction(0, down: true)
+        s.pressAction(0, down: false)
+    }
+
+    /// 左键按住/松开（切换式）：按住后在触控板拖动再松开，可触发按住拖动类手势（flick 等）
+    func setHoldLeft(_ on: Bool) {
+        guard holdLeft != on else { return }
+        holdLeft = on
+        session?.pressAction(0, down: on)
+    }
+
+    func wheel(_ up: Bool) {
+        guard let s = session else { return }
+        let a: Int32 = up ? 2 : 3
+        s.pressAction(a, down: true)
+        s.pressAction(a, down: false)
     }
 }
 
@@ -288,6 +338,26 @@ struct GameScreen: View {
                 }
                 .padding(.trailing, 18)
                 .padding(.bottom, 18)
+            }
+            if controller.mouseEnabled && !controller.failed {
+                VirtualMousePanel(controller: controller)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if !controller.failed {
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) { controller.toggleMouse() }
+                } label: {
+                    Image(systemName: controller.mouseEnabled ? "cursorarrow.rays" : "cursorarrow")
+                        .font(.system(size: 24))
+                        .foregroundStyle(controller.mouseEnabled ? Color.orange : Color.white.opacity(0.5))
+                }
+                .padding(.trailing, 18)
+                .padding(.top, 14)
             }
         }
         .overlay(alignment: .topLeading) {
