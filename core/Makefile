@@ -10,7 +10,7 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude
 LDFLAGS  ?= -lgdi32 -municode
 
 BUILD    := build
-SRC      := src/cpz.cpp src/pb3.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp
+SRC      := src/cpz.cpp src/pb3.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp
 CSRC     := third_party/stb_vorbis.c third_party/miniz.c
 HDR      := $(wildcard include/vgemu/*.h)
 OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRC)) $(patsubst third_party/%.c,$(BUILD)/%.o,$(CSRC))

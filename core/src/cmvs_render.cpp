@@ -1256,6 +1256,7 @@ static void draw_glyphs(const std::vector<DrawGlyph>& glyphs, int pos_x, int pos
 
 void draw_text_object(const TextObject& t, int width, int height, Frame& out, const GlyphRaster& glyph) {
     if (!glyph || !t.exists || !t.visible) return;
+    set_glyph_cn_mode(t.cn);
     if (t.raw.empty() && t.runs.empty() && t.glyphs.empty()) return;
     int size = t.glyph_size > 0 ? t.glyph_size : 27;
     int spx = std::max(0, t.spacing[0]);

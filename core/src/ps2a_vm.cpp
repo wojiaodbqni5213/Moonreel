@@ -22,6 +22,94 @@
 #endif
 
 namespace vgemu {
+
+#include "cn_sjis_map.inc"
+
+static bool g_glyph_cn_mode = false;
+
+void set_glyph_cn_mode(bool cn) { g_glyph_cn_mode = cn; }
+bool glyph_cn_mode() { return g_glyph_cn_mode; }
+
+static void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back((char)cp);
+    } else if (cp < 0x800) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+std::string cn_code_to_utf8(uint32_t code) {
+    if (code > 0xFFFF) return {};
+    uint16_t u = kCnSjisMap[code];
+    if (u == 0) return {};
+    std::string out;
+    append_utf8(out, u);
+    return out;
+}
+
+static std::string cp932_code_to_utf8(uint32_t code) {
+    std::string b;
+    if (code <= 0xFF) {
+        b.push_back((char)code);
+    } else {
+        b.push_back((char)((code >> 8) & 0xFF));
+        b.push_back((char)(code & 0xFF));
+    }
+    return cp932_to_utf8(b);
+}
+
+std::string glyph_code_to_utf8(uint32_t code) {
+    if (g_glyph_cn_mode && code <= 0xFFFF) {
+        std::string s = cn_code_to_utf8(code);
+        if (!s.empty()) return s;
+    }
+    return cp932_code_to_utf8(code);
+}
+
+// 按字节串解码文本：cn=true 时用汉化映射表（ASCII 与单字节按 CP932，双字节查表）
+static std::string decode_text_bytes(const std::string& bytes, bool cn) {
+    if (!cn) return cp932_to_utf8(bytes);
+    std::string out;
+    for (size_t i = 0; i < bytes.size();) {
+        uint8_t b = (uint8_t)bytes[i];
+        if (b < 0x80) {
+            out.push_back((char)b);
+            ++i;
+        } else if (b >= 0x81 && b <= 0x9f) {
+            if (i + 1 >= bytes.size()) break;
+            uint32_t code = ((uint32_t)b << 8) | (uint8_t)bytes[i + 1];
+            std::string u = cn_code_to_utf8(code);
+            if (u.empty()) u = cp932_code_to_utf8(code);
+            out += u;
+            i += 2;
+        } else if (b >= 0xa1 && b <= 0xdf) {
+            out += cp932_code_to_utf8(b);
+            ++i;
+        } else if (b >= 0xe0 && b <= 0xfc) {
+            if (i + 1 >= bytes.size()) break;
+            uint32_t code = ((uint32_t)b << 8) | (uint8_t)bytes[i + 1];
+            std::string u = cn_code_to_utf8(code);
+            if (u.empty()) u = cp932_code_to_utf8(code);
+            out += u;
+            i += 2;
+        } else {
+            out.push_back((char)b);
+            ++i;
+        }
+    }
+    return out;
+}
+
 namespace {
 
 inline uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -437,6 +525,15 @@ void Ps2aVm::set_window_wait_cursor(MessageWindow* win, bool shown) {
         }
         ch.shown = shown;
     }
+    // 羽毛笔（child 9）：PC 原版在等待点击时显示（int[0x8c2] 为羽毛笔开关）。
+    // 本作脚本在移植版 VM 中该分支条件位未命中，这里直接按等待状态显示。
+    auto pit = win->object.children.find((uint16_t)9);
+    if (pit != win->object.children.end()) {
+        SceneObject& pen = pit->second;
+        bool enabled = true;
+        if ((int)integers.size() > 0x8c2) enabled = integers[0x8c2] != 0;
+        if (enabled && pen.has_draw) pen.shown = shown;
+    }
 }
 
 namespace {
@@ -829,12 +926,18 @@ Ps2aVm::Ps2aVm(std::shared_ptr<Ps2aScript> entry_script) {
     auto im = std::make_shared<Ps2aImage>();
     std::string e;
     im->build("entry.ps3", std::move(entry_script), &e);
+    im->cn_text = false;
     images[0] = im;
     slot = 0;
     pc = images[0]->script->entry_pc;
     strings.assign(128, std::string());
     repeat_count = 0;
     gesture_reset();
+}
+
+bool Ps2aVm::current_image_cn() const {
+    if (slot < 0 || slot >= 4) return false;
+    return images[slot] && images[slot]->cn_text;
 }
 
 // ---- 状态访问 ----
@@ -1340,6 +1443,7 @@ void Ps2aVm::enter_common(uint32_t slot_arg, const std::string& name) {
     if (!sc->parse(raw.data(), raw.size(), &e)) fail("parse " + name + ": " + e);
     auto im = std::make_shared<Ps2aImage>();
     if (!im->build(name, sc, &e)) fail("decode " + name + ": " + e);
+    im->cn_text = load_was_cn;
     discard(8);
     push_u32(repeat_count);
     push_u32(pc + 2);
@@ -1362,6 +1466,7 @@ void Ps2aVm::replace_main(const std::string& name_in) {
     if (!sc->parse(raw.data(), raw.size(), &e)) fail("parse " + name + ": " + e);
     auto im = std::make_shared<Ps2aImage>();
     if (!im->build(name, sc, &e)) fail("decode " + name + ": " + e);
+    im->cn_text = load_was_cn;
     if (std::getenv("VG_TRACE_VM"))
         std::fprintf(stderr, "[VM replace_main] req=%s -> name=%s bytes=%zu entry=%#x code=%#x labels=%u\n",
                      name_in.c_str(), name.c_str(), raw.size(), sc->entry_pc, sc->code_size, sc->label_count);
@@ -2898,7 +3003,9 @@ bool Ps2aVm::handle_text_object(uint16_t cmd, int nargs) {
                 run.y = t.cursor[1];
                 run.raw = bytes;
                 t.runs.push_back(std::move(run));
-                t.content += cp932_to_utf8(bytes);
+                bool cn = current_image_cn();
+                t.cn = cn;
+                t.content += decode_text_bytes(bytes, cn);
             }
             return true;
         }
@@ -4726,7 +4833,9 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                 if (t.raw.empty() && t.runs.empty()) {
                     std::string bytes;
                     try { bytes = resolve_strref(peek_u32(12)); } catch (const std::exception&) { bytes.clear(); }
-                    t.content += cp932_to_utf8(bytes);
+                    bool cn = current_image_cn();
+                    t.cn = cn;
+                    t.content += decode_text_bytes(bytes, cn);
                     t.raw += bytes;
                     compute_text_pen(t, t.raw, t.pen);
                 }
@@ -4883,11 +4992,13 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             if (!resume) {
                 std::string bytes;
                 try { bytes = resolve_strref(raw); } catch (const std::exception&) { bytes.clear(); }
-                std::string txt = cp932_to_utf8(bytes);
+                bool cn = current_image_cn();
+                std::string txt = decode_text_bytes(bytes, cn);
                 if (std::getenv("VG_TRACE_ALL")) std::fprintf(stderr, "[text 0x152] slot=%u text=%s\n", wslot, txt.c_str());
                 text_log.emplace_back((int)wslot, txt);
                 if (ti >= 0 && ti < 12) {
                     TextObject& t = texts[ti];
+                    t.cn = cn;
                     t.content += txt;
                     t.raw += bytes;
                     append_text_glyphs(t, bytes, message_skip || input_held(7) || input_held(8));

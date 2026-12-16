@@ -12,21 +12,12 @@
 namespace vgemu {
 namespace {
 
-// CP932 码 → CFString：单字节（ASCII / 半角片假名）与双字节分别处理
-CFStringRef cp932_string(uint32_t code) {
-    uint8_t bytes[2];
-    CFIndex len = 0;
-    if (code <= 0xff) {
-        bytes[0] = (uint8_t)code;
-        len = 1;
-    } else {
-        bytes[0] = (uint8_t)(code >> 8);
-        bytes[1] = (uint8_t)(code & 0xff);
-        len = 2;
-    }
-    CFStringRef s = CFStringCreateWithBytes(kCFAllocatorDefault, bytes, len,
-                                            kCFStringEncodingDOSJapanese, false);
-    if (!s) s = CFStringCreateWithBytes(kCFAllocatorDefault, bytes, len, kCFStringEncodingShiftJIS, false);
+// 字形码 → CFString：由 core 统一解码（原版按 CP932；汉化脚本按汉化映射表）
+CFStringRef glyph_string(uint32_t code) {
+    std::string u8 = vgemu::glyph_code_to_utf8(code);
+    if (u8.empty()) return nullptr;
+    CFStringRef s = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8*)u8.data(),
+                                            (CFIndex)u8.size(), kCFStringEncodingUTF8, false);
     return s;
 }
 
@@ -35,10 +26,16 @@ CFStringRef cp932_string(uint32_t code) {
 GlyphRaster make_ios_glyph_raster() {
     return [](uint32_t code, int size, GlyphBitmap& out) -> bool {
         if (size <= 0 || size > 256) return false;
-        CFStringRef str = cp932_string(code);
+        CFStringRef str = glyph_string(code);
         if (!str) return false;
-        CTFontRef font = CTFontCreateWithName(CFSTR("HiraginoSans-W3"), (CGFloat)size, nullptr);
-        if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("ja"));
+        CTFontRef font = nullptr;
+        if (vgemu::glyph_cn_mode()) {
+            font = CTFontCreateWithName(CFSTR("PingFangSC-Regular"), (CGFloat)size, nullptr);
+            if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("zh-Hans"));
+        } else {
+            font = CTFontCreateWithName(CFSTR("HiraginoSans-W3"), (CGFloat)size, nullptr);
+            if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("ja"));
+        }
         if (!font) {
             CFRelease(str);
             return false;

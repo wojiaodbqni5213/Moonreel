@@ -1,5 +1,6 @@
 // VGEmu core — CMVS 引擎实现（包挂载 + PS2A 脚本 VM + 软件光栅）
 #include "vgemu/cmvs_engine.h"
+#include "vgemu/png.h"
 
 #include <chrono>
 #include <cstdio>
@@ -107,6 +108,13 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
         return voice_.active && !voice_.pcm.pcm.empty() && voice_.pos < voice_.pcm.frames();
     };
     vm_->load_script_cb = [this](const std::string& name, std::vector<uint8_t>& out) {
+        // 汉化补丁：优先加载 mai/sc/<name>（松散 PS2A 脚本，文本按汉化映射表解码）
+        std::string cn_path = root_ + "/mai/sc/" + name;
+        if (path_exists_utf8(cn_path) && read_file_utf8(cn_path, out)) {
+            vm_->load_was_cn = true;
+            return true;
+        }
+        vm_->load_was_cn = false;
         return read_entry(name, out);
     };
     vm_->script_redirect_cb = [this](const std::string& name) {
@@ -163,6 +171,8 @@ bool CmvsEngine::read_entry(const std::string& name, std::vector<uint8_t>& out,
 bool CmvsEngine::image_exists(const std::string& name) {
     if (img_cache_.count(name)) return true;
     if (img_missing_.count(name)) return false;
+    // 汉化补丁：mai/pic/<name>.mai（PNG）替换图优先
+    if (path_exists_utf8(root_ + "/mai/pic/" + name + ".mai")) return true;
     std::string pn;
     const CpzEntry* e = nullptr;
     return find_entry(name, &pn, &e);
@@ -172,6 +182,20 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
     auto it = img_cache_.find(name);
     if (it != img_cache_.end()) return it->second.get();
     if (img_missing_.count(name)) return nullptr;
+    // 汉化补丁：mai/pic/<name>.mai（PNG）替换图优先
+    {
+        std::string pic = root_ + "/mai/pic/" + name + ".mai";
+        std::vector<uint8_t> raw;
+        if (path_exists_utf8(pic) && read_file_utf8(pic, raw) && !raw.empty()) {
+            auto img = std::make_unique<Image>();
+            std::string perr;
+            if (png_decode(raw.data(), raw.size(), *img, &perr)) {
+                const Image* p = img.get();
+                img_cache_[name] = std::move(img);
+                return p;
+            }
+        }
+    }
     std::string pn;
     const CpzEntry* e = nullptr;
     if (!find_entry(name, &pn, &e)) {

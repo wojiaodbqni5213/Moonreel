@@ -62,15 +62,10 @@ static GlyphRaster make_glyph_raster() {
             st.dim = dim;
         }
         if (!st.bmp) return false;
-        wchar_t wc[2] = {0, 0};
-        int wn = 0;
-        if (code <= 0xff) {
-            char b = (char)code;
-            wn = MultiByteToWideChar(932, 0, &b, 1, wc, 2);
-        } else {
-            char b[2] = {(char)(code >> 8), (char)(code & 0xff)};
-            wn = MultiByteToWideChar(932, 0, b, 2, wc, 2);
-        }
+        wchar_t wc[8] = {0};
+        std::string u8 = glyph_code_to_utf8(code);
+        if (u8.empty()) return false;
+        int wn = MultiByteToWideChar(CP_UTF8, 0, u8.data(), (int)u8.size(), wc, 8);
         if (wn <= 0) return false;
         HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
         HGDIOBJ oldfont = SelectObject(st.dc, st.font);
