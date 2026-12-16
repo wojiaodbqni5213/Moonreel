@@ -1183,3 +1183,12 @@ vgtest library-scan <library_dir>
   2. 新增 iOS 宿主：`platforms/ios/main.mm`、`cpp/core/environ/sdl3/ios/NativeHost.mm` + `HostServices.mm`（照抄 macOS 版，AppKit→UIKit 或空实现）、`cpp/core/environ/platform/Platform_ios.mm`（照抄 Platform_macos.mm）；SDL3 在 iOS 上自带 UIKit/Metal 后端，软件帧经 SDL Metal 呈现。
   3. 接入 VGEmu：krkr 游戏启动时调用 krkr2 运行（独立窗口或嵌入），库/封面/导入沿用 VGEmu 现有 UI；先验证 KR 版（9 包）再验证 PC 版。
 - 本轮其余提交：`krkr_engine.cpp` 增加 `sys/voice01..07.xp3` 挂载与 startup.tjs 编码识别（UTF-16LE/UTF-8）；`tests/test_core.cpp` 增加 `tjs-parse / tjs-dump / tjs-parse-xp3` 调试命令。
+
+## 55. PocketKrKr（FiresonZ/PocketKrKr）评估（2026-12-16 20:15）
+- 用户提供第三个参考：https://github.com/FiresonZ/PocketKrKr —— **唯一真正做了 iOS 的 KiriKiri2 运行时**：C++ 引擎（KiriKiri2/TJS2，`cpp/core`）+ Flutter 壳（`apps/flutter_app`）+ `bridge/engine_api` 稳定 C ABI（`engine_api.h`：create/start/step/input…）+ ANGLE EGL/GLES2 离屏渲染（iOS/macOS Metal、Android Vulkan）+ IOSurface 零拷贝纹理；GPL-3.0；状态 In Development（iOS 主目标；iOS 引擎为静态库链进 Runner；vcpkg `arm64-ios` triplet；构建需 macOS+Xcode+Flutter+vcpkg，GitHub Actions `ios_package.yml` 出未签名 IPA）。
+- Releases：`ios-v0.0.2`（2026-09-09）带 `PocketKrKr-iOS-release-nosign.ipa`（29.3MB，bundle id `org.pocketkrkr.app`，MinimumOSVersion 15.0，UIFileSharingEnabled=true，arm64 iPhone/iPad）。已下载到桌面：`C:/Users/我叫对不起你/Desktop/PocketKrKr-iOS-v0.0.2-nosign.ipa`（断点续传补全后校验 zip 完整）。可直接装到设备上试跑 冥契的牧神节（把游戏目录放进它的 Documents）。
+- 三个候选对比：
+  - **PocketKrKr**：iOS 现成（未签名 IPA），引擎 C ABI + IOSurface 渲染，理论上可把 `libengine_api.a` 接进 VGEmu；缺点 GPL-3.0（接入后 VGEmu 需按 GPL-3.0 开源）、仍在开发中（兼容性目标「与 Z 闭源版持平」未完成）。
+  - **krkr2（2468785842）**：MIT、引擎核心更成熟，但 iOS 上游显式禁用、无 iOS 宿主代码，需要自己移植（见 §54）。
+  - **XP3Launcher**：只是给闭源 XP3Player（Kirikiroid2 内核）用的启动器 dylib，不是引擎。
+- 建议路径：① 先用 PocketKrKr 的 IPA 验证两版游戏真机可跑性；② 若要「在 VGEmu 里跑 krkr」，优先把 PocketKrKr 的 engine_api 静态库接进 VGEmu（或按 §54 移植 MIT 的 krkr2）。
