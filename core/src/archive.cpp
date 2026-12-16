@@ -7,6 +7,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#ifndef _WIN32
+#include <sys/types.h>
+#endif
 
 #include "vgemu/fsutil.h"
 #include "vgemu/zip.h"
