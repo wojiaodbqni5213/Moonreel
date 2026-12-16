@@ -1370,8 +1370,10 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
         if (!win.exists || !win.visible || win.hidden) continue;
         add_top_object(win.object, width, fetch, vm.cameras, entries, nullptr);
     }
-    // 图像碎片效果（0x2a8）：池对象与碎片按 2D 层加入（order 默认 16）
-    for (int s = 0; s < 4; ++s) add_fragment_entries(vm.fragment_effects[s], width, fetch, entries);
+    // 图像碎片效果（0x2a8）：池对象与碎片单独收集，最后绘制（始终盖在场景对象/窗口之上，
+    // 与原版转场中碎片覆盖全屏的表现一致；否则会被 order 更小的新场景图盖住而看不见）
+    std::vector<Entry> frag_entries;
+    for (int s = 0; s < 4; ++s) add_fragment_entries(vm.fragment_effects[s], width, fetch, frag_entries);
     // 世界广告牌粒子（0x2a2）：经 3D 设备视图投影，按与视点距离从远到近绘制
     std::vector<Entry> world;
     for (int s = 0; s < 4; ++s) {
@@ -1431,6 +1433,12 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
                              return a.first > b.first;
                          });
         for (auto& c : e.children) draw_layer(out.rgba.data(), width, height, c.second);
+    }
+    if (!frag_entries.empty()) {
+        std::stable_sort(frag_entries.begin(), frag_entries.end(),
+                         [](const Entry& a, const Entry& b) { return a.order > b.order; });
+        for (auto& fe : frag_entries)
+            if (fe.has_layer) draw_layer(out.rgba.data(), width, height, fe.layer);
     }
     auto t3 = clk::now();
     if (glyph)

@@ -374,6 +374,7 @@ static int run_cli(int argc, char** argv) {
             if (std::sscanf(penv, "%d,%d", &px, &py) == 2) vm->set_pointer(px, py);
         }
         if (std::getenv("VG_NO_AUTOCLICK")) vm->auto_click = false;
+        if (std::getenv("VG_SKIP")) vm->message_skip = true;
         if (frames > 0) {
             Frame frame;
             AudioChunk audio;
@@ -468,7 +469,15 @@ static int run_cli(int argc, char** argv) {
                     pos = semi + 1;
                 }
             }
+            // see vgemu::g_vg_frame
+            const bool fast_click = std::getenv("VG_FASTCLICK") != nullptr;
+            int dump_from = -1, dump_to = -1, dump_step = 10;
+            if (const char* d = std::getenv("VG_DUMP_FROM")) dump_from = atoi(d);
+            if (const char* d = std::getenv("VG_DUMP_TO")) dump_to = atoi(d);
+            if (const char* d = std::getenv("VG_DUMP_STEP")) dump_step = atoi(d);
             for (int i = 0; i < frames; ++i) {
+                vgemu::set_vg_debug_frame(i);
+                if (fast_click) { vm->press(0, true); vm->press(0, false); }
                 for (const auto& to : test_objs) {
                     if (to.frame != i) continue;
                     vm->objects[to.slot] = to.obj;
@@ -495,6 +504,11 @@ static int run_cli(int argc, char** argv) {
                 }
                 pcm_total += audio.pcm.size();
                 for (int16_t v : audio.pcm) if (v) ++nonzero;
+                if (dump_from >= 0 && i >= dump_from && i <= dump_to && ((i - dump_from) % dump_step == 0)) {
+                    char path[256];
+                    std::snprintf(path, sizeof(path), "C:/Temp/seq_%d.raw", i);
+                    if (FILE* fp = std::fopen(path, "wb")) { std::fwrite(frame.rgba.data(), 1, frame.rgba.size(), fp); std::fclose(fp); }
+                }
             }
             if (!write_png(out_png, frame)) {
                 std::cerr << "write png failed\n";

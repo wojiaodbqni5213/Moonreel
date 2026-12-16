@@ -26,6 +26,8 @@ namespace vgemu {
 #include "cn_sjis_map.inc"
 
 static bool g_glyph_cn_mode = false;
+int g_vg_frame = 0;  // 测试用：当前 vgtest 帧号（仅调试日志）
+void set_vg_debug_frame(int f) { g_vg_frame = f; }
 
 void set_glyph_cn_mode(bool cn) { g_glyph_cn_mode = cn; }
 bool glyph_cn_mode() { return g_glyph_cn_mode; }
@@ -2281,6 +2283,8 @@ void Ps2aVm::handle_scene(uint16_t cmd, int nargs) {
             std::string name = resolve_strref(peek_u32(8));
             bool ok = image_exists_cb ? image_exists_cb(name) : false;
             if (std::getenv("VG_TRACE_VM")) std::fprintf(stderr, "[img %#x] slot=%d name=%s ok=%d\n", cmd, slot_, name.c_str(), (int)ok);
+            if (cmd == 0x3b && std::getenv("VG_TRACE_FLAGS"))
+                std::fprintf(stderr, "[img 0x3b] sys=%llu slot=%d name=%s mode=%u color=%#x extra=%u\n", (unsigned long long)sys_calls, slot_, name.c_str(), peek_u32(12), peek_u32(16), peek_u32(20));
             if (cmd != 0x35) {
                 SceneObject* t = find_obj(slot_);
                 if (t) { t->image = ok ? name : std::string(); t->has_image = ok; }
@@ -4160,8 +4164,8 @@ void Ps2aVm::create_fragment_effect(int slot, int source, uint32_t edge, uint32_
             uint32_t size1 = (img && img->height > 0) ? (uint32_t)img->height : 0u;
             uint32_t cols = (size0 + 19) / 20, rows = (size1 + 19) / 20;
             if (std::getenv("VG_TRACE_FLAGS"))
-                std::fprintf(stderr, "[0x2a8] sys=%llu slot=%d source=%d edge=%u param=%u img=%dx%d\n",
-                             (unsigned long long)sys_calls, slot, source, edge, param, (int)size0, (int)size1);
+                std::fprintf(stderr, "[0x2a8] frame=%d sys=%llu slot=%d source=%d edge=%u param=%u img=%dx%d\n",
+                             g_vg_frame, (unsigned long long)sys_calls, slot, source, edge, param, (int)size0, (int)size1);
             if ((uint64_t)cols * (uint64_t)rows > 16384 || edge == 0 || edge > 32767 || size0 > 32767 ||
                 size1 > 32767) {
                 return;

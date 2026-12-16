@@ -85,6 +85,7 @@ struct Ps2aImage {
 
 // Shift-JIS -> UTF-8（Windows 用代码页 932；其他平台暂原样返回）
 std::string cp932_to_utf8(const std::string& in);
+void set_vg_debug_frame(int f);
 
 // 汉化补丁映射：Shift-JIS 码 -> Unicode（从 PC 汉化版内存导出的 65536 项表）
 std::string cn_code_to_utf8(uint32_t code);
