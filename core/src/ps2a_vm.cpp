@@ -933,13 +933,18 @@ bool Ps2aScript::parse(const uint8_t* raw, size_t len, std::string* err) {
     (void)hdr;
     uint64_t p = 0x30;
     uint64_t total = p + (uint64_t)label_count * 4 + (uint64_t)code_size + (uint64_t)data_size + text_size;
-    if (total > len) return bad("PS2A segments exceed file size");
+    // 汉化脚本（如青鸟 Longinus.dat）里文本段声明长度可能比实际文件多 1~2 字节（末尾 NUL 填充省略），放宽少量容差
+    if (total > len + 8) return bad("PS2A segments exceed file size");
     labels.resize(label_count);
     for (uint32_t i = 0; i < label_count; ++i) labels[i] = rd32(raw + p + (size_t)i * 4);
     p += (uint64_t)label_count * 4;
     code.assign(raw + p, raw + p + code_size); p += code_size;
     data.assign(raw + p, raw + p + data_size); p += data_size;
-    text.assign(raw + p, raw + p + text_size);
+    {
+        size_t avail = len > p ? (size_t)(len - p) : 0;
+        size_t take = text_size < avail ? (size_t)text_size : avail;
+        text.assign(raw + p, raw + p + take);
+    }
     return true;
 }
 

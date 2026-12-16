@@ -1326,3 +1326,13 @@ vgtest library-scan <library_dir>
 - **0x11d（pixel text measurement，cmvs-rs font_cells::measure_text）**：青鸟开场特效脚本用 0x11d 的返回值（sys_int[1]=最大行宽 px、[2]=行数、[4]=末行宽 px）算 28px 瓦片网格循环上界；未实现→脏值→sn101.ps3 0x15c56 循环跑 32654+ 次、全黑卡死。已实现简化版像素测量（宽字符 size+sp、半角 size/2+sp、按 area 宽换行、`\n` 换行）。
 - 验证：`cpz-info` 青鸟 script.cpz → ver=7、86 个 code/*.ps3、update.cpz 738 项（update 优先查找已生效）；`probe`→cmvs 100 start OK；`--sys=60000` 跑通（texts=42）；frames=152 截帧：开场 CG + 对话框正常显示日文对白（青鸟是日文版脚本，汉化文本在 `Longinus.dat`/`Longinus.dll`/`Aoitori_uncen_cn.exe` 里，属另一套汉化 hook，待后续研究；`start.CHS` 只是带同款包列表的启动脚本，需 decrypt_ps2+LZSS 解包）。回归：ハピメア `--sys=4000`、sky01 `--sys=60000`(texts=77)、天津罪 `--sys=40000`(texts=27) 全部正常。
 - 产物：`core/build/vgtest.exe`、`core/build/vgplayer_new.exe`（含 CPZ7+0x11d+RAR 分卷）；iOS 需重新出包。
+
+## 65. 青鸟汉化：Yggdrasill-Moe/Longinus（Longinus.dat）支持（2026-12-17 01:10）
+- 按用户建议搜 GitHub，找到汉化 hook 工具源码 **Yggdrasill-Moe/Longinus**（Darkness-TX & Destinyの火狐，已克隆到 `ref/Longinus/`）——正是青鸟汉化补丁用的 Longinus.dll/Longinus.ini/Longinus.dat。
+  - Longinus.dat = **V4 文件包**：头 `"Longinus" + 01 04 00 + mode(1) + count(u32)`，索引 `count × (u32 hash, u32 size, u32 offset)`；hash = **BKDRHash(name.upper())**（seed 131，按 UTF-16LE 字节逐字节累加：低字节、高字节 0，最后 `& 0x7FFFFFFF`）。青鸟 dat 137 项：85 个汉化脚本（GBK PS2A，含 start.ps3、intproc/main/menu、sn101… 以及 update 的 sn302/307/308/402/603/605/snhsy4）、52 张 CN UI 图（chip.pb3 系：dialog_chip/cg_bg/config*/title*/save_chip/load_chip/message_log 等，数据是原尺寸 `w*h*4` 的**原始解码像素**，Longinus 的 CMVS 钩子 CopyPicToMem 直接覆盖解码缓冲；文件包模式只支持非差分图）。
+  - Longinus 的字体/编码补丁（我们不需要照搬）：CreateFont/GetGlyphOutline 强制 CharSet=0x86(GB2312)、BorderPatch 把引擎 SJIS 双字节范围校验改成 0xFE（接受 GBK 首字节）、ChangeFace 改字体名——对应我们已有的文本模式 2（GBK）+ 黑体光栅。
+- 实现（`cpz.h/cpz.cpp` 新增 `LonginusDat`；`cmvs_engine.h/.cpp`）：
+  - `LonginusDat::open/find/extract`（`name_hash` = BKDR，按 ASCII 大写）；
+  - `CmvsEngine`：cn_patch 时打开 `root/Longinus.dat`；`load_script_cb` 先查 Longinus（命中→取脚本、`load_text_mode=2` GBK）；`fetch_image` 在 CPZ 解码成功后 `apply_longinus_image`：dat 条目大小 == `w*h*4` 时直接替换 `img.bgra` 像素（通道顺序按 dat 原样，截帧颜色正常）。
+  - `ps2a_vm.cpp` `Ps2aScript::parse`：Longinus 里 24 个汉化脚本的文本段声明长度比文件多 1~2 字节（末尾 NUL 省略）→ 容差放宽到 `len+8`，text 按实际可用字节截取。
+- 验证：青鸟 `--sys=40000` 文本 `mode=2` 简体中文（『呐』『为什么那时候，没有救我？』…，texts=30）；frames=152 截帧对白「她眼神迷离，嘴唇半张着。」黑体+描边正常、CN 对话框图正常；回归 ハピメア（`--sys=4000`、sky01 CN `--sys=60000` texts=77）、天津罪（`--sys=40000` texts=27）正常。产物 `core/build/vgtest.exe`、`core/build/vgplayer_new.exe`；iOS 需重新出包。

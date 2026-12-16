@@ -79,11 +79,13 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
     pkp_scripts_.close();
     pkp_graphic_.close();
     pkp_mosic_.close();
+    longinus_.close();
     if (cn_patch_) {
         std::string pe;
         pkp_scripts_.open(root_ + "/Pk/Scripts.pk", &pe);
         pkp_graphic_.open(root_ + "/Pk/Graphic.pk", &pe);
         pkp_mosic_.open(root_ + "/Pk/Mosic.pk", &pe);
+        longinus_.open(root_ + "/Longinus.dat", &pe);
     }
     // 读取 start.ps3 启动脚本（汉化模式优先 Pk/Scripts.pk 里的汉化版 start.ps3）
     std::vector<uint8_t> raw;
@@ -128,6 +130,13 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
     };
     vm_->load_script_cb = [this](const std::string& name, std::vector<uint8_t>& out) {
         if (cn_patch_) {
+            // 汉化补丁（青鸟/アオイトリ，Longinus hook）：Longinus.dat 内的替换脚本（PS2A，文本 GBK → 模式 2）
+            if (longinus_.is_open() && longinus_.find(name)) {
+                if (longinus_.extract(name, out)) {
+                    vm_->load_text_mode = 2;
+                    return true;
+                }
+            }
             // 汉化补丁（ハピメア）：优先加载 mai/sc/<name>（松散 PS2A 脚本，文本按汉化映射表解码 → 模式 1）
             std::string cn_path = root_ + "/mai/sc/" + name;
             if (path_exists_utf8(cn_path) && read_file_utf8(cn_path, out)) {
@@ -322,9 +331,21 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
         return nullptr;
     }
     if (trace_img) std::fprintf(stderr, "[img] ok '%s' %dx%d\n", name.c_str(), img->width, img->height);
+    apply_longinus_image(name, *img);
     const Image* p = img.get();
     img_cache_[name] = std::move(img);
     return p;
+}
+
+// 青鸟汉化：Longinus.dat 里的图片条目是原尺寸 w*h*4 的原始像素缓冲（替换解码结果，支持非差分图）
+bool CmvsEngine::apply_longinus_image(const std::string& name, Image& img) {
+    if (!cn_patch_ || !longinus_.is_open()) return false;
+    std::vector<uint8_t> raw;
+    if (!longinus_.extract(name, raw)) return false;
+    size_t need = (size_t)img.width * (size_t)img.height * 4;
+    if (raw.size() != need) return false;
+    img.bgra = std::move(raw);
+    return true;
 }
 
 void CmvsEngine::input(int key, bool down) {

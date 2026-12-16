@@ -36,6 +36,7 @@ public:
 
     // 供测试/调试：按名字取图（跨包查找 + 缓存）
     const Image* fetch_image(const std::string& name);
+    bool apply_longinus_image(const std::string& name, Image& img);
     bool image_exists(const std::string& name);
     Ps2aVm* vm() { return vm_.get(); }
     // 脚本 SYSTEM 0001 请求退出（ゲーム終了）
@@ -86,6 +87,7 @@ private:
     std::map<std::string, std::unique_ptr<CpzArchive>> packs_;
     // 汉化补丁（天津罪 Pk/ 下的 PKP 容器）：Scripts.pk = 汉化脚本（GBK 文本）、Graphic.pk = 汉化 UI 图（PNG）、Mosic.pk = CG（PB3B）
     PkpArchive pkp_scripts_, pkp_graphic_, pkp_mosic_;
+    LonginusDat longinus_;   // 青鸟汉化：Longinus.dat（替换脚本 GBK 版 + CN UI 图原始像素）
     std::string root_;
     std::string err_;
     std::unique_ptr<Ps2aVm> vm_;

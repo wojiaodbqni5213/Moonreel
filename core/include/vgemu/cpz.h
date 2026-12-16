@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace vgemu {
@@ -97,6 +99,26 @@ public:
 private:
     FILE* fp_ = nullptr;
     std::vector<PkpEntry> entries_;
+};
+
+
+// ---- Longinus.dat（Yggdrasill-Moe/Longinus 汉化 hook 的文件封包 V4）：按文件名 BKDR 哈希索引的替换文件包 ----
+class LonginusDat {
+public:
+    LonginusDat() = default;
+    ~LonginusDat();
+    LonginusDat(const LonginusDat&) = delete;
+    LonginusDat& operator=(const LonginusDat&) = delete;
+    bool open(const std::string& path, std::string* err = nullptr);
+    void close();
+    bool is_open() const { return fp_ != nullptr; }
+    static uint32_t name_hash(const std::string& name);  // BKDRHash(name.upper())，按 UTF-16LE 码元（低字节在前），seed 131
+    bool find(const std::string& name) const;
+    bool extract(const std::string& name, std::vector<uint8_t>& out) const;
+
+private:
+    FILE* fp_ = nullptr;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> index_;  // hash -> (size, offset)
 };
 
 }  // namespace vgemu

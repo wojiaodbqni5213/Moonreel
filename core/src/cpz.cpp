@@ -963,4 +963,61 @@ bool PkpArchive::extract_by_name(const std::string& name, std::vector<uint8_t>& 
     return extract(*e, out, ps2_unpack);
 }
 
+
+// ================= Longinus.dat（V4 文件包：'Longinus' + 01 04 00 + mode(1) + count + count×(hash,size,offset)） =================
+LonginusDat::~LonginusDat() { close(); }
+
+void LonginusDat::close() {
+    if (fp_) { fclose(fp_); fp_ = nullptr; }
+    index_.clear();
+}
+
+uint32_t LonginusDat::name_hash(const std::string& name) {
+    uint32_t h = 0;
+    for (unsigned char ch : name) {
+        if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 'a' + 'A');
+        h = h * 131u + ch;   // UTF-16LE 低字节
+        h = h * 131u + 0u;   // 高字节（ASCII 名为 0）
+    }
+    return h & 0x7fffffffu;
+}
+
+bool LonginusDat::open(const std::string& path, std::string* err) {
+    close();
+    fp_ = open_file_utf8(path, "rb");
+    if (!fp_) { if (err) *err = "cannot open " + path; return false; }
+    uint8_t hdr[0x10];
+    if (fread(hdr, 1, 0x10, fp_) != 0x10 || memcmp(hdr, "Longinus", 8) != 0 || hdr[8] != 1 || hdr[9] != 4 || hdr[10] != 0 ||
+        hdr[11] != 1) {
+        if (err) *err = "not Longinus.dat v1.4 file pack";
+        close();
+        return false;
+    }
+    uint32_t count = rd32(hdr + 12);
+    if (count == 0 || count > 100000) { if (err) *err = "bad Longinus.dat count"; close(); return false; }
+    std::vector<uint8_t> idx((size_t)count * 12);
+    if (fread(idx.data(), 1, idx.size(), fp_) != idx.size()) { if (err) *err = "short Longinus.dat index"; close(); return false; }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t h = rd32(idx.data() + i * 12), sz = rd32(idx.data() + i * 12 + 4), off = rd32(idx.data() + i * 12 + 8);
+        index_[h] = {sz, off};
+    }
+    return true;
+}
+
+bool LonginusDat::find(const std::string& name) const {
+    return fp_ && index_.count(name_hash(name)) != 0;
+}
+
+bool LonginusDat::extract(const std::string& name, std::vector<uint8_t>& out) const {
+    if (!fp_) return false;
+    auto it = index_.find(name_hash(name));
+    if (it == index_.end()) return false;
+    uint32_t sz = it->second.first, off = it->second.second;
+    if (sz == 0 || sz > (1u << 30)) return false;
+    out.resize(sz);
+    if (fseek(fp_, (long)off, SEEK_SET) != 0) return false;
+    if (fread(out.data(), 1, sz, fp_) != sz) return false;
+    return true;
+}
+
 }  // namespace vgemu
