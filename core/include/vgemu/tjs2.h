@@ -161,6 +161,7 @@ class Parser {
 public:
     explicit Parser(std::vector<Token> tokens);
     Script parse();  // 失败抛 TjsError
+    ExprPtr parse_single_expr();  // 解析单个表达式（KAG 的 exp="..." 求值用）
 
 private:
     std::vector<Token> t_;
@@ -203,6 +204,8 @@ private:
 
 // 解析 UTF-8 TJS2 文本
 Script parse_script(const std::string& utf8_src);
+// 解析单个表达式（失败抛 TjsError）
+ExprPtr parse_expression(const std::string& utf8_src);
 // AST 调试转储（缩进文本）
 std::string dump_ast(const Script& s);
 // 统计节点数（测试用）

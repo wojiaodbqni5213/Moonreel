@@ -1183,81 +1183,68 @@ static int run_cli(int argc, char** argv) {
         if (argc >= 4) write_file_utf8(argv[3], img.bgra.data(), img.bgra.size());
         return 0;
     }
-    if (cmd == "krkr-boot") {
+    if (cmd == "krkr-boot" || cmd == "krkr-smoke") {
         if (argc < 3) return 2;
-        std::string root = argv[2];
         int frames = 0;
+        std::string out, err;
         for (int i = 3; i < argc; ++i) {
             std::string a = argv[i];
             if (a.rfind("--frames=", 0) == 0) frames = std::atoi(a.c_str() + 9);
+            if (a.rfind("--out=", 0) == 0) out = a.substr(6);
         }
-        // 挂载 XP3（与 KrkrEngine 相同顺序）
-        std::vector<std::unique_ptr<vgemu::Xp3Archive>> packs;
-        std::vector<std::pair<std::string, vgemu::Xp3Archive*>> mounts;
-        const char* cands[] = {"data.xp3", "data2.xp3", "data3.xp3", "bgimage.xp3", "fgimage.xp3", "image.xp3",
-                               "scn.xp3", "voice.xp3", "sound.xp3", "audio.xp3", "video.xp3", "movie.xp3",
-                               "rule.xp3", "extra.xp3", "steam.xp3", "vol1.xp3", "vol2.xp3", "patch.xp3",
-                               "patch2.xp3", "patch3.xp3", "patch4.xp3", "patch5.xp3", "patch6.xp3", "patch7.xp3",
-                               "patch8.xp3", "patch9.xp3", "patch10.xp3"};
-        for (const char* n : cands) {
-            std::string p = root + "/" + n;
-            uint64_t sz = 0;
-            if (!vgemu::file_size_utf8(p, sz) || sz < 0x20) continue;
-            auto arc = std::make_unique<vgemu::Xp3Archive>();
-            std::string e;
-            if (!arc->open(p, &e)) continue;
-            mounts.push_back({n, arc.get()});
-            packs.push_back(std::move(arc));
+        auto engine = EngineRegistry::instance().create("krkr");
+        auto* krkr = dynamic_cast<KrkrEngine*>(engine.get());
+        if (!krkr) return 1;
+        auto src = make_dir_source(argv[2]);
+        if (!engine->start(src, &err)) {
+            std::printf("STARTUP FAIL: %s\n%s", err.c_str(), krkr->log_text().c_str());
+            return 1;
         }
-        for (int i = 1; i <= 20; ++i) {
-            char buf[64];
-            std::snprintf(buf, sizeof buf, "sys/voice%02d.xp3", i);
-            std::string p = root + "/" + buf;
-            uint64_t sz = 0;
-            if (!vgemu::file_size_utf8(p, sz) || sz < 0x20) continue;
-            auto arc = std::make_unique<vgemu::Xp3Archive>();
-            std::string e;
-            if (!arc->open(p, &e)) continue;
-            mounts.push_back({buf, arc.get()});
-            packs.push_back(std::move(arc));
+        std::printf("%sSTARTUP OK %s\n", krkr->log_text().c_str(), krkr->status_text().c_str());
+        const std::string log_base = krkr->log_text();
+        Frame f;
+        AudioChunk audio;
+        if (cmd == "krkr-smoke") {
+            // 配合 tests/krkr_smoke/startup.tjs 验证多帧、指针坐标、按键和重启。
+            auto check = [&](int r, int g, int b) {
+                if (!engine->step(f, audio) || f.width != 32 || f.height != 18 || f.rgba.size() != 32 * 18 * 4)
+                    return false;
+                std::printf("pixel=%u,%u,%u,%u\n", f.rgba[0], f.rgba[1], f.rgba[2], f.rgba[3]);
+                return f.rgba[0] == r && f.rgba[1] == g && f.rgba[2] == b && f.rgba[3] == 255 && audio.pcm.empty();
+            };
+            if (!check(16, 0, 0) || !check(32, 0, 0)) return 1;
+            krkr->set_pointer(640, 360);
+            for (int action : {0, 1, 6, 0x70}) {
+                engine->input(action, true);
+                engine->input(action, false);
+            }
+            if (!check(48, 16, 9) || !krkr->exited() || engine->step(f, audio) || !engine->last_error().empty()) return 1;
+            if (!engine->start(src, &err) || krkr->exited() || !check(16, 0, 0)) return 1;
+            std::puts("KRKR SMOKE OK");
+            return 0;
         }
-        vgemu::KrkrHost host;
-        std::string err;
-        if (!host.init(root, mounts, &err)) { std::printf("INIT FAIL %s\n", err.c_str()); return 1; }
-        try {
-            if (!host.run_startup(&err)) {
-                std::printf("STARTUP FAIL: %s\n", err.c_str());
-                for (auto& l : host.logs()) std::printf("  [log] %s\n", l.c_str());
+        int ran = 0;
+        while (ran < frames && !krkr->exited()) {
+            if (!engine->step(f, audio)) {
+                std::printf("STEP FAIL: %s\n", engine->last_error().c_str());
                 return 1;
             }
-        } catch (vgemu::tjs2::ThrowSignal& ts) {
-            std::printf("TJS THROW: %s\n", ts.v.asString().c_str());
-            for (auto& l : host.logs()) std::printf("  [log] %s\n", l.c_str());
-            return 1;
-        } catch (const std::exception& ex) {
-            std::printf("EXC: %s\n", ex.what());
+            ++ran;
+        }
+        if (krkr->log_text().size() > log_base.size())
+            std::printf("%s", krkr->log_text().c_str() + log_base.size());
+        std::printf("frames=%d size=%dx%d exited=%d\n", ran, f.width, f.height, int(krkr->exited()));
+        if (frames > 0 && !ran) {
+            std::puts("STEP FAIL: script exited before the first frame");
             return 1;
         }
-        for (auto& l : host.logs()) std::printf("[log] %s\n", l.c_str());
-        std::printf("STARTUP OK (logs=%zu)\n", host.logs().size());
-        if (frames > 0) {
-            vgemu::Frame f;
-            for (int i = 0; i < frames; ++i) host.tick(1000 + (uint64_t)i * 16);
-            host.render(f);
-            if (argc >= 4 && std::string(argv[argc - 1]).rfind("--out=", 0) == 0) {
-                std::string out = std::string(argv[argc - 1]).substr(6);
-                std::vector<uint8_t> rgba(f.rgba.begin(), f.rgba.end());
-                // 写 PPM（P6）便于查看
-                FILE* fp = std::fopen(out.c_str(), "wb");
-                if (fp) {
-                    std::fprintf(fp, "P6\n%d %d\n255\n", f.width, f.height);
-                    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
-                        uint8_t rgb[3] = {rgba[i], rgba[i + 1], rgba[i + 2]};
-                        std::fwrite(rgb, 1, 3, fp);
-                    }
-                    std::fclose(fp);
-                }
-            }
+        if (!out.empty() && ran) {
+            FILE* fp = open_file_utf8(out, "wb");
+            if (!fp) return 1;
+            bool ok = std::fprintf(fp, "P6\n%d %d\n255\n", f.width, f.height) > 0;
+            for (size_t i = 0; ok && i + 3 < f.rgba.size(); i += 4)
+                ok = std::fwrite(f.rgba.data() + i, 1, 3, fp) == 3;
+            if (std::fclose(fp) || !ok) return 1;
         }
         return 0;
     }

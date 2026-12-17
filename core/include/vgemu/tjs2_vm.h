@@ -147,6 +147,8 @@ public:
     // 执行脚本源码 / 文件
     Value eval_script(const std::string& utf8_src, const std::string& name = "<script>");
     Value eval_file(const std::string& path);
+    // 在指定对象的上下文中求值一个表达式（KAG 的 exp="..." / 属性实体 &expr）
+    Value eval_expr_in(const std::string& code, const std::shared_ptr<Object>& this_obj);
 
     // 调用函数（脚本函数或原生函数）
     Value call(const std::shared_ptr<Function>& fn, const Value& thisval, std::vector<Value> args);
@@ -174,6 +176,7 @@ public:
     std::shared_ptr<Object> define_native_class(const std::string& name, NativeFn ctor = nullptr);
 
     std::string last_error;  // 最近一次异常信息（未捕获）
+    std::string stack_trace() const;  // 当前 TJS2 调用栈（调试用）
     int call_depth = 0;
     void* userdata = nullptr;  // 宿主指针（KrkrHost）
 
@@ -191,6 +194,8 @@ private:
         std::shared_ptr<Object> cur_class_obj;         // 当前方法所属类对象（super 用）
         std::vector<std::shared_ptr<Object>> with_objs;
         bool is_script_top = false;                    // 顶层脚本帧（var/function 定义到全局对象）
+        std::string fn_name;                           // 当前函数名（调试用）
+        int cur_line = 0;                              // 当前执行行号（调试用）
     };
     std::vector<Frame> frames_;
     Frame& fr() { return frames_.back(); }

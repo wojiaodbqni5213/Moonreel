@@ -1,8 +1,8 @@
 // VGEmu core — KiriKiri (krkr) 运行时宿主实现
 #include "vgemu/krkr_host.h"
+#include "vgemu/kag_parser.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -87,22 +87,15 @@ std::string basename_of(const std::string& s) {
     return p == std::string::npos ? s : s.substr(p + 1);
 }
 
-uint32_t now_ms_real() {
-    auto now = std::chrono::system_clock::now();
-    return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-}
-
 }  // namespace
 
 // ============================================================ 宿主生命周期
 
 KrkrHost::KrkrHost() {
     vm_.userdata = this;
-    start_ms_ = now_ms_real();
-    now_ms_ = start_ms_;
 }
 
-KrkrHost::~KrkrHost() = default;
+KrkrHost::~KrkrHost() { shutdown(); }
 
 void KrkrHost::log_line(const std::string& s) {
     logs_.push_back(s);
@@ -300,6 +293,13 @@ void KrkrHost::register_constants() {
     vm_.set_global("mbShift", I(16));
     vm_.set_global("mbCtrl", I(32));
     vm_.set_global("mbAlt", I(64));
+    // KAGParser / AsyncTrigger 常量
+    vm_.set_global("tkdlNone", I(0));
+    vm_.set_global("tkdlSimple", I(1));
+    vm_.set_global("tkdlVerbose", I(2));
+    vm_.set_global("atmNormal", I(0));
+    vm_.set_global("atmExclusive", I(1));
+    vm_.set_global("atmAtIdle", I(2));
     vm_.set_global("VK_LBUTTON", I(1));
     vm_.set_global("VK_RBUTTON", I(2));
     vm_.set_global("VK_RETURN", I(13));
@@ -365,9 +365,30 @@ void KrkrHost::register_natives() {
     // ---------------- System ----------------
     auto sys_obj = vm_.make_object("System");
     vm_.define_native_method(sys_obj, "getTickCount", [](Vm& v, const Value&, std::vector<Value>&) {
-        return Value::integer((int64_t)(now_ms_real() - host_of(v)->start_ms_));
+        return Value::integer((int64_t)host_of(v)->now_ms_);
     });
     vm_.define_native_method(sys_obj, "getArgument", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::void_();
+        auto* h = host_of(v);
+        const std::string name = a[0].asString();
+        for (const auto& arg : h->cmdline_args_) {
+            if (arg == name) return Value::str("yes");
+            if (arg.size() > name.size() && arg.compare(0, name.size(), name) == 0 && arg[name.size()] == '=')
+                return Value::str(arg.substr(name.size() + 1));
+        }
+        return Value::void_();
+    });
+    vm_.define_native_method(sys_obj, "setArgument", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.size() < 2) return Value::void_();
+        auto* h = host_of(v);
+        const std::string name = a[0].asString(), val = a[1].asString();
+        for (auto& arg : h->cmdline_args_) {
+            if (arg == name || (arg.size() > name.size() && arg.compare(0, name.size(), name) == 0 && arg[name.size()] == '=')) {
+                arg = name + "=" + val;
+                return Value::void_();
+            }
+        }
+        h->cmdline_args_.push_back(name + "=" + val);
         return Value::void_();
     });
     vm_.define_native_method(sys_obj, "inform", [](Vm& v, const Value&, std::vector<Value>& a) {
@@ -375,7 +396,16 @@ void KrkrHost::register_natives() {
         return Value::void_();
     });
     vm_.define_native_method(sys_obj, "exit", [](Vm& v, const Value&, std::vector<Value>&) {
-        host_of(v)->exited_ = true;
+        auto* h = host_of(v);
+        if (h->relaunch_pending_) {
+            // startup.tjs 的标准模式：shellExecute(自身, 新参数) + System.exit() 表示“带参数重启自身”。
+            // 模拟器无法真正重开进程：保留当前进程继续运行，新参数已在 shellExecute 时生效。
+            h->relaunch_pending_ = false;
+            h->log_line("[krkr] System.exit suppressed (relaunch with args)");
+            return Value::void_();
+        }
+        h->log_line("[krkr] System.exit at://n" + v.stack_trace());
+        h->exited_ = true;
         return Value::void_();
     });
     vm_.define_native_method(sys_obj, "createAppLock", [](Vm& v, const Value&, std::vector<Value>&) {
@@ -406,7 +436,38 @@ void KrkrHost::register_natives() {
         (void)id;
         return Value::void_();
     });
-    vm_.define_native_method(sys_obj, "shellExecute", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(sys_obj, "shellExecute", [](Vm& v, const Value&, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        if (a.size() >= 2) {
+            // 解析参数字符串（空白分隔，支持单/双引号）
+            const std::string params = a[1].asString();
+            std::string cur;
+            char quote = 0;
+            auto flush = [&]() {
+                if (!cur.empty()) {
+                    h->cmdline_args_.push_back(cur);
+                    cur.clear();
+                }
+            };
+            for (char c : params) {
+                if (quote) {
+                    if (c == quote) quote = 0;
+                    else cur.push_back(c);
+                } else if (c == '"' || c == '\'') {
+                    quote = c;
+                } else if (c == ' ' || c == '\t') {
+                    flush();
+                } else {
+                    cur.push_back(c);
+                }
+            }
+            flush();
+            h->relaunch_pending_ = true;
+            h->log_line("[krkr] shellExecute: " + params);
+            return Value::integer(1);
+        }
+        return Value::integer(0);
+    });
     vm_.define_native_method(sys_obj, "inputString", [](Vm& v, const Value&, std::vector<Value>&) { return Value::str(""); });
     set_prop(sys_obj.get(), "exePath", S(root_ + "/"));
     set_prop(sys_obj.get(), "exeName", S("krkr.exe"));
@@ -537,10 +598,16 @@ void KrkrHost::register_natives() {
     auto timer_cls = vm_.define_native_class("Timer", [](Vm& v, const Value& tv, std::vector<Value>& a) {
         auto* h = host_of(v);
         int id = h->next_timer_id_++;
-        set_prop(tv.o.get(), "interval", a.size() > 0 ? a[0] : Value::void_());
-        set_prop(tv.o.get(), "action", a.size() > 1 ? a[1] : Value::void_());
+        // Timer(action, actionOwner)：action 为函数或方法名字符串
+        set_prop(tv.o.get(), "interval", I(1000));
+        set_prop(tv.o.get(), "action", a.size() > 0 ? a[0] : Value::void_());
+        set_prop(tv.o.get(), "actionOwner", a.size() > 1 ? a[1] : Value::void_());
         set_prop(tv.o.get(), "enabled", I(0));
+        set_prop(tv.o.get(), "oneShot", I(0));
+        set_prop(tv.o.get(), "mode", I(0));
+        set_prop(tv.o.get(), "cached", I(0));
         set_prop(tv.o.get(), "_id", I(id));
+        h->timers_.push_back(tv);
         return Value::void_();
     });
     vm_.define_native_method(timer_cls, "setInterval", [](Vm& v, const Value& tv, std::vector<Value>& a) {
@@ -562,23 +629,29 @@ void KrkrHost::register_natives() {
     vm_.set_global("Timer", Value::object(timer_cls));
 
     auto trig_cls = vm_.define_native_class("AsyncTrigger", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto* h = host_of(v);
         set_prop(tv.o.get(), "action", a.size() > 0 ? a[0] : Value::void_());
+        set_prop(tv.o.get(), "actionOwner", a.size() > 1 ? a[1] : Value::void_());
         set_prop(tv.o.get(), "enabled", I(1));
+        set_prop(tv.o.get(), "mode", I(0));
+        set_prop(tv.o.get(), "cached", I(0));
+        h->async_triggers_.push_back(tv);
         return Value::void_();
     });
     vm_.define_native_method(trig_cls, "trigger", [](Vm& v, const Value& tv, std::vector<Value>& a) {
         auto* h = host_of(v);
-        Value act = v.get_property(tv, "action");
-        if (act.isObj() && act.o->func) {
-            try {
-                h->vm_.call(act.o->func, Value::object(v.global), {});
-            } catch (tjs2::ThrowSignal& ts) {
-                h->log_line("AsyncTrigger callback exception: " + ts.v.asString());
-            }
-        }
+        // 不在此处同步调用：排入下一帧派发（Conductor.startProcess(false) 依赖异步语义）
+        h->pending_async_.push_back(tv);
         return Value::void_();
     });
-    vm_.define_native_method(trig_cls, "cancel", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(trig_cls, "cancel", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        h->pending_async_.erase(
+            std::remove_if(h->pending_async_.begin(), h->pending_async_.end(),
+                           [&](const Value& x) { return x.o && tv.o && x.o.get() == tv.o.get(); }),
+            h->pending_async_.end());
+        return Value::void_();
+    });
     vm_.set_global("AsyncTrigger", Value::object(trig_cls));
 
     // ---------------- 基础图形类：Bitmap / Layer / Window ----------------

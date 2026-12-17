@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -264,6 +265,7 @@ bool Vm::has_global(const std::string& name) const {
 }
 
 void Vm::throw_error(const std::string& msg) {
+    if (std::getenv("VG_TRACE_TJS_THROW")) std::fprintf(stderr, "[tjs throw] %s\n%s", msg.c_str(), stack_trace().c_str());
     // 构造一个异常对象（Exception 实例），抛出 ThrowSignal
     auto obj = make_object("Exception");
     Property p;
@@ -739,6 +741,7 @@ Value Vm::call(const std::shared_ptr<Function>& fn, const Value& thisval, std::v
     }
     if (call_depth > 380) throw_error("call stack overflow");
     Frame f;
+    f.fn_name = fn->name.empty() ? "<anonymous>" : fn->name;
     f.scope = std::make_shared<Scope>();
     f.scope->parent = fn->closure;
     if (fn->bound_this) f.this_obj = fn->bound_this;
@@ -1088,8 +1091,13 @@ Value Vm::eval_assign(const ExprPtr& e) {
         if (cur.t == VT::Int && rhs.t == VT::Int) res = Value::integer(cur.i * rhs.i);
         else res = Value::real(cur.asReal() * rhs.asReal());
     } else if (bop == "/") {
-        double d = rhs.asReal();
-        res = Value::real(d == 0.0 ? 0.0 : cur.asReal() / d);
+        double a = cur.asReal(), d = rhs.asReal();
+        if (d == 0.0) {
+            if (a == 0.0) res = Value::real(std::numeric_limits<double>::quiet_NaN());
+            else res = Value::real(a > 0 ? std::numeric_limits<double>::infinity() : -std::numeric_limits<double>::infinity());
+        } else {
+            res = Value::real(a / d);
+        }
     } else if (bop == "\\") {
         int64_t d = rhs.asInt();
         if (d == 0) throw_error("divide by zero");
@@ -1167,9 +1175,13 @@ Value Vm::eval_binary(const ExprPtr& e) {
         return Value::real(l.asReal() * r.asReal());
     }
     if (op == "/") {
-        double d = r.asReal();
-        if (d == 0.0) throw_error("divide by zero");
-        return Value::real(l.asReal() / d);
+        // TJS2: '/' 始终是实数除法，除零得到 ±inf / NaN 而不抛异常（与 krkr2 tjsVariant operator/ 一致）
+        double a = l.asReal(), b = r.asReal();
+        if (b == 0.0) {
+            if (a == 0.0) return Value::real(std::numeric_limits<double>::quiet_NaN());
+            return Value::real(a > 0 ? std::numeric_limits<double>::infinity() : -std::numeric_limits<double>::infinity());
+        }
+        return Value::real(a / b);
     }
     if (op == "\\") {
         int64_t d = r.asInt();
@@ -1267,6 +1279,7 @@ Value Vm::eval_unary(const ExprPtr& e) {
 }
 
 Value Vm::eval_call(const ExprPtr& e) {
+    if (!frames_.empty()) fr().cur_line = e->line;
     const ExprPtr& callee = e->items[0];
     Value thisval;
     std::shared_ptr<Function> fn;
@@ -1556,8 +1569,19 @@ void Vm::exec_class(const StmtPtr& s) {
     assign_var(s->name, Value::object(cls_obj));
 }
 
+std::string Vm::stack_trace() const {
+    std::string out;
+    for (size_t i = frames_.size(); i-- > 0;) {
+        const Frame& f = frames_[i];
+        out += "  #" + std::to_string(frames_.size() - 1 - i) + " " + (f.fn_name.empty() ? "<top>" : f.fn_name) +
+               " @ line " + std::to_string(f.cur_line) + "\n";
+    }
+    return out;
+}
+
 void Vm::exec(const StmtPtr& s) {
     if (!s) return;
+    if (!frames_.empty()) fr().cur_line = s->line;
     switch (s->kind) {
         case Stmt::Kind::Block: exec_body(s->body); break;
         case Stmt::Kind::Empty: break;
@@ -1684,6 +1708,14 @@ void Vm::exec(const StmtPtr& s) {
         }
         case Stmt::Kind::Throw: {
             Value v = eval(s->expr);
+            if (std::getenv("VG_TRACE_TJS_THROW")) {
+                std::string msg = v.asString();
+                if (v.isObj()) {
+                    Value m = get_property(v, "message");
+                    if (!m.isVoid()) msg = m.asString();
+                }
+                std::fprintf(stderr, "[tjs throw stmt] %s\n%s", msg.c_str(), stack_trace().c_str());
+            }
             throw ThrowSignal{v};
         }
         case Stmt::Kind::Try: {
@@ -1832,6 +1864,17 @@ Value Vm::eval_script(const std::string& utf8_src, const std::string& name) {
     }
     frames_.pop_back();
     return r;
+}
+
+Value Vm::eval_expr_in(const std::string& code, const std::shared_ptr<Object>& this_obj) {
+    ExprPtr e;
+    try {
+        e = parse_expression(code);
+    } catch (const TjsError& te) {
+        throw_error("expr error: " + te.message + " in '" + code + "'");
+        return Value::void_();
+    }
+    return eval_with_this(e, this_obj);
 }
 
 Value Vm::eval_file(const std::string& path) {

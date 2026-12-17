@@ -1,4 +1,4 @@
-// VGEmu core — KiriKiri (krkr / XP3) 引擎骨架实现
+// VGEmu core — KiriKiri (krkr / XP3) 引擎实现
 #include "vgemu/krkr_engine.h"
 
 #include <algorithm>
@@ -6,7 +6,11 @@
 #include <cstdio>
 #include <cstring>
 
+#include <exception>
+#include <unordered_set>
+
 #include "vgemu/fsutil.h"
+#include "vgemu/krkr_host.h"
 
 namespace vgemu {
 
@@ -34,6 +38,9 @@ std::string ext_of(const std::string& name) {
 
 }  // namespace
 
+KrkrEngine::KrkrEngine() = default;
+KrkrEngine::~KrkrEngine() = default;
+
 int KrkrEngine::probe(const GameSource& src) const {
     if (!src.file_size) return 0;
     uint64_t sz = 0;
@@ -59,13 +66,15 @@ int KrkrEngine::probe(const GameSource& src) const {
 }
 
 bool KrkrEngine::start(const GameSource& src, std::string* err) {
+    running_ = false;
+    host_.reset();
+    elapsed_ms_ = 0;
+    pointer_x_ = pointer_y_ = 0;
     packs_.clear();
     mounts_.clear();
     stats_ = Stats{};
     status_.clear();
     err_.clear();
-    started_ = false;
-    emitted_placeholder_ = false;
     if (src.root.empty()) {
         err_ = "empty game root";
         if (err) *err = err_;
@@ -92,25 +101,19 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
         mount(buf);
     }
     for (const char* sub : {"sys/se.xp3", "sys/bgm.xp3", "sys/patch.xp3", "sys/patch2.xp3", "sys/data.xp3"}) mount(sub);
-    if (packs_.empty()) {
+    uint64_t loose_size = 0;
+    if (packs_.empty() && !file_size_utf8(src.root + "/startup.tjs", loose_size)) {
         err_ = "未找到可用的 XP3 资源包（data.xp3 等）";
         if (err) *err = err_;
         return false;
     }
     // 统计（同名以最后挂载的包为准）
-    std::vector<std::string> seen;
+    std::unordered_set<std::string> seen;
     seen.reserve(4096);
     for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
         for (const auto& en : (*it)->entries()) {
             std::string low = lower_copy(en.name);
-            bool dup = false;
-            for (const auto& s : seen)
-                if (s == low) {
-                    dup = true;
-                    break;
-                }
-            if (dup) continue;
-            seen.push_back(low);
+            if (!seen.insert(low).second) continue;
             ++stats_.files;
             std::string ext = ext_of(en.name);
             if (ext == "tjs") ++stats_.tjs;
@@ -121,76 +124,72 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
             else ++stats_.other;
         }
     }
-    // 脚本识别：startup.tjs（KiriKiri 启动入口）
-    std::string startup_kind = "缺失";
-    for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
-        int idx = (*it)->find("startup.tjs");
-        if (idx < 0) continue;
-        std::vector<uint8_t> data;
-        if ((*it)->read((size_t)idx, data, &e)) {
-            if (data.size() >= 4 && std::memcmp(data.data(), "TJS2", 4) == 0)
-                startup_kind = "TJS2 字节码(" + std::to_string(data.size()) + "B)";
-            else if (data.size() >= 2 && data[0] == 0xFF && data[1] == 0xFE)
-                startup_kind = "UTF-16LE 文本(" + std::to_string(data.size()) + "B)";
-            else if (data.size() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
-                startup_kind = "UTF-8 文本(" + std::to_string(data.size()) + "B)";
-            else
-                startup_kind = "文本(" + std::to_string(data.size()) + "B)";
-        } else {
-            startup_kind = "读取失败(" + e + ")";
-        }
-        break;
+    std::vector<std::pair<std::string, Xp3Archive*>> mounts;
+    for (size_t i = 0; i < packs_.size(); ++i) mounts.emplace_back(mounts_[i], packs_[i].get());
+    host_ = std::make_unique<KrkrHost>();
+    try {
+        running_ = host_->init(src.root, mounts, &err_) && host_->run_startup(&err_);
+    } catch (const tjs2::ThrowSignal& ts) {
+        err_ = "startup.tjs: " + ts.v.asString();
+    } catch (const std::exception& ex) {
+        err_ = std::string("startup.tjs: ") + ex.what();
     }
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "KiriKiri (XP3) 已识别：挂载 %zu 个包（%s），共 %zu 个文件（.tjs %zu / .ks %zu / 图片 %zu / 音频 %zu），startup.tjs=%s。"
-                  "TJS2 脚本虚拟机与 KAG3 场景解释尚未实现，暂不能运行游戏。",
-                  packs_.size(), [&]() {
-                      std::string j;
-                      for (size_t i = 0; i < mounts_.size() && i < 6; ++i) {
-                          if (i) j += ",";
-                          j += mounts_[i];
-                      }
-                      return j;
-                  }().c_str(),
-                  stats_.files, stats_.tjs, stats_.ks, stats_.images, stats_.audio, startup_kind.c_str());
-    status_ = buf;
-    started_ = true;
-    if (err) err->clear();
-    return true;
+    if (err) *err = err_;
+    status_ = "KiriKiri (XP3): " + std::to_string(packs_.size()) + " packs, " +
+              std::to_string(stats_.files) + " files, startup.tjs " + (running_ ? "OK" : "failed");
+    return running_;
 }
+
+bool KrkrEngine::exited() const { return host_ && host_->exited(); }
+std::string KrkrEngine::log_text() const { return host_ ? host_->log_text() : std::string{}; }
 
 bool KrkrEngine::step(Frame& frame, AudioChunk& audio) {
     audio = AudioChunk{};
-    if (!started_) {
-        err_ = "krkr engine not started";
+    if (!running_) {
+        if (err_.empty() && !exited()) err_ = "krkr engine not started";
         return false;
     }
-    if (!emitted_placeholder_) {
-        // 输出一帧占位画面（深色渐变 + 顶部细条），随后由上层显示状态文字
-        const int w = 1280, h = 720;
-        frame.width = w;
-        frame.height = h;
-        frame.rgba.assign((size_t)w * h * 4, 0);
-        for (int y = 0; y < h; ++y) {
-            float t = (float)y / (float)(h - 1);
-            uint8_t r = (uint8_t)(14 + 22 * t);
-            uint8_t g = (uint8_t)(10 + 10 * t);
-            uint8_t b = (uint8_t)(24 + 30 * t);
-            uint8_t* row = &frame.rgba[(size_t)y * w * 4];
-            for (int x = 0; x < w; ++x) {
-                row[x * 4 + 0] = r;
-                row[x * 4 + 1] = g;
-                row[x * 4 + 2] = b;
-                row[x * 4 + 3] = 255;
-            }
-        }
-        emitted_placeholder_ = true;
+    try {
+        if (!exited()) host_->tick(elapsed_ms_ += 16);
+        host_->render(frame);
+        // iOS 在成功取帧后查询退出标志，保留终帧。
+        if (exited()) running_ = false;
         return true;
+    } catch (const tjs2::ThrowSignal& ts) {
+        err_ = "krkr tick: " + ts.v.asString();
+    } catch (const std::exception& ex) {
+        err_ = std::string("krkr step: ") + ex.what();
     }
-    // 尚未实现脚本 VM：返回 false，上层显示 last_error
-    err_ = status_.empty() ? "KiriKiri 引擎尚未实现" : status_;
+    running_ = false;
     return false;
+}
+
+void KrkrEngine::set_pointer(int x, int y) {
+    if (!running_ || exited()) return;
+    pointer_x_ = int(int64_t(std::clamp(x, 0, 1279)) * host_->width() / 1280);
+    pointer_y_ = int(int64_t(std::clamp(y, 0, 719)) * host_->height() / 720);
+    host_->mouse_move(pointer_x_, pointer_y_);
+}
+
+void KrkrEngine::input(int action, bool down) {
+    if (!running_ || exited()) return;
+    if (action == 0 || action == 1) {
+        if (down) host_->mouse_down(pointer_x_, pointer_y_, action);
+        else host_->mouse_up(pointer_x_, pointer_y_, action);
+        return;
+    }
+    // 平台 action 6 是右键的 CMVS 别名，不能重复派发。
+    int vk;
+    switch (action) {
+        case 2: vk = 0x26; break;  // Up
+        case 3: vk = 0x28; break;  // Down
+        case 8: vk = 0x11; break;  // Ctrl
+        default:
+            if (action < 0x70 || action > 0x7b) return;
+            vk = action;  // F1..F12
+    }
+    if (down) host_->key_down(vk);
+    else host_->key_up(vk);
 }
 
 }  // namespace vgemu

@@ -37,6 +37,8 @@ struct KrkrLayer {
     int z = 0;
 };
 
+class KagParser;
+
 class KrkrHost {
 public:
     KrkrHost();
@@ -55,6 +57,8 @@ public:
     void key_down(int vk);
     void key_up(int vk);
 
+    int width() const { return win_w_; }
+    int height() const { return win_h_; }
     bool exited() const { return exited_; }
     bool started() const { return started_; }
     const std::string& root() const { return root_; }
@@ -84,7 +88,6 @@ private:
     bool exited_ = false;
     std::string err_;
     std::vector<std::string> logs_;
-    uint64_t start_ms_ = 0;
     uint64_t now_ms_ = 0;
 
     // 宿主对象表
@@ -95,6 +98,10 @@ private:
     int win_w_ = 1280, win_h_ = 720;
     int mouse_x_ = 0, mouse_y_ = 0;
     std::map<int, bool> key_state_;
+    std::map<int, std::shared_ptr<KagParser>> kag_parsers_;  // KAGParser 原生实例（host_id → 状态）
+    // 命令行参数（System.getArgument / setArgument / shellExecute 模拟自重启）
+    std::vector<std::string> cmdline_args_;
+    bool relaunch_pending_ = false;  // shellExecute 之后紧跟的 System.exit 视为“带新参数重启自身”，不真正退出
     std::vector<tjs2::Value> continuous_handlers_;
     int next_handler_id_ = 1;
     // 计时器/事件回调队列
@@ -105,6 +112,11 @@ private:
         int id = 0;
     };
     std::vector<PendingCall> pending_calls_;
+    std::vector<tjs2::Value> timers_;          // Timer 实例
+    std::vector<tjs2::Value> async_triggers_;  // AsyncTrigger 实例
+    std::vector<tjs2::Value> pending_async_;   // 已 trigger 待下一帧派发的 AsyncTrigger
+    std::map<int, uint64_t> timer_next_;       // timer id → 下次触发时间
+    std::map<int, bool> timer_prev_enabled_;   // timer id → 上一帧 enabled（检测上升沿）
     int next_timer_id_ = 1;
     bool debug_window_ = false;
 

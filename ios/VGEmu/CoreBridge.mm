@@ -18,6 +18,7 @@ using namespace vgemu;
 @implementation VGGameSession {
     std::unique_ptr<IEngine> _holder;
     CmvsEngine *_cmvs;
+    KrkrEngine *_krkr;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -54,6 +55,7 @@ using namespace vgemu;
     }
     _holder = std::move(best_eng);
     _cmvs = dynamic_cast<CmvsEngine *>(_holder.get());
+    _krkr = dynamic_cast<KrkrEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
@@ -117,7 +119,7 @@ using namespace vgemu;
 - (int)frameWidth { return _frame.width; }
 - (int)frameHeight { return _frame.height; }
 - (int)frameSerial { return _serial; }
-- (BOOL)exited { return _cmvs && _cmvs->exited(); }
+- (BOOL)exited { return (_cmvs && _cmvs->exited()) || (_krkr && _krkr->exited()); }
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
 - (NSUInteger)audioSamples { return (NSUInteger)_audio.pcm.size(); }
@@ -125,12 +127,18 @@ using namespace vgemu;
 
 - (void)setPointerX:(int)x y:(int)y {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->set_pointer(x, y);
+    else if (_krkr) _krkr->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
+    else if (_krkr) _krkr->input(action, down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);
+    else if (_krkr && key >= 1 && key <= 12) {
+        _krkr->input(0x6f + key, true);
+        _krkr->input(0x6f + key, false);
+    }
 }
 
 @end

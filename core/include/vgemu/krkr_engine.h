@@ -1,6 +1,4 @@
-// VGEmu core — KiriKiri (krkr / XP3) 引擎骨架
-// 当前阶段：引擎指纹识别 + XP3 资源包挂载/读取 + 资源统计 + 首帧占位画面。
-// TJS2 脚本虚拟机 / KAG3 场景解释 / 图形层 尚未实现，step() 在输出一帧后返回 false 并给出状态说明。
+// VGEmu core — KiriKiri (XP3) 引擎与 TJS2 宿主
 #pragma once
 
 #include <memory>
@@ -12,9 +10,16 @@
 
 namespace vgemu {
 
+class KrkrHost;
+
 class KrkrEngine : public IEngine {
 public:
-    KrkrEngine() = default;
+    KrkrEngine();
+    ~KrkrEngine() override;
+    void input(int action, bool down) override;
+    void set_pointer(int x, int y);  // 平台逻辑坐标 1280×720
+    bool exited() const;
+    std::string log_text() const;
     const char* id() const override { return "krkr"; }
     const char* display_name() const override { return "KiriKiri (XP3)"; }
     int probe(const GameSource& src) const override;
@@ -43,8 +48,11 @@ private:
     Stats stats_;
     std::string status_;
     std::string err_;
-    bool started_ = false;
-    bool emitted_placeholder_ = false;
+    // 宿主借用 packs_ 的指针，须先于归档销毁。
+    std::unique_ptr<KrkrHost> host_;
+    uint64_t elapsed_ms_ = 0;
+    int pointer_x_ = 0, pointer_y_ = 0;
+    bool running_ = false;
 };
 
 }  // namespace vgemu

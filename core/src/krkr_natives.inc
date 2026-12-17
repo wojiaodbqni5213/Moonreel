@@ -456,6 +456,8 @@ void KrkrHost::register_graphics_natives() {
         int w = (int)arg_i(a, 0, 0), hh = (int)arg_i(a, 1, 0);
         if (w <= 0) w = h->win_w_;
         if (hh <= 0) hh = h->win_h_;
+        h->win_w_ = w;
+        h->win_h_ = hh;
         set_prop(tv.o.get(), "width", I(w));
         set_prop(tv.o.get(), "height", I(hh));
         set_prop(tv.o.get(), "visible", I(1));
@@ -541,25 +543,140 @@ void KrkrHost::register_graphics_natives() {
     }
     vm_.set_global("Window", Value::object(win_cls));
 
-    // ---------------- KAGParser（场景解析器，暂为骨架） ----------------
-    auto kp_cls = vm_.define_native_class("KAGParser", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        set_prop(tv.o.get(), "curLine", I(0));
-        set_prop(tv.o.get(), "curStorage", S(""));
-        set_prop(tv.o.get(), "curLabel", S(""));
-        set_prop(tv.o.get(), "curPos", I(0));
+    // ---------------- KAGParser（场景解析器：KagParser 实现 + 原生属性同步） ----------------
+    auto kp_get = [](Vm& v, const Value& tv) -> std::shared_ptr<KagParser> {
+        auto* h = host_of(v);
+        int id = (int)v.get_property(tv, "host_id").asInt();
+        auto it = h->kag_parsers_.find(id);
+        return it == h->kag_parsers_.end() ? nullptr : it->second;
+    };
+    // 把解析器状态同步到 TJS 实例属性（脚本读取 curStorage/curLine/curLabel/macroParams/macros 等）
+    auto kp_sync = [](Vm& v, const Value& tv, KagParser& kp) {
+        set_prop(tv.o.get(), "curLine", I(kp.cur_line()));
+        set_prop(tv.o.get(), "curPos", I(kp.cur_pos()));
+        set_prop(tv.o.get(), "curLineStr", S(kp.cur_line_str()));
+        set_prop(tv.o.get(), "curLabel", S(kp.cur_label()));
+        set_prop(tv.o.get(), "curStorage", S(kp.storage_name()));
+        set_prop(tv.o.get(), "callStackDepth", I(kp.call_stack_depth()));
+        set_prop(tv.o.get(), "macroParams", kp.macro_params());
+        set_prop(tv.o.get(), "mp", kp.macro_params());
+        set_prop(tv.o.get(), "macros", kp.macros());
+    };
+    // 脚本可能直接赋值 ignoreCR / debugLevel / multiLineTagEnabled / processSpecialTags / curStorage
+    auto kp_pull = [kp_sync](Vm& v, const Value& tv, KagParser& kp) {
+        kp.ignore_cr = v.get_property(tv, "ignoreCR").truthy();
+        kp.debug_level = (int)v.get_property(tv, "debugLevel").asInt();
+        kp.multiline_tag_enabled = v.get_property(tv, "multiLineTagEnabled").truthy();
+        Value pst = v.get_property(tv, "processSpecialTags");
+        if (!pst.isVoid()) kp.process_special_tags = pst.truthy();
+        Value cs = v.get_property(tv, "curStorage");
+        if (cs.t == tjs2::VT::String && cs.s != kp.storage_name()) {
+            try { kp.load_scenario(cs.s); } catch (...) { kp_sync(v, tv, kp); throw; }
+        }
+    };
+    auto kp_cls = vm_.define_native_class("KAGParser", [kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        int id = h->next_id_++;
+        auto kp = std::make_shared<KagParser>(h->vm_, tv);
+        kp->read_storage = [h](const std::string& name, std::vector<uint8_t>& out) { return h->read_storage(name, out); };
+        kp->log = [h](const std::string& s) { h->log_line(s); };
+        h->kag_parsers_[id] = kp;
+        set_prop(tv.o.get(), "host_id", I(id));
+        set_prop(tv.o.get(), "processSpecialTags", I(1));
+        set_prop(tv.o.get(), "multiLineTagEnabled", I(0));
+        set_prop(tv.o.get(), "ignoreCR", I(0));
+        set_prop(tv.o.get(), "debugLevel", I(1));
+        kp_sync(v, tv, *kp);
         return Value::void_();
     });
-    vm_.define_native_method(kp_cls, "loadScenario", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+    vm_.define_native_method(kp_cls, "loadScenario", [kp_get, kp_pull, kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (!kp || a.empty()) return Value::void_();
+        kp_pull(v, tv, *kp);
+        kp->load_scenario(a[0].asString());
+        kp_sync(v, tv, *kp);
         return Value::void_();
     });
-    vm_.define_native_method(kp_cls, "goToLabel", [](Vm& v, const Value& tv, std::vector<Value>& a) { return Value::void_(); });
-    vm_.define_native_method(kp_cls, "callLabel", [](Vm& v, const Value& tv, std::vector<Value>& a) { return Value::void_(); });
-    vm_.define_native_method(kp_cls, "getNextTag", [](Vm& v, const Value& tv, std::vector<Value>& a) { return Value::void_(); });
-    vm_.define_native_method(kp_cls, "store", [](Vm& v, const Value& tv, std::vector<Value>& a) { return Value::void_(); });
-    vm_.define_native_method(kp_cls, "restore", [](Vm& v, const Value& tv, std::vector<Value>& a) { return Value::void_(); });
-    for (const char* m : {"assign", "clear", "clearCallStack", "interrupt", "popMacroArgs", "resetInterrupt"}) {
-        vm_.define_native_method(kp_cls, m, [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
-    }
+    vm_.define_native_method(kp_cls, "goToLabel", [kp_get, kp_pull, kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (!kp || a.empty()) return Value::void_();
+        kp_pull(v, tv, *kp);
+        kp->go_to_label(a[0].asString());
+        kp_sync(v, tv, *kp);
+        return Value::void_();
+    });
+    vm_.define_native_method(kp_cls, "callLabel", [kp_get, kp_pull, kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (!kp || a.empty()) return Value::void_();
+        kp_pull(v, tv, *kp);
+        kp->call_label(a[0].asString());
+        kp_sync(v, tv, *kp);
+        return Value::void_();
+    });
+    vm_.define_native_method(kp_cls, "getNextTag", [kp_get, kp_pull, kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (!kp) return Value::void_();
+        kp_pull(v, tv, *kp);
+        Value r = kp->get_next_tag();
+        if (std::getenv("VG_TRACE_KAG_TAGS")) {
+            if (r.isObj()) {
+                Value tn = v.get_property(r, "tagname");
+                Value tx = v.get_property(r, "text");
+                std::fprintf(stderr, "[tag] obj=%p %s:%d tagname='%s'%s%s\n", (void*)r.o.get(), kp->storage_name().c_str(),
+                             kp->cur_line(), tn.asString().c_str(), tx.isVoid() ? "" : " text=",
+                             tx.isVoid() ? "" : tx.asString().c_str());
+            } else {
+                std::fprintf(stderr, "[tag] VOID at %s:%d\n", kp->storage_name().c_str(), kp->cur_line());
+            }
+        }
+        kp_sync(v, tv, *kp);
+        return r;
+    });
+    vm_.define_native_method(kp_cls, "store", [kp_get](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        return kp ? kp->store() : Value::void_();
+    });
+    vm_.define_native_method(kp_cls, "restore", [kp_get, kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (!kp || a.empty()) return Value::void_();
+        kp->restore(a[0]);
+        kp_sync(v, tv, *kp);
+        return Value::void_();
+    });
+    vm_.define_native_method(kp_cls, "assign", [kp_get, kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (!kp || a.empty()) return Value::void_();
+        auto src = kp_get(v, a[0]);
+        if (!src) v.raise("KAGParser.assign: not a KAGParser");
+        kp->assign_from(*src);
+        kp_sync(v, tv, *kp);
+        return Value::void_();
+    });
+    vm_.define_native_method(kp_cls, "clear", [kp_get, kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (kp) { kp->clear(); kp_sync(v, tv, *kp); }
+        return Value::void_();
+    });
+    vm_.define_native_method(kp_cls, "clearCallStack", [kp_get, kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (kp) { kp->clear_call_stack(); kp_sync(v, tv, *kp); }
+        return Value::void_();
+    });
+    vm_.define_native_method(kp_cls, "popMacroArgs", [kp_get, kp_sync](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (kp) { kp->pop_macro_args(); kp_sync(v, tv, *kp); }
+        return Value::void_();
+    });
+    vm_.define_native_method(kp_cls, "interrupt", [kp_get](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (kp) kp->interrupt();
+        return Value::void_();
+    });
+    vm_.define_native_method(kp_cls, "resetInterrupt", [kp_get](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto kp = kp_get(v, tv);
+        if (kp) kp->reset_interrupt();
+        return Value::void_();
+    });
     vm_.set_global("KAGParser", Value::object(kp_cls));
 
     // ---------------- 声音 / 视频 / 其他占位类 ----------------
@@ -656,6 +773,11 @@ bool KrkrHost::run_startup(std::string* err) {
         if (err) *err = err_;
         return false;
     }
+    if (raw.size() >= 4 && std::string(raw.begin(), raw.begin() + 4) == "TJS2") {
+        err_ = "startup.tjs 是 TJS2 字节码，目前仅支持文本脚本";
+        if (err) *err = err_;
+        return false;
+    }
     std::string src = tjs2::decode_script_text(raw);
     try {
         vm_.eval_script(src, "startup.tjs");
@@ -674,8 +796,76 @@ bool KrkrHost::run_startup(std::string* err) {
 
 void KrkrHost::tick(uint64_t now_ms) {
     now_ms_ = now_ms;
+    // AsyncTrigger：派发上一帧 trigger() 排队的回调
+    if (!pending_async_.empty()) {
+        std::vector<Value> q;
+        q.swap(pending_async_);
+        for (auto& tv : q) {
+            if (exited_) break;
+            if (!tv.isObj()) continue;
+            if (!vm_.get_property(tv, "enabled").truthy()) continue;
+            Value act = vm_.get_property(tv, "action");
+            if (std::getenv("VG_TRACE_KAG_TAGS"))
+                std::fprintf(stderr, "[async] fire act=%d at %llu\n", (int)(act.isObj() && act.o->func), (unsigned long long)now_ms);
+            if (!(act.isObj() && (act.o->func || act.o->native))) continue;
+            try {
+                if (act.o->func) vm_.call(act.o->func, Value::object(vm_.global), {});
+                else { std::vector<Value> noargs; act.o->native(vm_, Value::object(vm_.global), noargs); }
+            } catch (tjs2::ThrowSignal& ts) {
+                std::string msg = ts.v.asString();
+                if (ts.v.isObj()) {
+                    Value m = vm_.get_property(ts.v, "message");
+                    if (!m.isVoid()) msg = m.asString();
+                }
+                log_line("AsyncTrigger callback exception: " + msg);
+            }
+        }
+    }
+    // Timer：按 interval 周期调用 action（enabled/interval 由脚本直接赋值，读当前属性）
+    if (!timers_.empty() && !exited_) {
+        auto timers = timers_;
+        for (auto& tv : timers) {
+            if (exited_) break;
+            if (!tv.isObj()) continue;
+            int id = (int)vm_.get_property(tv, "_id").asInt();
+            bool en = vm_.get_property(tv, "enabled").truthy();
+            bool prev = timer_prev_enabled_[id];
+            int64_t interval = vm_.get_property(tv, "interval").asInt();
+            if (interval < 0) interval = 0;
+            if (en && !prev) timer_next_[id] = now_ms + (uint64_t)interval;
+            timer_prev_enabled_[id] = en;
+            if (std::getenv("VG_TRACE_KAG_TAGS"))
+                std::fprintf(stderr, "[timer] state id=%d en=%d interval=%lld at %llu\n", id, (int)en, (long long)interval,
+                             (unsigned long long)now_ms);
+            if (!en) continue;
+            auto it = timer_next_.find(id);
+            uint64_t due = it != timer_next_.end() ? it->second : now_ms;
+            if (now_ms < due) continue;
+            timer_next_[id] = now_ms + (uint64_t)std::max<int64_t>(1, interval);
+            if (std::getenv("VG_TRACE_KAG_TAGS"))
+                std::fprintf(stderr, "[timer] fire id=%d interval=%lld at %llu\n", id, (long long)interval, (unsigned long long)now_ms);
+            Value act = vm_.get_property(tv, "action");
+            if (std::getenv("VG_TRACE_KAG_TAGS"))
+                std::fprintf(stderr, "[async] fire act=%d at %llu\n", (int)(act.isObj() && act.o->func), (unsigned long long)now_ms);
+            if (!(act.isObj() && (act.o->func || act.o->native))) continue;
+            try {
+                if (act.o->func) vm_.call(act.o->func, Value::object(vm_.global), {});
+                else { std::vector<Value> noargs; act.o->native(vm_, Value::object(vm_.global), noargs); }
+            } catch (tjs2::ThrowSignal& ts) {
+                std::string msg = ts.v.asString();
+                if (ts.v.isObj()) {
+                    Value m = vm_.get_property(ts.v, "message");
+                    if (!m.isVoid()) msg = m.asString();
+                }
+                log_line("Timer callback exception: " + msg);
+            }
+        }
+    }
     // 连续处理器（System.addContinuousHandler）
-    for (auto& fn : continuous_handlers_) {
+    // 回调可能注册新回调，下一帧才调度，避免迭代中扩容。
+    const auto handlers = continuous_handlers_;
+    for (const auto& fn : handlers) {
+        if (exited_) break;
         if (fn.isObj() && fn.o->func) {
             try {
                 vm_.call(fn.o->func, Value::object(vm_.global), {Value::real((double)now_ms)});
@@ -783,6 +973,16 @@ void KrkrHost::shutdown() {
     started_ = false;
     continuous_handlers_.clear();
     pending_calls_.clear();
+    timers_.clear();
+    async_triggers_.clear();
+    pending_async_.clear();
+    timer_next_.clear();
+    timer_prev_enabled_.clear();
+    kag_parsers_.clear();
+    for (auto& item : layers_) {
+        item.second->parent.reset();
+        item.second->children.clear();
+    }
     layers_.clear();
     bitmaps_.clear();
     primary_layer_.reset();

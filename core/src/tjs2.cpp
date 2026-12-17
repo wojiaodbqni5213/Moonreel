@@ -1338,6 +1338,18 @@ Script parse_script(const std::string& utf8_src) {
     return ps.parse();
 }
 
+ExprPtr Parser::parse_single_expr() {
+    ExprPtr e = parse_expr();
+    if (!check(Tok::End)) error("表达式后有多余内容");
+    return e;
+}
+
+ExprPtr parse_expression(const std::string& utf8_src) {
+    Lexer lx(utf8_src);
+    Parser ps(lx.tokenize());
+    return ps.parse_single_expr();
+}
+
 // ---------------------------------------------------------------- AST 转储 / 统计
 
 namespace {

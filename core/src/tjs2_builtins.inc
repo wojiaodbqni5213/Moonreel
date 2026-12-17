@@ -67,6 +67,10 @@ void Vm::init_builtins() {
 
 // ---------------------------------------------------------------- Array 方法
 
+static bool tjs_struct_save(const Value& tv, const std::string& fn);
+static bool tjs_struct_load(const Value& tv, const std::string& fn, Vm& vm);
+static Value tjs_deep_copy(Vm& vm, const Value& v, int depth = 0);
+
 void Vm::register_array_methods() {
     define_native_method(array_methods_, "add", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
         if (!tv.isObj() || tv.o->type_tag != "Array") return Value::void_();
@@ -74,9 +78,10 @@ void Vm::register_array_methods() {
         return Value::integer((int64_t)tv.o->arr.size());
     });
     define_native_method(array_methods_, "insert", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
+        // TJS2: Array.insert(index, value)
         if (!tv.isObj() || tv.o->type_tag != "Array") return Value::void_();
-        Value v = args.size() > 0 ? args[0] : Value::void_();
-        int64_t idx = args.size() > 1 ? args[1].asInt() : (int64_t)tv.o->arr.size();
+        int64_t idx = args.size() > 0 ? args[0].asInt() : (int64_t)tv.o->arr.size();
+        Value v = args.size() > 1 ? args[1] : Value::void_();
         if (idx < 0) idx = 0;
         if ((size_t)idx > tv.o->arr.size()) idx = (int64_t)tv.o->arr.size();
         tv.o->arr.insert(tv.o->arr.begin() + idx, v);
@@ -214,6 +219,20 @@ void Vm::register_array_methods() {
         }
         return Value::void_();
     });
+    define_native_method(array_methods_, "assignStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (!tv.isObj() || tv.o->type_tag != "Array" || a.empty()) return Value::void_();
+        Value cp = tjs_deep_copy(vm, a[0]);
+        if (cp.isObj() && cp.o->type_tag == "Array") tv.o->arr = cp.o->arr;
+        return Value::void_();
+    });
+    define_native_method(array_methods_, "saveStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(tjs_struct_save(tv, a[0].asString()) ? 1 : 0);
+    });
+    define_native_method(array_methods_, "loadStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(tjs_struct_load(tv, a[0].asString(), vm) ? 1 : 0);
+    });
     define_native_method(array_methods_, "each", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
         if (!tv.isObj() || tv.o->type_tag != "Array" || args.empty()) return Value::void_();
         if (!(args[0].isObj() && args[0].o->func)) return Value::void_();
@@ -265,6 +284,23 @@ void Vm::register_dict_methods() {
             }
         }
         return Value::void_();
+    });
+    define_native_method(dict_methods_, "assignStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (!tv.isObj() || tv.o->type_tag != "Dictionary" || a.empty() || !a[0].isObj()) return Value::void_();
+        Value cp = tjs_deep_copy(vm, a[0]);
+        if (cp.isObj() && cp.o->type_tag == "Dictionary") {
+            tv.o->dict = cp.o->dict;
+            tv.o->dict_order = cp.o->dict_order;
+        }
+        return Value::void_();
+    });
+    define_native_method(dict_methods_, "saveStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(tjs_struct_save(tv, a[0].asString()) ? 1 : 0);
+    });
+    define_native_method(dict_methods_, "loadStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(tjs_struct_load(tv, a[0].asString(), vm) ? 1 : 0);
     });
 }
 
@@ -787,7 +823,7 @@ static bool tjs_struct_load(const Value& tv, const std::string& fn, Vm& vm) {
 }
 
 // 深拷贝（assignStruct 用）
-static Value tjs_deep_copy(Vm& vm, const Value& v, int depth = 0) {
+static Value tjs_deep_copy(Vm& vm, const Value& v, int depth) {
     if (depth > 32 || !v.isObj() || !v.o) return v;
     auto& o = v.o;
     if (o->type_tag == "Array") {
