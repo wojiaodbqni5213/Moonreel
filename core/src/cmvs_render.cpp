@@ -1357,6 +1357,21 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
         cvns_render_scene(vm.cvns, kW, kH, src);
         if ((int)src.size() >= kW * kH * 4) {
             cvns_render_messages(vm.cvns, kW, kH, src);
+            // 全屏电影（CVNS 0x4c0 / CMVS 0xc0）：拉伸铺满 800×600 画布
+            if (vm.full_movie.active && vm.full_movie.w > 0 && vm.full_movie.h > 0 &&
+                vm.full_movie.rgba.size() >= (size_t)vm.full_movie.w * vm.full_movie.h * 4) {
+                const uint8_t* mp = vm.full_movie.rgba.data();
+                int mw = vm.full_movie.w, mh = vm.full_movie.h;
+                for (int y = 0; y < kH; ++y) {
+                    int sy = (int)((long long)y * mh / kH);
+                    for (int x = 0; x < kW; ++x) {
+                        int sx = (int)((long long)x * mw / kW);
+                        const uint8_t* p = &mp[((size_t)sy * mw + sx) * 4];
+                        uint8_t* d = &src[((size_t)y * kW + x) * 4];
+                        d[0] = p[0]; d[1] = p[1]; d[2] = p[2];
+                    }
+                }
+            }
             // CVNS 消息文本（窗口 0..7 同步在 vm.texts[0..7]）：复用 CMVS 文本光栅
             if (glyph) {
                 Frame tf;
