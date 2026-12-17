@@ -172,7 +172,56 @@ void CvnsImageBuffer::rebuild_composite() {
 
 // ---------------- 淡入淡出推进 ----------------
 
+static void cvns_advance_sprite(CvnsSprite& sp, uint32_t ms) {
+    if (sp.has_anim) {
+        uint32_t rem = ms;
+        int guard = 0;
+        while (rem > 0 && sp.has_anim && guard++ < 64) {
+            if (sp.anim_remaining > rem) {
+                sp.anim_remaining -= rem;
+                break;
+            }
+            rem -= sp.anim_remaining;
+            int nf = (sp.anim_frame >= 0 && sp.anim_frame < kCvnsAnimFrames) ? sp.frames[sp.anim_frame].next_frame : -1;
+            if (nf < 0 || nf >= kCvnsAnimFrames) {
+                sp.has_anim = false;
+                break;
+            }
+            sp.anim_frame = (int16_t)nf;
+            sp.apply_anim_frame(nf);
+            sp.anim_remaining = sp.frames[nf].duration_ms > 0 ? (uint32_t)sp.frames[nf].duration_ms : 16;
+        }
+    }
+    if (sp.has_tween) {
+        uint64_t el = (uint64_t)sp.tw_elapsed + ms;
+        if (el >= sp.tw_duration) {
+            sp.tw_elapsed = sp.tw_duration;
+            bool del = sp.finish_move();
+            if (del) sp.finished_delete = true;
+        } else if (sp.tw_duration > 0) {
+            sp.tw_elapsed = (uint32_t)el;
+            int64_t e = (int64_t)sp.tw_elapsed, d = (int64_t)sp.tw_duration;
+            sp.x = (int)(sp.tw_start_x + (int64_t)(sp.tw_dst_x - sp.tw_start_x) * e / d);
+            sp.y = (int)(sp.tw_start_y + (int64_t)(sp.tw_dst_y - sp.tw_start_y) * e / d);
+            sp.alpha = (uint16_t)(sp.tw_start_alpha + (int64_t)(sp.tw_dst_alpha - sp.tw_start_alpha) * e / d);
+        }
+    }
+}
+
 void cvns_advance(CvnsScene& s, uint32_t ms) {
+    for (int i = 0; i < kCvnsSprites; ++i) {
+        if (!s.sprites[i]) continue;
+        cvns_advance_sprite(*s.sprites[i], ms);
+        if (s.sprites[i]->finished_delete) s.sprites[i].reset();
+    }
+    for (int m = 0; m < 4; ++m) {
+        if (!s.cv_msg[m].exists) continue;
+        for (int j = 0; j < 20; ++j) {
+            if (!s.cv_msg[m].local_sprites[j]) continue;
+            cvns_advance_sprite(*s.cv_msg[m].local_sprites[j], ms);
+            if (s.cv_msg[m].local_sprites[j]->finished_delete) s.cv_msg[m].local_sprites[j].reset();
+        }
+    }
     if (!s.fade_exists) return;
     uint64_t el = (uint64_t)s.fade_elapsed + ms;
     if (el > 0xffffffffull) el = 0xffffffffull;
@@ -1033,12 +1082,13 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
             sp.tw_dst_alpha = dst_alpha;
             sp.tw_flags = flags;
             sp.tw_duration = duration;
-            sp.tw_elapsed = duration;  // 简化：立即到达终点（剩余时间 0）
+            sp.tw_elapsed = 0;  // 由 cvns_advance 按帧推进（0x49b 查询剩余、0x499 立即完成）
             sp.tw_delay = 0;
-            // 直接落到终点，保证静态画面与动画结束后一致
-            sp.x = dst_x;
-            sp.y = dst_y;
-            sp.alpha = (uint16_t)std::max(0, std::min(256, dst_alpha));
+            if (sp.tw_duration == 0) {
+                sp.x = dst_x;
+                sp.y = dst_y;
+                sp.alpha = (uint16_t)std::max(0, std::min(256, dst_alpha));
+            }
             if (show) sp.visible = true;
             return 0;
         }
@@ -1886,8 +1936,35 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
         }
         case 0x4ef:  // 辅助 SE 增益：忽略
             return 0;
-        case 0x4c0:  // 全屏电影：暂不实现（音频后续补）
+        case 0x4c0: {  // 全屏电影：打开 CMV（与 CMVS 0xc0 同一通道）
+            std::string name = str(A(0));
+            full_movie = FullMovie{};
+            bool opened = false;
+            if (!name.empty() && movie_load_cb) {
+                std::vector<uint8_t> data;
+                if (movie_load_cb(name, data)) {
+                    CmvIndex index;
+                    std::string err;
+                    if (index.parse(data.data(), data.size(), true, &err) && index.max_sequence > 0) {
+                        std::vector<uint8_t> rgba;
+                        if (index.decode_frame(data.data(), data.size(), 0, rgba, &err)) {
+                            full_movie.active = true;
+                            full_movie.name = name;
+                            full_movie.data = std::move(data);
+                            full_movie.index = index;
+                            full_movie.frame = 0;
+                            full_movie.elapsed = 0;
+                            full_movie.rgba = std::move(rgba);
+                            full_movie.w = (int)index.width;
+                            full_movie.h = (int)index.height;
+                            opened = true;
+                        }
+                    }
+                }
+            }
+            sys_int[0] = opened ? 1 : 0;
             return 0;
+        }
         case 0x593:  // 震屏：忽略
             sc.used = true;
             return 0;
