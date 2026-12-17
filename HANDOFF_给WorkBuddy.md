@@ -1602,4 +1602,4 @@ vgtest library-scan <library_dir>
   - `--sys=60`：`[logo.pss]` 帧为 Purple software Logo（白底彩色字），`--sys=45` 处于启动过渡。
   - 帧模式 `--frames=260`（auto_click 每 40 次输入轮询点击）仍只加载 `logo.pb2`，尚未验证点击菜单进入正文。
 - **未实现/局限**：CVNS 消息窗口/对白子系统（`0x4d0..0x631` 全部命令）未移植（`texts=0`）；精灵旋转/缩放/变形路径走的是未变换 tile；动画帧推进、move 补间（当前直接落到终点）、幕布/遮罩转场、图像过滤（单色/HSL/RGB 乘/滤镜 0x45e/45f/461/618）、截屏捕获（0x45a/589）、震屏均为近似或空操作；CVNS 音频命令 `0x4a0..0x4bf`、`0x4c0..0x4c7` 尚未映射到现有音频/电影通道。
-- GitHub token：用户提供的 `ghp_XkO…` 调用 GitHub API 返回 401 `Bad credentials`（`git ls-remote https://github.com/wojiaodbqni5213/VGEmu.git` 同样认证失败），未写入任何文件；仓库可匿名克隆。需用户重新生成令牌并吊销旧令牌。
+- GitHub：旧令牌无效，用户重新提供后已验证（账号 wojiaodbqni5213，对 wojiaodbqni5213/VGEmu 有 push 权限）；本地改为两个提交：9e10eb5（krkr/TJS2/iOS 上一轮改动）与 4cba96a（本轮 CVNS），已推送到 main。令牌未写入仓库配置或文件。
