@@ -27,6 +27,7 @@
 #include "vgemu/xp3.h"
 #include "vgemu/krkr_engine.h"
 #include "vgemu/krkr_host.h"
+#include "vgemu/krkr_gdi_glyph.h"
 #include "vgemu/tjs2.h"
 #include "vgemu/tjs2_vm.h"
 
@@ -232,6 +233,7 @@ static int run_cli(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage:\n"
                      "  vgtest engines\n"
+                     "  vgtest cvns-map-test\n"
                      "  vgtest pb3 <file.pb3> [--base-dir=DIR]\n"
                      "  vgtest cpz-info <pack.cpz>\n"
                      "  vgtest cpz-extract <pack.cpz> <name> <out.bin>\n"
@@ -250,6 +252,74 @@ static int run_cli(int argc, char** argv) {
     if (cmd == "engines") {
         for (auto& id : EngineRegistry::instance().ids())
             std::cout << id << "  " << EngineRegistry::instance().display_name(id) << "\n";
+        return 0;
+    }
+    if (cmd == "cvns-map-test") {
+        auto run_one = [](bool pss0, uint16_t source, uint16_t expected) {
+            std::vector<uint8_t> raw(0x32, 0);
+            std::memcpy(raw.data(), pss0 ? "PSS0" : "PS2A", 4);
+            auto wr32 = [&](size_t off, uint32_t v) {
+                raw[off] = (uint8_t)v;
+                raw[off + 1] = (uint8_t)(v >> 8);
+                raw[off + 2] = (uint8_t)(v >> 16);
+                raw[off + 3] = (uint8_t)(v >> 24);
+            };
+            wr32(0x14, 2);  // one SYSTEM instruction
+            uint16_t op = (uint16_t)(0x2000 | source);
+            raw[0x30] = (uint8_t)op;
+            raw[0x31] = (uint8_t)(op >> 8);
+            auto script = std::make_shared<Ps2aScript>();
+            std::string err;
+            if (!script->parse(raw.data(), raw.size(), &err)) return false;
+            Ps2aVm vm(script);
+            if (vm.step() != 2 || vm.pending_cmd != expected || vm.pending_source_cmd != source) {
+                std::printf("FAIL %s source=%#x runtime=%#x expected=%#x\n",
+                            pss0 ? "PSS0" : "PS2A", source, vm.pending_cmd, expected);
+                return false;
+            }
+            std::printf("OK %s source=%#x runtime=%#x\n", pss0 ? "PSS0" : "PS2A", source,
+                        vm.pending_cmd);
+            return true;
+        };
+        bool ok = run_one(true, 0x10, 0x80) && run_one(true, 0x12, 0x412) &&
+                  run_one(true, 0x14, 0x83) && run_one(false, 0x10, 0x10);
+        if (!ok) return 1;
+
+        const char common_name[] = "common.pss";
+        std::vector<uint8_t> parent_raw(0x30 + 2 + sizeof(common_name), 0);
+        std::memcpy(parent_raw.data(), "PSS0", 4);
+        parent_raw[0x14] = 2;
+        parent_raw[0x1c] = (uint8_t)sizeof(common_name);
+        parent_raw[0x30] = 0x12;  // SYSTEM 0x2412
+        parent_raw[0x31] = 0x24;
+        std::memcpy(parent_raw.data() + 0x32, common_name, sizeof(common_name));
+        std::vector<uint8_t> common_raw(0x32, 0);
+        std::memcpy(common_raw.data(), "PSS0", 4);
+        common_raw[0x14] = 2;
+        common_raw[0x30] = 0x10;  // SYSTEM 0x2010 in the loaded CVNS script
+        common_raw[0x31] = 0x20;
+        auto parent = std::make_shared<Ps2aScript>();
+        auto common = std::make_shared<Ps2aScript>();
+        std::string err;
+        if (!parent->parse(parent_raw.data(), parent_raw.size(), &err) ||
+            !common->parse(common_raw.data(), common_raw.size(), &err)) {
+            std::printf("FAIL common-script fixture parse: %s\n", err.c_str());
+            return 1;
+        }
+        Ps2aVm vm(parent);
+        vm.load_script_cb = [common_raw](const std::string& name, std::vector<uint8_t>& out) {
+            if (name != "common.pss") return false;
+            out = common_raw;
+            return true;
+        };
+        vm.push_u32(0);  // text-segment reference to common.pss
+        vm.run_system(0, 0x412, 2, 1);
+        if (vm.slot != 1 || !vm.img() || vm.img()->name != common_name || vm.stack.size() != 12 ||
+            vm.step() != 2 || vm.pending_source_cmd != 0x10 || vm.pending_cmd != 0x80) {
+            std::printf("FAIL CVNS 0x2412 common slot/argument cleanup/child command\n");
+            return 1;
+        }
+        std::puts("OK CVNS 0x2412 loads common slot 0 and maps child commands");
         return 0;
     }
     if (cmd == "pb3") {
@@ -1187,14 +1257,21 @@ static int run_cli(int argc, char** argv) {
         if (argc < 3) return 2;
         int frames = 0;
         std::string out, err;
+        struct ClickEv { int frame; int x, y; };
+        std::vector<ClickEv> clicks;
         for (int i = 3; i < argc; ++i) {
             std::string a = argv[i];
             if (a.rfind("--frames=", 0) == 0) frames = std::atoi(a.c_str() + 9);
             if (a.rfind("--out=", 0) == 0) out = a.substr(6);
+            if (a.rfind("--click=", 0) == 0) {
+                int fr = 0, cx = 0, cy = 0;
+                if (std::sscanf(a.c_str() + 8, "%d:%d:%d", &fr, &cx, &cy) == 3) clicks.push_back({fr, cx, cy});
+            }
         }
         auto engine = EngineRegistry::instance().create("krkr");
         auto* krkr = dynamic_cast<KrkrEngine*>(engine.get());
         if (!krkr) return 1;
+        if (std::getenv("VG_NO_GLYPH") == nullptr) krkr->set_glyph_raster(make_krkr_gdi_glyph_raster());
         auto src = make_dir_source(argv[2]);
         if (!engine->start(src, &err)) {
             std::printf("STARTUP FAIL: %s\n%s", err.c_str(), krkr->log_text().c_str());
@@ -1225,6 +1302,13 @@ static int run_cli(int argc, char** argv) {
         }
         int ran = 0;
         while (ran < frames && !krkr->exited()) {
+            for (const auto& c : clicks) {
+                if (c.frame == ran) {
+                    krkr->set_pointer(c.x, c.y);
+                    engine->input(0, true);
+                    engine->input(0, false);
+                }
+            }
             if (!engine->step(f, audio)) {
                 std::printf("STEP FAIL: %s\n", engine->last_error().c_str());
                 return 1;
@@ -1420,8 +1504,11 @@ int wmain(int argc, wchar_t** wargv) {
     storage.reserve((size_t)argc);
     for (int i = 0; i < argc; ++i) {
         int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-        std::string s((size_t)(n > 0 ? n - 1 : 0), '\0');
-        if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], n, nullptr, nullptr);
+        if (n <= 0) return 2;
+        std::string s((size_t)n, '\0');
+        if (WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr) != n)
+            return 2;
+        s.resize((size_t)n - 1);  // drop the null terminator included by WideCharToMultiByte
         storage.push_back(std::move(s));
     }
     std::vector<char*> args;

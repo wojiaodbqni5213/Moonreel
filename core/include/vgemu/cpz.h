@@ -93,6 +93,8 @@ private:
 
 // 解包松散的 PS2A 脚本文件（如 data/pack/start.ps3：PS2A 头 + decrypt_ps2 + LZSS 压缩流）；已解包返回 false
 bool unpack_ps2a_script(std::vector<uint8_t>& data);
+// 解包 CVNS-era PSS0 脚本（PSS0 头 + 原始 LZSS 流，不应用 PS2A 字节变换）。
+bool unpack_pss0_script(std::vector<uint8_t>& data);
 
 // ---- PKP 容器（CMVS 2016+ / 天津罪汉化补丁 Pk/Scripts.pk 等）：raw deflate 压缩的脚本/资源包 ----
 struct PkpEntry {

@@ -1,6 +1,7 @@
 // VGEmu core — CMVS 引擎实现（包挂载 + PS2A 脚本 VM + 软件光栅）
 #include "vgemu/cmvs_engine.h"
 #include "vgemu/png.h"
+#include "vgemu/pb2.h"
 
 #include <chrono>
 #include <cstdio>
@@ -17,10 +18,10 @@
 namespace vgemu {
 void ps2a_dump_ring(FILE* f);
 
-static const char* kPackNames[] = {"balloon", "bg", "chip", "event", "ps", "script", "se",
+static const char* kPackNames[] = {"balloon", "bg", "chip", "etc", "event", "ps", "script", "se",
                                    "stand",   "up", "update", "video", "voice", "voice2"};
 // 查找优先级：update（补丁）优先，其次 script / chip / bg ...
-static const char* kSearchOrder[] = {"update", "script", "chip", "bg", "event", "stand",
+static const char* kSearchOrder[] = {"update", "script", "chip", "bg", "etc", "event", "stand",
                                      "up",     "balloon", "ps", "video", "se",  "voice", "voice2"};
 
 static std::string lower_ascii(const std::string& s) {
@@ -85,43 +86,52 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
         pkp_mosic_.open(root_ + "/Pk/Mosic.pk", &pe);
         longinus_.open(root_ + "/Longinus.dat", &pe);
     }
-    // 读取 start.ps3 启动脚本：
-    //  1) 汉化补丁：天津罪 Pk/Scripts.pk、青鸟 Longinus.dat 里的汉化版 start.ps3（GBK → 模式 2）
-    //  2) 松散文件 data/pack/start.ps3（真实引擎就从磁盘读它；CPZ7 参数在脚本里注册）
-    //  3) CPZ 包内的 start.ps3（回退）
+    // 读取启动脚本：CMVS 使用 start.ps3/PS2A，早期 CVNS 使用 start.pss/PSS0。
+    // 汉化补丁中的入口仍优先；否则先查松散文件，再回退到 CPZ 包内的同名脚本。
     std::vector<uint8_t> raw;
     uint8_t start_mode = 0;
+    std::string startup_name;
     bool have_start = false;
     if (cn_patch_ && pkp_scripts_.is_open()) {
         const PkpEntry* pe = pkp_scripts_.find("start.ps3");
-        if (pe && pkp_scripts_.extract(*pe, raw)) { have_start = true; start_mode = 2; }
+        if (pe && pkp_scripts_.extract(*pe, raw)) { have_start = true; startup_name = "start.ps3"; start_mode = 2; }
     }
     if (!have_start && cn_patch_ && longinus_.is_open() && longinus_.find("start.ps3")) {
-        if (longinus_.extract("start.ps3", raw)) { have_start = true; start_mode = 2; }
+        if (longinus_.extract("start.ps3", raw)) { have_start = true; startup_name = "start.ps3"; start_mode = 2; }
     }
     if (!have_start) {
-        std::vector<uint8_t> loose;
-        if (read_file_utf8(root_ + "/data/pack/start.ps3", loose) && loose.size() >= 0x30 &&
-            memcmp(loose.data(), "PS2A", 4) == 0) {
-            unpack_ps2a_script(loose);
+        for (const char* candidate : {"start.ps3", "start.pss"}) {
+            std::vector<uint8_t> loose;
+            if (!read_file_utf8(root_ + "/data/pack/" + candidate, loose) || loose.size() < 0x30) continue;
+            bool is_ps2a = memcmp(loose.data(), "PS2A", 4) == 0;
+            bool is_pss0 = memcmp(loose.data(), "PSS0", 4) == 0;
+            if (!is_ps2a && !is_pss0) continue;
+            if (is_ps2a) unpack_ps2a_script(loose);
+            else unpack_pss0_script(loose);
             raw.swap(loose);
             have_start = true;
-            start_mode = 0;
+            startup_name = candidate;
+            break;
         }
     }
-    if (!have_start && read_entry("start.ps3", raw)) {
-        have_start = true;
-        start_mode = 0;
+    if (!have_start) {
+        for (const char* candidate : {"start.ps3", "start.pss"}) {
+            if (read_entry(candidate, raw)) {
+                have_start = true;
+                startup_name = candidate;
+                break;
+            }
+        }
     }
     if (!have_start) {
-        err_ = opened == 0 ? ("no cpz pack found under " + root_ + "/data/pack") : "start.ps3 not found in packs";
+        err_ = opened == 0 ? ("no cpz pack found under " + root_ + "/data/pack") : "startup script start.ps3/start.pss not found in packs";
         if (err) *err = err_;
         return false;
     }
     auto sc = std::make_shared<Ps2aScript>();
     std::string e;
     if (!sc->parse(raw.data(), raw.size(), &e)) {
-        err_ = "start.ps3 parse: " + e;
+        err_ = startup_name + " parse: " + e;
         if (err) *err = err_;
         return false;
     }
@@ -394,7 +404,13 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
         return arc->extract(*be, bout);
     };
     std::string err;
-    if (!pb3_decode(raw.data(), raw.size(), *img, loader, &err)) {
+    bool decoded = false;
+    if (raw.size() >= 4 && std::memcmp(raw.data(), "PB2A", 4) == 0) {
+        decoded = pb2_decode(raw.data(), raw.size(), *img, &err);  // CVNS 时代 PB2 图像
+    } else {
+        decoded = pb3_decode(raw.data(), raw.size(), *img, loader, &err);
+    }
+    if (!decoded) {
         if (trace_img) std::fprintf(stderr, "[img] FAIL '%s' %s\n", name.c_str(), err.c_str());
         img_missing_[name] = true;
         return nullptr;

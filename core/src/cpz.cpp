@@ -404,6 +404,17 @@ bool unpack_ps2a_script(std::vector<uint8_t>& data) {
     return true;
 }
 
+bool unpack_pss0_script(std::vector<uint8_t>& data) {
+    if (data.size() < 0x30 || memcmp(data.data(), "PSS0", 4) != 0) return false;
+    uint32_t comp = rd32(data.data() + 0x24);
+    uint32_t dec = rd32(data.data() + 0x28);
+    if (dec == 0 || (uint64_t)0x30 + dec <= data.size() || comp >= dec) return false;  // 未压缩
+    std::vector<uint8_t> unpacked;
+    if (!unpack_lzss_ps2(data, unpacked)) return false;
+    data.swap(unpacked);
+    return true;
+}
+
 // ---------------- CpzArchive ----------------
 CpzArchive::~CpzArchive() { close(); }
 
@@ -1140,6 +1151,14 @@ bool CpzArchive::extract(const CpzEntry& e, std::vector<uint8_t>& out) const {
         uint32_t comp = rd32(out.data() + 0x24), dec = rd32(out.data() + 0x28);
         if (dec > 0 && (uint64_t)0x30 + dec > out.size() && comp < dec) {
             decrypt_ps2(out.data(), out.size());
+            std::vector<uint8_t> unpacked;
+            if (!unpack_lzss_ps2(out, unpacked)) return false;
+            out.swap(unpacked);
+        }
+    } else if (out.size() > 0x30 && memcmp(out.data(), "PSS0", 4) == 0) {
+        // CVNS PSS0 与 PS2A 共用 LZSS 布局，但 PSS0 不应用 decrypt_ps2 字节变换。
+        uint32_t comp = rd32(out.data() + 0x24), dec = rd32(out.data() + 0x28);
+        if (dec > 0 && (uint64_t)0x30 + dec > out.size() && comp < dec) {
             std::vector<uint8_t> unpacked;
             if (!unpack_lzss_ps2(out, unpacked)) return false;
             out.swap(unpacked);

@@ -1,6 +1,7 @@
 // VGEmu core — CMVS 软件光栅器实现
 // 移植自 cmvs-rs render/scene_render.rs 的 2D 路径（image_layer/child_layer/solid_layer/draw）
 #include "vgemu/cmvs_render.h"
+#include "vgemu/cvns_scene.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1349,6 +1350,38 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
         for (size_t i = 0; i < n; ++i) p32[i] = 0xFF000000u;  // R=G=B=0, A=255（小端）
     }
     if (width <= 0 || height <= 0) return;
+    // CVNS（PSS0 时代）：场景由独立的图像缓冲/精灵子系统绘制（800×600 原生，缩放到输出分辨率）
+    if (vm.cvns.used) {
+        const int kW = 800, kH = 600;
+        std::vector<uint8_t> src;
+        cvns_render_scene(vm.cvns, kW, kH, src);
+        if ((int)src.size() >= kW * kH * 4) {
+            // 等比缩放（保持 4:3 原生比例），不足部分留黑边居中
+            int dw = width, dh = height;
+            if ((long long)width * kH > (long long)height * kW) {
+                dh = height;
+                dw = (int)((long long)height * kW / kH);
+            } else {
+                dw = width;
+                dh = (int)((long long)width * kH / kW);
+            }
+            if (dw > width) dw = width;
+            if (dh > height) dh = height;
+            if (dw < 1) dw = 1;
+            if (dh < 1) dh = 1;
+            int offx = (width - dw) / 2, offy = (height - dh) / 2;
+            for (int y = 0; y < dh; ++y) {
+                int sy = (int)((long long)y * kH / dh);
+                for (int x = 0; x < dw; ++x) {
+                    int sx = (int)((long long)x * kW / dw);
+                    const uint8_t* p = &src[((size_t)sy * kW + sx) * 4];
+                    uint8_t* d = &out.rgba[((size_t)(offy + y) * width + (offx + x)) * 4];
+                    d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = 255;
+                }
+            }
+        }
+        return;
+    }
     // 全屏渐变完全不透明（如黑屏加载/转场）：直接输出渐变颜色，跳过场景构建与绘制
     if (vm.fade.exists && vm.fade.opacity >= 255) {
         static const bool dbg_fade = getenv("VG_TRACE_FLAGS") != nullptr;

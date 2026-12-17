@@ -1,0 +1,972 @@
+// VGEmu core — CVNS（PSS0 时代）场景子系统透传与软件光栅
+// 规则移植自 cmvs-rs crates/cmvs-core/src/render/scene/cvns.rs 与 render/scene_render/cvns.rs
+#include "vgemu/cvns_scene.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "vgemu/pb3.h"
+#include "vgemu/ps2a_vm.h"
+
+namespace vgemu {
+namespace {
+
+inline int32_t S32(uint32_t v) { return (int32_t)v; }
+inline uint8_t R(uint32_t c) { return (uint8_t)((c >> 16) & 0xff); }
+inline uint8_t G(uint32_t c) { return (uint8_t)((c >> 8) & 0xff); }
+inline uint8_t B(uint32_t c) { return (uint8_t)(c & 0xff); }
+
+void fill_layer(CvnsImageLayer& l, int w, int h, uint32_t color) {
+    l.w = w;
+    l.h = h;
+    size_t n = (size_t)std::max(0, w) * (size_t)std::max(0, h);
+    if (n > (size_t)64 * 1024 * 1024) n = 0;
+    l.rgba.assign(n * 4, 0);
+    for (size_t i = 0; i < n; ++i) {
+        l.rgba[i * 4 + 0] = R(color);
+        l.rgba[i * 4 + 1] = G(color);
+        l.rgba[i * 4 + 2] = B(color);
+        l.rgba[i * 4 + 3] = 255;
+    }
+}
+
+// 取图并转为 RGBA（w×h×4）
+bool fetch_layer(Ps2aVm& vm, const std::string& name, CvnsImageLayer& out) {
+    if (!vm.image_fetch_cb) return false;
+    const Image* im = vm.image_fetch_cb(name);
+    if (!im || im->width <= 0 || im->height <= 0) return false;
+    size_t n = (size_t)im->width * (size_t)im->height;
+    if (im->bgra.size() < n * 4) return false;
+    out.name = name;
+    out.w = im->width;
+    out.h = im->height;
+    out.rgba.resize(n * 4);
+    for (size_t i = 0; i < n; ++i) {
+        out.rgba[i * 4 + 0] = im->bgra[i * 4 + 2];
+        out.rgba[i * 4 + 1] = im->bgra[i * 4 + 1];
+        out.rgba[i * 4 + 2] = im->bgra[i * 4 + 0];
+        out.rgba[i * 4 + 3] = im->bgra[i * 4 + 3];
+    }
+    return true;
+}
+
+}  // namespace
+
+// ---------------- CvnsSprite ----------------
+
+void CvnsSprite::set_src_rect(int img_slot, int sx, int sy, int sw, int sh, int dims_w, int dims_h,
+                              bool clamp_neg, bool mark_dirty) {
+    int rx = (clamp_neg && sx < 0) ? 0 : sx;
+    int ry = (clamp_neg && sy < 0) ? 0 : sy;
+    int rw = (clamp_neg && sw < 0) ? dims_w : sw;
+    int rh = (clamp_neg && sh < 0) ? dims_h : sh;
+    image_slot = (int16_t)img_slot;
+    src_rect[0] = rx;
+    src_rect[1] = ry;
+    src_rect[2] = (int)((int64_t)rx + rw);
+    src_rect[3] = (int)((int64_t)ry + rh);
+    w = rw;
+    h = rh;
+    (void)mark_dirty;
+}
+
+void CvnsSprite::apply_anim_frame(int frame_index) {
+    if (frame_index < 0 || frame_index >= kCvnsAnimFrames) return;
+    const CvnsAnimFrame& f = frames[frame_index];
+    image_slot = f.image_slot;
+    src_rect[0] = f.sx;
+    src_rect[1] = f.sy;
+    src_rect[2] = (int)f.sx + (int)f.sw;
+    src_rect[3] = (int)f.sy + (int)f.sh;
+    origin_x = f.ox;
+    origin_y = f.oy;
+    w = f.sw;
+    h = f.sh;
+}
+
+void CvnsSprite::start_anim(int track) {
+    if (track < 0 || track >= kCvnsPlaylists) return;
+    int frame_idx = playlists[track];
+    if (frame_idx < 0 || frame_idx >= kCvnsAnimFrames) return;
+    uint32_t dur = (uint32_t)std::max<int>(0, frames[frame_idx].duration_ms);
+    has_anim = true;
+    anim_track = (int16_t)track;
+    anim_frame = (int16_t)frame_idx;
+    anim_remaining = dur;
+    apply_anim_frame(frame_idx);
+}
+
+void CvnsSprite::stop_anim() {
+    if (!has_anim) return;
+    has_anim = false;
+    if (playlists[0] >= 0) apply_anim_frame(playlists[0]);
+}
+
+bool CvnsSprite::finish_move() {
+    if (!has_tween) return false;
+    has_tween = false;
+    x = tw_dst_x;
+    y = tw_dst_y;
+    alpha = (uint16_t)std::max(0, std::min(256, tw_dst_alpha));
+    return (tw_flags & 0x10000000u) != 0;
+}
+
+// ---------------- 图像缓冲合成 ----------------
+
+void CvnsImageBuffer::rebuild_composite() {
+    bool any_overlay = false;
+    for (int i = 1; i < kCvnsLayers; ++i)
+        if (layers[i]) { any_overlay = true; break; }
+    if (!any_overlay || !layers[0]) {
+        composited.clear();
+        comp_w = comp_h = 0;
+        return;
+    }
+    const CvnsImageLayer& base = *layers[0];
+    int w = base.w, h = base.h;
+    if (w <= 0 || h <= 0) return;
+    std::vector<uint8_t> out = base.rgba;
+    out.resize((size_t)w * (size_t)h * 4, 0);
+    for (size_t i = 0; i < (size_t)w * (size_t)h; ++i) out[i * 4 + 3] = 255;
+    for (int li = 1; li < kCvnsLayers; ++li) {
+        if (!layers[li]) continue;
+        const CvnsImageLayer& ov = *layers[li];
+        int sw = ov.w, sh = ov.h;
+        if (sw <= 0 || sh <= 0) continue;
+        int src_x0 = ov.dx < 0 ? std::min(-ov.dx, sw) : 0;
+        int src_y0 = ov.dy < 0 ? std::min(-ov.dy, sh) : 0;
+        int dst_x0 = std::max(ov.dx, 0);
+        int dst_y0 = std::max(ov.dy, 0);
+        int cw = std::min(sw - src_x0, w - dst_x0);
+        int ch = std::min(sh - src_y0, h - dst_y0);
+        if (cw <= 0 || ch <= 0) continue;
+        for (int row = 0; row < ch; ++row) {
+            size_t sy = (size_t)(src_y0 + row) * (size_t)sw;
+            size_t dy = (size_t)(dst_y0 + row) * (size_t)w;
+            for (int col = 0; col < cw; ++col) {
+                size_t s = (sy + (size_t)(src_x0 + col)) * 4;
+                size_t d = (dy + (size_t)(dst_x0 + col)) * 4;
+                if (s + 3 >= ov.rgba.size()) continue;
+                uint16_t a = ov.rgba[s + 3];
+                if (a == 0) continue;
+                if (a == 255) {
+                    out[d] = ov.rgba[s];
+                    out[d + 1] = ov.rgba[s + 1];
+                    out[d + 2] = ov.rgba[s + 2];
+                    out[d + 3] = 255;
+                } else {
+                    uint32_t inv = 256 - a;
+                    for (int c = 0; c < 3; ++c)
+                        out[d + c] = (uint8_t)((inv * out[d + c] + (uint32_t)a * ov.rgba[s + c]) >> 8);
+                    out[d + 3] = 255;
+                }
+            }
+        }
+    }
+    composited.swap(out);
+    comp_w = w;
+    comp_h = h;
+}
+
+// ---------------- 淡入淡出推进 ----------------
+
+void cvns_advance(CvnsScene& s, uint32_t ms) {
+    if (!s.fade_exists) return;
+    uint64_t el = (uint64_t)s.fade_elapsed + ms;
+    if (el > 0xffffffffull) el = 0xffffffffull;
+    s.fade_elapsed = (uint32_t)el;
+    bool done = s.fade_duration == 0 || s.fade_elapsed >= s.fade_duration;
+    uint16_t alpha;
+    if (done) {
+        alpha = s.fade_to_normal ? 256 : 0;
+    } else {
+        uint32_t frac = (uint32_t)(((uint64_t)s.fade_elapsed << 8) / s.fade_duration);
+        alpha = s.fade_to_normal ? (uint16_t)frac : (uint16_t)(256 - std::min<uint32_t>(frac, 256));
+    }
+    s.clear_color = s.fade_color;
+    s.layer_fade_alpha = alpha;
+    if (done) s.fade_exists = false;
+}
+
+// ---------------- 命令处理（由 Ps2aVm::handle_system 调用） ----------------
+
+int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
+    (void)nargs;
+    // 只接管 CVNS 专属场景/图像/淡入淡出命令；其余（含 0x412/0x42a/0x52c 等通用命令）交回 switch
+    switch (cmd) {
+        case 0x402: case 0x403: case 0x404: case 0x407: case 0x41c: case 0x41f:
+        case 0x408: case 0x409: case 0x40b: case 0x40c: case 0x40d:
+        case 0x425: case 0x426: case 0x42d: case 0x42f: case 0x417: case 0x42e:
+        case 0x433: case 0x438: case 0x439: case 0x43a: case 0x43b: case 0x43c: case 0x43d:
+        case 0x440: case 0x442: case 0x447: case 0x46b: case 0x46c: case 0x46e:
+        case 0x450: case 0x451: case 0x452: case 0x453: case 0x455: case 0x456: case 0x457:
+        case 0x458: case 0x459: case 0x45a: case 0x45b: case 0x45c: case 0x45d: case 0x45e:
+        case 0x45f: case 0x461: case 0x462: case 0x463: case 0x464: case 0x465: case 0x466:
+        case 0x467: case 0x618: case 0x61c: case 0x61e: case 0x61f:
+        case 0x470: case 0x471: case 0x472: case 0x474: case 0x475: case 0x476: case 0x477:
+        case 0x478: case 0x479: case 0x47a: case 0x47b: case 0x47c: case 0x47d: case 0x47e:
+        case 0x47f: case 0x480: case 0x481: case 0x482: case 0x483: case 0x484: case 0x485:
+        case 0x486: case 0x488: case 0x48b: case 0x490: case 0x491: case 0x492: case 0x493:
+        case 0x494: case 0x498: case 0x499: case 0x49b: case 0x49c: case 0x49d:
+        case 0x588: case 0x589: case 0x58a: case 0x58b: case 0x58c: case 0x58d: case 0x58e:
+        case 0x58f: case 0x590: case 0x591: case 0x592: case 0x593: case 0x594: case 0x595:
+        case 0x596:
+            break;
+        // 0x4a0+ 音频 / 0x4c0 电影 / 消息窗口等在别处处理
+        default:
+            return -1;
+    }
+    auto A = [this](int i) -> uint32_t { return peek_u32(4 + i * 4); };
+    CvnsScene& sc = cvns;
+    auto check_img = [&](uint32_t slot) -> int {
+        return slot < (uint32_t)kCvnsImages ? (int)slot : -1;
+    };
+    auto check_spr = [&](uint32_t slot) -> int {
+        return slot < (uint32_t)kCvnsSprites ? (int)slot : -1;
+    };
+    auto str = [&](uint32_t ref) -> std::string {
+        try {
+            return resolve_strref(ref);
+        } catch (const std::exception&) {
+            return std::string();
+        }
+    };
+    switch (cmd) {
+        // ---- 计时/启动/输入 ----
+        case 0x402: sc.used = true; sys_int[0] = A(0); return 0;  // 帧间隔设置
+        case 0x403: sys_int[0] = 17; return 0;
+        case 0x404: return 0;
+        case 0x407: sys_int[0] = 60; return 0;
+        case 0x41c: sys_int[4] = 20260101; sys_int[5] = 0; sys_int[6] = 4; return 0;
+        case 0x41f: return 0;
+        case 0x425: case 0x426: case 0x42d: case 0x42f: return 0;
+        case 0x417: case 0x42e: sys_int[0] = 1; return 0;
+        case 0x433: set_pointer((int)S32(A(0)), (int)S32(A(1))); return 0;
+        case 0x438: sys_int[0] = 0; return 0;
+        case 0x439: case 0x43b: case 0x46e: return 0;
+        case 0x43a: sys_int[0] = 0; return 0;
+        case 0x43c: sys_int[0] = 1; return 0;
+        case 0x43d: sys_int[0] = 0; return 0;
+        case 0x440: {
+            // 输入位掩码（bit0 左键按下边沿，bit2/3/5/6/7 确认/取消/等按住，bit24/25 左/右键按住）
+            uint32_t mask = 0;
+            if (input_pressed_set.count(0)) mask |= 1;
+            if (input_pressed_set.count(20)) mask |= 2;
+            if (input_held(0)) mask |= 1 << 24;
+            if (input_held(20)) mask |= 1 << 25;
+            sys_int[0] = mask;
+            return 0;
+        }
+        case 0x442: {
+            uint32_t code = A(0);
+            uint32_t v = 0;
+            if (code == 1) v = input_pressed_set.count(0) ? 1 : 0;
+            else if (code == 2) v = input_pressed_set.count(20) ? 1 : 0;
+            else if (code == 3) v = 0;
+            else if (code >= 0x100 && code <= 0x106) {
+                int a = (int)(code - 0x100);
+                if (a == 0) v = input_held(0) ? 1 : 0;
+                else if (a == 1) v = input_held(20) ? 1 : 0;
+            }
+            sys_int[0] = v;
+            return 0;
+        }
+        case 0x447: sys_int[0] = (input_held(7) || input_held(8)) ? 1 : 0; return 0;
+        case 0x46b: case 0x46c: return 0;
+
+        // ---- 场景背景/清屏/淡入淡出图层（0x408/409/40b/40c/40d 在 handle_system 前不冲突，这里接管） ----
+        case 0x408:  // 背景清屏开关
+            sc.used = true;
+            sc.backdrop_enabled = A(0) != 0;
+            return 0;
+        case 0x409: {  // 渐变叠层：alpha(4), color(8)
+            sc.used = true;
+            sc.clear_color = A(1) & 0x00ffffffu;
+            sc.layer_fade_alpha = (uint16_t)std::min<uint32_t>(A(0), 256);
+            sc.fade_exists = false;
+            return 0;
+        }
+        case 0x40b:  // 填充清屏色
+            sc.used = true;
+            sc.clear_color = A(0) & 0x00ffffffu;
+            return 0;
+        case 0x40c: case 0x40d:
+            return 0;
+        case 0x450: {
+            int idx = check_img(A(0));
+            if (idx < 0) return 0;
+            sc.used = true;
+            int w = (int)S32(A(1)), h = (int)S32(A(2));
+            auto buf = std::make_unique<CvnsImageBuffer>();
+            auto l0 = std::make_unique<CvnsImageLayer>();
+            fill_layer(*l0, w, h, 0);
+            buf->layers[0] = std::move(l0);
+            sc.images[idx] = std::move(buf);
+            return 0;
+        }
+        case 0x451: case 0x452: case 0x465: {
+            int idx = check_img(A(0));
+            if (idx < 0) return 0;
+            sc.used = true;
+            std::string name = str(A(1));
+            bool use_alpha = (cmd == 0x451) ? (A(2) != 0) : (A(3) != 0);
+            auto l = std::make_unique<CvnsImageLayer>();
+            fetch_layer(*this, name, *l);
+            l->use_alpha = use_alpha;
+            if (cmd == 0x452) l->part = std::to_string(A(2));
+            auto buf = std::make_unique<CvnsImageBuffer>();
+            buf->layers[0] = std::move(l);
+            sc.images[idx] = std::move(buf);
+            return 0;
+        }
+        case 0x453: case 0x464: {
+            int idx = check_img(A(0));
+            if (idx < 0 || !sc.images[idx]) return 0;
+            sc.used = true;
+            uint32_t layer = A(1);
+            if (layer >= (uint32_t)kCvnsLayers) return 0;
+            int dx = (int)S32(A(2)), dy = (int)S32(A(3));
+            std::string name = str(A(4));
+            bool use_alpha = (cmd == 0x453) ? (A(5) != 0) : (A(6) != 0);
+            auto l = std::make_unique<CvnsImageLayer>();
+            fetch_layer(*this, name, *l);
+            l->dx = dx;
+            l->dy = dy;
+            l->use_alpha = use_alpha;
+            sc.images[idx]->layers[layer] = std::move(l);
+            return 0;
+        }
+        case 0x455: {
+            int idx = check_img(A(0));
+            if (idx >= 0) sc.images[idx].reset();
+            return 0;
+        }
+        case 0x456:
+            for (auto& b : sc.images) b.reset();
+            sc.used = true;
+            return 0;
+        case 0x457: {
+            int idx = check_img(A(0));
+            uint32_t layer = A(1);
+            if (idx < 0 || !sc.images[idx] || layer == 0 || layer >= (uint32_t)kCvnsLayers) return 0;
+            sc.images[idx]->layers[layer].reset();
+            bool any = false;
+            for (int i = 1; i < kCvnsLayers; ++i)
+                if (sc.images[idx]->layers[i]) { any = true; break; }
+            if (!any) {
+                sc.images[idx]->composited.clear();
+                sc.images[idx]->comp_w = sc.images[idx]->comp_h = 0;
+            }
+            return 0;
+        }
+        case 0x458: {
+            int idx = check_img(A(0));
+            if (idx >= 0 && sc.images[idx]) sc.images[idx]->rebuild_composite();
+            return 0;
+        }
+        case 0x459: {
+            int idx = check_img(A(0));
+            if (idx >= 0 && sc.images[idx] && sc.images[idx]->layers[0]) {
+                sys_int[0] = 1;
+                sys_int[1] = (uint32_t)sc.images[idx]->layers[0]->w;
+                sys_int[2] = (uint32_t)sc.images[idx]->layers[0]->h;
+            } else {
+                sys_int[0] = 0;
+            }
+            return 0;
+        }
+        case 0x45a: {  // 截屏到图像槽：简化（未接渲染捕获）
+            sc.used = true;
+            sys_int[0] = 0;
+            return 0;
+        }
+        case 0x45b: {
+            int idx = check_img(A(0));
+            sys_int[0] = (idx >= 0 && sc.images[idx]) ? 1 : 0;
+            return 0;
+        }
+        case 0x45c: {
+            int dst = check_img(A(0)), src = check_img(A(1));
+            if (dst >= 0 && src >= 0 && sc.images[src]) sc.images[dst] = std::move(sc.images[src]);
+            return 0;
+        }
+        case 0x45d: {
+            int dst = check_img(A(0)), src = check_img(A(1));
+            if (dst < 0 || src < 0) return 0;
+            if (sc.images[src]) {
+                auto buf = std::make_unique<CvnsImageBuffer>();
+                for (int i = 0; i < kCvnsLayers; ++i)
+                    if (sc.images[src]->layers[i])
+                        buf->layers[i] = std::make_unique<CvnsImageLayer>(*sc.images[src]->layers[i]);
+                buf->composited = sc.images[src]->composited;
+                buf->comp_w = sc.images[src]->comp_w;
+                buf->comp_h = sc.images[src]->comp_h;
+                sc.images[dst] = std::move(buf);
+            }
+            return 0;
+        }
+        case 0x45e: case 0x45f: case 0x461: case 0x618:  // 过滤/着色：暂不实现
+            return 0;
+        case 0x462: {
+            int idx = check_img(A(0));
+            uint32_t layer = A(1);
+            if (idx >= 0 && sc.images[idx] && layer < (uint32_t)kCvnsLayers && sc.images[idx]->layers[layer]) {
+                sys_int[0] = 1;
+                sys_int[1] = (uint32_t)sc.images[idx]->layers[layer]->w;
+                sys_int[2] = (uint32_t)sc.images[idx]->layers[layer]->h;
+            } else {
+                sys_int[0] = 0;
+            }
+            return 0;
+        }
+        case 0x463: {
+            int idx = check_img(A(0));
+            uint32_t layer = A(1);
+            if (idx < 0 || !sc.images[idx]) return 0;
+            int dx = (int)S32(A(2)), dy = (int)S32(A(3));
+            for (int i = 0; i < kCvnsLayers; ++i) {
+                if (layer < (uint32_t)kCvnsLayers) {
+                    if (i == (int)layer && sc.images[idx]->layers[i]) {
+                        sc.images[idx]->layers[i]->dx = dx;
+                        sc.images[idx]->layers[i]->dy = dy;
+                    }
+                    break;
+                }
+                if (!sc.images[idx]->layers[i]) break;
+                sc.images[idx]->layers[i]->dx = dx;
+                sc.images[idx]->layers[i]->dy = dy;
+            }
+            return 0;
+        }
+        case 0x466: {
+            int idx = check_img(A(0));
+            if (idx < 0 || !sc.images[idx] || !sc.images[idx]->layers[0]) return 0;
+            CvnsImageLayer& l0 = *sc.images[idx]->layers[0];
+            fill_layer(l0, l0.w, l0.h, A(1));
+            return 0;
+        }
+        case 0x467: {
+            int dst = check_img(A(0)), src = check_img(A(2));
+            uint32_t dl = A(1), sl = A(3);
+            if (dst < 0 || src < 0 || dl >= (uint32_t)kCvnsLayers || sl >= (uint32_t)kCvnsLayers) return 0;
+            if (!sc.images[src] || !sc.images[dst] || !sc.images[src]->layers[sl]) return 0;
+            auto cp = std::make_unique<CvnsImageLayer>(*sc.images[src]->layers[sl]);
+            cp->dx = (int)S32(A(4));
+            cp->dy = (int)S32(A(5));
+            sc.images[dst]->layers[dl] = std::move(cp);
+            return 0;
+        }
+        case 0x61c: {
+            int idx = check_img(A(0));
+            int x = (int)S32(A(1)), y = (int)S32(A(2));
+            uint32_t rgb = 0;
+            if (idx >= 0 && sc.images[idx] && sc.images[idx]->layers[0]) {
+                const CvnsImageLayer& l0 = *sc.images[idx]->layers[0];
+                if (x >= 0 && y >= 0 && x < l0.w && y < l0.h) {
+                    size_t i = ((size_t)y * (size_t)l0.w + (size_t)x) * 4;
+                    if (i + 3 < l0.rgba.size())
+                        rgb = ((uint32_t)l0.rgba[i] << 16) | ((uint32_t)l0.rgba[i + 1] << 8) | l0.rgba[i + 2];
+                }
+            }
+            sys_int[0] = rgb;
+            return 0;
+        }
+        case 0x61e: {  // 加载掩码图：忽略
+            sc.used = true;
+            return 0;
+        }
+        case 0x61f:
+            return 0;
+
+        // ---- 精灵 ----
+        case 0x470: case 0x471: {
+            int slot = check_spr(A(0));
+            sc.used = true;
+            if (slot < 0) return 0;
+            auto s = std::make_unique<CvnsSprite>();
+            s->kind = (cmd == 0x471) ? CvnsSprite::kVideo : CvnsSprite::kImage;
+            sc.sprites[slot] = std::move(s);
+            return 0;
+        }
+        case 0x472: {
+            int slot = check_spr(A(0));
+            sc.used = true;
+            if (slot < 0) return 0;
+            auto s = std::make_unique<CvnsSprite>();
+            s->kind = CvnsSprite::kSolid;
+            s->solid_color = A(5);
+            s->x = (int)S32(A(1));
+            s->y = (int)S32(A(2));
+            s->w = (int)S32(A(3));
+            s->h = (int)S32(A(4));
+            s->src_rect[0] = 0;
+            s->src_rect[1] = 0;
+            s->src_rect[2] = s->w;
+            s->src_rect[3] = s->h;
+            sc.sprites[slot] = std::move(s);
+            return 0;
+        }
+        case 0x474: {
+            int slot = check_spr(A(0));
+            if (slot >= 0) sc.sprites[slot].reset();
+            return 0;
+        }
+        case 0x475:
+            for (auto& s : sc.sprites) s.reset();
+            sc.used = true;
+            return 0;
+        case 0x476: case 0x477: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            sc.used = true;
+            uint32_t img = A(1);
+            int sx = (int)S32(A(2)), sy = (int)S32(A(3)), sw = (int)S32(A(4)), sh = (int)S32(A(5));
+            if (img >= (uint32_t)kCvnsImages || !sc.images[img] || !sc.images[img]->layers[0]) return 0;
+            int dw = sc.images[img]->layers[0]->w, dh = sc.images[img]->layers[0]->h;
+            CvnsSprite& sp = *sc.sprites[slot];
+            if (sp.kind == CvnsSprite::kSolid) return 0;
+            sp.set_src_rect((int)img, sx, sy, sw, sh, dw, dh, cmd == 0x476, cmd == 0x477);
+            return 0;
+        }
+        case 0x478: {
+            int slot = check_spr(A(0)), img = check_img(A(1));
+            if (slot < 0 || img < 0 || !sc.sprites[slot] || !sc.images[img]) return 0;
+            sc.sprites[slot]->image_slot = (int16_t)img;
+            return 0;
+        }
+        case 0x479: case 0x47a: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            sc.used = true;
+            CvnsSprite& sp = *sc.sprites[slot];
+            sp.x = (int)S32(A(1));
+            sp.y = (int)S32(A(2));
+            if (cmd == 0x479) {
+                int sw = sp.src_rect[2] - sp.src_rect[0];
+                int sh = sp.src_rect[3] - sp.src_rect[1];
+                sp.w = std::max(0, sw);
+                sp.h = std::max(0, sh);
+            }
+            return 0;
+        }
+        case 0x47b: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            int z = (int)S32(A(1));
+            if (z >= 0 && z < kCvnsZBuckets) sc.sprites[slot]->z = z;
+            return 0;
+        }
+        case 0x47c: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            uint32_t a = A(1);
+            sc.sprites[slot]->alpha = (uint16_t)std::min<uint32_t>(a, 256);
+            return 0;
+        }
+        case 0x47d: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            sc.sprites[slot]->blend_mode = (int16_t)S32(A(1));
+            return 0;
+        }
+        case 0x47e: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            sc.sprites[slot]->color = A(1) & 0x00ffffffu;
+            sc.sprites[slot]->color_strength = (int16_t)S32(A(2));
+            return 0;
+        }
+        case 0x47f: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            sc.sprites[slot]->origin_x = (int)S32(A(1));
+            sc.sprites[slot]->origin_y = (int)S32(A(2));
+            return 0;
+        }
+        case 0x480: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            int deg = (int)S32(A(1));
+            if (deg < 0) deg = -deg;
+            sc.sprites[slot]->rotation = deg % 360;
+            return 0;
+        }
+        case 0x481: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            sc.sprites[slot]->scale_x = (int)S32(A(1));
+            sc.sprites[slot]->scale_y = (int)S32(A(2));
+            return 0;
+        }
+        case 0x482: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            sc.sprites[slot]->visible = A(1) != 0;
+            return 0;
+        }
+        case 0x483: {
+            int slot = check_spr(A(0));
+            sys_int[0] = (slot >= 0 && sc.sprites[slot]) ? 1 : 0;
+            return 0;
+        }
+        case 0x484: case 0x485: case 0x486: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            const CvnsSprite& sp = *sc.sprites[slot];
+            if (cmd == 0x484) {
+                sys_int[1] = (uint32_t)sp.x;
+                sys_int[2] = (uint32_t)sp.y;
+            } else if (cmd == 0x485) {
+                sys_int[1] = (uint32_t)sp.w;
+                sys_int[2] = (uint32_t)sp.h;
+            } else {
+                sys_int[0] = (uint32_t)sp.z;
+            }
+            return 0;
+        }
+        case 0x488: {
+            int dst = check_spr(A(0)), src = check_spr(A(1));
+            if (dst >= 0 && src >= 0 && sc.sprites[src]) sc.sprites[dst] = std::move(sc.sprites[src]);
+            return 0;
+        }
+        case 0x48b: {
+            int slot = check_spr(A(0));
+            if (slot >= 0 && sc.sprites[slot]) sc.sprites[slot]->flags = A(1);
+            return 0;
+        }
+        case 0x490: case 0x491: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            uint32_t frame = A(1);
+            if (frame >= (uint32_t)kCvnsAnimFrames) return 0;
+            CvnsSprite& sp = *sc.sprites[slot];
+            CvnsAnimFrame f;
+            f.next_frame = (int16_t)S32(A(2));
+            f.duration_ms = (int16_t)S32(A(3));
+            f.image_slot = (int16_t)S32(A(4));
+            f.sx = (int16_t)S32(A(5));
+            f.sy = (int16_t)S32(A(6));
+            f.sw = (int16_t)S32(A(7));
+            f.sh = (int16_t)S32(A(8));
+            f.ox = (int16_t)S32(A(9));
+            f.oy = (int16_t)S32(A(10));
+            if (cmd == 0x490) {
+                int pl = (int)S32(A(11));
+                if (pl >= 0 && pl < kCvnsPlaylists) sp.playlists[pl] = (int16_t)frame;
+            }
+            sp.frames[frame] = f;
+            return 0;
+        }
+        case 0x492: {
+            int slot = check_spr(A(0));
+            if (slot >= 0 && sc.sprites[slot]) sc.sprites[slot]->start_anim((int16_t)S32(A(1)));
+            return 0;
+        }
+        case 0x493: {
+            int slot = check_spr(A(0));
+            if (slot >= 0 && sc.sprites[slot]) sc.sprites[slot]->stop_anim();
+            return 0;
+        }
+        case 0x494: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            sys_int[0] = (uint32_t)(int32_t)(sc.sprites[slot]->has_anim ? sc.sprites[slot]->anim_track : -1);
+            return 0;
+        }
+        case 0x498: case 0x49c: {
+            int slot = check_spr(A(0));
+            if (slot < 0 || !sc.sprites[slot]) return 0;
+            sc.used = true;
+            CvnsSprite& sp = *sc.sprites[slot];
+            int dst_x = (int)S32(A(1)), dst_y = (int)S32(A(2));
+            int sh = (cmd == 0x49c) ? 2 : 0;
+            int ctrl_x = (cmd == 0x49c) ? (int)S32(A(3)) : 0;
+            int ctrl_y = (cmd == 0x49c) ? (int)S32(A(4)) : 0;
+            int dst_alpha = (int)S32(A(3 + sh));
+            uint32_t flags = A(4 + sh);
+            bool show = A(5 + sh) != 0;
+            uint32_t duration = A(6 + sh);
+            sp.has_tween = true;
+            sp.tw_start_x = sp.x;
+            sp.tw_start_y = sp.y;
+            sp.tw_start_alpha = sp.alpha;
+            sp.tw_dst_x = dst_x;
+            sp.tw_dst_y = dst_y;
+            sp.tw_ctrl_x = ctrl_x;
+            sp.tw_ctrl_y = ctrl_y;
+            sp.tw_dst_alpha = dst_alpha;
+            sp.tw_flags = flags;
+            sp.tw_duration = duration;
+            sp.tw_elapsed = duration;  // 简化：立即到达终点（剩余时间 0）
+            sp.tw_delay = 0;
+            // 直接落到终点，保证静态画面与动画结束后一致
+            sp.x = dst_x;
+            sp.y = dst_y;
+            sp.alpha = (uint16_t)std::max(0, std::min(256, dst_alpha));
+            if (show) sp.visible = true;
+            return 0;
+        }
+        case 0x499: {
+            int slot = check_spr(A(0));
+            if (slot < 0) return 0;
+            bool remove = false;
+            if (sc.sprites[slot]) remove = sc.sprites[slot]->finish_move();
+            if (remove) sc.sprites[slot].reset();
+            return 0;
+        }
+        case 0x49b: {
+            int slot = check_spr(A(0));
+            int rem = -1;
+            if (slot >= 0 && sc.sprites[slot] && sc.sprites[slot]->has_tween) {
+                uint32_t d = sc.sprites[slot]->tw_duration, e = sc.sprites[slot]->tw_elapsed;
+                rem = (int)(d > e ? d - e : 0);
+            }
+            sys_int[0] = (uint32_t)rem;
+            return 0;
+        }
+        case 0x49d: return 0;
+        case 0x588: case 0x589:  // 遮罩转场：暂不实现
+            sc.used = true;
+            sys_int[0] = 0;
+            return 0;
+        case 0x58a: sys_int[0] = 0xffffffffu; return 0;
+        case 0x58b: return 0;
+        case 0x58c: sys_int[0] = 0; return 0;
+        case 0x58d:  // 幕布：忽略
+            sc.used = true;
+            return 0;
+        case 0x58e: sys_int[0] = 0; return 0;
+        case 0x58f: {  // 开始渐变：arg0 = to_normal(0 淡入颜色/1 淡回正常), arg1 = 颜色, arg2 = 时长 ms
+            sc.used = true;
+            sc.fade_exists = true;
+            sc.fade_to_normal = A(0) != 0;
+            sc.fade_color = A(1) & 0x00ffffffu;
+            sc.fade_duration = A(2);
+            sc.fade_elapsed = 0;
+            sys_int[0] = 1;
+            return 0;
+        }
+        case 0x590: {
+            if (!sc.fade_exists) sys_int[0] = 0xffffffffu;
+            else sys_int[0] = sc.fade_duration > sc.fade_elapsed ? sc.fade_duration - sc.fade_elapsed : 0;
+            return 0;
+        }
+        case 0x591: {  // 停止渐变：立即到达终点
+            if (sc.fade_exists) {
+                sc.clear_color = sc.fade_color;
+                sc.layer_fade_alpha = sc.fade_to_normal ? 256 : 0;
+                sc.fade_exists = false;
+            }
+            return 0;
+        }
+        case 0x592: {  // 等待渐变结束
+            sys_int[0] = 0;
+            if (!sc.fade_exists) return 0;
+            cvns_wait_slot = slot;
+            cvns_wait_pc = sys_pc;
+            cvns_wait_cmd = cmd;
+            return 1;
+        }
+        case 0x593:  // 震屏：忽略
+            sc.used = true;
+            return 0;
+        case 0x594: sys_int[0] = 1; return 0;
+        case 0x595: return 0;
+        case 0x596: sys_int[0] = 0xffffffffu; return 0;
+        default:
+            return -1;
+    }
+}
+
+// ---------------- 软件光栅（RGBA 画布） ----------------
+
+namespace {
+
+struct CvnsShade {
+    uint16_t alpha;
+    uint8_t tint[3];
+    uint16_t weight;
+    bool additive;
+};
+
+CvnsShade resolve_shade(const CvnsSprite& sp, uint32_t fade_color, uint16_t fade_level) {
+    uint16_t sp_strength = (uint16_t)std::max(0, std::min(256, (int)sp.color_strength));
+    uint8_t sp_rgb[3] = {R(sp.color), G(sp.color), B(sp.color)};
+    uint8_t fd_rgb[3] = {R(fade_color), G(fade_color), B(fade_color)};
+    CvnsShade out;
+    bool exempt = (sp.flags & 1u) != 0;
+    if (exempt || fade_level >= 256) {
+        for (int c = 0; c < 3; ++c) out.tint[c] = sp_rgb[c];
+        out.weight = sp_strength;
+    } else if (fade_level == 0) {
+        for (int c = 0; c < 3; ++c) out.tint[c] = fd_rgb[c];
+        out.weight = 0;
+    } else if (sp_strength == 256) {
+        for (int c = 0; c < 3; ++c) out.tint[c] = fd_rgb[c];
+        out.weight = fade_level;
+    } else {
+        int inv = 256 - (int)fade_level;
+        for (int c = 0; c < 3; ++c) {
+            int s = sp_rgb[c];
+            int f = fd_rgb[c];
+            int v = s + ((inv * (f - s)) >> 8);
+            out.tint[c] = (uint8_t)std::max(0, std::min(255, v));
+        }
+        out.weight = (uint16_t)((int)sp_strength - ((inv * (int)sp_strength) >> 8));
+    }
+    out.alpha = std::min<uint16_t>(sp.alpha, 256);
+    out.additive = sp.blend_mode == 1;
+    return out;
+}
+
+inline void apply_tint(const uint8_t rgb[3], const CvnsShade& sh, uint8_t out[3]) {
+    if (sh.weight >= 256) {
+        out[0] = rgb[0];
+        out[1] = rgb[1];
+        out[2] = rgb[2];
+        return;
+    }
+    if (sh.weight == 0) {
+        out[0] = sh.tint[0];
+        out[1] = sh.tint[1];
+        out[2] = sh.tint[2];
+        return;
+    }
+    uint32_t w = sh.weight, inv = 256 - w;
+    for (int c = 0; c < 3; ++c)
+        out[c] = (uint8_t)((w * rgb[c] + inv * sh.tint[c]) >> 8);
+}
+
+inline void blend_pixel(uint8_t* dst, const uint8_t rgb[3], uint16_t src_alpha, const CvnsShade& sh) {
+    if (src_alpha == 0 || sh.alpha == 0) return;
+    uint16_t eff = (src_alpha == 255) ? sh.alpha : (uint16_t)((sh.alpha * src_alpha) >> 8);
+    if (eff == 0) return;
+    uint8_t c[3];
+    apply_tint(rgb, sh, c);
+    if (sh.additive) {
+        for (int ch = 0; ch < 3; ++ch) {
+            uint16_t add = eff >= 256 ? c[ch] : (uint16_t)((eff * c[ch]) >> 8);
+            dst[ch] = (uint8_t)std::min<int>(255, dst[ch] + add);
+        }
+        return;
+    }
+    if (eff >= 256) {
+        dst[0] = c[0];
+        dst[1] = c[1];
+        dst[2] = c[2];
+        dst[3] = 255;
+        return;
+    }
+    uint32_t inv = 256 - eff;
+    for (int ch = 0; ch < 3; ++ch)
+        dst[ch] = (uint8_t)((inv * dst[ch] + eff * c[ch]) >> 8);
+    dst[3] = 255;
+}
+
+inline bool clip_axis(int start, int end, long long dest, int image, int screen, int& src_start, int& dst_start,
+                      int& dst_end) {
+    long long first = std::max(0LL, std::max(-(long long)start, -dest));
+    long long last = std::min((long long)std::min(end, image) - start, (long long)screen - dest);
+    if (first >= last) return false;
+    src_start = (int)(start + first);
+    dst_start = (int)(dest + first);
+    dst_end = (int)(dest + last);
+    return true;
+}
+
+}  // namespace
+
+void cvns_render_scene(const CvnsScene& scene, int width, int height, std::vector<uint8_t>& rgba) {
+    if (width <= 0 || height <= 0) return;
+    size_t n = (size_t)width * (size_t)height;
+    rgba.assign(n * 4, 0);
+    uint8_t br = 0, bg = 0, bb = 0;
+    if (scene.backdrop_enabled) {
+        br = R(scene.clear_color);
+        bg = G(scene.clear_color);
+        bb = B(scene.clear_color);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        rgba[i * 4 + 0] = br;
+        rgba[i * 4 + 1] = bg;
+        rgba[i * 4 + 2] = bb;
+        rgba[i * 4 + 3] = 255;
+    }
+    std::vector<const CvnsSprite*> list;
+    list.reserve(64);
+    for (int s = kCvnsSprites - 1; s >= 0; --s) {
+        const auto& sp = scene.sprites[s];
+        if (!sp || !sp->visible || sp->finished_delete) continue;
+        if (sp->z < 0 || sp->z >= kCvnsZBuckets) continue;
+        list.push_back(sp.get());
+    }
+    std::stable_sort(list.begin(), list.end(),
+                     [](const CvnsSprite* a, const CvnsSprite* b) { return a->z > b->z; });
+    const uint32_t fade_color = scene.clear_color;
+    const uint16_t fade_level = scene.layer_fade_alpha;
+    for (const CvnsSprite* sp : list) {
+        if (sp->alpha == 0 && sp->mask_mode < 0) continue;
+        CvnsShade shade = resolve_shade(*sp, fade_color, fade_level);
+        if (sp->kind == CvnsSprite::kSolid) {
+            if (sp->alpha == 0) continue;
+            uint8_t rgb[3] = {R(sp->solid_color), G(sp->solid_color), B(sp->solid_color)};
+            long long sw = (long long)sp->src_rect[2] - sp->src_rect[0];
+            long long shh = (long long)sp->src_rect[3] - sp->src_rect[1];
+            if (sw <= 0 || shh <= 0 || sp->scale_x == 0 || sp->scale_y == 0) continue;
+            long long dx0 = (long long)sp->x - (long long)sp->origin_x * sp->scale_x / 1000;
+            long long dy0 = (long long)sp->y - (long long)sp->origin_y * sp->scale_y / 1000;
+            long long dw = sw * sp->scale_x / 1000;
+            long long dh = shh * sp->scale_y / 1000;
+            int x0 = (int)std::max(0LL, dx0), y0 = (int)std::max(0LL, dy0);
+            int x1 = (int)std::min((long long)width, dx0 + dw);
+            int y1 = (int)std::min((long long)height, dy0 + dh);
+            if (x1 <= x0 || y1 <= y0) continue;
+            for (int y = y0; y < y1; ++y)
+                for (int x = x0; x < x1; ++x) blend_pixel(&rgba[((size_t)y * width + x) * 4], rgb, 255, shade);
+            continue;
+        }
+        if (sp->kind == CvnsSprite::kVideo) continue;
+        int img_idx = sp->image_slot;
+        if (img_idx < 0 || img_idx >= kCvnsImages) continue;
+        const CvnsImageBuffer* buf = scene.images[img_idx].get();
+        if (!buf || !buf->layers[0]) continue;
+        const CvnsImageLayer& base = *buf->layers[0];
+        const uint8_t* pix = nullptr;
+        int iw = 0, ih = 0;
+        if (!buf->composited.empty()) {
+            pix = buf->composited.data();
+            iw = buf->comp_w;
+            ih = buf->comp_h;
+        } else {
+            pix = base.rgba.data();
+            iw = base.w;
+            ih = base.h;
+        }
+        if (!pix || iw <= 0 || ih <= 0) continue;
+        bool use_alpha = base.use_alpha;
+        int sx = sp->src_rect[0], sy = sp->src_rect[1], ex = sp->src_rect[2], ey = sp->src_rect[3];
+        long long dx = (long long)sp->x - sp->origin_x;
+        long long dy = (long long)sp->y - sp->origin_y;
+        int sx0, dx0, dx1, sy0, dy0, dy1;
+        if (!clip_axis(sx, ex, dx, iw, width, sx0, dx0, dx1)) continue;
+        if (!clip_axis(sy, ey, dy, ih, height, sy0, dy0, dy1)) continue;
+        if (shade.alpha == 0) continue;
+        for (int y = dy0; y < dy1; ++y) {
+            int src_y = sy0 + (y - dy0);
+            if (src_y < 0 || src_y >= ih) continue;
+            for (int x = dx0; x < dx1; ++x) {
+                int src_x = sx0 + (x - dx0);
+                if (src_x < 0 || src_x >= iw) continue;
+                const uint8_t* px = &pix[((size_t)src_y * iw + src_x) * 4];
+                uint16_t sa = use_alpha ? px[3] : 255;
+                if (sa == 0) continue;
+                uint8_t rgb[3] = {px[0], px[1], px[2]};
+                blend_pixel(&rgba[((size_t)y * width + x) * 4], rgb, sa, shade);
+            }
+        }
+    }
+}
+
+}  // namespace vgemu

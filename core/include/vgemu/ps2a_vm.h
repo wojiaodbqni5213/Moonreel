@@ -2,7 +2,9 @@
 // 语义与 G:/VGEmu/tools/ps2a_vm.py 原型一致（参考 cmvs-rs 的 vm/{bytecode,evaluate,machine}.rs）
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -12,11 +14,15 @@
 
 #include "vgemu/pb3.h"
 #include "vgemu/cmv.h"
+#include "vgemu/cvns_scene.h"
 
 namespace vgemu {
 
 // ---------------- 脚本容器 ----------------
 struct Ps2aScript {
+    // PSS0 is the early CVNS container; its system command numbers need the
+    // selected CVNS profile translation before dispatch.
+    bool is_pss0 = false;
     uint32_t version_raw = 0;
     uint32_t key = 0;
     uint32_t label_count = 0;
@@ -460,6 +466,13 @@ public:
     std::vector<uint8_t> bits;
     std::vector<float> floats;
     std::vector<std::string> strings;
+    // 消息历史（对话记录/backlog）：0x12f 清空、0x130 计数、0x131..0x135 查询、0x136 追加
+    // （CVNS 变体 0x52c/0x52d/0x536/0x537）；strings[0..3]=说话人/名字/正文/语音等，words[0..5]=元数据
+    struct HistoryEntry {
+        std::array<std::string, 4> strings;
+        std::array<uint32_t, 6> words{};
+    };
+    std::deque<HistoryEntry> history;
     uint32_t sys_int[7] = {0};
     uint32_t sys_float[4] = {0};
     uint32_t result = 0;
@@ -591,6 +604,10 @@ public:
     int wait_slot = -1; uint32_t wait_pc = 0;  // 0x153 等待：发起脚本槽位 / 指令 pc
     int wait_win = -1;                          // 0x153 等待：对白窗口槽位
     int fade_slot = -1; uint32_t fade_pc = 0;
+    // CVNS 场景等待（0x58c/0x58e/0x592）
+    int cvns_wait_slot = -1; uint32_t cvns_wait_pc = 0; uint16_t cvns_wait_cmd = 0;
+    // CVNS 场景状态（图像缓冲 / 精灵 / 渐变）
+    CvnsScene cvns;
     int mask_slot = -1; uint32_t mask_pc = 0;
     int strip_slot = -1; uint32_t strip_pc = 0;
     void advance_masks(uint32_t ms);
@@ -750,7 +767,8 @@ public:
 
     // 待处理系统命令（step 返回 2 时有效）
     uint32_t pending_pc = 0, pending_end = 0;
-    uint16_t pending_cmd = 0;
+    uint16_t pending_cmd = 0;        // runtime command after profile translation
+    uint16_t pending_source_cmd = 0; // source command encoded in the script
     int pending_nargs = 0;
 
     // 调试计数
@@ -775,6 +793,8 @@ public:
     int64_t frame_off(uint16_t tag, uint32_t raw) const;
     int64_t frame_word(uint32_t distance);
     std::string resolve_strref(uint32_t raw);
+    // CVNS 场景命令：返回 -1 = 非 CVNS 命令；0 = 已处理；1 = 等待中（不推进 pc）
+    int handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs);
 
     Ps2aImage* img() { return images[slot].get(); }
     Ps2aImage* img() const { return images[slot].get(); }
@@ -813,8 +833,9 @@ private:
 
     int count_args(uint32_t idx) const;
     void advance_clock(uint32_t ms);
-    void enter_common(uint32_t slot_arg, const std::string& name);
+    void enter_common(uint32_t slot_arg, const std::string& name, int argument_bytes = 8);
     void replace_main(const std::string& name);
+    uint16_t runtime_command(uint16_t source) const;
     void script_return();
     // 自动回调（对应 cmvs-rs ScriptControl::due_callbacks + Machine::dispatch_callbacks）
     bool dispatch_due_callbacks(bool* dispatched = nullptr);

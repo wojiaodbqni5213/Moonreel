@@ -30,6 +30,17 @@ static int g_glyph_mode = 0;  // 0=日文 CP932 / 1=汉化映射表 / 2=GBK
 int g_vg_frame = 0;  // 测试用：当前 vgtest 帧号（仅调试日志）
 void set_vg_debug_frame(int f) { g_vg_frame = f; }
 
+#include "cvns_map.inc"
+
+// CVNS (PSS0) scripts encode system commands with the older CVNS numbering.
+// Translate through the reviewed cvns-20050216 table (generated from cmvs-rs
+// profile; see tools/gen_cvns_map.py). 0x7fe = reviewed no-op stub, 0x7ff =
+// unreviewed command (no effect). PS2A scripts skip this translation.
+static uint16_t cvns_runtime_command(uint16_t source) {
+    if (source < 0x230) return kCvnsRuntimeMap[source];
+    return 0x7ff;
+}
+
 void set_glyph_mode(int mode) { g_glyph_mode = mode; }
 int glyph_mode() { return g_glyph_mode; }
 
@@ -919,6 +930,7 @@ bool Ps2aScript::parse(const uint8_t* raw, size_t len, std::string* err) {
     };
     if (len < 0x30) return bad("short PS2A header");
     if (memcmp(raw, "PS2A", 4) != 0 && memcmp(raw, "PSS0", 4) != 0) return bad("bad PS2A magic");
+    is_pss0 = memcmp(raw, "PSS0", 4) == 0;
     uint32_t hdr = rd32(raw + 4);
     version_raw = rd32(raw + 8);
     key = rd32(raw + 0xc);
@@ -1496,6 +1508,7 @@ void Ps2aVm::press_function_key(int key) {
 // ---- 计时/随机/回调 ----
 void Ps2aVm::advance_clock(uint32_t ms) {
     now_ms += ms;
+    cvns_advance(cvns, ms);
     for (auto& t : texts)
         for (auto& g : t.glyphs) g.advance(ms);
     for (auto& t : timers) t += ms;
@@ -1527,7 +1540,13 @@ void Ps2aVm::advance_clock(uint32_t ms) {
 }
 
 // ---- 脚本切换 ----
-void Ps2aVm::enter_common(uint32_t slot_arg, const std::string& name) {
+uint16_t Ps2aVm::runtime_command(uint16_t source) const {
+    const Ps2aImage* active = img();
+    return active && active->script && active->script->is_pss0
+        ? cvns_runtime_command(source) : source;
+}
+
+void Ps2aVm::enter_common(uint32_t slot_arg, const std::string& name, int argument_bytes) {
     if (slot_arg >= 3) fail("common slot out of range");
     uint32_t target = slot_arg + 1;
     if ((uint32_t)slot == target || std::find(cross_calls.begin(), cross_calls.end(), (int)target) != cross_calls.end())
@@ -1541,7 +1560,9 @@ void Ps2aVm::enter_common(uint32_t slot_arg, const std::string& name) {
     auto im = std::make_shared<Ps2aImage>();
     if (!im->build(name, sc, &e)) fail("decode " + name + ": " + e);
     im->text_mode = load_text_mode;
-    discard(8);
+    if (argument_bytes != 4 && argument_bytes != 8)
+        fail("invalid common-script argument size");
+    discard(argument_bytes);
     push_u32(repeat_count);
     push_u32(pc + 2);
     push_u32((uint32_t)slot);
@@ -1676,6 +1697,8 @@ void Ps2aVm::reset_runtime() {
     clear_color = 0;
     fade = FadeState{};
     fade_wait = false;
+    cvns_wait_slot = -1;
+    cvns_wait_cmd = 0;
     effects_enabled = true;
     // 注意：字体/音量/文本/自动播放/ducking 等设置属于用户偏好，reset 时保留（对应 cmvs-rs reset 保留 settings/fonts）
     pointer_moved = false;
@@ -1843,6 +1866,17 @@ int Ps2aVm::step() {
         }
         timed_done = true;
     }
+    // CVNS 场景等待（0x592 渐变等）：未完成时每帧推进时钟并让出
+    if (cvns_wait_slot >= 0 && slot == cvns_wait_slot && pc == cvns_wait_pc) {
+        bool done = true;
+        if (cvns_wait_cmd == 0x592) done = !cvns.fade_exists;
+        if (!done) {
+            advance_clock(16);
+            resume_run = true;
+            return 1;
+        }
+        cvns_wait_slot = -1;
+    }
     // 渐变等待（0x224）：渐变未完成时每帧推进时钟并让出；skippable 时点击可跳过
     if (fade_wait && slot == fade_slot && pc == fade_pc) {
         if (!fade.exists || fade.finished) {
@@ -1971,7 +2005,10 @@ int Ps2aVm::step() {
                 script_return();
                 return 0;
             case Ps2aInsn::System: {
-                uint16_t cmd = (uint16_t)ins.a;
+                uint16_t source_cmd = (uint16_t)ins.a;
+                uint16_t cmd = runtime_command(source_cmd);
+                if (source_cmd != cmd && std::getenv("VG_TRACE_VM"))
+                    std::fprintf(stderr, "[CVNS map pc=%#x] source=%#x runtime=%#x\n", pc, source_cmd, cmd);
                 if (cmd == 0) {
                     pc = ins.end;
                     repeat_count = 0;
@@ -1981,6 +2018,7 @@ int Ps2aVm::step() {
                 }
                 pending_pc = pc;
                 pending_cmd = cmd;
+                pending_source_cmd = source_cmd;
                 pending_end = ins.end;
                 pending_nargs = count_args(idx);
                 return 2;
@@ -4390,7 +4428,74 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
                      (int)s32(peek_u32(8)), (int)s32(peek_u32(12)), (int)s32(peek_u32(16)), (int)s32(peek_u32(20)),
                      pointer[0], pointer[1]);
     }
+    if (cmd == 0x7fe) return 0;  // CVNS reviewed no-op stub
+    if (cmd == 0x7ff) {          // CVNS unreviewed command: gate blocks it (no effect)
+        if (std::getenv("VG_TRACE_VM"))
+            std::fprintf(stderr, "[CVNS unreviewed] sys=%llu pc=%#x src=%#x nargs=%d\\n",
+                         (unsigned long long)sys_calls, sys_pc, (unsigned)pending_source_cmd, nargs);
+        return 0;
+    }
+    {
+        int cr = handle_cvns(sys_pc, cmd, nargs);
+        if (cr >= 0) return cr;
+    }
     switch (cmd) {
+        // ---------------- 消息历史 / 对话记录（cmvs-rs runtime/history.rs） ----------------
+        case 0x12f: {  // 清空
+            history.clear();
+            return 0;
+        }
+        case 0x130: {  // 条数
+            sys_int[0] = (uint32_t)history.size();
+            if (std::getenv("VG_TRACE_HISTORY"))
+                std::fprintf(stderr, "[history] count=%zu pc=%#x\n", history.size(), sys_pc);
+            return 0;
+        }
+        case 0x131: case 0x132: case 0x133: case 0x134: {  // 取字符串：arg0=条目(0=最新)，arg1=字符串槽引用
+            int32_t index = (int32_t)s32(peek_u32(4));
+            uint32_t dest = peek_u32(8);
+            int field = (cmd == 0x131) ? 1 : (cmd == 0x132) ? 2 : (cmd == 0x133) ? 0 : 3;
+            const std::string* text = nullptr;
+            if (index >= 0 && (size_t)index < history.size()) text = &history[(size_t)index].strings[field];
+            if ((dest >> 30) == 2) {
+                uint32_t off = dest & 0x3fffffffu;
+                if (off < strings.size()) strings[off] = text ? *text : std::string();
+            }
+            return 0;
+        }
+        case 0x135: case 0x52d: case 0x536: {  // 取元数据字：arg0=条目，arg1=word 下标（取模）
+            int32_t index = (int32_t)s32(peek_u32(4));
+            uint32_t wi = peek_u32(8);
+            uint32_t mod = (cmd == 0x135) ? 6 : (cmd == 0x52d) ? 2 : 4;
+            uint32_t value = 0xffffffffu;
+            if (index >= 0 && (size_t)index < history.size()) value = history[(size_t)index].words[wi % mod];
+            sys_int[0] = value;
+            return 0;
+        }
+        case 0x136: case 0x537: case 0x52c: {  // 追加：最新在前，超过 128 条丢最旧
+            bool cvns = (cmd == 0x537 || cmd == 0x52c);
+            int str_count = cvns ? 3 : 4;
+            int word_count = (cmd == 0x52c) ? 2 : (cmd == 0x537) ? 4 : 6;
+            HistoryEntry e;
+            for (int i = 0; i < str_count; ++i) {
+                int dest = cvns ? ((i == 0) ? 0 : (i == 1) ? 2 : 1) : i;
+                std::string v;
+                try { v = resolve_strref(peek_u32(4 + 4 * i)); } catch (const std::exception&) { v.clear(); }
+                size_t z = v.find('\0');
+                if (z != std::string::npos) v.resize(z);
+                if (dest != 2 && v.size() >= 32) v.resize(31);
+                if (dest == 2 && v.size() > 64 * 1024) v.resize(64 * 1024);
+                e.strings[dest] = std::move(v);
+            }
+            for (int i = 0; i < word_count; ++i) e.words[i] = peek_u32(4 + 4 * str_count + 4 * i);
+            while (history.size() >= 128) history.pop_back();
+            if (std::getenv("VG_TRACE_HISTORY"))
+                std::fprintf(stderr, "[history] append cmd=%#x s0='%s' s1='%s' s2='%s' s3='%s' w=%u,%u,%u\n", cmd,
+                             e.strings[0].c_str(), e.strings[1].c_str(), e.strings[2].c_str(), e.strings[3].c_str(),
+                             e.words[0], e.words[1], e.words[2]);
+            history.push_front(std::move(e));
+            return 0;
+        }
         case 0x80: {
             if (nargs != 1) fail("0x2080 expects 1 arg");
             std::string name = resolve_strref(peek_u32(4));
@@ -4404,6 +4509,13 @@ int Ps2aVm::handle_system(uint32_t sys_pc, uint16_t cmd, int nargs) {
             std::string name = resolve_strref(peek_u32(8));
             if (std::getenv("VG_TRACE_VM")) std::fprintf(stderr, "[VM 0x81] slot=%u name=%s\n", slot_arg, name.c_str());
             enter_common(slot_arg, name);
+            return 0;
+        }
+        case 0x412: {
+            if (nargs != 1) fail("CVNS 0x2412 expects 1 arg");
+            std::string name = resolve_strref(peek_u32(4));
+            if (std::getenv("VG_TRACE_VM")) std::fprintf(stderr, "[VM CVNS 0x2412] slot=0 name=%s\n", name.c_str());
+            enter_common(0, name, 4);
             return 0;
         }
         case 0x0b: {
