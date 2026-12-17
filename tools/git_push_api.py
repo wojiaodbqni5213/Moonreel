@@ -15,19 +15,27 @@ GIT = ['git', '-C', ROOT, '-c', 'core.quotepath=false']
 
 
 def api(method, path, body=None):
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(API + path, data=data, method=method, headers={
-        'Authorization': 'Bearer ' + TOKEN,
-        'Accept': 'application/vnd.github+json',
-        'Content-Type': 'application/json',
-        'User-Agent': 'vgemu-push',
-    })
+    # 用 curl 发请求（Python urllib 在本机对 api.github.com 偶发连接超时，curl 正常）
+    cmd = ['curl', '-sS', '--max-time', '60', '-X', method,
+           '-H', 'Authorization: Bearer ' + TOKEN,
+           '-H', 'Accept: application/vnd.github+json',
+           '-H', 'Content-Type: application/json']
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        cmd += ['--data-binary', '@-']
+    cmd.append(API + path)
+    r = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out = r.stdout.decode('utf-8', 'replace')
+    if r.returncode != 0 or not out.strip():
+        print('curl failed', r.returncode, r.stderr.decode('utf-8', 'replace')[:300]); sys.exit(1)
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            txt = r.read().decode()
-            return json.loads(txt) if txt else {}
-    except urllib.error.HTTPError as e:
-        print('HTTP', e.code, e.read().decode()[:500]); sys.exit(1)
+        j = json.loads(out)
+    except Exception:
+        print('bad json', out[:300]); sys.exit(1)
+    if isinstance(j, dict) and j.get('message') and 'sha' not in j and 'object' not in j:
+        print('api error', out[:400]); sys.exit(1)
+    return j
 
 
 def blob_sha(content: bytes) -> str:
