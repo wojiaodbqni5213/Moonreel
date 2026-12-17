@@ -1633,3 +1633,13 @@ vgtest library-scan <library_dir>
   - 提示：`VG_FRAME_INPUT` 的指针位置决定 `0xca` 命中区域——标题按钮在 (600,360)，消息框文本区在 (400,500)；`VG_FASTCLICK=1` 每帧点击会快速跳过对白。
 - **iOS/IPA**：首次 Codemagic 构建（`6b23ea2b4128a24dcef2eb48`，commit `1bdf30e`）在 `Build unsigned app` 失败：`error: Multiple commands produce .../VGEmu.app/Makefile.am`（`core/third_party/libwebp/src/{dec,dsp,utils}/Makefile.am` 三个同名文件被 Xcode 当资源复制）。已在 `ios/project.yml` 的 `../core/third_party` excludes 加 `**/Makefile.am`（提交 `50c0d2f`），重新触发构建 **`6b23efadb394e5fe5149438b`**（基于 `50c0d2f`，已包含 PB2/CVNS 场景、CVNS 音频、CVNS 消息文本与字形渲染、iOS PLzmaSDK 7z 导入等全部最新提交）。
 - **仍缺（CVNS 消息相关）**：消息框背景框/姓名牌/右侧 SAVE/LOAD 等按钮依赖本地消息图（`0x530/531/534/535`）与本地消息精灵（`0x538–0x54f`）及附属开关（`0x515/0x516`）——`0x530–0x54f` 仍是空操作（所以底部对白窗目前只有文字、没有蓝框底图；上方蓝框底图是脚本用场景精灵额外画的）；内嵌选项按钮 `0x550–0x557`（点击命中/使能/状态）未实现；等待光标精灵（`0x51a`）只记录不绘制；ruby 注音只跳过不显示；`0x608–0x60b` ruby 属性/`0x60f` 行数仅占位；`0x4fb` 格式化字符串未实现。
+
+## 74. CVNS 消息框本地图/精灵（底图+名牌+按钮）与内嵌按钮；iOS 编译修复（2026-12-17 22:35）
+
+- **CVNS 消息框外观**（`cvns_scene.h/.cpp`、`cmvs_render.cpp`、`ps2a_vm.h/.cpp`，提交 `f7fd3ed`）：
+  - `CvnsMessageBox` 增加本地图 `local_images[6]`、本地精灵 `local_sprites[20]`、`attached_flags/offsets`、内嵌按钮 `buttons[12]`（每按钮 6 个 `CvnsButtonState`）、等待光标模式/偏移。
+  - 命令：`0x530` 加载本地消息图（RGBA，alpha 标志）、`0x531` 释放、`0x534` 尺寸查询、`0x538` 创建/`0x539` 删除本地精灵、`0x53a` 源、`0x53c` 位置、`0x53d` Z、`0x53e` alpha、`0x540` 原点、`0x543` 可见、`0x544/0x545` 关键帧、`0x548` 原始源、`0x54f` 存在查询；`0x515/0x516` 附属标志/偏移；`0x51a` 等待光标；`0x511` 显示/隐藏同步底图精灵 0、按钮精灵、附属精灵；`0x550` 按钮状态显示、`0x551` 命中矩形、`0x553` 轮询命中/点击、`0x554/0x555/0x556/0x557` 查询/启用/切换/禁用。
+  - `cvns_render_messages()` 在 CVNS 画布（800×600）上叠加可见消息框的本地精灵（RGBA 混合），随后再绘文字。
+  - **验证**：`--frames=4000`（`VG_FASTCLICK=1 VG_FRAME_INPUT="500:m:600:360"`）画面 `out_cvns/loc4000.png`：底部蓝色消息框（本地精灵底图）+ 左上姓名牌 + 右侧圆形按钮（SAVE/LOAD 等，按钮精灵）+ 文本「え？ 私が？」；上方另一消息框文本「葵のことを『御老公』と呼べせる」。整体样式已接近原版截图。
+- **iOS 编译修复**：Codemagic 构建 `6b23efadb394e5fe5149438b`（`50c0d2f`）通过 Makefile.am 问题后失败在 `ios/VGEmu/GlyphRaster.mm`：`unknown type name 'KrkrGlyphRaster' / 'KrkrGlyph'`（上一会话新增的 CoreText KiriKiri 光栅函数落在全局命名空间，声明在 `vgemu`）。已把该段包回 `namespace vgemu`（提交 `74e37ce`）。本地 `f7fd3ed`/`74e37ce` 已提交，推送时 github.com 再次连接超时/认证失败，待网络恢复后推送并重新触发 Codemagic。
+- **仍缺**：CVNS 精灵动画帧推进/补间动画/遮罩转场/滤镜/截屏/旋转缩放/0x4c0 电影；KR 渐进 JPEG、WaveSoundBuffer；交付 zip 重打。

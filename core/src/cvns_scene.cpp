@@ -373,6 +373,134 @@ void cvns_win_default(CvnsWindow& win) {
 
 }  // namespace
 
+void cvns_msg_set_cursor(CvnsScene& sc, int msg_idx, bool active) {
+    if (msg_idx < 0 || msg_idx >= 4 || !sc.cv_msg[msg_idx].exists) return;
+    CvnsMessageBox& msg = sc.cv_msg[msg_idx];
+    if (!msg.local_sprites[1]) return;
+    CvnsSprite& cur = *msg.local_sprites[1];
+    if (active) {
+        if (!cur.visible) {
+            cur.visible = true;
+            cur.start_anim(1);
+        }
+        cur.x = msg.x + msg.wait_cursor_offset[0];
+        cur.y = msg.y + msg.wait_cursor_offset[1];
+    } else if (cur.visible) {
+        cur.stop_anim();
+        cur.visible = false;
+    }
+}
+
+// 消息框显示/隐藏时的本地精灵状态（对应 cmvs-rs CvnsMessage::show）
+void cvns_msg_show(CvnsScene& sc, int m, bool show) {
+    if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return;
+    CvnsMessageBox& msg = sc.cv_msg[m];
+    msg.visible = show;
+    msg.paused = false;
+    if (msg.win_slot >= 0 && msg.win_slot < 8 && sc.cv_win[msg.win_slot].exists) {
+        sc.cv_win[msg.win_slot].visible = show;
+        sc.cv_win[msg.win_slot].paused = false;
+    }
+    if (msg.local_sprites[0]) {
+        if (show) {
+            msg.local_sprites[0]->x = msg.x;
+            msg.local_sprites[0]->y = msg.y;
+        }
+        msg.local_sprites[0]->visible = show;
+    }
+    for (int bi = 0; bi < 12; ++bi) {
+        CvnsInlineButton& btn = msg.buttons[bi];
+        if (!btn.enabled || btn.sprite_slot >= 20 || !msg.local_sprites[btn.sprite_slot]) continue;
+        CvnsSprite& sp = *msg.local_sprites[btn.sprite_slot];
+        if (show && btn.prev_state < 6) {
+            const CvnsButtonState& st = btn.states[btn.prev_state];
+            int dw = st.sw, dh = st.sh;
+            if (st.image_slot >= 0 && st.image_slot < 6 && msg.local_images[st.image_slot]) {
+                dw = msg.local_images[st.image_slot]->w;
+                dh = msg.local_images[st.image_slot]->h;
+            }
+            sp.set_src_rect(st.image_slot, st.sx, st.sy, st.sw, st.sh, dw, dh, false, false);
+            sp.x = msg.x + st.dx;
+            sp.y = msg.y + st.dy;
+        }
+        sp.visible = show;
+    }
+    if (!show && msg.local_sprites[1]) {
+        msg.local_sprites[1]->visible = false;
+        msg.local_sprites[1]->stop_anim();
+    }
+    for (int slot = 0; slot < 20; ++slot) {
+        if (!msg.attached_flags[slot] || !msg.local_sprites[slot]) continue;
+        if (show) {
+            msg.local_sprites[slot]->x = msg.x + msg.attached_offsets[slot][0];
+            msg.local_sprites[slot]->y = msg.y + msg.attached_offsets[slot][1];
+        }
+        msg.local_sprites[slot]->visible = show;
+    }
+}
+
+// 在画布上叠加消息框本地精灵（RGBA 混合，alpha = 像素 alpha × 精灵 alpha）
+void cvns_render_messages(const CvnsScene& scene, int width, int height, std::vector<uint8_t>& rgba) {
+    if (width <= 0 || height <= 0) return;
+    for (int mi = 0; mi < 4; ++mi) {
+        const CvnsMessageBox& msg = scene.cv_msg[mi];
+        if (!msg.exists || !msg.visible) continue;
+        for (int si = 0; si < 20; ++si) {
+            const CvnsSprite* sp = msg.local_sprites[si].get();
+            if (!sp || !sp->visible || sp->finished_delete || sp->alpha == 0) continue;
+            if (sp->kind == CvnsSprite::kVideo) continue;
+            if (sp->kind == CvnsSprite::kSolid) {
+                int sw = sp->src_rect[2] - sp->src_rect[0], sh = sp->src_rect[3] - sp->src_rect[1];
+                if (sw <= 0 || sh <= 0) continue;
+                int dx0 = std::max(0, sp->x - sp->origin_x), dy0 = std::max(0, sp->y - sp->origin_y);
+                int dx1 = std::min(width, sp->x - sp->origin_x + sw), dy1 = std::min(height, sp->y - sp->origin_y + sh);
+                uint8_t r = R(sp->solid_color), g = G(sp->solid_color), b = B(sp->solid_color);
+                uint32_t a = std::min<uint32_t>(sp->alpha, 256);
+                for (int y = dy0; y < dy1; ++y)
+                    for (int x = dx0; x < dx1; ++x) {
+                        uint8_t* d = &rgba[((size_t)y * width + x) * 4];
+                        d[0] = (uint8_t)((a * r + (256 - a) * d[0]) >> 8);
+                        d[1] = (uint8_t)((a * g + (256 - a) * d[1]) >> 8);
+                        d[2] = (uint8_t)((a * b + (256 - a) * d[2]) >> 8);
+                    }
+                continue;
+            }
+            int img_i = sp->image_slot;
+            if (img_i < 0 || img_i >= 6 || !msg.local_images[img_i]) continue;
+            const CvnsLocalImage& li = *msg.local_images[img_i];
+            int sx = sp->src_rect[0], sy = sp->src_rect[1], ex = sp->src_rect[2], ey = sp->src_rect[3];
+            int dx = sp->x - sp->origin_x, dy = sp->y - sp->origin_y;
+            int x0 = std::max(sx, 0), y0 = std::max(sy, 0);
+            int x1 = std::min(ex, li.w), y1 = std::min(ey, li.h);
+            if (x1 <= x0 || y1 <= y0) continue;
+            dx += x0 - sx;
+            dy += y0 - sy;
+            uint32_t salpha = std::min<uint32_t>(sp->alpha, 256);
+            for (int yy = y0; yy < y1; ++yy) {
+                int ty = dy + (yy - y0);
+                if (ty < 0 || ty >= height) continue;
+                for (int xx = x0; xx < x1; ++xx) {
+                    int tx = dx + (xx - x0);
+                    if (tx < 0 || tx >= width) continue;
+                    const uint8_t* s = &li.rgba[((size_t)yy * li.w + xx) * 4];
+                    uint32_t pa = li.use_alpha ? s[3] : 255;
+                    uint32_t a = (salpha * pa) >> 8;
+                    if (a == 0) continue;
+                    uint8_t* d = &rgba[((size_t)ty * width + tx) * 4];
+                    if (a >= 256) {
+                        d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+                    } else {
+                        uint32_t inv = 256 - a;
+                        d[0] = (uint8_t)((inv * d[0] + a * s[0]) >> 8);
+                        d[1] = (uint8_t)((inv * d[1] + a * s[1]) >> 8);
+                        d[2] = (uint8_t)((inv * d[2] + a * s[2]) >> 8);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------------- 命令处理（由 Ps2aVm::handle_system 调用） ----------------
 
 int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
@@ -410,6 +538,10 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
         case 0x517: case 0x518: case 0x519: case 0x51a: case 0x51b: case 0x51d: case 0x51e:
         case 0x51f: case 0x520: case 0x521: case 0x522: case 0x523: case 0x524: case 0x525:
         case 0x526: case 0x527: case 0x553: case 0x610: case 0x611: case 0x630: case 0x631:
+        case 0x530: case 0x531: case 0x534: case 0x535: case 0x538: case 0x539: case 0x53a:
+        case 0x53c: case 0x53d: case 0x53e: case 0x540: case 0x543: case 0x544: case 0x545:
+        case 0x548: case 0x54f: case 0x550: case 0x551: case 0x554: case 0x555: case 0x556:
+        case 0x557:
             break;
         // 0x4a0+ 音频 / 0x4c0 电影 / 消息窗口等在别处处理
         default:
@@ -1144,16 +1276,11 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
         case 0x511: {  // 显示/隐藏消息框：msg(A0), show(A1)
             int m = (int)A(0);
             if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
-            CvnsMessageBox& msg = sc.cv_msg[m];
             bool show = A(1) != 0;
-            msg.visible = show;
-            msg.paused = false;
-            int w = msg.win_slot;
-            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
-                sc.cv_win[w].visible = show;
-                sc.cv_win[w].paused = false;
-                cvns_sync_text(*this, w);
-            }
+            if (sc.cv_msg[m].visible != show) cvns_msg_show(sc, m, show);
+            sc.cv_msg[m].paused = false;
+            int w = sc.cv_msg[m].win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) cvns_sync_text(*this, w);
             return 0;
         }
         case 0x512: case 0x610: {  // 输出消息文本并等待：0x512(msg, read_id, text) / 0x610(msg, text)
@@ -1191,6 +1318,8 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
             cvns_wait_pc = sys_pc;
             cvns_wait_cmd = cmd;
             cvns_wait_win = sc.cv_msg[m].win_slot;
+            cvns_wait_msg = m;
+            cvns_msg_set_cursor(sc, m, true);
             return 1;
         }
         case 0x513: {  // 销毁消息框
@@ -1216,8 +1345,30 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
             }
             return 0;
         }
-        case 0x515: case 0x516:  // 消息框附属精灵（未实现本地精灵，只记参数）
+        case 0x515: {  // 附属本地精灵：msg(A0), sp(A1), attach(A2)
+            int m = (int)A(0), sp = (int)A(1);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || sp < 0 || sp >= 20) return 0;
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            bool attach = A(2) != 0;
+            msg.attached_flags[sp] = attach;
+            if (attach && msg.local_sprites[sp]) {
+                CvnsSprite& s = *msg.local_sprites[sp];
+                if (!msg.visible || msg.paused) s.visible = false;
+                else {
+                    s.x = msg.x + msg.attached_offsets[sp][0];
+                    s.y = msg.y + msg.attached_offsets[sp][1];
+                    s.visible = true;
+                }
+            }
             return 0;
+        }
+        case 0x516: {  // 附属偏移：msg(A0), sp(A1), dx(A2), dy(A3)
+            int m = (int)A(0), sp = (int)A(1);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || sp < 0 || sp >= 20) return 0;
+            sc.cv_msg[m].attached_offsets[sp][0] = (int16_t)S32(A(2));
+            sc.cv_msg[m].attached_offsets[sp][1] = (int16_t)S32(A(3));
+            return 0;
+        }
         case 0x517: {  // 立即显示消息文本：msg(A0), text(A1)
             int m = (int)A(0);
             if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
@@ -1250,8 +1401,20 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
             }
             return 0;
         }
-        case 0x51a:  // 等待光标模式：仅记录（无光标精灵）
+        case 0x51a: {  // 等待光标：msg(A0), mode(A1), ox(A2), oy(A3)
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            msg.wait_cursor_mode = (uint16_t)A(1);
+            if (msg.wait_cursor_mode == 1) {
+                msg.wait_cursor_offset[0] = (int16_t)S32(A(2));
+                msg.wait_cursor_offset[1] = (int16_t)S32(A(3));
+            } else {
+                msg.wait_cursor_offset[0] = 0;
+                msg.wait_cursor_offset[1] = 0;
+            }
             return 0;
+        }
         case 0x51b: {  // 暂停/恢复消息文本显示：msg(A0), paused(A1)
             int m = (int)A(0);
             if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
@@ -1370,10 +1533,239 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
             sys_int[0] = (m >= 0 && m < 4 && sc.cv_msg[m].exists) ? 1 : 0;
             return 0;
         }
-        case 0x553:  // 轮询内嵌选项按钮（未实现按钮）：sys_int[4]=命中序号(-1)，sys_int[5]=点击
-            sys_int[4] = 0xffffffffu;
-            sys_int[5] = 0;
+        // ---- 消息框本地图像 0x530.. / 本地精灵 0x538.. / 内嵌按钮 0x550.. ----
+        case 0x530: {  // 加载本地消息图：msg(A0), slot(A1), name(A2), alpha_flag(A3)
+            int m = (int)A(0), slot = (int)A(1);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || slot < 0 || slot >= 6) return 0;
+            sc.used = true;
+            auto li = std::make_unique<CvnsLocalImage>();
+            CvnsImageLayer lay;
+            std::string nm = str(A(2));
+            bool ok = fetch_layer(*this, nm, lay);
+            if (ok) {
+                li->name = nm;
+                li->rgba = std::move(lay.rgba);
+                li->w = lay.w;
+                li->h = lay.h;
+            } else {
+                li->name = nm;
+            }
+            li->use_alpha = A(3) != 0;
+            if (!li->use_alpha) {
+                for (size_t i = 0; i + 3 < li->rgba.size(); i += 4) li->rgba[i + 3] = 255;
+            }
+            sc.cv_msg[m].local_images[slot] = std::move(li);
             return 0;
+        }
+        case 0x531: {  // 释放本地消息图
+            int m = (int)A(0), slot = (int)A(1);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists && slot >= 0 && slot < 6)
+                sc.cv_msg[m].local_images[slot].reset();
+            return 0;
+        }
+        case 0x534: {  // 查询本地消息图尺寸
+            int m = (int)A(0), slot = (int)A(1);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists && slot >= 0 && slot < 6 &&
+                sc.cv_msg[m].local_images[slot]) {
+                sys_int[0] = 1;
+                sys_int[1] = (uint32_t)sc.cv_msg[m].local_images[slot]->w;
+                sys_int[2] = (uint32_t)sc.cv_msg[m].local_images[slot]->h;
+            } else {
+                sys_int[0] = 0;
+            }
+            return 0;
+        }
+        case 0x535:  // HSL 着色：忽略
+            return 0;
+        case 0x538: {  // 创建本地消息精灵：msg(A0), sp(A1)
+            int m = (int)A(0), sp = (int)A(1);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || sp < 0 || sp >= 20) return 0;
+            auto s = std::make_unique<CvnsSprite>();
+            s->visible = false;
+            sc.cv_msg[m].local_sprites[sp] = std::move(s);
+            return 0;
+        }
+        case 0x539: {
+            int m = (int)A(0), sp = (int)A(1);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists && sp >= 0 && sp < 20)
+                sc.cv_msg[m].local_sprites[sp].reset();
+            return 0;
+        }
+        case 0x53a: {  // 设本地精灵源：msg,sp,img,sx,sy,sw,sh
+            int m = (int)A(0), sp = (int)A(1), img = (int)A(2);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || sp < 0 || sp >= 20) return 0;
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            if (!msg.local_sprites[sp] || img < 0 || img >= 6 || !msg.local_images[img]) return 0;
+            int dw = msg.local_images[img]->w, dh = msg.local_images[img]->h;
+            msg.local_sprites[sp]->set_src_rect(img, (int)S32(A(3)), (int)S32(A(4)), (int)S32(A(5)),
+                                                 (int)S32(A(6)), dw, dh, true, true);
+            return 0;
+        }
+        case 0x53c: {
+            int m = (int)A(0), sp = (int)A(1);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists && sp >= 0 && sp < 20 && sc.cv_msg[m].local_sprites[sp]) {
+                sc.cv_msg[m].local_sprites[sp]->x = (int)S32(A(2));
+                sc.cv_msg[m].local_sprites[sp]->y = (int)S32(A(3));
+            }
+            return 0;
+        }
+        case 0x53d: {
+            int m = (int)A(0), sp = (int)A(1);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists && sp >= 0 && sp < 20 && sc.cv_msg[m].local_sprites[sp]) {
+                int z = (int)S32(A(2));
+                if (z >= 0 && z < 128) sc.cv_msg[m].local_sprites[sp]->z = z;
+            }
+            return 0;
+        }
+        case 0x53e: {
+            int m = (int)A(0), sp = (int)A(1);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists && sp >= 0 && sp < 20 && sc.cv_msg[m].local_sprites[sp])
+                sc.cv_msg[m].local_sprites[sp]->alpha = (uint16_t)std::min<uint32_t>(A(2), 256);
+            return 0;
+        }
+        case 0x540: {
+            int m = (int)A(0), sp = (int)A(1);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists && sp >= 0 && sp < 20 && sc.cv_msg[m].local_sprites[sp]) {
+                sc.cv_msg[m].local_sprites[sp]->origin_x = (int)S32(A(2));
+                sc.cv_msg[m].local_sprites[sp]->origin_y = (int)S32(A(3));
+            }
+            return 0;
+        }
+        case 0x543: {
+            int m = (int)A(0), sp = (int)A(1);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists && sp >= 0 && sp < 20 && sc.cv_msg[m].local_sprites[sp])
+                sc.cv_msg[m].local_sprites[sp]->visible = A(2) != 0;
+            return 0;
+        }
+        case 0x544: case 0x545: {  // 本地精灵关键帧：msg,sp,frame,next_frame,dur,img,sx,sy,sw,sh,ox,oy[,playlist]
+            int m = (int)A(0), sp = (int)A(1);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || sp < 0 || sp >= 20 || !sc.cv_msg[m].local_sprites[sp])
+                return 0;
+            uint32_t frame = A(2);
+            if (frame >= (uint32_t)kCvnsAnimFrames) return 0;
+            CvnsSprite& s = *sc.cv_msg[m].local_sprites[sp];
+            CvnsAnimFrame f;
+            f.next_frame = (int16_t)S32(A(3));
+            f.duration_ms = (int16_t)S32(A(4));
+            f.image_slot = (int16_t)S32(A(5));
+            f.sx = (int16_t)S32(A(6)); f.sy = (int16_t)S32(A(7));
+            f.sw = (int16_t)S32(A(8)); f.sh = (int16_t)S32(A(9));
+            f.ox = (int16_t)S32(A(10)); f.oy = (int16_t)S32(A(11));
+            if (cmd == 0x544) {
+                int pl = (int)S32(A(12));
+                if (pl >= 0 && pl < kCvnsPlaylists) s.playlists[pl] = (int16_t)frame;
+            }
+            s.frames[frame] = f;
+            return 0;
+        }
+        case 0x548: {  // 本地精灵原始源：msg,sp,img,sx,sy,sw,sh
+            int m = (int)A(0), sp = (int)A(1), img = (int)A(2);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || sp < 0 || sp >= 20 || !sc.cv_msg[m].local_sprites[sp])
+                return 0;
+            int dw = 0, dh = 0;
+            if (img >= 0 && img < 6 && sc.cv_msg[m].local_images[img]) {
+                dw = sc.cv_msg[m].local_images[img]->w;
+                dh = sc.cv_msg[m].local_images[img]->h;
+            }
+            sc.cv_msg[m].local_sprites[sp]->set_src_rect(img, (int16_t)S32(A(3)), (int16_t)S32(A(4)),
+                                                         (int16_t)S32(A(5)), (int16_t)S32(A(6)), dw, dh, false, true);
+            return 0;
+        }
+        case 0x54f: {
+            int m = (int)A(0), sp = (int)A(1);
+            sys_int[0] = (m >= 0 && m < 4 && sc.cv_msg[m].exists && sp >= 0 && sp < 20 &&
+                          sc.cv_msg[m].local_sprites[sp]) ? 1 : 0;
+            return 0;
+        }
+        case 0x550: {  // 设置内嵌按钮某状态的显示：msg,btn,state,sp,img,sx,sy,sw,sh,dx,dy
+            int m = (int)A(0), bi = (int)A(1), st = (int)A(2);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || bi < 0 || bi >= 12 || st < 0 || st >= 6) return 0;
+            CvnsInlineButton& btn = sc.cv_msg[m].buttons[bi];
+            btn.sprite_slot = (uint16_t)A(3);
+            CvnsButtonState bs;
+            bs.image_slot = (int16_t)S32(A(4));
+            bs.sx = (int16_t)S32(A(5)); bs.sy = (int16_t)S32(A(6));
+            bs.sw = (int16_t)S32(A(7)); bs.sh = (int16_t)S32(A(8));
+            bs.dx = (int16_t)S32(A(9)); bs.dy = (int16_t)S32(A(10));
+            btn.states[st] = bs;
+            return 0;
+        }
+        case 0x551: {  // 命中矩形（相对消息框）：msg,btn,x,y,w,h
+            int m = (int)A(0), bi = (int)A(1);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || bi < 0 || bi >= 12) return 0;
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            msg.buttons[bi].hit[0] = msg.x + (int)S32(A(2));
+            msg.buttons[bi].hit[1] = msg.y + (int)S32(A(3));
+            msg.buttons[bi].hit[2] = (int)S32(A(4));
+            msg.buttons[bi].hit[3] = (int)S32(A(5));
+            return 0;
+        }
+        case 0x553: {  // 轮询内嵌按钮：sys_int[4]=命中序号(-1)，sys_int[5]=点击
+            int m = (int)A(0);
+            int hit_idx = -1;
+            bool clicked = false;
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists) {
+                CvnsMessageBox& msg = sc.cv_msg[m];
+                int px = pointer[0], py = pointer[1];
+                bool press = input_pressed_set.count(0) != 0;
+                for (int bi = 0; bi < 12; ++bi) {
+                    CvnsInlineButton& btn = msg.buttons[bi];
+                    if (!btn.enabled) continue;
+                    if (px >= btn.hit[0] && py >= btn.hit[1] && px < btn.hit[0] + btn.hit[2] &&
+                        py < btn.hit[1] + btn.hit[3]) {
+                        hit_idx = bi;
+                        if (press) {
+                            clicked = true;
+                            input_pressed_set.erase(0);
+                            input_released_set.erase(0);
+                        }
+                    }
+                }
+            }
+            sys_int[4] = (uint32_t)hit_idx;
+            sys_int[5] = clicked ? 1 : 0;
+            return 0;
+        }
+        case 0x554: {
+            int m = (int)A(0), bi = (int)A(1);
+            sys_int[0] = (m >= 0 && m < 4 && sc.cv_msg[m].exists && bi >= 0 && bi < 12 &&
+                          sc.cv_msg[m].buttons[bi].enabled) ? 1 : 0;
+            return 0;
+        }
+        case 0x555: {  // 启用内嵌按钮：msg,btn,init_state
+            int m = (int)A(0), bi = (int)A(1);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || bi < 0 || bi >= 12) return 0;
+            CvnsInlineButton& btn = sc.cv_msg[m].buttons[bi];
+            btn.enabled = true;
+            btn.prev_state = (uint16_t)A(2);
+            return 0;
+        }
+        case 0x556: {  // 切换内嵌按钮状态：msg,btn,state
+            int m = (int)A(0), bi = (int)A(1);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists || bi < 0 || bi >= 12) return 0;
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            CvnsInlineButton& btn = msg.buttons[bi];
+            uint16_t st = (uint16_t)A(2);
+            btn.cur_state = st;
+            if (btn.prev_state != st && st < 6 && btn.sprite_slot < 20 && msg.local_sprites[btn.sprite_slot]) {
+                const CvnsButtonState& bs = btn.states[st];
+                int dw = bs.sw, dh = bs.sh;
+                if (bs.image_slot >= 0 && bs.image_slot < 6 && msg.local_images[bs.image_slot]) {
+                    dw = msg.local_images[bs.image_slot]->w;
+                    dh = msg.local_images[bs.image_slot]->h;
+                }
+                msg.local_sprites[btn.sprite_slot]->set_src_rect(bs.image_slot, bs.sx, bs.sy, bs.sw, bs.sh, dw, dh,
+                                                                 false, true);
+            }
+            btn.prev_state = st;
+            return 0;
+        }
+        case 0x557: {
+            int m = (int)A(0), bi = (int)A(1);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists && bi >= 0 && bi < 12)
+                sc.cv_msg[m].buttons[bi].enabled = false;
+            return 0;
+        }
         case 0x630: {  // 消息框矩形
             int m = (int)A(0);
             if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;

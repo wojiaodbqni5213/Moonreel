@@ -1934,6 +1934,7 @@ int Ps2aVm::step() {
             resume_run = true;
             return 1;
         }
+        if (wc == 0x520 || wc == 0x611) cvns_msg_set_cursor(cvns, cvns_wait_msg, false);
         cvns_wait_resume_cmd = wc;
         cvns_wait_resume_pc = cvns_wait_pc;
         cvns_wait_slot = -1;
