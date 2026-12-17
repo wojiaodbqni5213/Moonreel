@@ -44,6 +44,9 @@ targets:
           - "unrar/*.cpp"
           - "unrar/*.def"
           - "unrar/*.rc"
+          # libwebp 的 automake 文件同名（src/dec、src/dsp、src/utils 各一个），
+          # 被 Xcode 当作资源复制进 .app 时会触发 "Multiple commands produce .../Makefile.am"
+          - "**/Makefile.am"
       - path: ../core/third_party/unrar/rar.cpp
       - path: ../core/third_party/unrar/strlist.cpp
       - path: ../core/third_party/unrar/strfn.cpp
