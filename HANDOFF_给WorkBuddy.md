@@ -1603,3 +1603,18 @@ vgtest library-scan <library_dir>
   - 帧模式 `--frames=260`（auto_click 每 40 次输入轮询点击）仍只加载 `logo.pb2`，尚未验证点击菜单进入正文。
 - **未实现/局限**：CVNS 消息窗口/对白子系统（`0x4d0..0x631` 全部命令）未移植（`texts=0`）；精灵旋转/缩放/变形路径走的是未变换 tile；动画帧推进、move 补间（当前直接落到终点）、幕布/遮罩转场、图像过滤（单色/HSL/RGB 乘/滤镜 0x45e/45f/461/618）、截屏捕获（0x45a/589）、震屏均为近似或空操作；CVNS 音频命令 `0x4a0..0x4bf`、`0x4c0..0x4c7` 尚未映射到现有音频/电影通道。
 - GitHub：旧令牌无效，用户重新提供后已验证（账号 wojiaodbqni5213，对 wojiaodbqni5213/VGEmu 有 push 权限）；本地改为两个提交：9e10eb5（krkr/TJS2/iOS 上一轮改动）与 4cba96a（本轮 CVNS），已推送到 main。令牌未写入仓库配置或文件。
+
+## 72. CVNS 实战推进：进入正文场景 + CVNS 音频映射；剩余开发清单（2026-12-17 21:52）
+
+- **点击菜单进入正文验证**：`VG_FASTCLICK=1 VG_FRAME_INPUT="500:m:600:360" vgtest cmvs-run <秋色恋華> --frames=2500`：
+  - `--frames=1500` 起标题 → ter11a/b → eve001a → bg000a..bg030a；`--frames=2500` 时 `steps=376116 sys=38564`，共解码 65 张 PB2（角色 `tao*/tib*/tma*/tka*`、`select.pb2`、`sx03c01.pb2` 等），0 失败。
+  - 输出帧（`out_cvns/fr2500.png`）：教室背景 + 两名站姿角色 + 蓝色消息框（消息框底图由脚本用 CVNS 精灵拼出），**框内文字为空**（CVNS 消息/文本子系统尚未实现）。
+  - `VG_TRACE_ALL` 统计正文阶段触发但当前为 no-op 的命令：消息窗口 `0x4d0–0x4df/0x500/0x501`（各 1–2 次）、消息框 `0x510/511/513/514/517/518/519/51a/51d/51e/520/521/522/523/524/525`（0x512 输出对白并等待 ×1062、0x517 立即绘制 ×1060、0x520 等待点击 ×1060）、本地消息图/精灵 `0x530/538/53a/53c/53d/53e/540/544/545`、内嵌选项按钮 `0x550/551/553/554/555/557`、历史 `0x52c/52d`、配置 `0x5ec`、格式化 `0x4fb`、遮罩/幕布 `0x588/58c/58d/58e`（各 11~362 次）。
+- **CVNS 音频映射**（`core/src/cvns_scene.cpp`）：`0x4a0/0x4a7` BGM→`0xa0`；`0x4b0/0x4ad` SE→`0xb0`；`0x4ae/0x4b1`→`0xb1`；`0x4b2/0x4b3/0x4b5`→`0xb3`；`0x4b4`→`0xb5`；`0x4b8/0x4b9` 语音→`0xa6`；`0x4ba/0x4bb`→`0xa8`；`0x4c5/0x4c7` 辅助 SE→`0xb0/0xb3`（通道 +3）；`0x4a4/4b6/4bc/4c6/4bf/4ff` 等查询返回值；`0x4c0` 全屏电影仍为空操作。验证：`--frames=2000` 音频 `nonzero=1306173`（之前 0），`VG_TRACE_AUDIO=1` 可见 `sys700.ogg`/`sys501.ogg`/`bgm01.ogg`（loop，fade 1000）与语音/停止事件。
+- **GitHub Actions 不可用**：对 `ios-ipa.yml` 调 `workflow_dispatch` 返回 422 `Actions has been disabled for this user.`，仓库 runs 总数 0；iOS IPA 只能走 Codemagic `ios-unsigned`（需要用户提供 CM_TOKEN 或在控制台手动触发）。
+- **剩余开发清单（按优先级）**：
+  1. **CVNS 消息/文本子系统**（`0x4d0–0x557`、`0x600–0x631`，参考 cmvs-rs `render/message/cvns.rs`，约 2000 行 + 文本排版）：窗口字体/颜色/行距、逐字显示计时、`0x512/0x520/0x610/0x611` 等待（点击/自动/语音）、本地消息图与精灵、内嵌选项按钮、历史记录 0x52c/0x52d/0x536/0x537 已做只读部分。这是秋色恋華“能读对白”的核心缺口。
+  2. CVNS 动态效果补真：动画帧推进/播放列表、move 补间（现直接到终点）、幕布/遮罩转场、图像过滤（0x45e/45f/461/618）、截屏捕获、震屏、旋转/缩放绘制。
+  3. CVNS 全屏电影 `0x4c0`（op.cmv CMV6）接入现有 full_movie，并在 CVNS 渲染路径中合成电影帧；`0x4fb` 格式化字符串。
+  4. KR 引擎：PC 版渐进式 JPEG（SOF2）解码；`WaveSoundBuffer` 音频输出（目前 KR 无声）；转场/move 动画中间帧；ruby/竖排文字；性能优化。
+  5. iOS：本轮 core/iOS 源码需在 Codemagic 重新出 IPA（GitHub Actions 已被禁用）；桌面 `source/Windows` 交付 zip 待按新 core 重打。

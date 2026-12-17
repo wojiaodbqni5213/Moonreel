@@ -213,6 +213,12 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
         case 0x588: case 0x589: case 0x58a: case 0x58b: case 0x58c: case 0x58d: case 0x58e:
         case 0x58f: case 0x590: case 0x591: case 0x592: case 0x593: case 0x594: case 0x595:
         case 0x596:
+        // CVNS 音频命令（映射到现有 AudioEvent 通道，由 CmvsEngine::process_audio_events 消费）
+        case 0x4a0: case 0x4a4: case 0x4a7: case 0x4ac: case 0x4ad: case 0x4ae: case 0x4af:
+        case 0x4b0: case 0x4b1: case 0x4b2: case 0x4b3: case 0x4b4: case 0x4b5: case 0x4b6:
+        case 0x4b7: case 0x4b8: case 0x4b9: case 0x4ba: case 0x4bb: case 0x4bc: case 0x4bd:
+        case 0x4be: case 0x4bf: case 0x4c0: case 0x4c5: case 0x4c6: case 0x4c7: case 0x4ef:
+        case 0x4ff:
             break;
         // 0x4a0+ 音频 / 0x4c0 电影 / 消息窗口等在别处处理
         default:
@@ -769,6 +775,105 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
             cvns_wait_cmd = cmd;
             return 1;
         }
+        // ---- CVNS 音频（0x4a0..0x4c7）：转成现有 AudioEvent（0xa0/BGM、0xb0/SE、0xa6/语音） ----
+        case 0x4a0: case 0x4a7: {  // 播放 BGM：name(4), fade_ms(8), loop(12)
+            AudioEvent e;
+            e.cmd = 0xa0;
+            e.name = str(A(0));
+            e.fade_ms = (int)S32(A(1));
+            e.loop = A(2) != 0;
+            audio_events.push_back(e);
+            return 0;
+        }
+        case 0x4a4:  // BGM 位置查询
+            sys_int[0] = 0xffffffffu;
+            return 0;
+        case 0x4ad: case 0x4b0: {  // 播放 SE：ch(4), name(8), volume(12), loop(16 [+4 for 0x4ad])
+            AudioEvent e;
+            e.cmd = 0xb0;
+            e.channel = (int)S32(A(0)) % 6;
+            e.name = str(A(1));
+            e.volume = (int)S32(A(2));
+            e.loop = A(cmd == 0x4ad ? 4 : 3) != 0;
+            if (e.channel < 0) e.channel += 6;
+            audio_events.push_back(e);
+            return 0;
+        }
+        case 0x4ae: case 0x4b1: {  // 启动 SE：ch(4), loop(8)
+            AudioEvent e;
+            e.cmd = 0xb1;
+            e.channel = (int)S32(A(0)) % 6;
+            if (e.channel < 0) e.channel += 6;
+            e.loop = A(1) != 0;
+            audio_events.push_back(e);
+            return 0;
+        }
+        case 0x4b2: case 0x4b3: case 0x4b5: {  // 暂停/停止/淡出 SE：ch(4)
+            AudioEvent e;
+            e.cmd = 0xb3;
+            e.channel = (int)S32(A(0)) % 6;
+            if (e.channel < 0) e.channel += 6;
+            e.fade_ms = (cmd == 0x4b5) ? (int)S32(A(1)) : 0;
+            audio_events.push_back(e);
+            return 0;
+        }
+        case 0x4b4: {  // 停止全部 SE
+            AudioEvent e;
+            e.cmd = 0xb5;
+            audio_events.push_back(e);
+            return 0;
+        }
+        case 0x4b8: case 0x4b9: {  // 播放语音：ch(4), name(8), volume(12), ...[loop]
+            std::string name = str(A(1));
+            if (!name.empty()) {
+                AudioEvent e;
+                e.cmd = 0xa6;
+                e.channel = (int)S32(A(0));
+                e.name = name;
+                e.volume = (int)S32(A(2));
+                e.loop = false;
+                audio_events.push_back(e);
+            }
+            return 0;
+        }
+        case 0x4ba: case 0x4bb: {  // 停止/淡出语音
+            AudioEvent e;
+            e.cmd = 0xa8;
+            e.fade_ms = (cmd == 0x4bb) ? (int)S32(A(1)) : 0;
+            audio_events.push_back(e);
+            return 0;
+        }
+        case 0x4ac: case 0x4af: case 0x4b6: case 0x4b7: case 0x4bc: case 0x4bd: case 0x4be:
+        case 0x4c6:
+            sys_int[0] = 0xffffffffu;
+            if (cmd == 0x4b6 || cmd == 0x4bc) sys_int[0] = 0;
+            return 0;
+        case 0x4bf: case 0x4ff:
+            sys_int[0] = 0;
+            return 0;
+        case 0x4c5: {  // 辅助 SE 播放：ch(4), name(8), volume(12), loop/flag
+            AudioEvent e;
+            e.cmd = 0xb0;
+            e.channel = ((int)S32(A(0)) + 3) % 6;
+            e.name = str(A(1));
+            e.volume = (int)S32(A(2));
+            e.loop = A(3) != 0;
+            if (e.channel < 0) e.channel += 6;
+            audio_events.push_back(e);
+            return 0;
+        }
+        case 0x4c7: {  // 辅助 SE 停止
+            AudioEvent e;
+            e.cmd = 0xb3;
+            e.channel = ((int)S32(A(0)) + 3) % 6;
+            if (e.channel < 0)e.channel += 6;
+            audio_events.push_back(e);
+            return 0;
+        }
+        case 0x4ef:  // 辅助 SE 增益：忽略
+            return 0;
+        case 0x4c0:  // 全屏电影：暂不实现（音频后续补）
+            return 0;
         case 0x593:  // 震屏：忽略
             sc.used = true;
             return 0;
