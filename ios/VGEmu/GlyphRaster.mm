@@ -89,8 +89,6 @@ GlyphRaster make_ios_glyph_raster() {
     };
 }
 
-}  // namespace vgemu
-
 namespace {
 
 // Font.face → CoreText 字体：KAG 的 face 可能是逗号分隔候选列表，支持日文/中文字体名映射
@@ -231,3 +229,5 @@ KrkrGlyphRaster make_ios_krkr_glyph_raster() {
         return true;
     };
 }
+
+}  // namespace vgemu
