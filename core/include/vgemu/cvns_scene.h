@@ -99,12 +99,37 @@ struct CvnsWindow {
     int z = 1;
 };
 
+struct CvnsLocalImage {
+    std::string name;
+    std::vector<uint8_t> rgba;  // RGBA
+    int w = 0, h = 0;
+    bool use_alpha = false;
+};
+
+struct CvnsButtonState {
+    int16_t image_slot = 0, sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0;
+};
+
+struct CvnsInlineButton {
+    bool enabled = false;
+    uint16_t sprite_slot = 0, cur_state = 0, prev_state = 0;
+    int hit[4] = {0, 0, 0, 0};  // 屏幕坐标 x,y,w,h
+    CvnsButtonState states[6];
+};
+
 struct CvnsMessageBox {
     bool exists = false;
     int win_slot = -1;
     int x = 0, y = 0, w = 0, h = 0;
     bool visible = false;
     bool paused = false;
+    uint16_t wait_cursor_mode = 0;
+    int16_t wait_cursor_offset[2] = {0, 0};
+    std::unique_ptr<CvnsLocalImage> local_images[6];
+    std::unique_ptr<CvnsSprite> local_sprites[20];
+    bool attached_flags[20] = {};
+    int16_t attached_offsets[20][2] = {};
+    CvnsInlineButton buttons[12];
 };
 
 struct CvnsScene {
@@ -128,5 +153,9 @@ void cvns_advance(CvnsScene& scene, uint32_t ms);
 
 // 把场景合成到 RGBA 画布（width×height，RGBA8，不透明）
 void cvns_render_scene(const CvnsScene& scene, int width, int height, std::vector<uint8_t>& rgba);
+// 在已渲染画布上叠加可见消息框的本地精灵（消息框底图/名牌/按钮等）
+void cvns_render_messages(const CvnsScene& scene, int width, int height, std::vector<uint8_t>& rgba);
+// 显示/隐藏消息框等待光标（本地精灵 1）
+void cvns_msg_set_cursor(CvnsScene& scene, int msg_idx, bool active);
 
 }  // namespace vgemu

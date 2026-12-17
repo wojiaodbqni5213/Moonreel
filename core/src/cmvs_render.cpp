@@ -1356,6 +1356,7 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
         std::vector<uint8_t> src;
         cvns_render_scene(vm.cvns, kW, kH, src);
         if ((int)src.size() >= kW * kH * 4) {
+            cvns_render_messages(vm.cvns, kW, kH, src);
             // CVNS 消息文本（窗口 0..7 同步在 vm.texts[0..7]）：复用 CMVS 文本光栅
             if (glyph) {
                 Frame tf;
