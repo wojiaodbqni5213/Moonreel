@@ -1643,3 +1643,60 @@ vgtest library-scan <library_dir>
   - **验证**：`--frames=4000`（`VG_FASTCLICK=1 VG_FRAME_INPUT="500:m:600:360"`）画面 `out_cvns/loc4000.png`：底部蓝色消息框（本地精灵底图）+ 左上姓名牌 + 右侧圆形按钮（SAVE/LOAD 等，按钮精灵）+ 文本「え？ 私が？」；上方另一消息框文本「葵のことを『御老公』と呼べせる」。整体样式已接近原版截图。
 - **iOS 编译修复**：Codemagic 构建 `6b23efadb394e5fe5149438b`（`50c0d2f`）通过 Makefile.am 问题后失败在 `ios/VGEmu/GlyphRaster.mm`：`unknown type name 'KrkrGlyphRaster' / 'KrkrGlyph'`（上一会话新增的 CoreText KiriKiri 光栅函数落在全局命名空间，声明在 `vgemu`）。已把该段包回 `namespace vgemu`（提交 `74e37ce`）。本地 `f7fd3ed`/`74e37ce` 已提交，推送时 github.com 再次连接超时/认证失败，待网络恢复后推送并重新触发 Codemagic。
 - **仍缺**：CVNS 精灵动画帧推进/补间动画/遮罩转场/滤镜/截屏/旋转缩放/0x4c0 电影；KR 渐进 JPEG、WaveSoundBuffer；交付 zip 重打。
+
+## 75. 交接摘要：继续开发入口（2026-12-17 22:56）
+
+### 目标
+- 继续完善 VGEmu（C++17 core + Windows 桌面原型 + iOS/Codemagic IPA）。
+- 主线：①《秋色恋華》CVNS/PSS0 完整可玩；②修 `krkr` 回归；③新增 ONS、TyranoScript、AliceSoft System4（`D:/ls/兰斯全集`）；④出包：重建 `vgplayer.exe`、重打 Source/Windows zip、Codemagic 出 IPA 覆盖 `C:/Users/我叫对不起你/Desktop/VGEmu-unsigned.ipa`。
+
+### 已完成修改（远端 main = `d950d6a`，本地 HEAD `e2ea74b`，树内容一致）
+- **CVNS 命令映射**：`tools/gen_cvns_map.py` → `core/src/cvns_map.inc`（560 条：255 mapped / 232 noop→0x7fe / 73 unreviewed→0x7ff）；`ps2a_vm.cpp::cvns_runtime_command()`；`cpz.cpp::unpack_pss0_script()`、`Ps2aScript::is_pss0`。
+- **PB2 解码**：`core/include/vgemu/pb2.h`、`core/src/pb2.cpp`（PB2A codec 1–6、JBP1、RLE alpha，输出 BGRA）；`cmvs_engine.cpp::fetch_image` 按 `PB2A` 分流；`kPackNames/kSearchOrder` 补 `etc`。
+- **CVNS 场景**：`core/include/vgemu/cvns_scene.h`、`core/src/cvns_scene.cpp`：`CvnsScene`（`images[128]` 16 层+合成、`sprites[1536]`、`cv_win[8]`、`cv_msg[4]`、fade）；`Ps2aVm::handle_cvns()`（`handle_system` 前置调用）；`cvns_advance()`（`advance_clock` 内推进动画/补间/渐变）；`cvns_render_scene()`、`cvns_render_messages()`、`cvns_msg_show()`、`cvns_msg_set_cursor()`。
+  - `cmvs_render.cpp::render_vm_frame` 在 `vm.cvns.used` 时先 800×600 渲染再**等比 letterbox**（1280×720 → 960×720 居中，左右 160px 黑边）；文本复用 `draw_text_object(vm.texts[0..7]…)`，需 `t.raw` 非空占位（`"cvns"`）。
+  - 命令：窗口 `0x4d0–4df/500/501/608–60f`、消息框 `0x510–527`、本地图/精灵 `0x530–54f`、内嵌按钮 `0x550–557/553`、等待 `0x512/520/610/611/592`（`ps2a_vm.h` 增 `cvns_wait_slot/pc/cmd/win/msg/resume_cmd/resume_pc`，`step()` 内处理）。
+  - 音频：`0x4a0/4a7→0xa0`、`4b0/4ad→0xb0`、`4ae/4b1→0xb1`、`4b2/4b3/4b5→0xb3`、`4b4→0xb5`、`4b8/4b9→0xa6`、`4ba/4bb→0xa8`、`4c5/4c7→0xb0/0xb3(+3 通道)`。
+  - 动画/补间：`cvns_advance_sprite()`（动画帧循环、`0x498/49c` 线性 tween、`0x499` 完成、`0x49b` 剩余）。
+  - 电影 `0x4c0`：`movie_load_cb` + `CmvIndex` 开 `full_movie`，在 CVNS 画布合成。
+- **KR/TJS2/iOS（commit `9e10eb5`）**：KAG 文本渲染 + GDI 光栅 `core/src/krkr_gdi_glyph.cpp`、iOS `GlyphRaster.mm`/`CoreBridge.mm`/`LayeredImport.swift`、`ios/project.yml`(PLzmaSDK 7z)。
+- **iOS 构建修复**：`ios/project.yml` excludes 加 `"**/Makefile.am"`（Xcode 27 duplicate output）；`ios/VGEmu/GlyphRaster.mm` 整段保留 `namespace vgemu`（修 `KrkrGlyphRaster`/`KrkrGlyph` 未声明）。
+- **推送工具**：`tools/git_push_api.py`（curl 调 GitHub Git Data API，按 `git ls-files` 与远端树差异上传 blob/tree/commit/ref；`GH_TOKEN=... python tools/git_push_api.py`）。
+- **扫描脚本**（workspace，非仓库）：`C:/Users/我叫对不起你/WorkBuddy/2026-12-17-21-14-39/tools/rance_scan.py`。
+
+### 关键环境与决策
+- 构建：`export PATH="/g/dev/w64devkit/bin:$PATH"; cd G:/VGEmu/core && make -j4 all` → `build/vgtest.exe`、`build/vgplayer.exe`。
+- 秋色恋華：`E:/新建文件夹 (16)/6720S6/6/2026S720S6/2026S720S6/6  秋色恋華/game`。
+- 调试 env：`VG_TRACE_ALL/VG_TRACE_IMG/VG_TRACE_AUDIO/VG_TRACE_CVNS`、`VG_FASTCLICK=1`、`VG_FRAME_INPUT="500:m:600:360"`、`VG_POINTER=x,y`；标题按钮命中约 (600,360)，消息框文本区约 (400,500)。
+- GitHub：`github.com:443` 被本机 DNS/网络污染（解析到 `20.6.7.17`，写 hosts 无权限；真实边 `20.27.177.113` 时通时断），`api.github.com` 偶发可连 → 用 `tools/git_push_api.py`；API 提交是快照提交，远端 SHA 与本地不同；恢复后本地需 `git fetch && git reset --soft origin/main` 对齐。GitHub Actions 被账号禁用（422）。令牌只经环境变量传入，不得写入仓库文件。
+- Codemagic：`appId=6b21cf8e8cb3e895e2c9b5dd`，`workflowId=ios-unsigned`，`POST https://api.codemagic.io/builds`（header `x-auth-token`），`GET /builds/{id}` 查状态/artefacts（用 curl，Python urllib 本机 SSL EOF）。上次成功 `6b23f3cf86d85898dfedffbc`（commit `b444988`）→ IPA 1,155,670 字节已下载替换桌面；后续需按最新提交重触发并下载。
+
+### 已知问题
+1. **`vgtest krkr-smoke tests/krkr_smoke` 失败（exit 1）**：打印 `STARTUP OK …`、`pixel=16,0,0`、`pixel=32,0,0`、`pixel=48,16,9` 后在 `core/tests/test_core.cpp:1298` 条件 `!krkr->exited() || engine->step(f, audio) || !engine->last_error().empty()` 失败（action 0/1/6/0x70 之后），无 `KRKR SMOKE OK`。需查 `KrkrEngine::exited()/step()`、`KrkrHost` 退出/重启状态。
+2. CVNS 未实现/近似：滤镜单色/HSL/RGB 乘 `0x45e/45f/461/618`、截屏捕获 `0x45a/589`、遮罩/幕布转场 `0x588–58e`、震屏、旋转/缩放绘制（现按未变换 tile）、ruby 注音（只跳过）、`0x4fb` 格式化字符串、`0x60f` 行数（占位）。
+3. KR 未做：渐进 JPEG（SOF2）、`WaveSoundBuffer` 音频、转场/移动中间帧、ruby/竖排。
+4. ONS、TyranoScript、System4 引擎未建代码；`vgtest engines` 仅 `krkr`、`cmvs`。
+5. 交付 Source/Windows zip 未按新 core 重打。
+6. 本地工作区除未跟踪 `.vscode` 外干净；本地 git 历史与远端快照提交不一致。
+
+### 兰斯全集格式验证（`D:/ls/兰斯全集`）
+- Rance01/02/03/08/09/10：`.ain` 头 `AI2\0…` + `.afa`（`AFAH`）+ `.ald` + `.bgi/.ex/.asd/.vsf/.qnt/.acx` → System4（AI2，带汉化补丁）。
+- Rance4：`System39.ain`（`AINI`）+ `.ald`（**旧 3 字节小端偏移表**：`RANCE4SA.ALD` 偏移 `2,4,54,114,130,166,…`，3 字节 0 结束）→ System39。
+- Rance6/07：`.ain` 头 `~õ…`（加密/压缩）+ `.ald`；Rance7 为 `System40.exe` + `AliceCN.ain`。
+- Rance5D：仅 `Alice.exe` + 4 个 `.ald`（无 `.ain`）→ 待定（疑 System35）。
+- 兰斯4.1/4.2：全 `.dat`（ACG/ADISK/AMUS/ASLEEP）→ 旧 System35。
+- 无 ONS/Tyrano 样本。
+
+### 测试结果
+- `vgtest cvns-map-test`：exit 0。
+- 标题：`vgtest cmvs-run <game> --sys=2000` → `steps=11061 texts=0 pc=0x51b8a [menu.pss]`，帧 md5 `3cbcbb1c…` 稳定。
+- 对白：`VG_FASTCLICK=1 VG_FRAME_INPUT="500:m:600:360" vgtest cmvs-run <game> --frames=4000` → `steps=404636 sys=42444`，音频非零，消息框底图/姓名牌/按钮/日文对白可见（`out_cvns/loc4000.png`、`chk_4000.png`）。
+- `krkr-smoke` 失败（见已知问题 1）。
+
+### 下一步顺序
+1. 修 `krkr-smoke` 回归（exit 0 + `KRKR SMOKE OK`）。
+2. System4 归档层（旧 3 字节 ALD、新 32 位 ALD、AFA `AFAH`），挂 `vgtest` 子命令，用 Rance01/Rance4 实测列举/提取。
+3. 附属格式（BGI/QNT/EX/ASD/WAI）→ AI2 字节码 VM → Rance01 标题/对白 → 扩 02/03/08/09/10 → 加密 AIN（06/07）与 System39、System35。
+4. ONS、TyranoScript 引擎骨架（需用户提供样本目录）。
+5. KR 渐进 JPEG / WaveSoundBuffer；CVNS 剩余滤镜/转场/ruby 等。
+6. 重建 `vgplayer.exe` + 重打交付 zip；`tools/git_push_api.py` 同步 GitHub；Codemagic 构建最新提交并把 `VGEmu-unsigned.ipa` 下载覆盖桌面。
