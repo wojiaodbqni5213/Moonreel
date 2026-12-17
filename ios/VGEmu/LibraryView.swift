@@ -126,7 +126,14 @@ final class LibraryModel: ObservableObject {
     let libraryRoot: String
     private var lastArchive: String?
     private var lastArchiveURLs: [URL] = []   // 上次导入的压缩包（分卷时包含全部 part）
-    private var lastPassword: String = ""
+    private var layerPasswords: [Int: String] = [:]
+    private var passwordDepth = 1
+
+    func cancelPassword() {
+        layerPasswords.removeAll()
+        passwordDepth = 1
+        needPassword = nil
+    }
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -206,12 +213,41 @@ final class LibraryModel: ObservableObject {
         needPassword = nil
         lastArchiveURLs = urls
         lastArchive = (LibraryModel.volumeMain(urls) ?? urls[0]).path
-        lastPassword = password
+        if password.isEmpty { cancelPassword() }
+        else { layerPasswords[passwordDepth] = password }
+        let credentials = layerPasswords
         let mainName = (LibraryModel.volumeMain(urls) ?? urls[0]).lastPathComponent
         importProgress = password.isEmpty ? "正在导入 \(mainName)…" : "正在用密码解压 \(mainName)…"
         let root = libraryRoot
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
+            do {
+                if try LayeredImport.run(urls, root: URL(fileURLWithPath: root), passwords: credentials, progress: { message in
+                    DispatchQueue.main.async { self.importProgress = message }
+                }) {
+                    DispatchQueue.main.async {
+                        self.importing = false
+                        self.cancelPassword()
+                        self.reload()
+                    }
+                    return
+                }
+            } catch LayeredImport.Failure.password(let depth) {
+                DispatchQueue.main.async {
+                    self.importing = false
+                    self.passwordDepth = depth
+                    self.passwordError = credentials.isEmpty ? "第 \(depth) 层需要密码" : "第 \(depth) 层密码不符或文件损坏"
+                    self.needPassword = urls[0].path
+                }
+                return
+            } catch {
+                DispatchQueue.main.async {
+                    self.importing = false
+                    self.cancelPassword()
+                    self.status = "导入失败：\(error.localizedDescription)"
+                }
+                return
+            }
             let tmpDir = fm.temporaryDirectory.appendingPathComponent("VGImport-\(UUID().uuidString)")
             try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
             var localURLs: [URL] = []
@@ -258,6 +294,7 @@ final class LibraryModel: ObservableObject {
             try? fm.removeItem(at: tmpDir)
             DispatchQueue.main.async {
                 self.importing = false
+                self.cancelPassword()
                 switch st {
                 case .ok:
                     self.status = nil
@@ -404,7 +441,7 @@ struct LibraryView: View {
     @State private var showPasswordAlert = false
 
     private static let importTypes: [UTType] = {
-        var t: [UTType] = [.zip]
+        var t: [UTType] = [.data, .zip] // 数字分卷与改后缀的归档
         for ext in ["rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "lzma", "zip"] {
             if let u = UTType(filenameExtension: ext), !t.contains(u) { t.append(u) }
         }
@@ -427,7 +464,7 @@ struct LibraryView: View {
                         Text("还没有游戏")
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.9))
-                        Text("点右上角「+」选择压缩包（zip / rar / 7z / tar / gz），或在「文件」App 里把压缩包分享到 VGEmu。")
+                        Text("点右上角「+」导入压缩包。7z 分卷请同时选择 .001、.002 等全部文件，导入后直接从游戏库启动。")
                             .font(.footnote)
                             .foregroundStyle(.white.opacity(0.6))
                             .multilineTextAlignment(.center)
@@ -475,7 +512,7 @@ struct LibraryView: View {
                     Button {
                         showImporter = true
                     } label: {
-                        Image(systemName: "plus")
+                        Label("导入压缩包", systemImage: "plus").labelStyle(.titleAndIcon)
                     }
                 }
             }
@@ -549,7 +586,7 @@ struct LibraryView: View {
                 passwordInput = ""
                 model.retryWithPassword(pwd)
             }
-            Button("取消", role: .cancel) { model.needPassword = nil }
+            Button("取消", role: .cancel) { passwordInput = ""; model.cancelPassword() }
         } message: {
             Text("输入压缩包密码后重试（支持 zip / rar / 7z 加密）。")
         }

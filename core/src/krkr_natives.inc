@@ -41,6 +41,24 @@ void blit_copy(KrkrBitmap& dst, KrkrBitmap& src, int dx, int dy, int sx, int sy,
     }
 }
 
+// fillRect：直接替换像素（color = 0xAARRGGBB，不混合；alpha 原样写入，fillRect(...,0) 即清成透明）
+void fill_rect_replace(KrkrBitmap& bmp, int x, int y, int w, int h, uint32_t color) {
+    uint8_t a = (uint8_t)((color >> 24) & 0xFF), r = (uint8_t)((color >> 16) & 0xFF),
+            g = (uint8_t)((color >> 8) & 0xFF), b = (uint8_t)(color & 0xFF);
+    int x0 = std::max(0, x), y0 = std::max(0, y);
+    int x1 = std::min(bmp.w, x + w), y1 = std::min(bmp.h, y + h);
+    for (int py = y0; py < y1; ++py) {
+        for (int px = x0; px < x1; ++px) {
+            uint8_t* dp = &bmp.bgra[((size_t)py * bmp.w + px) * 4];
+            dp[0] = b;
+            dp[1] = g;
+            dp[2] = r;
+            dp[3] = a;
+        }
+    }
+}
+
+// colorRect：按 opacity 混合 RGB（color 的 0x00RRGGBB 部分，alpha 由 opacity 参数给出）
 void fill_rect(KrkrBitmap& bmp, int x, int y, int w, int h, uint32_t color, int opacity) {
     uint8_t r = (uint8_t)((color >> 16) & 0xFF), g = (uint8_t)((color >> 8) & 0xFF), b = (uint8_t)(color & 0xFF);
     if (opacity <= 0) return;
@@ -68,25 +86,115 @@ void fill_rect(KrkrBitmap& bmp, int x, int y, int w, int h, uint32_t color, int 
 }
 
 // 近似字体度量：全角字符宽 = |height|，半角 = |height|/2（KiriKiri 等宽字体排版）
+bool is_wide_codepoint(uint32_t cp) {
+    return (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
+           (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+           (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x20000 && cp <= 0x3FFFD);
+}
+
+uint32_t next_codepoint(const std::string& s, size_t& i) {
+    unsigned char c = (unsigned char)s[i];
+    uint32_t cp = c;
+    size_t len = 1;
+    if (c >= 0xF0) { len = 4; cp = c & 7u; }
+    else if (c >= 0xE0) { len = 3; cp = c & 0xFu; }
+    else if (c >= 0xC0) { len = 2; cp = c & 0x1Fu; }
+    if (i + len > s.size()) len = 1;
+    for (size_t k = 1; k < len; ++k) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3Fu);
+    i += len;
+    return cp;
+}
+
 int approx_text_width(const std::string& utf8, int font_height) {
     int h = font_height < 0 ? -font_height : font_height;
     if (h <= 0) h = 24;
     int w = 0;
     for (size_t i = 0; i < utf8.size();) {
-        unsigned char c = (unsigned char)utf8[i];
-        uint32_t cp = c;
-        size_t len = 1;
-        if (c >= 0xF0) { len = 4; cp = (c & 7u); }
-        else if (c >= 0xE0) { len = 3; cp = (c & 0xFu); }
-        else if (c >= 0xC0) { len = 2; cp = (c & 0x1Fu); }
-        for (size_t k = 1; k < len && i + k < utf8.size(); ++k) cp = (cp << 6) | ((unsigned char)utf8[i + k] & 0x3Fu);
-        i += len;
-        bool wide = (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
-                    (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
-                    (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x20000 && cp <= 0x3FFFD);
-        w += wide ? h : (h + 1) / 2;
+        uint32_t cp = next_codepoint(utf8, i);
+        w += is_wide_codepoint(cp) ? h : (h + 1) / 2;
     }
     return w;
+}
+
+// 字体规格（对应 Layer.font / Font 实例属性）
+struct KrkrFontSpec {
+    std::string face;
+    int height = 24;
+    bool bold = false, italic = false, antialias = true;
+};
+
+KrkrFontSpec font_spec_of(const std::shared_ptr<tjs2::Object>& fo) {
+    KrkrFontSpec f;
+    if (!fo) return f;
+    f.face = prop_str(fo, "face", "");
+    int h = (int)prop_num(fo, "height", 24);
+    if (h < 0) h = -h;
+    if (h <= 0) h = 24;
+    f.height = h;
+    f.bold = prop_num(fo, "bold", 0) != 0;
+    f.italic = prop_num(fo, "italic", 0) != 0;
+    f.antialias = prop_num(fo, "antialias", 1) != 0;
+    return f;
+}
+
+// 把 8bit 覆盖度掩码按颜色/不透明度混合到 BGRA 位图（直通 alpha）
+void blend_mask(KrkrBitmap& bmp, int dx, int dy, const uint8_t* mask, int mw, int mh, uint32_t color, int opacity) {
+    if (opacity <= 0 || mw <= 0 || mh <= 0) return;
+    uint8_t cr = (uint8_t)((color >> 16) & 0xFF), cg = (uint8_t)((color >> 8) & 0xFF), cb = (uint8_t)(color & 0xFF);
+    for (int y = 0; y < mh; ++y) {
+        int ty = dy + y;
+        if (ty < 0 || ty >= bmp.h) continue;
+        const uint8_t* mrow = mask + (size_t)y * mw;
+        for (int x = 0; x < mw; ++x) {
+            int cov = mrow[x];
+            if (cov <= 0) continue;
+            int tx = dx + x;
+            if (tx < 0 || tx >= bmp.w) continue;
+            int sa = cov * opacity / 255;
+            if (sa <= 0) continue;
+            uint8_t* dp = &bmp.bgra[((size_t)ty * bmp.w + tx) * 4];
+            if (sa >= 255) {
+                dp[0] = cb;
+                dp[1] = cg;
+                dp[2] = cr;
+                dp[3] = 255;
+            } else {
+                int da = dp[3];
+                int oa = sa + da * (255 - sa) / 255;
+                int inv = 255 - sa;
+                dp[0] = (uint8_t)((cb * sa + dp[0] * da * inv / 255) / (oa ? oa : 1));
+                dp[1] = (uint8_t)((cg * sa + dp[1] * da * inv / 255) / (oa ? oa : 1));
+                dp[2] = (uint8_t)((cr * sa + dp[2] * da * inv / 255) / (oa ? oa : 1));
+                dp[3] = (uint8_t)oa;
+            }
+        }
+    }
+}
+
+// 袋文字/描边掩码：对字形 alpha 做半径 radius 的圆形最大值膨胀（近似 KiriKiri TVPChBlurCopy）
+void dilate_mask(const KrkrGlyph& g, int radius, int level, std::vector<uint8_t>& out, int& ow, int& oh) {
+    int wd = radius < 1 ? 1 : radius;
+    ow = g.width + wd * 2;
+    oh = g.height + wd * 2;
+    out.assign((size_t)ow * oh, 0);
+    int scale = level >= 128 ? 255 : (level <= 0 ? 255 : level * 2);
+    if (scale > 255) scale = 255;
+    std::vector<std::pair<int, int>> offs;
+    for (int dy = -wd; dy <= wd; ++dy)
+        for (int dx = -wd; dx <= wd; ++dx)
+            if (dx * dx + dy * dy <= wd * wd) offs.emplace_back(dx, dy);
+    for (int y = 0; y < oh; ++y) {
+        for (int x = 0; x < ow; ++x) {
+            int best = 0;
+            for (auto& o : offs) {
+                int sx = x - wd + o.first, sy = y - wd + o.second;
+                if (sx < 0 || sy < 0 || sx >= g.width || sy >= g.height) continue;
+                int v = g.alpha[(size_t)sy * g.width + sx];
+                if (v > best) best = v;
+            }
+            out[(size_t)y * ow + x] = (uint8_t)(best * scale / 255);
+        }
+    }
 }
 
 // 确保 Layer 的位图与 imageWidth/imageHeight（或 width/height）一致；尺寸变化时保留重叠区域
@@ -115,6 +223,43 @@ std::shared_ptr<KrkrBitmap> ensure_layer_bmp(Vm& v, const Value& tv, const std::
 }
 
 }  // namespace
+
+const KrkrGlyph* KrkrHost::fetch_glyph(uint32_t cp, const std::string& face, int height, bool bold, bool italic,
+                                       bool antialias) {
+    if (height <= 0) height = 24;
+    if (height > 512) height = 512;
+    char kb[64];
+    std::snprintf(kb, sizeof kb, "\x1f%d\x1f%d%d%d\x1f%u", height, (int)bold, (int)italic, (int)antialias, (unsigned)cp);
+    std::string key = face;
+    key += kb;
+    auto it = glyph_cache_.find(key);
+    if (it != glyph_cache_.end()) return &it->second;
+    KrkrGlyph g;
+    bool ok = false;
+    if (glyph_raster_) ok = glyph_raster_(cp, face, height, bold, italic, antialias, g);
+    if (!ok || g.width <= 0 || g.height <= 0 || g.alpha.size() < (size_t)g.width * g.height) {
+        // 无光栅器/缺字形：保留 advance（若光栅器给出），否则按等宽近似
+        if (!ok) g = KrkrGlyph{};
+        g.width = g.height = 0;
+        g.alpha.clear();
+    }
+    if (g.advance <= 0) g.advance = is_wide_codepoint(cp) ? height : (height + 1) / 2;
+    if (g.ascent <= 0) g.ascent = (int)(height * 0.88);
+    auto res = glyph_cache_.emplace(std::move(key), std::move(g));
+    return &res.first->second;
+}
+
+int KrkrHost::measure_text_width(const std::string& utf8, const std::string& face, int height, bool bold,
+                                 bool italic, bool antialias) {
+    int w = 0;
+    for (size_t i = 0; i < utf8.size();) {
+        uint32_t cp = next_codepoint(utf8, i);
+        if (cp == '\n' || cp == '\r') continue;
+        const KrkrGlyph* g = fetch_glyph(cp, face, height, bold, italic, antialias);
+        w += g->advance;
+    }
+    return w;
+}
 
 void KrkrHost::register_graphics_natives() {
     // ---------------- Bitmap ----------------
@@ -256,6 +401,10 @@ void KrkrHost::register_graphics_natives() {
         set_prop(tv.o.get(), "hasImage", I(0));
         set_prop(tv.o.get(), "nodeVisible", I(1));
         set_prop(tv.o.get(), "nodeEnabled", I(1));
+        set_prop(tv.o.get(), "enabled", I(1));  // 原生 Layer.enabled（nodeEnabled 的别名，ButtonLayer 依赖）
+        set_prop(tv.o.get(), "focusable", I(0));
+        set_prop(tv.o.get(), "hitType", I(0));
+        set_prop(tv.o.get(), "hitThreshold", I(0));
         set_prop(tv.o.get(), "showMode", I(0));
         set_prop(tv.o.get(), "name", S(""));
         set_prop(tv.o.get(), "id", I(0));
@@ -303,9 +452,39 @@ void KrkrHost::register_graphics_natives() {
         auto it = h->layers_.find(id);
         return it == h->layers_.end() ? nullptr : it->second;
     };
+    // setPos(left, top, width=void, height=void)：KiriKiri 允许同时设置尺寸（KAGLayer.assignImages 传 4 个参数）
     vm_.define_native_method(layer_cls, "setPos", [](Vm& v, const Value& tv, std::vector<Value>& a) {
         set_prop(tv.o.get(), "left", a.size() > 0 ? a[0] : I(0));
         set_prop(tv.o.get(), "top", a.size() > 1 ? a[1] : I(0));
+        if (a.size() > 2 && !a[2].isVoid()) set_prop(tv.o.get(), "width", a[2]);
+        if (a.size() > 3 && !a[3].isVoid()) set_prop(tv.o.get(), "height", a[3]);
+        return Value::void_();
+    });
+    vm_.define_native_method(layer_cls, "setImagePos", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        if (a.size() > 0) set_prop(tv.o.get(), "imageLeft", a[0]);
+        if (a.size() > 1) set_prop(tv.o.get(), "imageTop", a[1]);
+        return Value::void_();
+    });
+    // finalize：从父图层摘除并失效（KAG 的 invalidate linkObject / 重建按钮依赖此行为）
+    vm_.define_native_method(layer_cls, "finalize", [](Vm& v, const Value& tv, std::vector<Value>&) {
+        auto* h = host_of(v);
+        int id = (int)v.get_property(tv, "host_id").asInt();
+        auto it = h->layers_.find(id);
+        if (it == h->layers_.end()) return Value::void_();
+        auto l = it->second;
+        if (l->parent) {
+            auto& ch = l->parent->children;
+            ch.erase(std::remove(ch.begin(), ch.end(), l), ch.end());
+        }
+        auto& rl = h->root_layers_;
+        rl.erase(std::remove(rl.begin(), rl.end(), l), rl.end());
+        if (h->primary_layer_ == l) h->primary_layer_.reset();
+        if (h->capture_owner_ == l) h->capture_owner_.reset();
+        if (h->hover_layer_ == l) h->hover_layer_.reset();
+        l->parent.reset();
+        l->children.clear();
+        l->tjs.reset();
+        h->layers_.erase(it);
         return Value::void_();
     });
     vm_.define_native_method(layer_cls, "setSize", [](Vm& v, const Value& tv, std::vector<Value>& a) {
@@ -386,44 +565,108 @@ void KrkrHost::register_graphics_natives() {
         return Value::void_();
     });
     vm_.define_native_method(layer_cls, "fillRect", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
+        // dfMask(2) / dfProvince(3)：只作用于遮罩/领域图，不影响主图像
+        int face = (int)prop_num(tv.o, "face", 0);
+        if (std::getenv("VG_TRACE_LAYER"))
+            std::fprintf(stderr, "[fillRect] id=%d face=%d x=%lld y=%lld w=%lld h=%lld color=%08llx\n",
+                         (int)v.get_property(tv, "host_id").asInt(), face, (long long)arg_i(a, 0),
+                         (long long)arg_i(a, 1), (long long)arg_i(a, 2), (long long)arg_i(a, 3),
+                         (unsigned long long)(uint32_t)arg_i(a, 4));
+        if (face == 2 || face == 3) return Value::void_();
         auto l = layer_of(v, tv);
         auto bmp = ensure_layer_bmp(v, tv, l);
         if (!bmp) return Value::void_();
-        // 颜色格式：0xAARRGGBB（KiriKiri 格式）
-        fill_rect(*bmp, (int)arg_i(a, 0), (int)arg_i(a, 1), (int)arg_i(a, 2), (int)arg_i(a, 3), (uint32_t)arg_i(a, 4),
-                  (int)arg_i(a, 5, 255));
+        // 颜色格式：0xAARRGGBB（KiriKiri 格式），直接替换像素
+        fill_rect_replace(*bmp, (int)arg_i(a, 0), (int)arg_i(a, 1), (int)arg_i(a, 2), (int)arg_i(a, 3),
+                          (uint32_t)arg_i(a, 4));
         return Value::void_();
     });
     vm_.define_native_method(layer_cls, "colorRect", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
+        int face = (int)prop_num(tv.o, "face", 0);
+        if (std::getenv("VG_TRACE_LAYER"))
+            std::fprintf(stderr, "[colorRect] id=%d face=%d x=%lld y=%lld w=%lld h=%lld color=%08llx op=%lld\n",
+                         (int)v.get_property(tv, "host_id").asInt(), face, (long long)arg_i(a, 0),
+                         (long long)arg_i(a, 1), (long long)arg_i(a, 2), (long long)arg_i(a, 3),
+                         (unsigned long long)(uint32_t)arg_i(a, 4), (long long)arg_i(a, 5, 255));
+        if (face == 2 || face == 3) return Value::void_();
         auto l = layer_of(v, tv);
         auto bmp = ensure_layer_bmp(v, tv, l);
         if (!bmp) return Value::void_();
-        // colorRect(x,y,w,h,color)：按 alpha 混合覆盖（color 为 0xAARRGGBB）
+        // colorRect(x,y,w,h,color,opacity=255)：按 opacity 混合 RGB（color 为 0xRRGGBB）
         uint32_t color = (uint32_t)arg_i(a, 4);
-        int alpha = (int)((color >> 24) & 0xFF);
-        fill_rect(*bmp, (int)arg_i(a, 0), (int)arg_i(a, 1), (int)arg_i(a, 2), (int)arg_i(a, 3), color, alpha);
+        int opacity = a.size() > 5 ? (int)arg_i(a, 5, 255) : 255;
+        fill_rect(*bmp, (int)arg_i(a, 0), (int)arg_i(a, 1), (int)arg_i(a, 2), (int)arg_i(a, 3), color, opacity);
         return Value::void_();
     });
-    auto layer_font_height = [](Vm& v, const Value& tv) -> int {
+    auto layer_font_spec = [](Vm& v, const Value& tv) -> KrkrFontSpec {
         Value f = v.get_property(tv, "font");
-        int h = 24;
-        if (f.isObj()) {
-            h = (int)v.get_property(f, "height").asInt();
-            if (h < 0) h = -h;
-            if (h <= 0) h = 24;
-        }
-        return h;
+        if (f.isObj()) return font_spec_of(f.o);
+        return KrkrFontSpec{};
     };
-    vm_.define_native_method(layer_cls, "drawText", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        // 文字渲染待接入字体光栅（先忽略绘制，保持流程可运行；排版度量由 Font.getTextWidth 提供）
+    // drawText(x, y, text, color, opacity=255, aa=true, shadowlevel=0, shadowcolor=0, shadowwidth=0, shadowofsx=0, shadowofsy=0)
+    // 语义对照 krkr2 tTJSNI_BaseLayer::DrawText：y 为行顶，基线在 y+ascent；shadowlevel=255&&width==0 为普通阴影，
+    // 其余非 0 为袋文字（按 width 半径膨胀的描边/模糊掩码）。
+    vm_.define_native_method(layer_cls, "drawText", [layer_of, layer_font_spec](Vm& v, const Value& tv, std::vector<Value>& a) {
+        if (a.size() < 4) return Value::void_();
+        int face = (int)prop_num(tv.o, "face", 0);
+        if (face == 2 || face == 3) return Value::void_();  // dfMask / dfProvince 不影响主图像
+        auto l = layer_of(v, tv);
+        auto bmp = ensure_layer_bmp(v, tv, l);
+        if (!bmp) return Value::void_();
+        int x = (int)arg_i(a, 0), y = (int)arg_i(a, 1);
+        std::string text = a[2].asString();
+        uint32_t color = (uint32_t)arg_i(a, 3) & 0xFFFFFFu;
+        int opacity = a.size() > 4 ? (int)arg_i(a, 4, 255) : 255;
+        if (opacity <= 0) return Value::void_();
+        if (opacity > 255) opacity = 255;
+        bool aa = a.size() > 5 ? a[5].truthy() : true;
+        int shlevel = a.size() > 6 ? (int)arg_i(a, 6, 0) : 0;
+        uint32_t shcolor = a.size() > 7 ? ((uint32_t)arg_i(a, 7, 0) & 0xFFFFFFu) : 0;
+        int shwidth = a.size() > 8 ? (int)arg_i(a, 8, 0) : 0;
+        int shofsx = a.size() > 9 ? (int)arg_i(a, 9, 0) : 0;
+        int shofsy = a.size() > 10 ? (int)arg_i(a, 10, 0) : 0;
+        KrkrFontSpec fs = layer_font_spec(v, tv);
+        auto* h = host_of(v);
+        if (std::getenv("VG_TRACE_TEXT"))
+            std::fprintf(stderr, "[drawText] layer=%d face='%s' h=%d bold=%d x=%d y=%d color=%06x op=%d shl=%d shw=%d text='%s' bmp=%dx%d\n",
+                         (int)v.get_property(tv, "host_id").asInt(), fs.face.c_str(), fs.height, (int)fs.bold, x, y,
+                         color, opacity, shlevel, shwidth, text.c_str(), bmp->w, bmp->h);
+        int pen = x;
+        std::vector<uint8_t> outline;
+        for (size_t i = 0; i < text.size();) {
+            uint32_t cp = next_codepoint(text, i);
+            if (cp == '\n' || cp == '\r') continue;
+            const KrkrGlyph* g = h->fetch_glyph(cp, fs.face, fs.height, fs.bold, fs.italic, aa);
+            if (std::getenv("VG_TRACE_TEXT"))
+                std::fprintf(stderr, "[drawText]   cp=%04x glyph=%dx%d origin=(%d,%d) adv=%d asc=%d alpha=%zu\n",
+                             (unsigned)cp, g->width, g->height, g->origin_x, g->origin_y, g->advance, g->ascent, g->alpha.size());
+            if (g->width > 0 && g->height > 0 && !g->alpha.empty()) {
+                int gx = pen + g->origin_x, gy = y + g->origin_y;
+                if (shlevel != 0) {
+                    if (shlevel == 255 && shwidth == 0) {
+                        blend_mask(*bmp, gx + shofsx, gy + shofsy, g->alpha.data(), g->width, g->height, shcolor, opacity);
+                    } else {
+                        int ow = 0, oh = 0;
+                        dilate_mask(*g, std::abs(shwidth), shlevel, outline, ow, oh);
+                        int wd = shwidth < 0 ? -shwidth : shwidth;
+                        if (wd < 1) wd = 1;
+                        blend_mask(*bmp, gx - wd + shofsx, gy - wd + shofsy, outline.data(), ow, oh, shcolor, opacity);
+                    }
+                }
+                blend_mask(*bmp, gx, gy, g->alpha.data(), g->width, g->height, color, opacity);
+            }
+            pen += g->advance;
+        }
         return Value::void_();
     });
-    vm_.define_native_method(layer_cls, "getTextWidth", [layer_font_height](Vm& v, const Value& tv, std::vector<Value>& a) {
+    vm_.define_native_method(layer_cls, "getTextWidth", [layer_font_spec](Vm& v, const Value& tv, std::vector<Value>& a) {
         if (a.empty()) return I(0);
-        return I((int64_t)approx_text_width(a[0].asString(), layer_font_height(v, tv)));
+        KrkrFontSpec fs = layer_font_spec(v, tv);
+        return I((int64_t)host_of(v)->measure_text_width(a[0].asString(), fs.face, fs.height, fs.bold, fs.italic,
+                                                         fs.antialias));
     });
-    vm_.define_native_method(layer_cls, "getTextHeight", [layer_font_height](Vm& v, const Value& tv, std::vector<Value>& a) {
-        return I((int64_t)layer_font_height(v, tv));
+    vm_.define_native_method(layer_cls, "getTextHeight", [layer_font_spec](Vm& v, const Value& tv, std::vector<Value>& a) {
+        return I((int64_t)layer_font_spec(v, tv).height);
     });
     vm_.define_native_method(layer_cls, "copyRect", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
         auto l = layer_of(v, tv);
@@ -473,11 +716,24 @@ void KrkrHost::register_graphics_natives() {
     vm_.define_native_method(layer_cls, "focus", [](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "bringToFront", [](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "bringToBack", [](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
-    vm_.define_native_method(layer_cls, "beginTransition", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        // beginTransition(method, withchildren, src, elm)：暂不实现动画，立即完成转场并回调 onTransitionCompleted
+    vm_.define_native_method(layer_cls, "beginTransition", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
+        // beginTransition(method, withchildren, src, elm)：不渲染过渡动画，立即完成转场：
+        // 1) 有 src 时执行原生 Exchange（交换两图层在树中的位置、可见性与坐标，withchildren 时连同子层归属一起交换）
+        // 2) 回调 onTransitionCompleted（KAG 在其内部交换 fore/back 字典与名字）
         Value src = a.size() > 2 ? a[2] : Value::void_();
         if (std::getenv("VG_TRACE_KAG_TAGS"))
             std::fprintf(stderr, "[layer] beginTransition args=%zu srcObj=%d\n", a.size(), (int)(src.isObj()));
+        bool with_children = a.size() > 1 ? a[1].truthy() : true;
+        auto self = layer_of(v, tv);
+        std::shared_ptr<KrkrLayer> src_layer;
+        if (src.isObj()) {
+            int sid = (int)v.get_property(src, "host_id").asInt();
+            auto it = host_of(v)->layers_.find(sid);
+            if (it != host_of(v)->layers_.end()) src_layer = it->second;
+        }
+        if (self && src_layer && self != src_layer) {
+            host_of(v)->exchange_layers(self, src_layer, with_children);
+        }
         Value m = v.get_property(tv, "onTransitionCompleted");
         if (m.isObj() && (m.o->func || m.o->native)) {
             try {
@@ -568,10 +824,10 @@ void KrkrHost::register_graphics_natives() {
                           "getGlyphDrawRect", "getLayerAt", "getList", "getMaskPixel", "getProvincePixel",
                           "independMainImage", "independProvinceImage", "light", "mapPrerenderedFont",
                           "moveBefore", "moveBehind", "pileRect", "piledCopy", "releaseCapture", "releaseTouchCapture",
-                          "removeMode", "saveLayerImage", "setAttentionPos", "setCursorPos", "setImagePos",
+                          "removeMode", "saveLayerImage", "setAttentionPos", "setCursorPos",
                           "setMainPixel", "setMaskPixel", "setProvincePixel", "stretchBlend", "stretchCopy",
                           "stretchPile", "unmapPrerenderedFont", "onBeforeFocus", "onBlur", "onClick",
-                          "onDoubleClick", "onFocus", "onHitTest", "onKeyDown", "onKeyPress", "onKeyUp",
+                          "onDoubleClick", "onFocus", "onKeyDown", "onKeyPress", "onKeyUp",
                           "onMouseDown", "onMouseEnter", "onMouseLeave", "onMouseMove", "onMouseUp",
                           "onMouseWheel", "onMultiTouch", "onNodeDisabled", "onNodeEnabled", "onPaint",
                           "onSearchNextFocusable", "onSearchPrevFocusable", "onTouchDown", "onTouchMove",
@@ -579,6 +835,10 @@ void KrkrHost::register_graphics_natives() {
                           "onFadeCompleted", "onStatusChanged"}) {
         vm_.define_native_method(layer_cls, m, [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     }
+    // 原生 Layer.onHitTest(x, y, b)：返回 b（KAG3 子类 `return super.onHitTest(x, y, b)` 依赖此语义）
+    vm_.define_native_method(layer_cls, "onHitTest", [](Vm& v, const Value&, std::vector<Value>& a) {
+        return a.size() > 2 ? a[2] : Value::integer(1);
+    });
     vm_.set_global("Layer", Value::object(layer_cls));
 
     // ---------------- Window ----------------
@@ -594,15 +854,10 @@ void KrkrHost::register_graphics_natives() {
         set_prop(tv.o.get(), "visible", I(1));
         set_prop(tv.o.get(), "left", I(0));
         set_prop(tv.o.get(), "top", I(0));
-        // 窗口自带的根图层（Window.primaryLayer）：KiriKiri 的 Window 构造即创建主图层
+        // KiriKiri 的 Window 本身不创建图层：第一个 parent=null 的 new Layer(win, null) 成为主图层
+        // （KAG3 的 fore.base），Window.primaryLayer 指向它
         set_prop(tv.o.get(), "primaryLayer", Value::void_());
         set_prop(tv.o.get(), "focusedLayer", Value::void_());
-        Value layer_cls_v = v.get_global("Layer");
-        if (layer_cls_v.isObj() && layer_cls_v.o->is_class) {
-            Value lv = v.new_instance(layer_cls_v.o, {tv, Value::void_()});
-            set_prop(lv.o.get(), "width", I(w));
-            set_prop(lv.o.get(), "height", I(hh));
-        }
         // 窗口菜单（KAG3 的 menu.add(...) 用）
         Value mi_cls = v.get_global("MenuItem");
         if (mi_cls.isObj() && mi_cls.o->is_class) {
@@ -626,15 +881,12 @@ void KrkrHost::register_graphics_natives() {
         // 原生静态属性 Window.mainWindow 指向最近创建的窗口（KAG 脚本直接访问 Window.mainWindow.setSize 等）
         Value wcls = v.get_global("Window");
         if (wcls.isObj()) set_prop(wcls.o.get(), "mainWindow", tv);
+        h->main_window_ = tv.o;
         return Value::void_();
     });
+    // KiriKiri 的 Window.add 只是把对象登记到窗口的对象表（用于 compact 等），不改变图层树：
+    // KAG 的图层在 new Layer(win, parent) 时已挂到父层/主层，这里保持无操作。
     vm_.define_native_method(win_cls, "add", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        if (a.empty() || !a[0].isObj()) return Value::void_();
-        Value pl = v.get_property(tv, "primaryLayer");
-        if (pl.isObj() && pl.o) {
-            Value m = v.get_property(pl, "add");
-            if (m.isObj() && (m.o->func || m.o->native)) v.call_method(pl, "add", {a[0]});
-        }
         return Value::void_();
     });
     vm_.define_native_method(win_cls, "remove", [](Vm& v, const Value& tv, std::vector<Value>& a) {
@@ -646,25 +898,52 @@ void KrkrHost::register_graphics_natives() {
         set_prop(tv.o.get(), "top", a.size() > 1 ? a[1] : I(0));
         return Value::void_();
     });
-    vm_.define_native_method(win_cls, "setSize", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        int w = (int)arg_i(a, 0, 1280), hh = (int)arg_i(a, 1, 720);
+    // 窗口尺寸变更：同步 TJS 属性、主图层尺寸与宿主输出帧尺寸（KAG3 在构造时按 scWidth/scHeight 调用 setInnerSize）
+    auto apply_win_size = [](Vm& v, const Value& tv, int w, int hh) {
+        if (w <= 0 || hh <= 0) return;
         set_prop(tv.o.get(), "width", I(w));
         set_prop(tv.o.get(), "height", I(hh));
+        set_prop(tv.o.get(), "innerWidth", I(w));
+        set_prop(tv.o.get(), "innerHeight", I(hh));
+        set_prop(tv.o.get(), "scWidth", I(w));
+        set_prop(tv.o.get(), "scHeight", I(hh));
         Value pl = v.get_property(tv, "primaryLayer");
         if (pl.isObj()) {
             set_prop(pl.o.get(), "width", I(w));
             set_prop(pl.o.get(), "height", I(hh));
+            int pid = (int)v.get_property(pl, "host_id").asInt();
+            auto* h = host_of(v);
+            auto it = h->layers_.find(pid);
+            if (it != h->layers_.end()) {
+                it->second->w = w;
+                it->second->h = hh;
+            }
         }
         auto* h = host_of(v);
         h->win_w_ = w;
         h->win_h_ = hh;
+    };
+    vm_.define_native_method(win_cls, "setInnerSize", [apply_win_size](Vm& v, const Value& tv, std::vector<Value>& a) {
+        apply_win_size(v, tv, (int)arg_i(a, 0, 0), (int)arg_i(a, 1, 0));
         return Value::void_();
     });
-    vm_.define_native_method(win_cls, "setInnerSize", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+    vm_.define_native_method(win_cls, "setSize", [apply_win_size](Vm& v, const Value& tv, std::vector<Value>& a) {
+        apply_win_size(v, tv, (int)arg_i(a, 0, 0), (int)arg_i(a, 1, 0));
+        return Value::void_();
+    });
+    vm_.define_native_method(win_cls, "getInnerSize", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto r = v.make_object("Rect");
+        set_prop(r.get(), "left", I(0));
+        set_prop(r.get(), "top", I(0));
+        set_prop(r.get(), "right", I((int64_t)prop_num(tv.o, "width", 0)));
+        set_prop(r.get(), "bottom", I((int64_t)prop_num(tv.o, "height", 0)));
+        return Value::object(r);
+    });
+    vm_.define_native_method(win_cls, "setZoom", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        if (!a.empty()) set_prop(tv.o.get(), "zoom", a[0]);
         return Value::void_();
     });
     vm_.define_native_method(win_cls, "hideMouseCursor", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
-    vm_.define_native_method(win_cls, "setZoom", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(win_cls, "close", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(win_cls, "showModal", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(win_cls, "bringToFront", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
@@ -677,8 +956,7 @@ void KrkrHost::register_graphics_natives() {
                           "setMinSize", "findFullScreenCandidates", "registerMessageReceiver", "getTouchPoint",
                           "getTouchVelocity", "getMouseVelocity", "resetMouseVelocity",
                           "registerExEvent", "unregisterExEvent", "maximize", "minimize", "restore", "resetWindowIcon",
-                          "setInnerSize", "setZoom", "setPos", "setSize", "getInnerSize", "getZoom", "setFullScreen",
-                          "setBorderStyle", "update"}) {
+                          "setFullScreen", "setBorderStyle"}) {
         vm_.define_native_method(win_cls, m, [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     }
     vm_.set_global("Window", Value::object(win_cls));
@@ -758,7 +1036,10 @@ void KrkrHost::register_graphics_natives() {
         if (!kp) return Value::void_();
         kp_pull(v, tv, *kp);
         Value r = kp->get_next_tag();
-        if (std::getenv("VG_TRACE_KAG_TAGS")) {
+        const char* tag_from = std::getenv("VG_TRACE_KAG_FROM");
+        bool trace_tag = std::getenv("VG_TRACE_KAG_TAGS") != nullptr &&
+                         (!tag_from || (uint64_t)std::strtoull(tag_from, nullptr, 10) <= host_of(v)->frame_no_);
+        if (trace_tag) {
             if (r.isObj()) {
                 Value tn = v.get_property(r, "tagname");
                 Value tx = v.get_property(r, "text");
@@ -921,30 +1202,54 @@ void KrkrHost::register_graphics_natives() {
         return Value::void_();
     });
     auto font_height = [](Vm& v, const Value& tv) -> int {
-        int h = (int)v.get_property(tv, "height").asInt();
-        if (h < 0) h = -h;
-        if (h <= 0) h = 24;
-        return h;
+        return font_spec_of(tv.o).height;
     };
-    vm_.define_native_method(font, "getTextWidth", [font_height](Vm& v, const Value& tv, std::vector<Value>& a) {
+    vm_.define_native_method(font, "getTextWidth", [](Vm& v, const Value& tv, std::vector<Value>& a) {
         if (a.empty()) return I(0);
-        return I((int64_t)approx_text_width(a[0].asString(), font_height(v, tv)));
+        KrkrFontSpec fs = font_spec_of(tv.o);
+        return I((int64_t)host_of(v)->measure_text_width(a[0].asString(), fs.face, fs.height, fs.bold, fs.italic,
+                                                         fs.antialias));
     });
     vm_.define_native_method(font, "getTextHeight", [font_height](Vm& v, const Value& tv, std::vector<Value>& a) {
         return I((int64_t)font_height(v, tv));
     });
     for (const char* m : {"getEscWidthX", "getEscWidthY", "getEscHeightX", "getEscHeightY"}) {
-        vm_.define_native_method(font, m, [font_height](Vm& v, const Value& tv, std::vector<Value>& a) {
+        vm_.define_native_method(font, m, [](Vm& v, const Value& tv, std::vector<Value>& a) {
             if (a.empty()) return I(0);
-            return I((int64_t)approx_text_width(a[0].asString(), font_height(v, tv)));
+            KrkrFontSpec fs = font_spec_of(tv.o);
+            return I((int64_t)host_of(v)->measure_text_width(a[0].asString(), fs.face, fs.height, fs.bold, fs.italic,
+                                                             fs.antialias));
         });
     }
     vm_.define_native_method(font, "getGlyphDrawRect", [](Vm& v, const Value& tv, std::vector<Value>& a) {
         auto r = v.make_object("Rect");
-        set_prop(r.get(), "left", I(0));
-        set_prop(r.get(), "top", I(0));
-        set_prop(r.get(), "right", I(0));
-        set_prop(r.get(), "bottom", I(0));
+        int left = 0, top = 0, right = 0, bottom = 0;
+        if (!a.empty()) {
+            KrkrFontSpec fs = font_spec_of(tv.o);
+            std::string text = a[0].asString();
+            auto* h = host_of(v);
+            int pen = 0;
+            bool first = true;
+            for (size_t i = 0; i < text.size();) {
+                uint32_t cp = next_codepoint(text, i);
+                if (cp == '\n' || cp == '\r') continue;
+                const KrkrGlyph* g = h->fetch_glyph(cp, fs.face, fs.height, fs.bold, fs.italic, fs.antialias);
+                if (g->width > 0 && g->height > 0) {
+                    int l = pen + g->origin_x, t = g->origin_y, rr = l + g->width, bb = t + g->height;
+                    if (first) {
+                        left = l; top = t; right = rr; bottom = bb; first = false;
+                    } else {
+                        left = std::min(left, l); top = std::min(top, t);
+                        right = std::max(right, rr); bottom = std::max(bottom, bb);
+                    }
+                }
+                pen += g->advance;
+            }
+        }
+        set_prop(r.get(), "left", I(left));
+        set_prop(r.get(), "top", I(top));
+        set_prop(r.get(), "right", I(right));
+        set_prop(r.get(), "bottom", I(bottom));
         return Value::object(r);
     });
     vm_.set_global("Font", Value::object(font));
@@ -988,6 +1293,12 @@ bool KrkrHost::run_startup(std::string* err) {
 
 void KrkrHost::tick(uint64_t now_ms) {
     now_ms_ = now_ms;
+    ++frame_no_;
+    auto trace_on = [this]() {
+        if (!std::getenv("VG_TRACE_KAG_TAGS")) return false;
+        const char* from = std::getenv("VG_TRACE_KAG_FROM");
+        return !from || (uint64_t)std::strtoull(from, nullptr, 10) <= frame_no_;
+    };
     // AsyncTrigger：派发上一帧 trigger() 排队的回调
     if (!pending_async_.empty()) {
         std::vector<Value> q;
@@ -997,7 +1308,7 @@ void KrkrHost::tick(uint64_t now_ms) {
             if (!tv.isObj()) continue;
             if (!vm_.get_property(tv, "enabled").truthy()) continue;
             Value act = vm_.get_property(tv, "action");
-            if (std::getenv("VG_TRACE_KAG_TAGS"))
+            if (trace_on())
                 std::fprintf(stderr, "[async] fire act=%d at %llu\n", (int)(act.isObj() && act.o->func), (unsigned long long)now_ms);
             if (!(act.isObj() && (act.o->func || act.o->native))) continue;
             try {
@@ -1026,7 +1337,7 @@ void KrkrHost::tick(uint64_t now_ms) {
             if (interval < 0) interval = 0;
             if (en && !prev) timer_next_[id] = now_ms + (uint64_t)interval;
             timer_prev_enabled_[id] = en;
-            if (std::getenv("VG_TRACE_KAG_TAGS"))
+            if (trace_on())
                 std::fprintf(stderr, "[timer] state id=%d en=%d interval=%lld at %llu\n", id, (int)en, (long long)interval,
                              (unsigned long long)now_ms);
             if (!en) continue;
@@ -1034,10 +1345,10 @@ void KrkrHost::tick(uint64_t now_ms) {
             uint64_t due = it != timer_next_.end() ? it->second : now_ms;
             if (now_ms < due) continue;
             timer_next_[id] = now_ms + (uint64_t)std::max<int64_t>(1, interval);
-            if (std::getenv("VG_TRACE_KAG_TAGS"))
+            if (trace_on())
                 std::fprintf(stderr, "[timer] fire id=%d interval=%lld at %llu\n", id, (long long)interval, (unsigned long long)now_ms);
             Value act = vm_.get_property(tv, "action");
-            if (std::getenv("VG_TRACE_KAG_TAGS"))
+            if (trace_on())
                 std::fprintf(stderr, "[async] fire act=%d at %llu\n", (int)(act.isObj() && act.o->func), (unsigned long long)now_ms);
             if (!(act.isObj() && (act.o->func || act.o->native))) continue;
             try {
@@ -1087,7 +1398,10 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
                             int parent_opacity) {
     if (!layer || !layer->tjs) return;
     auto& o = layer->tjs;
-    if (std::getenv("VG_TRACE_RENDER"))
+    const char* trace_frame = std::getenv("VG_TRACE_RENDER_FRAME");
+    bool trace_render = std::getenv("VG_TRACE_RENDER") != nullptr &&
+                        (!trace_frame || (uint64_t)std::strtoull(trace_frame, nullptr, 10) == frame_no_);
+    if (trace_render)
     {
         int nz = 0;
         uint32_t sample = 0;
@@ -1096,9 +1410,11 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
                 if (layer->bmp->bgra[k]) ++nz;
             if (layer->bmp->bgra.size() >= 4) std::memcpy(&sample, layer->bmp->bgra.data(), 4);
         }
-        std::fprintf(stderr, "[render] layer id=%d visible=%d isPrim=%d opacity=%d left=%d top=%d bmp=%dx%d nz=%d sample=%08x children=%zu\n",
-                     layer->id, (int)prop_num(o, "visible", 1), (int)prop_num(o, "isPrimary", 0),
+        std::string nm = prop_str(o, "name", "");
+        std::fprintf(stderr, "[render] f=%llu layer id=%d name='%s' visible=%d isPrim=%d opacity=%d left=%d top=%d type=%d bmp=%dx%d nz=%d sample=%08x children=%zu\n",
+                     (unsigned long long)frame_no_, layer->id, nm.c_str(), (int)prop_num(o, "visible", 1), (int)prop_num(o, "isPrimary", 0),
                      (int)prop_num(o, "opacity", 255), (int)prop_num(o, "left", 0), (int)prop_num(o, "top", 0),
+                     (int)prop_num(o, "type", 1),
                      layer->bmp ? layer->bmp->w : 0, layer->bmp ? layer->bmp->h : 0, nz, sample,
                      layer->children.size());
     }
@@ -1112,27 +1428,40 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
     int ly = off_y + (int)prop_num(o, "top", 0);
     if (layer->bmp && layer->bmp->w > 0 && layer->bmp->h > 0) {
         auto& src = *layer->bmp;
-        for (int y = 0; y < src.h; ++y) {
-            int ty = ly + y;
-            if (ty < 0 || ty >= frame.height) continue;
-            for (int x = 0; x < src.w; ++x) {
-                int tx = lx + x;
-                if (tx < 0 || tx >= frame.width) continue;
-                const uint8_t* sp = &src.bgra[((size_t)y * src.w + x) * 4];
-                int sa = sp[3] * opacity / 255;
-                if (sa <= 0) continue;
-                uint8_t* dp = &frame.rgba[((size_t)ty * frame.width + tx) * 4];
-                if (sa >= 255) {
-                    dp[0] = sp[2];
-                    dp[1] = sp[1];
-                    dp[2] = sp[0];
-                    dp[3] = 255;
-                } else {
-                    int inv = 255 - sa;
-                    dp[0] = (uint8_t)((sp[2] * sa + dp[0] * inv) / 255);
-                    dp[1] = (uint8_t)((sp[1] * sa + dp[1] * inv) / 255);
-                    dp[2] = (uint8_t)((sp[0] * sa + dp[2] * inv) / 255);
-                    dp[3] = 255;
+        // 图层可见区域：宽高 width×height，图像在图层内的偏移为 (imageLeft, imageTop)（通常 <=0）
+        int lw = (int)prop_num(o, "width", 0);
+        int lh = (int)prop_num(o, "height", 0);
+        if (lw <= 0) lw = src.w;
+        if (lh <= 0) lh = src.h;
+        int il = (int)prop_num(o, "imageLeft", 0);
+        int it = (int)prop_num(o, "imageTop", 0);
+        int x0 = std::max(0, il), x1 = std::min(lw, il + src.w);
+        int y0 = std::max(0, it), y1 = std::min(lh, it + src.h);
+        if (x0 < x1 && y0 < y1) {
+            for (int y = y0; y < y1; ++y) {
+                int sy = y - it;
+                int ty = ly + y;
+                if (ty < 0 || ty >= frame.height) continue;
+                const uint8_t* srow = &src.bgra[(size_t)sy * src.w * 4];
+                for (int x = x0; x < x1; ++x) {
+                    int tx = lx + x;
+                    if (tx < 0 || tx >= frame.width) continue;
+                    const uint8_t* sp = srow + (size_t)(x - il) * 4;
+                    int sa = sp[3] * opacity / 255;
+                    if (sa <= 0) continue;
+                    uint8_t* dp = &frame.rgba[((size_t)ty * frame.width + tx) * 4];
+                    if (sa >= 255) {
+                        dp[0] = sp[2];
+                        dp[1] = sp[1];
+                        dp[2] = sp[0];
+                        dp[3] = 255;
+                    } else {
+                        int inv = 255 - sa;
+                        dp[0] = (uint8_t)((sp[2] * sa + dp[0] * inv) / 255);
+                        dp[1] = (uint8_t)((sp[1] * sa + dp[1] * inv) / 255);
+                        dp[2] = (uint8_t)((sp[0] * sa + dp[2] * inv) / 255);
+                        dp[3] = 255;
+                    }
                 }
             }
         }
@@ -1147,40 +1476,271 @@ void KrkrHost::render(Frame& frame) {
     for (size_t i = 3; i < frame.rgba.size(); i += 4) frame.rgba[i] = 255;
     if (!root_layers_.empty()) {
         auto roots = root_layers_;
-        for (auto& l : roots) render_layer(l, frame, 0, 0, 255);
+        // 只渲染没有父图层的根层（已被 add 到其它层的根层由其父层递归绘制，避免重复混合）
+        for (auto& l : roots)
+            if (!l->parent) render_layer(l, frame, 0, 0, 255);
     } else if (primary_layer_) {
         render_layer(primary_layer_, frame, 0, 0, 255);
     }
 }
 
-// ============================================================ 输入
+// ============================================================ 转场图层交换
+
+void KrkrHost::exchange_layers(const std::shared_ptr<KrkrLayer>& a, const std::shared_ptr<KrkrLayer>& b,
+                               bool with_children) {
+    if (!a || !b || a == b || !a->tjs || !b->tjs) return;
+    auto get_prop_val = [](const std::shared_ptr<KrkrLayer>& l, const char* name) -> Value {
+        auto it = l->tjs->props.find(name);
+        return it == l->tjs->props.end() ? Value::void_() : it->second.value;
+    };
+    auto swap_prop = [&](const std::shared_ptr<KrkrLayer>& x, const std::shared_ptr<KrkrLayer>& y, const char* name) {
+        Value vx = get_prop_val(x, name), vy = get_prop_val(y, name);
+        set_prop(x->tjs.get(), name, vy);
+        set_prop(y->tjs.get(), name, vx);
+    };
+    if (!with_children) {
+        // 对应 krkr2 Swap：仅交换图层图像内容
+        std::swap(a->bmp, b->bmp);
+        for (const char* k : {"imageWidth", "imageHeight", "imageLeft", "imageTop", "hasImage", "type", "face"})
+            swap_prop(a, b, k);
+    } else {
+        auto pa = a->parent, pb = b->parent;
+        bool a_anc_b = false, b_anc_a = false;  // a 是 b 的祖先 / b 是 a 的祖先
+        for (auto p = pb; p; p = p->parent)
+            if (p == a) { a_anc_b = true; break; }
+        for (auto p = pa; p; p = p->parent)
+            if (p == b) { b_anc_a = true; break; }
+        auto detach = [this](const std::shared_ptr<KrkrLayer>& l) {
+            if (l->parent) {
+                auto& ch = l->parent->children;
+                ch.erase(std::remove(ch.begin(), ch.end(), l), ch.end());
+            } else {
+                auto& rl = root_layers_;
+                rl.erase(std::remove(rl.begin(), rl.end(), l), rl.end());
+            }
+            l->parent.reset();
+        };
+        auto attach = [this](const std::shared_ptr<KrkrLayer>& l, const std::shared_ptr<KrkrLayer>& p) {
+            l->parent = p;
+            if (p) p->children.push_back(l);
+            else root_layers_.push_back(l);
+        };
+        // krkr2 转场完成调用 Exchange(src)（keepchild 默认 false）：两个图层互换在树中的位置，
+        // 各自保留自己的子层（KAG 随后用 exchangeForeBack 交换 fore/back 字典，要求新 fore 对象
+        // 带着自己的子层出现在可见位置）。
+        detach(a);
+        detach(b);
+        if (a_anc_b) {
+            attach(b, pa);
+            attach(a, b);
+        } else if (b_anc_a) {
+            attach(a, pb);
+            attach(b, a);
+        } else {
+            attach(a, pb);
+            attach(b, pa);
+        }
+        // 同步 TJS 侧的 parent / children 属性
+        auto sync = [this](const std::shared_ptr<KrkrLayer>& l) {
+            if (!l || !l->tjs) return;
+            Value arr = Value::object(vm_.make_array());
+            for (auto& c : l->children)
+                if (c->tjs) arr.o->arr.push_back(Value::object(c->tjs));
+            set_prop(l->tjs.get(), "children", arr);
+            set_prop(l->tjs.get(), "parent", l->parent && l->parent->tjs ? Value::object(l->parent->tjs) : Value::void_());
+        };
+        sync(a);
+        sync(b);
+    }
+    // 交换可见性与坐标（krkr2: this->SetPosition(src 的位置); src->SetPosition(this 的位置); 交换 visible）
+    for (const char* k : {"left", "top", "visible"}) swap_prop(a, b, k);
+    // 主层（窗口 LayerManager 的 primary layer = 树根）更新
+    std::shared_ptr<KrkrLayer> new_root;
+    for (auto& l : root_layers_)
+        if (!l->parent) { new_root = l; break; }
+    if (new_root) {
+        primary_layer_ = new_root;
+        set_prop(new_root->tjs.get(), "isPrimary", I(1));
+        new_root->is_primary = true;
+        if (main_window_) set_prop(main_window_.get(), "primaryLayer", Value::object(new_root->tjs));
+        for (auto& l : root_layers_)
+            if (l != new_root && l->tjs) set_prop(l->tjs.get(), "isPrimary", I(0));
+        if (a != new_root && a->tjs) { set_prop(a->tjs.get(), "isPrimary", I(0)); a->is_primary = false; }
+        if (b != new_root && b->tjs) { set_prop(b->tjs.get(), "isPrimary", I(0)); b->is_primary = false; }
+    }
+}
+
+// ============================================================ 输入（对照 krkr2 LayerManager：命中测试 → 最前子层 → 事件）
+
+bool KrkrHost::hit_test_layer(const std::shared_ptr<KrkrLayer>& l, int lx, int ly) {
+    if (!l || !l->tjs) return false;
+    int hit_type = (int)prop_num(l->tjs, "hitType", 0);
+    int threshold = (int)prop_num(l->tjs, "hitThreshold", 0);
+    bool base = false;
+    if (hit_type == 0) {  // htMask
+        if (l->bmp && l->bmp->w > 0 && l->bmp->h > 0) {
+            int il = (int)prop_num(l->tjs, "imageLeft", 0), it = (int)prop_num(l->tjs, "imageTop", 0);
+            int px = lx - il, py = ly - it;
+            if (px >= 0 && py >= 0 && px < l->bmp->w && py < l->bmp->h) {
+                if (threshold <= 0) {
+                    base = true;
+                } else {
+                    int a = l->bmp->bgra[((size_t)py * l->bmp->w + px) * 4 + 3];
+                    base = a >= threshold;
+                }
+            }
+        } else {
+            int w = (int)prop_num(l->tjs, "width", 0), h = (int)prop_num(l->tjs, "height", 0);
+            if (lx >= 0 && ly >= 0 && lx < w && ly < h) base = threshold <= 0;
+        }
+    } else if (hit_type == 1) {  // htProvince：尚未维护 province 图
+        base = false;
+    } else {
+        base = true;
+    }
+    // TJS 子类覆盖的 onHitTest(x, y, b)（如 MessageLayer）返回最终命中结果
+    Value m = vm_.get_property(Value::object(l->tjs), "onHitTest");
+    if (m.isObj() && m.o->func) {
+        try {
+            Value r = vm_.call(m.o->func, Value::object(l->tjs), {I(lx), I(ly), I(base ? 1 : 0)});
+            if (std::getenv("VG_TRACE_INPUT"))
+                std::fprintf(stderr, "[input] hitTest layer id=%d local=(%d,%d) base=%d -> %d\n", l->id, lx, ly,
+                             (int)base, (int)r.truthy());
+            return r.truthy();
+        } catch (tjs2::ThrowSignal&) {
+            return base;
+        }
+    }
+    return base;
+}
+
+bool KrkrHost::find_front_layer(const std::shared_ptr<KrkrLayer>& l, int px, int py,
+                                std::shared_ptr<KrkrLayer>& out, int& ox, int& oy, bool test_self) {
+    if (!l || !l->tjs) return false;
+    if (test_self && prop_num(l->tjs, "visible", 1) == 0) return false;
+    int lx = px - (int)prop_num(l->tjs, "left", 0);
+    int ly = py - (int)prop_num(l->tjs, "top", 0);
+    int w = (int)prop_num(l->tjs, "width", 0), h = (int)prop_num(l->tjs, "height", 0);
+    if (test_self) {
+        if (w <= 0 || h <= 0) {
+            if (l->children.empty()) return false;
+        } else if (lx < 0 || ly < 0 || lx >= w || ly >= h) {
+            return false;
+        }
+    }
+    for (auto it = l->children.rbegin(); it != l->children.rend(); ++it) {
+        if (find_front_layer(*it, lx, ly, out, ox, oy, true)) return true;
+    }
+    if (test_self && hit_test_layer(l, lx, ly)) {
+        out = l;
+        ox = lx;
+        oy = ly;
+        return true;
+    }
+    return false;
+}
+
+std::shared_ptr<KrkrLayer> KrkrHost::layer_at(int x, int y, int* ox, int* oy) {
+    auto roots = root_layers_;
+    for (auto it = roots.rbegin(); it != roots.rend(); ++it) {
+        if ((*it)->parent) continue;
+        std::shared_ptr<KrkrLayer> out;
+        int lx = 0, ly = 0;
+        if (find_front_layer(*it, x, y, out, lx, ly, true)) {
+            if (ox) *ox = lx;
+            if (oy) *oy = ly;
+            return out;
+        }
+    }
+    return nullptr;
+}
+
+void KrkrHost::fire_layer_event(const std::shared_ptr<KrkrLayer>& l, const char* name, std::vector<Value> args) {
+    if (!l || !l->tjs) return;
+    if (std::getenv("VG_TRACE_INPUT")) {
+        std::string nm = prop_str(l->tjs, "name", "");
+        std::fprintf(stderr, "[input] fire %s -> layer id=%d name='%s' cls=%s args=%zu\n", name, l->id, nm.c_str(),
+                     l->tjs->cls_name.c_str(), args.size());
+    }
+    fire_event(l->tjs, name, std::move(args));
+}
 
 void KrkrHost::mouse_move(int x, int y) {
     mouse_x_ = x;
     mouse_y_ = y;
-    if (primary_layer_ && primary_layer_->tjs) fire_event(primary_layer_->tjs, "onMouseMove", {I(x), I(y)});
+    int lx = 0, ly = 0;
+    auto hit = layer_at(x, y, &lx, &ly);
+    if (std::getenv("VG_TRACE_INPUT"))
+        std::fprintf(stderr, "[input] move (%d,%d) hit=%d local=(%d,%d)\n", x, y, hit ? hit->id : -1, lx, ly);
+    if (hit != hover_layer_) {
+        if (hover_layer_) fire_layer_event(hover_layer_, "onMouseLeave", {});
+        hover_layer_ = hit;
+        if (hover_layer_) fire_layer_event(hover_layer_, "onMouseEnter", {});
+        // Enter/Leave 可能改变层级，重新取一次
+        lx = ly = 0;
+        hit = layer_at(x, y, &lx, &ly);
+    }
+    if (hit) fire_layer_event(hit, "onMouseMove", {I(lx), I(ly), I(0)});
 }
 
 void KrkrHost::mouse_down(int x, int y, int button) {
+    mouse_move(x, y);
     mouse_x_ = x;
     mouse_y_ = y;
-    if (primary_layer_ && primary_layer_->tjs) fire_event(primary_layer_->tjs, "onMouseDown", {I(x), I(y), I(button)});
+    int lx = 0, ly = 0;
+    std::shared_ptr<KrkrLayer> target = capture_owner_;
+    if (target) {
+        lx = x - (int)prop_num(target->tjs, "left", 0);
+        ly = y - (int)prop_num(target->tjs, "top", 0);
+    } else {
+        target = layer_at(x, y, &lx, &ly);
+    }
+    int flags = 1 << (3 + button);  // ssLeft/ssRight/ssMiddle
+    if (std::getenv("VG_TRACE_INPUT"))
+        std::fprintf(stderr, "[input] down (%d,%d) btn=%d target=%d local=(%d,%d)\n", x, y, button,
+                     target ? target->id : -1, lx, ly);
+    if (main_window_) fire_event(main_window_, "onMouseDown", {I(x), I(y), I(button), I(flags)});
+    if (target) {
+        if (!capture_owner_) capture_owner_ = target;
+        fire_layer_event(target, "onMouseDown", {I(lx), I(ly), I(button), I(flags)});
+    }
 }
 
 void KrkrHost::mouse_up(int x, int y, int button) {
     mouse_x_ = x;
     mouse_y_ = y;
-    if (primary_layer_ && primary_layer_->tjs) fire_event(primary_layer_->tjs, "onMouseUp", {I(x), I(y), I(button)});
+    int flags = 1 << (3 + button);
+    std::shared_ptr<KrkrLayer> target = capture_owner_;
+    int lx = 0, ly = 0;
+    if (target) {
+        lx = x - (int)prop_num(target->tjs, "left", 0);
+        ly = y - (int)prop_num(target->tjs, "top", 0);
+    } else {
+        target = layer_at(x, y, &lx, &ly);
+    }
+    // KiriKiri/SDL：先派发 onClick（指针下的层 == 捕获层），再派发 onMouseUp
+    int hx = 0, hy = 0;
+    auto hit = layer_at(x, y, &hx, &hy);
+    if (std::getenv("VG_TRACE_INPUT"))
+        std::fprintf(stderr, "[input] up (%d,%d) btn=%d target=%d hit=%d capture=%d\n", x, y, button,
+                     target ? target->id : -1, hit ? hit->id : -1, capture_owner_ ? capture_owner_->id : -1);
+    if (hit && capture_owner_ && hit == capture_owner_) fire_layer_event(hit, "onClick", {I(hx), I(hy), I(button), I(flags)});
+    if (main_window_) fire_event(main_window_, "onMouseUp", {I(x), I(y), I(button), I(flags)});
+    if (target) fire_layer_event(target, "onMouseUp", {I(lx), I(ly), I(button), I(flags)});
+    capture_owner_.reset();
+    // 释放捕获后重新检查悬停层（会触发 onMouseMove）
+    hover_layer_.reset();
+    mouse_move(x, y);
 }
 
 void KrkrHost::key_down(int vk) {
     key_state_[vk] = true;
-    if (primary_layer_ && primary_layer_->tjs) fire_event(primary_layer_->tjs, "onKeyDown", {I(vk), I(0)});
+    if (main_window_) fire_event(main_window_, "onKeyDown", {I(vk), I(0)});
 }
 
 void KrkrHost::key_up(int vk) {
     key_state_[vk] = false;
-    if (primary_layer_ && primary_layer_->tjs) fire_event(primary_layer_->tjs, "onKeyUp", {I(vk), I(0)});
+    if (main_window_) fire_event(main_window_, "onKeyUp", {I(vk), I(0)});
 }
 
 void KrkrHost::shutdown() {
@@ -1201,4 +1761,7 @@ void KrkrHost::shutdown() {
     bitmaps_.clear();
     primary_layer_.reset();
     root_layers_.clear();
+    capture_owner_.reset();
+    hover_layer_.reset();
+    main_window_.reset();
 }

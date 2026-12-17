@@ -127,6 +127,7 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
     std::vector<std::pair<std::string, Xp3Archive*>> mounts;
     for (size_t i = 0; i < packs_.size(); ++i) mounts.emplace_back(mounts_[i], packs_[i].get());
     host_ = std::make_unique<KrkrHost>();
+    if (glyph_raster_) host_->set_glyph_raster(glyph_raster_);
     try {
         running_ = host_->init(src.root, mounts, &err_) && host_->run_startup(&err_);
     } catch (const tjs2::ThrowSignal& ts) {
@@ -142,6 +143,11 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
 
 bool KrkrEngine::exited() const { return host_ && host_->exited(); }
 std::string KrkrEngine::log_text() const { return host_ ? host_->log_text() : std::string{}; }
+
+void KrkrEngine::set_glyph_raster(KrkrGlyphRaster r) {
+    glyph_raster_ = std::move(r);
+    if (host_) host_->set_glyph_raster(glyph_raster_);
+}
 
 bool KrkrEngine::step(Frame& frame, AudioChunk& audio) {
     audio = AudioChunk{};

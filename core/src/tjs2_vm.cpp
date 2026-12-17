@@ -35,10 +35,35 @@ std::string tjs_number_to_string(double v) {
     return buf;
 }
 
+// TJS2 的 TJSParseNumber 除普通数字外还识别 true/false/NaN/Infinity（大小写不敏感），
+// KAG3 的布尔属性（visible=true 等）经 +elm.visible 依赖此行为。
+static bool tjs_keyword_number(const char* p, double& out, bool& is_int, int64_t& iv) {
+    auto ieq = [](const char* a, const char* b, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            char ca = a[i], cb = b[i];
+            if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    if (ieq(p, "true", 4)) { out = 1.0; is_int = true; iv = 1; return true; }
+    if (ieq(p, "false", 5)) { out = 0.0; is_int = true; iv = 0; return true; }
+    if (ieq(p, "nan", 3)) { out = std::numeric_limits<double>::quiet_NaN(); is_int = false; return true; }
+    if (ieq(p, "infinity", 8)) { out = std::numeric_limits<double>::infinity(); is_int = false; return true; }
+    return false;
+}
+
 static int64_t str_to_int(const std::string& s) {
     const char* p = s.c_str();
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
     if (!*p) return 0;
+    {
+        const char* q = p;
+        if (*q == '+' || *q == '-') ++q;
+        double d; bool ii; int64_t iv;
+        if (tjs_keyword_number(q, d, ii, iv)) return *p == '-' ? -iv : iv;
+    }
     char* end = nullptr;
     long long v = std::strtoll(p, &end, 0);
     if (end == p) return 0;
@@ -49,6 +74,13 @@ static double str_to_real(const std::string& s) {
     const char* p = s.c_str();
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
     if (!*p) return 0.0;
+    {
+        const char* q = p;
+        bool neg = false;
+        if (*q == '+' || *q == '-') { neg = (*q == '-'); ++q; }
+        double d; bool ii; int64_t iv;
+        if (tjs_keyword_number(q, d, ii, iv)) return neg ? -d : d;
+    }
     char* end = nullptr;
     double v = std::strtod(p, &end);
     if (end == p) return 0.0;
@@ -633,6 +665,24 @@ Value Vm::get_member(const Value& base, const std::string& name, bool* missing) 
 }
 
 Value Vm::get_member_index(const Value& base, const Value& idx) {
+    if (base.t == VT::String) {
+        // TJS2 字符串下标：s[i] 返回第 i 个字符（按码点；越界返回 void）
+        int64_t want = idx.asInt();
+        if (want < 0) return Value::void_();
+        size_t n = 0;
+        for (size_t i = 0; i < base.s.size();) {
+            unsigned char c = (unsigned char)base.s[i];
+            size_t step = 1;
+            if (c >= 0xF0) step = 4;
+            else if (c >= 0xE0) step = 3;
+            else if (c >= 0xC0) step = 2;
+            if (i + step > base.s.size()) step = 1;
+            if ((int64_t)n == want) return Value::str(base.s.substr(i, step));
+            i += step;
+            ++n;
+        }
+        return Value::void_();
+    }
     if (base.t == VT::Object && base.o) {
         auto& o = base.o;
         if (o->type_tag == "Array") {
@@ -652,6 +702,11 @@ Value Vm::get_member_index(const Value& base, const Value& idx) {
 void Vm::set_member(const Value& base, const std::string& name, Value v) {
     if (base.t != VT::Object || !base.o) return;
     auto& o = base.o;
+    if (o->type_tag == "Super") {
+        // super.xxx = v：属性实际写在 this（ref2）上（KAG3 的 super.width = ... 依赖此行为）
+        if (o->ref2) instance_set(o->ref2, name, std::move(v));
+        return;
+    }
     if (o->type_tag == "Array") {
         if (name == "count") {
             int64_t n = v.asInt();

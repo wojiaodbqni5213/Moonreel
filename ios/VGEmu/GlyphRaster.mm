@@ -90,3 +90,144 @@ GlyphRaster make_ios_glyph_raster() {
 }
 
 }  // namespace vgemu
+
+namespace {
+
+// Font.face → CoreText 字体：KAG 的 face 可能是逗号分隔候选列表，支持日文/中文字体名映射
+CTFontRef create_krkr_font(const std::string& face, int height, bool bold, bool italic) {
+    CTFontRef font = nullptr;
+    auto try_name = [&](const std::string& raw) -> CTFontRef {
+        std::string n = raw;
+        // 去首尾空白、去掉竖排前缀 '@'
+        size_t b = n.find_first_not_of(" \t");
+        size_t e = n.find_last_not_of(" \t");
+        if (b == std::string::npos) return nullptr;
+        n = n.substr(b, e - b + 1);
+        if (!n.empty() && n[0] == '@') n.erase(0, 1);
+        std::string low = n;
+        for (auto& c : low) c = (char)tolower((unsigned char)c);
+        if (low == "黑体" || low == "simhei" || low == "heiti" || low == "微软雅黑" || low == "microsoft yahei" ||
+            low == "宋体" || low == "simsun" || low == "songti")
+            return CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)height, CFSTR("zh-Hans"));
+        if (low == "メイリオ" || low == "meiryo" || low == "ms gothic" || low == "ｍｓ ゴシック" || low == "msgothic" ||
+            low == "ms mincho" || low == "ｍｓ 明朝" || low == "游ゴシック" || low == "yu gothic")
+            return CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)height, CFSTR("ja"));
+        CFStringRef nm = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8*)n.data(), (CFIndex)n.size(),
+                                                 kCFStringEncodingUTF8, false);
+        if (!nm) return nullptr;
+        CTFontRef f = CTFontCreateWithName(nm, (CGFloat)height, nullptr);
+        CFRelease(nm);
+        return f;
+    };
+    size_t start = 0;
+    while (start <= face.size()) {
+        size_t comma = face.find(',', start);
+        std::string part = face.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        font = try_name(part);
+        if (font) break;
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)height, CFSTR("ja"));
+    if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)height, nullptr);
+    if (font && (bold || italic)) {
+        CTFontSymbolicTraits traits = 0;
+        if (bold) traits |= kCTFontBoldTrait;
+        if (italic) traits |= kCTFontItalicTrait;
+        CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(font, (CGFloat)height, nullptr, traits, traits);
+        if (styled) {
+            CFRelease(font);
+            font = styled;
+        }
+    }
+    return font;
+}
+
+// 找能覆盖该码点的字体：主字体缺字时回退到 ja / zh-Hans 系统字体
+CTFontRef krkr_font_for_glyph(CTFontRef primary, int height, const UniChar* chars, UniCharCount n, CGGlyph* glyph) {
+    if (!primary) return nullptr;
+    if (CTFontGetGlyphsForCharacters(primary, chars, glyph, (CFIndex)n) && *glyph != 0) return primary;
+    for (CFStringRef lang : {CFSTR("ja"), CFSTR("zh-Hans")}) {
+        CTFontRef fb = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)height, lang);
+        if (!fb) continue;
+        if (CTFontGetGlyphsForCharacters(fb, chars, glyph, (CFIndex)n) && *glyph != 0) {
+            CFRelease(primary);
+            return fb;
+        }
+        CFRelease(fb);
+    }
+    return primary;
+}
+
+}  // namespace
+
+KrkrGlyphRaster make_ios_krkr_glyph_raster() {
+    return [](uint32_t cp, const std::string& face, int height, bool bold, bool italic, bool antialias,
+              KrkrGlyph& out) -> bool {
+        if (height <= 0 || height > 512) return false;
+        UniChar chars[2];
+        UniCharCount n = 0;
+        if (cp < 0x10000) {
+            chars[0] = (UniChar)cp;
+            n = 1;
+        } else {
+            uint32_t v = cp - 0x10000;
+            chars[0] = (UniChar)(0xD800 + (v >> 10));
+            chars[1] = (UniChar)(0xDC00 + (v & 0x3FF));
+            n = 2;
+        }
+        CTFontRef font = create_krkr_font(face, height, bold, italic);
+        if (!font) return false;
+        CGGlyph glyph = 0;
+        font = krkr_font_for_glyph(font, height, chars, n, &glyph);
+        if (!font) return false;
+        out = KrkrGlyph{};
+        CGSize adv = CGSizeZero;
+        CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &glyph, &adv, 1);
+        out.advance = (int)llround(adv.width);
+        CGFloat ascent = CTFontGetAscent(font);
+        out.ascent = (int)ceil(ascent);
+        if (glyph == 0) {
+            CFRelease(font);
+            return true;  // 无字形：保留 advance/ascent
+        }
+        CGRect rect = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &glyph, nullptr, 1);
+        if (rect.size.width <= 0 || rect.size.height <= 0) {
+            CFRelease(font);
+            return true;
+        }
+        int bx = (int)floor(rect.origin.x);
+        int by = (int)floor(rect.origin.y);
+        int bw = (int)ceil(rect.origin.x + rect.size.width) - bx;
+        int bh = (int)ceil(rect.origin.y + rect.size.height) - by;
+        if (bw <= 0 || bh <= 0 || bw > 1024 || bh > 1024) {
+            CFRelease(font);
+            return true;
+        }
+        out.width = bw;
+        out.height = bh;
+        out.origin_x = bx;
+        out.origin_y = out.ascent - (by + bh);
+        out.alpha.assign((size_t)bw * (size_t)bh, 0);
+        CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+        CGContextRef ctx = CGBitmapContextCreate(out.alpha.data(), (size_t)bw, (size_t)bh, 8, (size_t)bw, gray,
+                                                 kCGImageAlphaNone);
+        CGColorSpaceRelease(gray);
+        if (!ctx) {
+            CFRelease(font);
+            return false;
+        }
+        CGContextSetGrayFillColor(ctx, 0.0, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0, 0, bw, bh));
+        CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        CGContextSetAllowsAntialiasing(ctx, antialias);
+        CGContextSetShouldAntialias(ctx, antialias);
+        // CGBitmapContext 内存第 0 行是图像顶部：把字形包围盒左上角对齐到位图 (0,0)
+        CGPoint pos = CGPointMake((CGFloat)(-bx), (CGFloat)(-by));
+        CTFontDrawGlyphs(font, &glyph, &pos, 1, ctx);
+        CGContextFlush(ctx);
+        CGContextRelease(ctx);
+        CFRelease(font);
+        return true;
+    };
+}

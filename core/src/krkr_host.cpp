@@ -284,18 +284,59 @@ bool KrkrHost::storage_exists(const std::string& name) {
 // ============================================================ 常量与原生对象
 
 void KrkrHost::register_constants() {
-    // TJS2 内置脚本里的图层混合模式常量（TVPInitTJSScript）
-    static const char* kLt[] = {"ltOpaque",       "ltAlpha",        "ltAdditive",     "ltSubtractive",
-                                "ltMultiplicative", "ltScreen",     "ltOverlay",      "ltHardLight",
-                                "ltSoftLight",    "ltDifference",   "ltExclusion",    "ltDodge",
-                                "ltBurn",         "ltLinearDodge",  "ltLinearBurn",   "ltContrast",
-                                "ltDarken",       "ltLighten",      "ltAddAlpha",     "ltPsNormal",
-                                "ltPsAdditive",   "ltPsSubtractive", "ltPsMultiplicative", "ltPsScreen",
-                                "ltPsOverlay",    "ltPsHardLight",  "ltPsSoftLight",  "ltPsColorDodge",
-                                "ltPsColorBurn",  "ltPsLinearDodge", "ltPsLinearBurn", "ltPsDifference",
-                                "ltPsExclusion",  "ltStencil"};
-    for (int i = 0; i < (int)(sizeof(kLt) / sizeof(kLt[0])); ++i) vm_.set_global(kLt[i], I(i));
-    // 字体/绘制常量
+    // 与 KiriKiri2 的 TJS2 初始化常量表一致（见 krkr2 cpp/core/script/ScriptMgnIntf.cpp）
+    // tTVPLayerType / tTVPBlendOperationMode
+    vm_.set_global("ltBinder", I(0));
+    vm_.set_global("ltCoverRect", I(1));
+    vm_.set_global("ltOpaque", I(1));
+    vm_.set_global("ltTransparent", I(2));
+    vm_.set_global("ltAlpha", I(2));
+    vm_.set_global("ltAdditive", I(3));
+    vm_.set_global("ltSubtractive", I(4));
+    vm_.set_global("ltMultiplicative", I(5));
+    vm_.set_global("ltEffect", I(6));
+    vm_.set_global("ltFilter", I(7));
+    vm_.set_global("ltDodge", I(8));
+    vm_.set_global("ltDarken", I(9));
+    vm_.set_global("ltLighten", I(10));
+    vm_.set_global("ltScreen", I(11));
+    vm_.set_global("ltAddAlpha", I(12));
+    static const char* kLtPs[] = {"ltPsNormal",     "ltPsAdditive",   "ltPsSubtractive", "ltPsMultiplicative",
+                                  "ltPsScreen",     "ltPsOverlay",    "ltPsHardLight",   "ltPsSoftLight",
+                                  "ltPsColorDodge", "ltPsColorDodge5", "ltPsColorBurn",  "ltPsLighten",
+                                  "ltPsDarken",     "ltPsDifference", "ltPsDifference5", "ltPsExclusion"};
+    for (int i = 0; i < (int)(sizeof(kLtPs) / sizeof(kLtPs[0])); ++i) vm_.set_global(kLtPs[i], I(13 + i));
+    vm_.set_global("omAdditive", I(3));
+    vm_.set_global("omSubtractive", I(4));
+    vm_.set_global("omMultiplicative", I(5));
+    vm_.set_global("omDodge", I(8));
+    vm_.set_global("omDarken", I(9));
+    vm_.set_global("omLighten", I(10));
+    vm_.set_global("omScreen", I(11));
+    vm_.set_global("omAddAlpha", I(12));
+    vm_.set_global("omOpaque", I(1));
+    vm_.set_global("omAlpha", I(2));
+    vm_.set_global("omAuto", I(128));
+    // tTVPDrawFace
+    vm_.set_global("dfBoth", I(0));
+    vm_.set_global("dfAlpha", I(0));
+    vm_.set_global("dfMain", I(1));
+    vm_.set_global("dfOpaque", I(1));
+    vm_.set_global("dfMask", I(2));
+    vm_.set_global("dfProvince", I(3));
+    vm_.set_global("dfAddAlpha", I(4));
+    vm_.set_global("dfAuto", I(128));
+    // tTVPHitType
+    vm_.set_global("htMask", I(0));
+    vm_.set_global("htProvince", I(1));
+    // 字体选择标志
+    vm_.set_global("fsfFixedPitch", I(1));
+    vm_.set_global("fsfSameCharSet", I(2));
+    vm_.set_global("fsfNoVertical", I(4));
+    vm_.set_global("fsfTrueTypeOnly", I(8));
+    vm_.set_global("fsfIgnoreSymbol", I(0x10));
+    vm_.set_global("fsfUseFontFace", I(0x100));
+    // 字体/绘制常量（KAG 兼容保留）
     vm_.set_global("ftAuto", I(0));
     vm_.set_global("ftBitmap", I(1));
     vm_.set_global("ftOutline", I(2));
@@ -326,11 +367,11 @@ void KrkrHost::register_constants() {
     vm_.set_global("atmAtIdle", I(2));
     // WindowEx 窗口样式常量（WindowResizable 等插件用）
     vm_.set_global("bsNone", I(0));
-    vm_.set_global("bsFixed", I(1));
+    vm_.set_global("bsSingle", I(1));
     vm_.set_global("bsSizeable", I(2));
     vm_.set_global("bsDialog", I(3));
-    vm_.set_global("bsSizeToolWin", I(4));
-    vm_.set_global("bsToolWindow", I(5));
+    vm_.set_global("bsToolWindow", I(4));
+    vm_.set_global("bsSizeToolWin", I(5));
     vm_.set_global("swHide", I(0));
     vm_.set_global("swShowNormal", I(1));
     vm_.set_global("swShowMinimized", I(2));
@@ -348,12 +389,10 @@ void KrkrHost::register_constants() {
     vm_.set_global("VK_SHIFT", I(16));
 }
 
-// 事件回调：obj 的 name 属性若为函数则调用
+// 事件回调：obj 的 name 属性若为 TJS 函数则调用（需沿类继承链查找，KAGLayer 子类的事件都在类上）
 void KrkrHost::fire_event(const std::shared_ptr<Object>& obj, const std::string& name, std::vector<Value> args) {
     if (!obj) return;
-    auto it = obj->props.find(name);
-    if (it == obj->props.end()) return;
-    Value fn = it->second.value;
+    Value fn = vm_.get_property(Value::object(obj), name);
     if (!(fn.isObj() && fn.o->func)) return;
     try {
         vm_.call(fn.o->func, Value::object(obj), std::move(args));

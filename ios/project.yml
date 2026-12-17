@@ -23,9 +23,17 @@ settings:
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
 
+packages:
+  PLzmaSDK:
+    url: https://github.com/OlehKulykov/PLzmaSDK.git
+    revision: 85e47662833ef0e368ba5323becd32d3427aa0c9
+
 targets:
   VGEmu:
     type: application
+    dependencies:
+      - package: PLzmaSDK
+        product: PLzmaSDK-Dynamic
     platform: iOS
     sources:
       - path: VGEmu

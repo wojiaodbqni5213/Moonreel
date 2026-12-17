@@ -4,9 +4,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "vgemu/engine.h"
@@ -15,6 +17,21 @@
 #include "vgemu/xp3.h"
 
 namespace vgemu {
+
+// KiriKiri 字形光栅回调（core 不依赖平台字体；桌面用 GDI、iOS 用 CoreText 实现）。
+// codepoint: Unicode 码点；face: Font.face（UTF-8）；height: 字号像素（em 高度，>0）；
+// bold/italic: 字体样式；antialias: 是否抗锯齿。
+// 输出 alpha 为顶向下的 8bit 覆盖度位图；origin_x/origin_y 为位图左上角相对 drawText(x, y)（行顶）的偏移；
+// advance 为水平前进像素；ascent 为基线相对行顶的距离（y + ascent = 基线）。
+struct KrkrGlyph {
+    int width = 0, height = 0;
+    int origin_x = 0, origin_y = 0;
+    int advance = 0;
+    int ascent = 0;
+    std::vector<uint8_t> alpha;
+};
+using KrkrGlyphRaster = std::function<bool(uint32_t codepoint, const std::string& face, int height, bool bold,
+                                           bool italic, bool antialias, KrkrGlyph& out)>;
 
 struct KrkrBitmap {
     int w = 0, h = 0;
@@ -74,6 +91,18 @@ public:
     // 图像解码（PNG/JPEG/WebP 自动识别）
     static bool decode_image(const uint8_t* data, size_t size, Image& out, std::string* err = nullptr);
 
+    // 字形光栅器（平台提供；未设置时 drawText 不绘制像素、度量退回近似宽度）
+    void set_glyph_raster(KrkrGlyphRaster r) {
+        glyph_raster_ = std::move(r);
+        glyph_cache_.clear();
+    }
+    // 取字形（带缓存；光栅器缺失/失败时返回按字号估算的度量，alpha 为空）
+    const KrkrGlyph* fetch_glyph(uint32_t codepoint, const std::string& face, int height, bool bold, bool italic,
+                                 bool antialias);
+    // 文本水平度量（按字形 advance 求和）
+    int measure_text_width(const std::string& utf8, const std::string& face, int height, bool bold, bool italic,
+                           bool antialias);
+
 private:
     struct Mount {
         std::string rel;
@@ -89,6 +118,7 @@ private:
     std::string err_;
     std::vector<std::string> logs_;
     uint64_t now_ms_ = 0;
+    uint64_t frame_no_ = 0;  // tick 计数（调试用）
 
     // 宿主对象表
     int next_id_ = 1;
@@ -120,6 +150,19 @@ private:
     std::map<int, bool> timer_prev_enabled_;   // timer id → 上一帧 enabled（检测上升沿）
     int next_timer_id_ = 1;
     bool debug_window_ = false;
+    KrkrGlyphRaster glyph_raster_;
+    std::unordered_map<std::string, KrkrGlyph> glyph_cache_;
+    // 输入：主窗口对象（KAGWindow 实例）、鼠标捕获层、悬停层
+    std::shared_ptr<tjs2::Object> main_window_;
+    std::shared_ptr<KrkrLayer> capture_owner_;
+    std::shared_ptr<KrkrLayer> hover_layer_;
+    bool hit_test_layer(const std::shared_ptr<KrkrLayer>& l, int lx, int ly);
+    bool find_front_layer(const std::shared_ptr<KrkrLayer>& l, int px, int py, std::shared_ptr<KrkrLayer>& out,
+                          int& ox, int& oy, bool test_self);
+    std::shared_ptr<KrkrLayer> layer_at(int x, int y, int* ox = nullptr, int* oy = nullptr);
+    void fire_layer_event(const std::shared_ptr<KrkrLayer>& l, const char* name, std::vector<tjs2::Value> args);
+    // 原生转场完成时的图层交换（对应 krkr2 tTJSNI_BaseLayer::Exchange + visible/位置交换）
+    void exchange_layers(const std::shared_ptr<KrkrLayer>& a, const std::shared_ptr<KrkrLayer>& b, bool with_children);
 
     // 原生对象构建
     void register_natives();

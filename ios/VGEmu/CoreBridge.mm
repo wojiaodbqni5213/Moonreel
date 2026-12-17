@@ -60,6 +60,7 @@ using namespace vgemu;
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
     }
+    if (_krkr) _krkr->set_glyph_raster(make_ios_krkr_glyph_raster());
     _serial = 0;
     return self;
 }

@@ -6,11 +6,10 @@
 #include <vector>
 
 #include "vgemu/engine.h"
+#include "vgemu/krkr_host.h"
 #include "vgemu/xp3.h"
 
 namespace vgemu {
-
-class KrkrHost;
 
 class KrkrEngine : public IEngine {
 public:
@@ -18,6 +17,7 @@ public:
     ~KrkrEngine() override;
     void input(int action, bool down) override;
     void set_pointer(int x, int y);  // 平台逻辑坐标 1280×720
+    void set_glyph_raster(KrkrGlyphRaster r);  // 字形光栅器（可在 start 前或之后设置）
     bool exited() const;
     std::string log_text() const;
     const char* id() const override { return "krkr"; }
@@ -50,6 +50,7 @@ private:
     std::string err_;
     // 宿主借用 packs_ 的指针，须先于归档销毁。
     std::unique_ptr<KrkrHost> host_;
+    KrkrGlyphRaster glyph_raster_;
     uint64_t elapsed_ms_ = 0;
     int pointer_x_ = 0, pointer_y_ = 0;
     bool running_ = false;

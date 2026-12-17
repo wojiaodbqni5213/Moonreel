@@ -75,6 +75,29 @@ void Vm::register_array_methods() {
     define_native_method(array_methods_, "add", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
         if (!tv.isObj() || tv.o->type_tag != "Array") return Value::void_();
         tv.o->arr.push_back(args.size() > 0 ? args[0] : Value::void_());
+        return Value::integer((int64_t)tv.o->arr.size() - 1);  // TJS2: 返回加入项的索引
+    });
+    define_native_method(array_methods_, "push", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
+        // TJS2: push(item, ...) 追加到末尾，返回新的元素个数
+        if (!tv.isObj() || tv.o->type_tag != "Array") return Value::void_();
+        for (auto& a : args) tv.o->arr.push_back(a);
+        return Value::integer((int64_t)tv.o->arr.size());
+    });
+    define_native_method(array_methods_, "pop", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
+        if (!tv.isObj() || tv.o->type_tag != "Array" || tv.o->arr.empty()) return Value::void_();
+        Value r = tv.o->arr.back();
+        tv.o->arr.pop_back();
+        return r;
+    });
+    define_native_method(array_methods_, "shift", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
+        if (!tv.isObj() || tv.o->type_tag != "Array" || tv.o->arr.empty()) return Value::void_();
+        Value r = tv.o->arr.front();
+        tv.o->arr.erase(tv.o->arr.begin());
+        return r;
+    });
+    define_native_method(array_methods_, "unshift", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
+        if (!tv.isObj() || tv.o->type_tag != "Array") return Value::void_();
+        tv.o->arr.insert(tv.o->arr.begin(), args.begin(), args.end());
         return Value::integer((int64_t)tv.o->arr.size());
     });
     define_native_method(array_methods_, "insert", [](Vm& vm, const Value& tv, std::vector<Value>& args) {

@@ -531,6 +531,7 @@ Value KagParser::get_next_tag() {
                 if (cur() != '[' || at(1) == '[') {
                     // 普通字符
                     char ch = cur();
+                    size_t clen = 1;
                     tag_line_ = cur_line_;
                     if (ch == '\0') {
                         ++cur_line_;
@@ -543,7 +544,7 @@ Value KagParser::get_next_tag() {
                     } else if (ch != '\n') {
                         dict_set(dic, "tagname", S("ch"));
                         const std::string& s = current_line();
-                        size_t clen = utf8_char_len((unsigned char)ch);
+                        clen = utf8_char_len((unsigned char)ch);
                         if ((size_t)cur_pos_ + clen > s.size()) clen = s.size() - (size_t)cur_pos_;
                         std::string one = s.substr((size_t)cur_pos_, clen);
                         dict_set(dic, "text", S(one));
@@ -555,8 +556,8 @@ Value KagParser::get_next_tag() {
                         dict_set(dic, "tagname", S("r"));
                         if (recording_macro_) recording_macro_str_ += "[r]";
                     }
-                    if (cur() == '[') ++cur_pos_;
-                    ++cur_pos_;
+                    cur_pos_ += (int)clen;  // 按 UTF-8 字符长度前进（多字节字符不能只 +1）
+                    if (ch == '[') ++cur_pos_;  // 转义的 [[
                     if (!recording_macro_ && exclude_level_ == -1) return dic;
                     continue;
                 }
