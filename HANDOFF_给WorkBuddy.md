@@ -1383,3 +1383,22 @@ vgtest library-scan <library_dir>
   5. 音频：WaveSoundBuffer/MIDISoundBuffer/CDDASoundBuffer 接入 ogg/wav 解码与混音（VGEmu 已有 stb_vorbis 与 AudioChunk）；VideoOverlay（mpg）后续；
   6. Layer 过渡/移动（beginTransition/startMove/fade）目前是立即返回，KAG 的转场会瞬切；HitTest/焦点链、Layer.on* 事件分发需按命中测试补全；
   7. saveStruct 目前是私有格式 VGD1，要兼容原版存档需换 TJS2 二进制结构化格式（krkr2 tjsBinarySerializer.cpp 可参考）；KAGParser 的 store/restore 场景状态序列化也要跟着做。
+
+## 68. krkr 引擎：《冥契的牧神节》KR/PC 两版进入标题画面（KAGParser 真实实现 + Timer/AsyncTrigger + Layer/Font 接口）（2026-12-17 11:10）
+- 起点：本地未提交改动（`VGEmu-交接补充-20261217.md`，KrkrEngine 接入 KrkrHost、iOS CoreBridge 输入、krkr-smoke 测试），加上 8fafdec（KAGParser/Timer 首版）。
+- **启动脚本「首帧前退出」根因**：`startup.tjs` 的 `set_cmdline_opts()` 用 `System.getArgument('-debugwin') != 'no'` 判断是否带参数启动，不带参数时 `shellExecute(自身, 参数) + System.exit()` 重开自己。模拟器无法重开进程 → 实现命令行参数（`System.getArgument/setArgument`）与「自重启模拟」：`shellExecute` 记录新参数并置 `relaunch_pending_`，紧随其后的 `System.exit()` 被抑制（保留进程继续运行）。同时 TJS 帧加函数名/行号与 `stack_trace()`（`VG_TRACE_TJS_THROW`/`VG_TRACE_KAG`/`VG_TRACE_KAG_TAGS`/`VG_TRACE_RENDER`/`VG_TRACE_CALLS` 调试开关）。
+- **KAGParser 真实实现**（`core/include/vgemu/kag_parser.h` + `core/src/kag_parser.cpp`，移植 krkr2 `kag/KAGParserEx.cpp`）：场景按行切分（去行首 Tab）、标签缓存/重名 `:N`、逐字符 `ch`/行尾 `r(eol=true)`/行命令 `@tag`、属性解析（`&expr` 实体、`%macroarg|default`、`cond`、反引号转义、`*` 宏参数导入、多行标签）、控制标签 if/ignore/elsif/else/endif/endignore、emb、macro/endmacro/macropop/erasemacro/pmacro/erasepmacro、jump/call/return（onJump/onCall/onReturn/onLabel/onScript/onAfterReturn 回调）、iscript 块、Store/Restore（KAG 存档快照）、Assign；原生类 `KAGParser` 状态存 `kag_parsers_`，`curLine/curPos/curLineStr/curLabel/curStorage/callStackDepth/macroParams/mp/macros/ignoreCR/debugLevel/...` 经 kp_sync/kp_pull 与 TJS 属性同步。
+  - 修复解析器关键 bug：`next_iter` 误用 `continue` 导致 dic 残留上一标签属性；dic 改为每个标签重建（对齐 krkr2 DicClear）。
+- **Timer / AsyncTrigger**：`Timer` 按 interval 周期触发（enabled/interval 读脚本当前属性，上升沿重置下次时间），`AsyncTrigger.trigger()` 改为排队到下一帧派发（Conductor.startProcess(false) 需要异步语义），`cancel()` 移除待派发项。
+- **TJS2 语义修复**（对照 krkr2 tjsVariant/tjsInterCodeExec）：`/` 恒为实数除法，除零返回 ±inf/NaN 不抛异常（`\` 才抛）；宽松比较 `void == 0/""/void` 为真、字符串与数字比较按字符串化；`Array.insert(index, value)` 参数顺序（原来反了导致 KAG `pendings.insert(0,obj)` 插入 0 → 空标签名异常）；`assignStruct/saveStruct/loadStruct` 补到 Array/Dictionary 实例方法表；原生类默认提供 `finalize` 空方法（脚本 `super.finalize(...)`）；`incontextof` 绑定的原生函数调用时使用 `bound_this`（`(Dictionary.assign incontextof waitUntil)(until)` 之前写到了错误的 this）；`new Exception` 的 `throw` 语句/异常栈追踪调试。
+- **Layer / Font / Window / System 补齐（KAG3 所需）**：
+  - `Layer.loadImages(storage, key)` / `loadImages(elm)`：按存储名（自动补扩展名 .png/.jpg/.webp/...，`read_storage/storage_exists` 支持）解码并设置 `imageWidth/imageHeight/imageLeft/imageTop/hasImage`；`setImageSize/setSizeToImageSize/fillRect/colorRect/copyRect/operateRect/clearImage/freeImage` 用 `ensure_layer_bmp`（按 imageWidth/Height 懒分配并保留重叠区）；`assignImages/assign` 复制图像与尺寸（不复制 visible/opacity）；`beginTransition` 立即完成并回调 `onTransitionCompleted`；`window`/`parent`/`children`/`font` 等属性在构造时初始化。
+  - 主图层语义：Window 构造即创建根图层（`Window.primaryLayer`）；`new Layer(win, null)` 作为额外根层（`root_layers_`，isPrimary=1）；`render()` 依次渲染全部根层；主图层渲染时忽略 visible=0/opacity（KiriKiri 主图层不可隐藏/半透明）。`Window.add` 改为 `call_method(primaryLayer,"add")`；`Window.mainWindow` 静态属性指向最近创建的窗口。
+  - `Font.getTextWidth/getTextHeight/getEscWidthX/...` 近似度量（全角=字号、半角=字号/2）；`Layer.drawText` 仍为空操作（文字像素尚未绘制，但排版/换行/翻页逻辑可推进）。
+  - `Window` 增加 windowEx 桩方法（registerExEvent/unregisterExEvent/maximize/resetWindowIcon/setInnerSize/setZoom/...）与常量 bsNone/bsFixed/bsSizeable/bsDialog/sw*；`System.getMonitorInfo`（单显示器 1280×720，矩形不相交返回 void）；`Plugins.getList/unlink/getModuleInfo`；`WaveSoundBuffer` 补 play/stop/fade/fadeOutAndStop/fadeOutAndPause/stopFade/open 等（状态属性切换，无音频输出）。
+  - **PNG 解码器**（`core/src/png.cpp`）新增调色板（color type 3，PLTE+tRNS，位深 1/2/4/8）。
+- **验证**：
+  - `vgtest krkr-smoke tests/krkr_smoke` 通过（像素序列、指针/按键/退出/重启）。
+  - 《冥契的牧神节》KR 版：`krkr-boot <dir> --frames=900 --out=x.ppm` → 9 包/12830 文件，解析 711 个标签，走到 `title.ks:220 [s]`（标题菜单等待），画面为标题 CG（mean≈180，非黑屏）；PC 版（9 包/12798 文件）`--frames=300` 同样出标题 CG。`krkr-boot` 在 tick 后打印新日志；`VG_TRACE_RENDER` 可看图层树（visible/isPrimary/尺寸/像素样本）。
+  - 已知未做/局限：文字像素未绘制（drawText 空操作，标题菜单按钮文字、对白文字不可见）；音频无输出；转场/移动为瞬切（无动画）；Layer 混合模式仅 alpha；存档 saveStruct 仍为 VGD1 私有格式；部分 KAG 插件（WindowResizable 的 windowEx）为桩；KR 版标题菜单交互（点击/键盘事件到 KAGWindow）尚未验证。
+- 产物：`core/build/vgtest.exe`（vgplayer 未重建）；本轮改动已本地提交，GitHub 推送因网络不可达未成功（需稍后重试或手动 push）。

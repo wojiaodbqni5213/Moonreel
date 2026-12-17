@@ -94,7 +94,8 @@ private:
     int next_id_ = 1;
     std::map<intptr_t, std::shared_ptr<KrkrLayer>> layers_;
     std::map<intptr_t, std::shared_ptr<KrkrBitmap>> bitmaps_;
-    std::shared_ptr<KrkrLayer> primary_layer_;   // 主窗口主图层
+    std::shared_ptr<KrkrLayer> primary_layer_;
+    std::vector<std::shared_ptr<KrkrLayer>> root_layers_;  // 各 LayerManager 的主图层（Window 根层 + null-parent 层）   // 主窗口主图层
     int win_w_ = 1280, win_h_ = 720;
     int mouse_x_ = 0, mouse_y_ = 0;
     std::map<int, bool> key_state_;

@@ -1,0 +1,13 @@
+var win = new Window(32, 18);
+var layer = win.primaryLayer;
+var px = 0, py = 0, buttons = 0, keys = 0;
+layer.onMouseMove = function(x, y) { global.px = x; global.py = y; };
+layer.onMouseDown = function(x, y, button) { if (x == global.px && y == global.py) global.buttons += button + 1; };
+layer.onMouseUp = function(x, y, button) { global.buttons += (button + 1) * 10; };
+layer.onKeyDown = function(key, shift) { if (key == 112) global.keys += 1; };
+layer.onKeyUp = function(key, shift) { if (key == 112) global.keys += 10; };
+function paint(tick) {
+    layer.fillRect(0, 0, 32, 18, System.getTickCount() * 65536 + global.px * 256 + global.py);
+    if (global.buttons == 33 && global.keys == 11 && tick == 48) System.exit();
+}
+System.addContinuousHandler(paint);

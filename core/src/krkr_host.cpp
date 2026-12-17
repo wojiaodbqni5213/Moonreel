@@ -166,52 +166,69 @@ static void split_storage(const std::string& raw, std::string& arc, std::string&
     }
 }
 
+// 省略扩展名时的候选名（KiriKiri 存储搜索会自动补常见扩展名）
+static std::vector<std::string> storage_candidates(const std::string& inner) {
+    std::vector<std::string> out{inner};
+    size_t sl = inner.find_last_of("/\\");
+    size_t dot = inner.find_last_of('.');
+    bool has_ext = dot != std::string::npos && (sl == std::string::npos || dot > sl);
+    if (!has_ext && !inner.empty()) {
+        for (const char* ext : {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tlg", ".gif", ".asd", ".ma"})
+            out.push_back(inner + ext);
+    }
+    return out;
+}
+
 bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
     std::string arc, inner;
     bool has_arc = false;
     split_storage(raw, arc, inner, has_arc);
     if (has_arc) {
         std::string abase = basename_of(arc);
-        for (auto it = mounts_.rbegin(); it != mounts_.rend(); ++it) {
-            if (to_lower(basename_of(it->rel)) == to_lower(abase)) {
-                int idx = it->arc->find(inner);
-                if (idx >= 0) return it->arc->read((size_t)idx, out, nullptr);
+        for (const auto& cand_inner : storage_candidates(inner)) {
+            for (auto it = mounts_.rbegin(); it != mounts_.rend(); ++it) {
+                if (to_lower(basename_of(it->rel)) == to_lower(abase)) {
+                    int idx = it->arc->find(cand_inner);
+                    if (idx >= 0) return it->arc->read((size_t)idx, out, nullptr);
+                }
             }
         }
-        // 松散路径（如 "data.xp3>inner" 实际是目录）
         return false;
     }
+    auto cands = storage_candidates(inner);
     // 1) autoPath 逆序（后添加优先）
     for (auto it = auto_paths_.rbegin(); it != auto_paths_.rend(); ++it) {
         std::string aarc, apref;
         bool ahas = false;
         split_storage(*it, aarc, apref, ahas);
-        std::string cand = apref;
-        if (!cand.empty() && cand.back() != '/') cand += '/';
-        cand += inner;
-        if (ahas) {
-            std::string abase = basename_of(aarc);
-            for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
-                if (to_lower(basename_of(mit->rel)) == to_lower(abase)) {
+        std::string prefix = apref;
+        if (!prefix.empty() && prefix.back() != '/') prefix += '/';
+        for (const auto& ci : cands) {
+            std::string cand = prefix + ci;
+            if (ahas) {
+                std::string abase = basename_of(aarc);
+                for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
+                    if (to_lower(basename_of(mit->rel)) == to_lower(abase)) {
+                        int idx = mit->arc->find(cand);
+                        if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
+                    }
+                }
+            } else {
+                std::string lp = resolve_loose(cand);
+                if (!lp.empty() && read_file_utf8(lp, out)) return true;
+                for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
                     int idx = mit->arc->find(cand);
                     if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
                 }
             }
-        } else {
-            std::string lp = resolve_loose(cand);
-            if (!lp.empty() && read_file_utf8(lp, out)) return true;
-            for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
-                int idx = mit->arc->find(cand);
-                if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
-            }
         }
     }
-    // 2) 原样查找
-    {
-        std::string lp = resolve_loose(inner);
+    // 2) 原样查找（含扩展名候选）
+    for (const auto& ci : cands) {
+        std::string lp = resolve_loose(ci);
         if (!lp.empty() && read_file_utf8(lp, out)) return true;
         for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
-            int idx = mit->arc->find(inner);
+            int idx = mit->arc->find(ci);
             if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
         }
     }
@@ -224,36 +241,43 @@ bool KrkrHost::storage_exists(const std::string& name) {
     split_storage(name, arc, inner, has_arc);
     if (has_arc) {
         std::string abase = basename_of(arc);
-        for (auto it = mounts_.rbegin(); it != mounts_.rend(); ++it) {
-            if (to_lower(basename_of(it->rel)) == to_lower(abase)) {
-                if (it->arc->find(inner) >= 0) return true;
+        for (const auto& ci : storage_candidates(inner)) {
+            for (auto it = mounts_.rbegin(); it != mounts_.rend(); ++it) {
+                if (to_lower(basename_of(it->rel)) == to_lower(abase)) {
+                    if (it->arc->find(ci) >= 0) return true;
+                }
             }
         }
         return false;
     }
+    auto cands = storage_candidates(inner);
     for (auto it = auto_paths_.rbegin(); it != auto_paths_.rend(); ++it) {
         std::string aarc, apref;
         bool ahas = false;
         split_storage(*it, aarc, apref, ahas);
-        std::string cand = apref;
-        if (!cand.empty() && cand.back() != '/') cand += '/';
-        cand += inner;
-        if (ahas) {
-            std::string abase = basename_of(aarc);
-            for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
-                if (to_lower(basename_of(mit->rel)) == to_lower(abase)) {
-                    if (mit->arc->find(cand) >= 0) return true;
+        std::string prefix = apref;
+        if (!prefix.empty() && prefix.back() != '/') prefix += '/';
+        for (const auto& ci : cands) {
+            std::string cand = prefix + ci;
+            if (ahas) {
+                std::string abase = basename_of(aarc);
+                for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
+                    if (to_lower(basename_of(mit->rel)) == to_lower(abase)) {
+                        if (mit->arc->find(cand) >= 0) return true;
+                    }
                 }
+            } else {
+                if (!resolve_loose(cand).empty()) return true;
+                for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit)
+                    if (mit->arc->find(cand) >= 0) return true;
             }
-        } else {
-            if (!resolve_loose(cand).empty()) return true;
-            for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit)
-                if (mit->arc->find(cand) >= 0) return true;
         }
     }
-    if (!resolve_loose(inner).empty()) return true;
-    for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit)
-        if (mit->arc->find(inner) >= 0) return true;
+    for (const auto& ci : cands) {
+        if (!resolve_loose(ci).empty()) return true;
+        for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit)
+            if (mit->arc->find(ci) >= 0) return true;
+    }
     return false;
 }
 
@@ -300,6 +324,17 @@ void KrkrHost::register_constants() {
     vm_.set_global("atmNormal", I(0));
     vm_.set_global("atmExclusive", I(1));
     vm_.set_global("atmAtIdle", I(2));
+    // WindowEx 窗口样式常量（WindowResizable 等插件用）
+    vm_.set_global("bsNone", I(0));
+    vm_.set_global("bsFixed", I(1));
+    vm_.set_global("bsSizeable", I(2));
+    vm_.set_global("bsDialog", I(3));
+    vm_.set_global("bsSizeToolWin", I(4));
+    vm_.set_global("bsToolWindow", I(5));
+    vm_.set_global("swHide", I(0));
+    vm_.set_global("swShowNormal", I(1));
+    vm_.set_global("swShowMinimized", I(2));
+    vm_.set_global("swShowMaximized", I(3));
     vm_.set_global("VK_LBUTTON", I(1));
     vm_.set_global("VK_RBUTTON", I(2));
     vm_.set_global("VK_RETURN", I(13));
@@ -469,6 +504,25 @@ void KrkrHost::register_natives() {
         return Value::integer(0);
     });
     vm_.define_native_method(sys_obj, "inputString", [](Vm& v, const Value&, std::vector<Value>&) { return Value::str(""); });
+    // windowEx 插件 API：显示器信息（单显示器 1280×720 近似；矩形与显示器不相交返回 void）
+    vm_.define_native_method(sys_obj, "getMonitorInfo", [](Vm& v, const Value&, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        int mw = h->win_w_ > 0 ? h->win_w_ : 1280, mh = h->win_h_ > 0 ? h->win_h_ : 720;
+        if (a.size() >= 5) {
+            double x = a[1].asReal(), y = a[2].asReal(), w = a[3].asReal(), hh = a[4].asReal();
+            if (x + w < 0 || y + hh < 0 || x > mw || y > mh) return Value::void_();
+        }
+        auto d = v.make_dict();
+        set_prop(d.get(), "left", I(0));
+        set_prop(d.get(), "top", I(0));
+        set_prop(d.get(), "width", I(mw));
+        set_prop(d.get(), "height", I(mh));
+        set_prop(d.get(), "right", I(mw));
+        set_prop(d.get(), "bottom", I(mh));
+        set_prop(d.get(), "primary", I(1));
+        set_prop(d.get(), "deviceName", S("DISPLAY1"));
+        return Value::object(d);
+    });
     set_prop(sys_obj.get(), "exePath", S(root_ + "/"));
     set_prop(sys_obj.get(), "exeName", S("krkr.exe"));
     set_prop(sys_obj.get(), "title", S("VGEmu KiriKiri"));
@@ -583,6 +637,13 @@ void KrkrHost::register_natives() {
     vm_.define_native_method(plg_obj, "link", [](Vm& v, const Value&, std::vector<Value>& a) {
         // 内建/可选插件：krmovie/wuvorbis 等直接返回已链接
         return Value::integer(1);
+    });
+    vm_.define_native_method(plg_obj, "getList", [](Vm& v, const Value&, std::vector<Value>& a) {
+        return Value::object(v.make_array());
+    });
+    vm_.define_native_method(plg_obj, "unlink", [](Vm& v, const Value&, std::vector<Value>& a) { return Value::integer(1); });
+    vm_.define_native_method(plg_obj, "getModuleInfo", [](Vm& v, const Value&, std::vector<Value>& a) {
+        return Value::object(v.make_dict());
     });
     vm_.set_global("Plugins", Value::object(plg_obj));
 

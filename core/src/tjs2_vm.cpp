@@ -244,6 +244,14 @@ std::shared_ptr<Object> Vm::define_native_class(const std::string& name, NativeF
         p.value = make_native_value(name, std::move(ctor));
         cls->props[name] = p;
     }
+    // TJS2 根对象带 finalize（空操作）；原生类默认提供一个，供脚本 super.finalize(...) 调用
+    {
+        Property fp;
+        fp.kind = Property::Kind::Data;
+        fp.value = make_native_value(name + ".finalize",
+                                     [](Vm&, const Value&, std::vector<Value>&) { return Value::void_(); });
+        cls->props["finalize"] = fp;
+    }
     return cls;
 }
 
@@ -737,9 +745,16 @@ Value Vm::call(const std::shared_ptr<Function>& fn, const Value& thisval, std::v
     }
     if (fn->is_native) {
         if (!fn->native) return Value::void_();
-        return fn->native(*this, thisval, args);
+        // incontextof 绑定的原生函数：thisval 使用 bound_this（如 (Dictionary.assign incontextof waitUntil)(...)）
+        Value tv = fn->bound_this ? Value::object(fn->bound_this) : thisval;
+        return fn->native(*this, tv, args);
     }
     if (call_depth > 380) throw_error("call stack overflow");
+    if (std::getenv("VG_TRACE_CALLS") && call_depth < 40) {
+        static const char* want = std::getenv("VG_TRACE_CALLS");
+        if (!*want || (fn->name.find(want) != std::string::npos))
+            std::fprintf(stderr, "[call] %s args=%zu\n", fn->name.c_str(), args.size());
+    }
     Frame f;
     f.fn_name = fn->name.empty() ? "<anonymous>" : fn->name;
     f.scope = std::make_shared<Scope>();
@@ -1133,10 +1148,24 @@ bool Vm::value_equal(const Value& a, const Value& b, bool strict) {
             default: return true;
         }
     }
-    // 宽松比较（TJS2 NormalCompare：数值优先，字符串与数字比较转数值）
-    if (a.t == VT::String && b.t == VT::String) return a.s == b.s;
+    // 宽松比较（TJS2 NormalCompare，对齐 krkr2 tjsVariant.cpp）
     if (a.t == VT::Object || b.t == VT::Object) return a.t == VT::Object && b.t == VT::Object && a.o == b.o;
-    if (a.t == VT::Void || b.t == VT::Void) return a.t == b.t;
+    if (a.t == VT::String || b.t == VT::String) return a.asString() == b.asString();
+    if (a.t == VT::Void) {
+        switch (b.t) {
+            case VT::Int: return b.i == 0;
+            case VT::Real: return b.r == 0;
+            case VT::Void: return true;
+            default: return false;
+        }
+    }
+    if (b.t == VT::Void) {
+        switch (a.t) {
+            case VT::Int: return a.i == 0;
+            case VT::Real: return a.r == 0;
+            default: return false;
+        }
+    }
     return a.asReal() == b.asReal();
 }
 
