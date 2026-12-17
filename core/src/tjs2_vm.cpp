@@ -207,6 +207,18 @@ Value Vm::make_function_value(const std::shared_ptr<Function>& fn) {
     return Value::object(o);
 }
 
+// TJS2 语义：从对象取出的函数成员会绑定 this 为取出的对象（存进数组/回调后调用仍保持该上下文）
+Value Vm::bind_member(Value v, const Value& thisv) {
+    if (v.isObj() && v.o->type_tag == "Function" && v.o->func && thisv.isObj() && !v.o->func->is_native) {
+        if (!v.o->func->bound_this) {
+            auto nf = std::make_shared<Function>(*v.o->func);
+            nf->bound_this = thisv.o;
+            return make_function_value(nf);
+        }
+    }
+    return v;
+}
+
 Value Vm::make_native_value(const std::string& name, NativeFn fn) {
     return make_function_value(make_native(name, fn));
 }
@@ -291,7 +303,7 @@ static bool object_get_var(Object* o, const std::string& name, Value* out) {
     if (o->type_tag == "Array" || o->type_tag == "String") return false;
     auto it = o->props.find(name);
     if (it != o->props.end()) {
-        if (out) *out = it->second.value;
+        if (out) *out = it->second.value;  // 调用方需要 accessor 时由 instance_get 处理
         return true;
     }
     if (o->cls && o->cls->class_obj) {
@@ -320,6 +332,7 @@ bool Vm::lookup_var(const std::string& name, Value* out) {
         for (auto it = f.with_objs.rbegin(); it != f.with_objs.rend(); ++it) {
             Value v;
             if (object_get_var(it->get(), name, &v)) {
+                v = bind_member(v, Value::object(*it));
                 if (out) *out = v;
                 return true;
             }
@@ -327,6 +340,7 @@ bool Vm::lookup_var(const std::string& name, Value* out) {
         if (f.this_obj && f.this_obj != global) {
             Value v;
             if (object_get_var(f.this_obj.get(), name, &v)) {
+                v = bind_member(v, Value::object(f.this_obj));
                 if (out) *out = v;
                 return true;
             }
@@ -334,7 +348,14 @@ bool Vm::lookup_var(const std::string& name, Value* out) {
     }
     auto it = global->props.find(name);
     if (it != global->props.end()) {
-        if (out) *out = it->second.value;
+        if (out) {
+            if (it->second.kind == Property::Kind::Accessor) {
+                if (it->second.getter) *out = call(it->second.getter, Value::object(global), {});
+                else *out = it->second.value;
+            } else {
+                *out = it->second.value;
+            }
+        }
         return true;
     }
     return false;
@@ -458,11 +479,18 @@ bool Vm::instance_set(const std::shared_ptr<Object>& inst, const std::string& na
     auto it = inst->props.find(name);
     if (it != inst->props.end()) {
         if (it->second.kind == Property::Kind::Accessor) {
-            if (it->second.setter) call(it->second.setter, Value::object(inst), {v});
-            else it->second.value = v;
-        } else {
-            it->second.value = v;
+            if (it->second.setter) {
+                call(it->second.setter, Value::object(inst), {v});
+                return true;
+            }
+            // 无 setter 的属性访问器：赋值时覆盖为普通数据属性（KAG3 的懒加载 property 依赖此行为）
+            Property np;
+            np.kind = Property::Kind::Data;
+            np.value = std::move(v);
+            it->second = std::move(np);
+            return true;
         }
+        it->second.value = std::move(v);
         return true;
     }
     if (inst->cls && inst->cls->class_obj) {
@@ -473,8 +501,7 @@ bool Vm::instance_set(const std::shared_ptr<Object>& inst, const std::string& na
                 call(p->setter, Value::object(inst), {v});
                 return true;
             }
-            p->value = v;
-            return true;
+            // 无 setter：在实例上建立自己的数据属性
         }
     }
     Property np;
@@ -506,7 +533,7 @@ Value Vm::make_super_member(const std::shared_ptr<Object>& proxy, const std::str
                 if (p->getter) return call(p->getter, Value::object(proxy->ref2), {});
                 return p->value;
             }
-            return p->value;
+            return bind_member(p->value, Value::object(proxy->ref2));
         }
     }
     return Value::void_();
@@ -540,7 +567,7 @@ Value Vm::get_member(const Value& base, const std::string& name, bool* missing) 
             }
         }
         auto it = array_methods_->props.find(name);
-        if (it != array_methods_->props.end()) return it->second.value;
+        if (it != array_methods_->props.end()) return bind_member(it->second.value, base);
         if (missing) *missing = true;
         return Value::void_();
     }
@@ -549,7 +576,7 @@ Value Vm::get_member(const Value& base, const std::string& name, bool* missing) 
         auto it = o->dict.find(name);
         if (it != o->dict.end()) return it->second;
         auto mit = dict_methods_->props.find(name);
-        if (mit != dict_methods_->props.end()) return mit->second.value;
+        if (mit != dict_methods_->props.end()) return bind_member(mit->second.value, base);
         if (missing) *missing = true;
         return Value::void_();
     }
@@ -577,7 +604,7 @@ Value Vm::get_member(const Value& base, const std::string& name, bool* missing) 
     if (o->is_class) {
         Property* p = nullptr;
         std::shared_ptr<Object> owner;
-        if (find_class_prop(o, name, &p, &owner, true)) return p->value;
+        if (find_class_prop(o, name, &p, &owner, true)) return bind_member(p->value, base);
         // 类对象自身的 props 已含静态成员；再查内建 Object 方法
         if (missing) *missing = true;
         return Value::void_();
@@ -585,7 +612,7 @@ Value Vm::get_member(const Value& base, const std::string& name, bool* missing) 
     // 普通对象 / 类实例
     Value v;
     bool found = false;
-    if (instance_get(o, name, &v, &found)) return v;
+    if (instance_get(o, name, &v, &found)) return bind_member(v, base);
     // 数组/字典类型标签的宿主对象（native）
     if (o->native && !o->native_name.empty()) {
         // 宿主对象可直接以 native 回调处理成员访问：native(vm, this, args) 中 args[0] 为特殊标记？
@@ -1125,6 +1152,7 @@ Value Vm::eval_binary(const ExprPtr& e) {
     }
     Value l = eval(e->items[0]);
     Value r = eval(e->items[1]);
+    if (op == ",") return r;  // 逗号表达式
     if (op == "+") {
         if (l.t == VT::String || r.t == VT::String) return Value::str(l.asString() + r.asString());
         if (l.t == VT::Int && r.t == VT::Int) return Value::integer(l.i + r.i);
@@ -1283,7 +1311,9 @@ Value Vm::eval_call(const ExprPtr& e) {
                 return mv.o->native(*this, thisval, args);
             } else {
                 // 宿主对象原生方法回调：obj->native(vm, this, args)，args[0] 特殊？不采用。
-                throw_error("member not callable: " + callee->text);
+                std::string bi = type_of(base);
+                if (base.isObj() && base.o) bi += ":" + base.o->cls_name + "/" + base.o->type_tag;
+                throw_error("member not callable: " + callee->text + " on " + bi + " line=" + std::to_string(e->line));
             }
         }
     } else {
@@ -1299,7 +1329,10 @@ Value Vm::eval_call(const ExprPtr& e) {
             Value tv = (!frames_.empty() && fr().this_obj) ? Value::object(fr().this_obj) : Value::object(global);
             return cv.o->native(*this, tv, args);
         } else {
-            throw_error("not callable");
+            std::string cn = callee->kind == Expr::Kind::Ident ? callee->text
+                              : callee->kind == Expr::Kind::Member ? ("member:" + callee->text)
+                                                                   : std::string("expr");
+            throw_error("not callable: " + cn + " type=" + type_of(cv) + " line=" + std::to_string(e->line));
         }
         if (!frames_.empty() && fr().this_obj) thisval = Value::object(fr().this_obj);
         else thisval = Value::object(global);
@@ -1339,7 +1372,7 @@ Value Vm::eval_new(const ExprPtr& e) {
         cv.o->native(*this, Value::object(obj), args);
         return Value::object(obj);
     }
-    throw_error("new: not a class");
+    throw_error("new: not a class (callee kind=" + std::to_string((int)e->items[0]->kind) + " text=" + e->items[0]->text + ")");
     return Value::void_();
 }
 
@@ -1533,10 +1566,10 @@ void Vm::exec(const StmtPtr& s) {
             for (auto& d : s->decls) {
                 Value v;
                 if (d.second) v = eval(d.second);
-                if (!frames_.empty()) {
+                if (!frames_.empty() && !fr().is_script_top) {
                     fr().scope->vars[d.first] = v;
                 } else {
-                    set_global(d.first, v);
+                    assign_var(d.first, v);
                 }
             }
             break;
@@ -1692,8 +1725,8 @@ void Vm::exec(const StmtPtr& s) {
                 fn->owner_class = fr().cur_class_obj;
             }
             Value fv = make_function_value(fn);
-            if (!frames_.empty()) fr().scope->vars[s->name] = fv;
-            else set_global(s->name, fv);
+            if (!frames_.empty() && !fr().is_script_top) fr().scope->vars[s->name] = fv;
+            else assign_var(s->name, fv);
             break;
         }
         case Stmt::Kind::ClassDecl: exec_class(s); break;
@@ -1713,7 +1746,41 @@ void Vm::exec(const StmtPtr& s) {
             }
             break;
         }
-        case Stmt::Kind::PropertyDecl: break;
+        case Stmt::Kind::PropertyDecl: {
+            if (s->members.empty()) break;
+            const ClassMember& m = s->members[0];
+            Property acc;
+            acc.kind = Property::Kind::Accessor;
+            if (m.has_getter) {
+                auto gf = std::make_shared<Function>();
+                gf->name = s->name + ".getter";
+                gf->body = m.getter_body;
+                if (!frames_.empty()) {
+                    gf->closure = fr().scope;
+                    gf->owner_class = fr().cur_class_obj;
+                }
+                acc.getter = gf;
+            }
+            if (m.has_setter) {
+                auto sf = std::make_shared<Function>();
+                sf->name = s->name + ".setter";
+                if (!m.setter_param.empty()) sf->params.push_back(m.setter_param);
+                sf->body = m.setter_body;
+                if (!frames_.empty()) {
+                    sf->closure = fr().scope;
+                    sf->owner_class = fr().cur_class_obj;
+                }
+                acc.setter = sf;
+            }
+            if (m.init) acc.value = eval(m.init);
+            auto target = resolve_context();
+            if (target->cls) {
+                target->cls->accessors[s->name] = acc;
+            } else {
+                target->props[s->name] = acc;
+            }
+            break;
+        }
     }
 }
 
@@ -1745,6 +1812,7 @@ Value Vm::eval_script(const std::string& utf8_src, const std::string& name) {
     Frame f;
     f.scope = std::make_shared<Scope>();
     f.this_obj = global;
+    f.is_script_top = true;
     frames_.push_back(std::move(f));
     Value r;
     try {

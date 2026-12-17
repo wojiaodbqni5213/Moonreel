@@ -191,6 +191,29 @@ void Vm::register_array_methods() {
         }
         return Value::object(tv.o);
     });
+    define_native_method(array_methods_, "assign", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
+        if (!tv.isObj() || tv.o->type_tag != "Array" || args.empty()) return Value::void_();
+        auto& out = tv.o->arr;
+        out.clear();
+        if (!args[0].isObj()) return Value::void_();
+        auto& src = args[0].o;
+        if (src->type_tag == "Array") {
+            out = src->arr;
+        } else if (src->type_tag == "Dictionary") {
+            for (auto& k : src->dict_order) {
+                out.push_back(Value::str(k));
+                auto it = src->dict.find(k);
+                out.push_back(it != src->dict.end() ? it->second : Value::void_());
+            }
+        } else {
+            // 普通对象：按属性名/值展开
+            for (auto& kv : src->props) {
+                out.push_back(Value::str(kv.first));
+                out.push_back(kv.second.value);
+            }
+        }
+        return Value::void_();
+    });
     define_native_method(array_methods_, "each", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
         if (!tv.isObj() || tv.o->type_tag != "Array" || args.empty()) return Value::void_();
         if (!(args[0].isObj() && args[0].o->func)) return Value::void_();
@@ -634,6 +657,157 @@ void Vm::register_exception() {
     });
 }
 
+// ---------------------------------------------------------------- 结构化数据读写（Array/Dictionary.saveStruct/loadStruct）
+
+static void ser_u32(std::string& o, uint32_t v) {
+    for (int i = 0; i < 4; ++i) o.push_back((char)((v >> (8 * i)) & 0xFF));
+}
+static void ser_u64(std::string& o, uint64_t v) {
+    for (int i = 0; i < 8; ++i) o.push_back((char)((v >> (8 * i)) & 0xFF));
+}
+static uint32_t deser_u32(const uint8_t* d, size_t n, size_t& p) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4 && p < n; ++i) v |= (uint32_t)d[p++] << (8 * i);
+    return v;
+}
+static uint64_t deser_u64(const uint8_t* d, size_t n, size_t& p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8 && p < n; ++i) v |= (uint64_t)d[p++] << (8 * i);
+    return v;
+}
+
+static void tjs_ser_value(std::string& out, const Value& v, int depth = 0) {
+    if (depth > 64) { out.push_back(0); return; }
+    switch (v.t) {
+        case VT::Void: out.push_back(0); break;
+        case VT::Int: out.push_back(1); ser_u64(out, (uint64_t)v.i); break;
+        case VT::Real: out.push_back(2); { uint64_t b; std::memcpy(&b, &v.r, 8); ser_u64(out, b); } break;
+        case VT::String: out.push_back(3); ser_u32(out, (uint32_t)v.s.size()); out += v.s; break;
+        case VT::Octet: out.push_back(4); ser_u32(out, (uint32_t)v.s.size()); out += v.s; break;
+        case VT::Object: {
+            auto& o = v.o;
+            if (o && o->type_tag == "Array") {
+                out.push_back(5);
+                ser_u32(out, (uint32_t)o->arr.size());
+                for (auto& e : o->arr) tjs_ser_value(out, e, depth + 1);
+            } else if (o && o->type_tag == "Dictionary") {
+                out.push_back(6);
+                ser_u32(out, (uint32_t)o->dict.size());
+                for (auto& k : o->dict_order) {
+                    auto it = o->dict.find(k);
+                    if (it == o->dict.end()) continue;
+                    ser_u32(out, (uint32_t)k.size());
+                    out += k;
+                    tjs_ser_value(out, it->second, depth + 1);
+                }
+            } else {
+                out.push_back(0);  // 不支持的对象按 void 处理
+            }
+            break;
+        }
+    }
+}
+
+static bool tjs_deser_value(const uint8_t* d, size_t n, size_t& p, Value& out, Vm& vm, int depth = 0) {
+    if (p >= n || depth > 64) return false;
+    uint8_t t = d[p++];
+    switch (t) {
+        case 0: out = Value::void_(); return true;
+        case 1: out = Value::integer((int64_t)deser_u64(d, n, p)); return true;
+        case 2: { uint64_t b = deser_u64(d, n, p); double r; std::memcpy(&r, &b, 8); out = Value::real(r); return true; }
+        case 3: case 4: {
+            uint32_t len = deser_u32(d, n, p);
+            if (p + len > n) return false;
+            std::string s((const char*)d + p, len);
+            p += len;
+            out = (t == 3) ? Value::str(s) : Value::octet(s);
+            return true;
+        }
+        case 5: {
+            uint32_t cnt = deser_u32(d, n, p);
+            auto arr = vm.make_array();
+            for (uint32_t i = 0; i < cnt; ++i) {
+                Value e;
+                if (!tjs_deser_value(d, n, p, e, vm, depth + 1)) return false;
+                arr->arr.push_back(e);
+            }
+            out = Value::object(arr);
+            return true;
+        }
+        case 6: {
+            uint32_t cnt = deser_u32(d, n, p);
+            auto dic = vm.make_dict();
+            for (uint32_t i = 0; i < cnt; ++i) {
+                uint32_t kl = deser_u32(d, n, p);
+                if (p + kl > n) return false;
+                std::string k((const char*)d + p, kl);
+                p += kl;
+                Value e;
+                if (!tjs_deser_value(d, n, p, e, vm, depth + 1)) return false;
+                dic->dict_order.push_back(k);
+                dic->dict[k] = e;
+            }
+            out = Value::object(dic);
+            return true;
+        }
+        default: return false;
+    }
+}
+
+// 读写结构化文件（供 Dictionary/Array.saveStruct/loadStruct 使用）
+static bool tjs_struct_save(const Value& tv, const std::string& fn) {
+    if (!tv.isObj()) return false;
+    // 确保目录存在
+    size_t sl = fn.find_last_of("/\\");
+    if (sl != std::string::npos) ensure_dir_utf8(fn.substr(0, sl));
+    std::string data = "VGD1";
+    tjs_ser_value(data, tv);
+    return write_file_utf8(fn, data.data(), data.size());
+}
+
+static bool tjs_struct_load(const Value& tv, const std::string& fn, Vm& vm) {
+    std::vector<uint8_t> raw;
+    if (!read_file_utf8(fn, raw) || raw.size() < 4 || std::memcmp(raw.data(), "VGD1", 4) != 0) return false;
+    size_t p = 4;
+    Value v;
+    if (!tjs_deser_value(raw.data(), raw.size(), p, v, vm)) return false;
+    if (!v.isObj() || !tv.isObj()) return false;
+    auto& dst = tv.o;
+    auto& src = v.o;
+    if (dst->type_tag == "Dictionary" && src->type_tag == "Dictionary") {
+        dst->dict = src->dict;
+        dst->dict_order = src->dict_order;
+        return true;
+    }
+    if (dst->type_tag == "Array" && src->type_tag == "Array") {
+        dst->arr = src->arr;
+        return true;
+    }
+    return false;
+}
+
+// 深拷贝（assignStruct 用）
+static Value tjs_deep_copy(Vm& vm, const Value& v, int depth = 0) {
+    if (depth > 32 || !v.isObj() || !v.o) return v;
+    auto& o = v.o;
+    if (o->type_tag == "Array") {
+        auto a = vm.make_array();
+        for (auto& e : o->arr) a->arr.push_back(tjs_deep_copy(vm, e, depth + 1));
+        return Value::object(a);
+    }
+    if (o->type_tag == "Dictionary") {
+        auto d = vm.make_dict();
+        for (auto& k : o->dict_order) {
+            auto it = o->dict.find(k);
+            if (it == o->dict.end()) continue;
+            d->dict_order.push_back(k);
+            d->dict[k] = tjs_deep_copy(vm, it->second, depth + 1);
+        }
+        return Value::object(d);
+    }
+    return v;
+}
+
 // ---------------------------------------------------------------- 全局
 
 void Vm::register_globals() {
@@ -649,12 +823,68 @@ void Vm::register_globals() {
         }
         return Value::void_();
     });
+    define_native_method(arr_cls, "assignStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (!tv.isObj() || tv.o->type_tag != "Array" || a.empty()) return Value::void_();
+        Value cp = tjs_deep_copy(vm, a[0]);
+        if (cp.isObj() && cp.o->type_tag == "Array") tv.o->arr = cp.o->arr;
+        return Value::void_();
+    });
+    define_native_method(arr_cls, "saveStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(tjs_struct_save(tv, a[0].asString()) ? 1 : 0);
+    });
+    define_native_method(arr_cls, "loadStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(tjs_struct_load(tv, a[0].asString(), vm) ? 1 : 0);
+    });
     setg("Array", Value::object(arr_cls));
 
     // Dictionary 类
     auto dict_cls = define_native_class("Dictionary", [](Vm& vm, const Value& tv, std::vector<Value>&) {
         if (tv.isObj()) tv.o->type_tag = "Dictionary";
         return Value::void_();
+    });
+    define_native_method(dict_cls, "clear", [](Vm& vm, const Value& tv, std::vector<Value>&) {
+        if (tv.isObj()) {
+            tv.o->dict.clear();
+            tv.o->dict_order.clear();
+        }
+        return Value::void_();
+    });
+    define_native_method(dict_cls, "erase", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (tv.isObj() && !a.empty()) {
+            std::string k = a[0].asString();
+            tv.o->dict.erase(k);
+            tv.o->dict_order.erase(std::remove(tv.o->dict_order.begin(), tv.o->dict_order.end(), k),
+                                   tv.o->dict_order.end());
+        }
+        return Value::void_();
+    });
+    define_native_method(dict_cls, "assign", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (tv.isObj() && !a.empty() && a[0].isObj() && a[0].o->type_tag == "Dictionary") {
+            for (auto& k : a[0].o->dict_order) {
+                if (tv.o->dict.find(k) == tv.o->dict.end()) tv.o->dict_order.push_back(k);
+                tv.o->dict[k] = a[0].o->dict[k];
+            }
+        }
+        return Value::void_();
+    });
+    define_native_method(dict_cls, "assignStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (!tv.isObj() || tv.o->type_tag != "Dictionary" || a.empty() || !a[0].isObj()) return Value::void_();
+        Value cp = tjs_deep_copy(vm, a[0]);
+        if (cp.isObj() && cp.o->type_tag == "Dictionary") {
+            tv.o->dict = cp.o->dict;
+            tv.o->dict_order = cp.o->dict_order;
+        }
+        return Value::void_();
+    });
+    define_native_method(dict_cls, "saveStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(tjs_struct_save(tv, a[0].asString()) ? 1 : 0);
+    });
+    define_native_method(dict_cls, "loadStruct", [](Vm& vm, const Value& tv, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(tjs_struct_load(tv, a[0].asString(), vm) ? 1 : 0);
     });
     setg("Dictionary", Value::object(dict_cls));
 

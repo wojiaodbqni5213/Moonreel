@@ -19,10 +19,14 @@
 #include "vgemu/image_filter.h"
 #include "vgemu/library.h"
 #include "vgemu/pb3.h"
+#include "vgemu/jpeg.h"
+#include "vgemu/png.h"
+#include "vgemu/webp.h"
 #include "vgemu/ps2a_vm.h"
 #include "vgemu/zip.h"
 #include "vgemu/xp3.h"
 #include "vgemu/krkr_engine.h"
+#include "vgemu/krkr_host.h"
 #include "vgemu/tjs2.h"
 #include "vgemu/tjs2_vm.h"
 
@@ -1155,6 +1159,105 @@ static int run_cli(int argc, char** argv) {
         for (const auto& g : games) {
             std::printf("  [%s] score=%d title=%s path=%s\n", g.engine.empty() ? "unknown" : g.engine.c_str(),
                         g.score, g.title.c_str(), g.path.c_str());
+        }
+        return 0;
+    }
+    if (cmd == "jpeg-info") {
+        if (argc < 3) return 2;
+        std::vector<uint8_t> raw;
+        if (!read_file_utf8(argv[2], raw)) { std::cout << "FAIL read\n"; return 1; }
+        vgemu::Image img;
+        std::string err;
+        bool ok = false;
+        if (raw.size() >= 8 && raw[0] == 0x89 && raw[1] == 'P' && raw[2] == 'N' && raw[3] == 'G')
+            ok = vgemu::png_decode(raw.data(), raw.size(), img, &err);
+        else if (vgemu::is_webp(raw.data(), raw.size()))
+            ok = vgemu::webp_decode(raw.data(), raw.size(), img, &err);
+        else
+            ok = vgemu::jpeg_decode(raw.data(), raw.size(), img, &err);
+        if (!ok) { std::cout << "FAIL " << err << "\n"; return 1; }
+        unsigned long long sum = 0;
+        for (size_t i = 0; i < img.bgra.size(); ++i) sum += img.bgra[i];
+        std::printf("OK %dx%d bgra=%zu mean=%.2f\n", img.width, img.height, img.bgra.size(),
+                    (double)sum / (double)(img.bgra.empty() ? 1 : img.bgra.size()));
+        if (argc >= 4) write_file_utf8(argv[3], img.bgra.data(), img.bgra.size());
+        return 0;
+    }
+    if (cmd == "krkr-boot") {
+        if (argc < 3) return 2;
+        std::string root = argv[2];
+        int frames = 0;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--frames=", 0) == 0) frames = std::atoi(a.c_str() + 9);
+        }
+        // 挂载 XP3（与 KrkrEngine 相同顺序）
+        std::vector<std::unique_ptr<vgemu::Xp3Archive>> packs;
+        std::vector<std::pair<std::string, vgemu::Xp3Archive*>> mounts;
+        const char* cands[] = {"data.xp3", "data2.xp3", "data3.xp3", "bgimage.xp3", "fgimage.xp3", "image.xp3",
+                               "scn.xp3", "voice.xp3", "sound.xp3", "audio.xp3", "video.xp3", "movie.xp3",
+                               "rule.xp3", "extra.xp3", "steam.xp3", "vol1.xp3", "vol2.xp3", "patch.xp3",
+                               "patch2.xp3", "patch3.xp3", "patch4.xp3", "patch5.xp3", "patch6.xp3", "patch7.xp3",
+                               "patch8.xp3", "patch9.xp3", "patch10.xp3"};
+        for (const char* n : cands) {
+            std::string p = root + "/" + n;
+            uint64_t sz = 0;
+            if (!vgemu::file_size_utf8(p, sz) || sz < 0x20) continue;
+            auto arc = std::make_unique<vgemu::Xp3Archive>();
+            std::string e;
+            if (!arc->open(p, &e)) continue;
+            mounts.push_back({n, arc.get()});
+            packs.push_back(std::move(arc));
+        }
+        for (int i = 1; i <= 20; ++i) {
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "sys/voice%02d.xp3", i);
+            std::string p = root + "/" + buf;
+            uint64_t sz = 0;
+            if (!vgemu::file_size_utf8(p, sz) || sz < 0x20) continue;
+            auto arc = std::make_unique<vgemu::Xp3Archive>();
+            std::string e;
+            if (!arc->open(p, &e)) continue;
+            mounts.push_back({buf, arc.get()});
+            packs.push_back(std::move(arc));
+        }
+        vgemu::KrkrHost host;
+        std::string err;
+        if (!host.init(root, mounts, &err)) { std::printf("INIT FAIL %s\n", err.c_str()); return 1; }
+        try {
+            if (!host.run_startup(&err)) {
+                std::printf("STARTUP FAIL: %s\n", err.c_str());
+                for (auto& l : host.logs()) std::printf("  [log] %s\n", l.c_str());
+                return 1;
+            }
+        } catch (vgemu::tjs2::ThrowSignal& ts) {
+            std::printf("TJS THROW: %s\n", ts.v.asString().c_str());
+            for (auto& l : host.logs()) std::printf("  [log] %s\n", l.c_str());
+            return 1;
+        } catch (const std::exception& ex) {
+            std::printf("EXC: %s\n", ex.what());
+            return 1;
+        }
+        for (auto& l : host.logs()) std::printf("[log] %s\n", l.c_str());
+        std::printf("STARTUP OK (logs=%zu)\n", host.logs().size());
+        if (frames > 0) {
+            vgemu::Frame f;
+            for (int i = 0; i < frames; ++i) host.tick(1000 + (uint64_t)i * 16);
+            host.render(f);
+            if (argc >= 4 && std::string(argv[argc - 1]).rfind("--out=", 0) == 0) {
+                std::string out = std::string(argv[argc - 1]).substr(6);
+                std::vector<uint8_t> rgba(f.rgba.begin(), f.rgba.end());
+                // 写 PPM（P6）便于查看
+                FILE* fp = std::fopen(out.c_str(), "wb");
+                if (fp) {
+                    std::fprintf(fp, "P6\n%d %d\n255\n", f.width, f.height);
+                    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+                        uint8_t rgb[3] = {rgba[i], rgba[i + 1], rgba[i + 2]};
+                        std::fwrite(rgb, 1, 3, fp);
+                    }
+                    std::fclose(fp);
+                }
+            }
         }
         return 0;
     }

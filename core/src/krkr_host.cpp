@@ -1,0 +1,592 @@
+// VGEmu core — KiriKiri (krkr) 运行时宿主实现
+#include "vgemu/krkr_host.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "vgemu/fsutil.h"
+#include "vgemu/jpeg.h"
+#include "vgemu/png.h"
+#include "vgemu/webp.h"
+
+namespace vgemu {
+
+using tjs2::Object;
+using tjs2::Property;
+using tjs2::Value;
+using tjs2::Vm;
+
+// ============================================================ KrkrBitmap
+
+void KrkrBitmap::resize(int nw, int nh) {
+    if (nw < 0) nw = 0;
+    if (nh < 0) nh = 0;
+    w = nw;
+    h = nh;
+    bgra.assign((size_t)w * h * 4, 0);
+}
+
+void KrkrBitmap::fill(uint32_t color) {
+    uint8_t r = (uint8_t)((color >> 16) & 0xFF), g = (uint8_t)((color >> 8) & 0xFF), b = (uint8_t)(color & 0xFF);
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+        bgra[i * 4 + 0] = b;
+        bgra[i * 4 + 1] = g;
+        bgra[i * 4 + 2] = r;
+        bgra[i * 4 + 3] = 255;
+    }
+}
+
+// ============================================================ 工具
+
+namespace {
+
+inline KrkrHost* host_of(Vm& vm) { return static_cast<KrkrHost*>(vm.userdata); }
+inline Value S(const std::string& s) { return Value::str(s); }
+inline Value I(int64_t v) { return Value::integer(v); }
+inline Value R(double v) { return Value::real(v); }
+
+std::string to_lower(std::string s) {
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+std::string norm_slashes(std::string s) {
+    for (auto& c : s)
+        if (c == '\\') c = '/';
+    return s;
+}
+
+double prop_num(const std::shared_ptr<Object>& o, const char* name, double def) {
+    if (!o) return def;
+    auto it = o->props.find(name);
+    if (it == o->props.end()) return def;
+    return it->second.value.asReal();
+}
+
+std::string prop_str(const std::shared_ptr<Object>& o, const char* name, const std::string& def = "") {
+    if (!o) return def;
+    auto it = o->props.find(name);
+    if (it == o->props.end()) return def;
+    return it->second.value.asString();
+}
+
+void set_prop(Object* o, const char* name, Value v) {
+    if (!o) return;
+    Property p;
+    p.kind = Property::Kind::Data;
+    p.value = std::move(v);
+    o->props[name] = p;
+}
+
+std::string basename_of(const std::string& s) {
+    size_t p = s.find_last_of("/\\");
+    return p == std::string::npos ? s : s.substr(p + 1);
+}
+
+uint32_t now_ms_real() {
+    auto now = std::chrono::system_clock::now();
+    return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+}
+
+}  // namespace
+
+// ============================================================ 宿主生命周期
+
+KrkrHost::KrkrHost() {
+    vm_.userdata = this;
+    start_ms_ = now_ms_real();
+    now_ms_ = start_ms_;
+}
+
+KrkrHost::~KrkrHost() = default;
+
+void KrkrHost::log_line(const std::string& s) {
+    logs_.push_back(s);
+    if (logs_.size() > 2000) logs_.erase(logs_.begin(), logs_.begin() + 500);
+}
+
+std::string KrkrHost::log_text() const {
+    std::string out;
+    for (auto& l : logs_) {
+        out += l;
+        out += "\n";
+    }
+    return out;
+}
+
+bool KrkrHost::decode_image(const uint8_t* data, size_t size, Image& out, std::string* err) {
+    if (size >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')
+        return png_decode(data, size, out, err);
+    if (is_webp(data, size)) return webp_decode(data, size, out, err);
+    if (size >= 2 && data[0] == 0xFF && data[1] == 0xD8) return jpeg_decode(data, size, out, err);
+    if (err) *err = "unknown image format";
+    return false;
+}
+
+bool KrkrHost::init(const std::string& root, const std::vector<std::pair<std::string, Xp3Archive*>>& packs,
+                    std::string* err) {
+    root_ = root;
+    mounts_.clear();
+    for (auto& p : packs) mounts_.push_back(Mount{p.first, p.second});
+    auto_paths_.clear();
+    register_constants();
+    register_natives();
+    started_ = true;
+    if (err) err->clear();
+    return true;
+}
+
+// ============================================================ 存储（XP3 + 松散文件 + autoPath）
+
+std::string KrkrHost::resolve_loose(const std::string& rel) const {
+    std::string p = root_ + "/" + rel;
+    uint64_t sz = 0;
+    if (file_size_utf8(p, sz)) return p;
+    return "";
+}
+
+namespace {
+struct StorageLoc {
+    bool found = false;
+    bool loose = false;
+    std::string path;
+    Xp3Archive* arc = nullptr;
+    int entry = -1;
+};
+}  // namespace
+
+static void split_storage(const std::string& raw, std::string& arc, std::string& inner, bool& has_arc) {
+    std::string n = norm_slashes(raw);
+    size_t gt = n.find('>');
+    if (gt != std::string::npos) {
+        has_arc = true;
+        arc = n.substr(0, gt);
+        inner = n.substr(gt + 1);
+    } else {
+        has_arc = false;
+        arc.clear();
+        inner = n;
+    }
+}
+
+bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
+    std::string arc, inner;
+    bool has_arc = false;
+    split_storage(raw, arc, inner, has_arc);
+    if (has_arc) {
+        std::string abase = basename_of(arc);
+        for (auto it = mounts_.rbegin(); it != mounts_.rend(); ++it) {
+            if (to_lower(basename_of(it->rel)) == to_lower(abase)) {
+                int idx = it->arc->find(inner);
+                if (idx >= 0) return it->arc->read((size_t)idx, out, nullptr);
+            }
+        }
+        // 松散路径（如 "data.xp3>inner" 实际是目录）
+        return false;
+    }
+    // 1) autoPath 逆序（后添加优先）
+    for (auto it = auto_paths_.rbegin(); it != auto_paths_.rend(); ++it) {
+        std::string aarc, apref;
+        bool ahas = false;
+        split_storage(*it, aarc, apref, ahas);
+        std::string cand = apref;
+        if (!cand.empty() && cand.back() != '/') cand += '/';
+        cand += inner;
+        if (ahas) {
+            std::string abase = basename_of(aarc);
+            for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
+                if (to_lower(basename_of(mit->rel)) == to_lower(abase)) {
+                    int idx = mit->arc->find(cand);
+                    if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
+                }
+            }
+        } else {
+            std::string lp = resolve_loose(cand);
+            if (!lp.empty() && read_file_utf8(lp, out)) return true;
+            for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
+                int idx = mit->arc->find(cand);
+                if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
+            }
+        }
+    }
+    // 2) 原样查找
+    {
+        std::string lp = resolve_loose(inner);
+        if (!lp.empty() && read_file_utf8(lp, out)) return true;
+        for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
+            int idx = mit->arc->find(inner);
+            if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
+        }
+    }
+    return false;
+}
+
+bool KrkrHost::storage_exists(const std::string& name) {
+    std::string arc, inner;
+    bool has_arc = false;
+    split_storage(name, arc, inner, has_arc);
+    if (has_arc) {
+        std::string abase = basename_of(arc);
+        for (auto it = mounts_.rbegin(); it != mounts_.rend(); ++it) {
+            if (to_lower(basename_of(it->rel)) == to_lower(abase)) {
+                if (it->arc->find(inner) >= 0) return true;
+            }
+        }
+        return false;
+    }
+    for (auto it = auto_paths_.rbegin(); it != auto_paths_.rend(); ++it) {
+        std::string aarc, apref;
+        bool ahas = false;
+        split_storage(*it, aarc, apref, ahas);
+        std::string cand = apref;
+        if (!cand.empty() && cand.back() != '/') cand += '/';
+        cand += inner;
+        if (ahas) {
+            std::string abase = basename_of(aarc);
+            for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
+                if (to_lower(basename_of(mit->rel)) == to_lower(abase)) {
+                    if (mit->arc->find(cand) >= 0) return true;
+                }
+            }
+        } else {
+            if (!resolve_loose(cand).empty()) return true;
+            for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit)
+                if (mit->arc->find(cand) >= 0) return true;
+        }
+    }
+    if (!resolve_loose(inner).empty()) return true;
+    for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit)
+        if (mit->arc->find(inner) >= 0) return true;
+    return false;
+}
+
+// ============================================================ 常量与原生对象
+
+void KrkrHost::register_constants() {
+    // TJS2 内置脚本里的图层混合模式常量（TVPInitTJSScript）
+    static const char* kLt[] = {"ltOpaque",       "ltAlpha",        "ltAdditive",     "ltSubtractive",
+                                "ltMultiplicative", "ltScreen",     "ltOverlay",      "ltHardLight",
+                                "ltSoftLight",    "ltDifference",   "ltExclusion",    "ltDodge",
+                                "ltBurn",         "ltLinearDodge",  "ltLinearBurn",   "ltContrast",
+                                "ltDarken",       "ltLighten",      "ltAddAlpha",     "ltPsNormal",
+                                "ltPsAdditive",   "ltPsSubtractive", "ltPsMultiplicative", "ltPsScreen",
+                                "ltPsOverlay",    "ltPsHardLight",  "ltPsSoftLight",  "ltPsColorDodge",
+                                "ltPsColorBurn",  "ltPsLinearDodge", "ltPsLinearBurn", "ltPsDifference",
+                                "ltPsExclusion",  "ltStencil"};
+    for (int i = 0; i < (int)(sizeof(kLt) / sizeof(kLt[0])); ++i) vm_.set_global(kLt[i], I(i));
+    // 字体/绘制常量
+    vm_.set_global("ftAuto", I(0));
+    vm_.set_global("ftBitmap", I(1));
+    vm_.set_global("ftOutline", I(2));
+    vm_.set_global("ftShadow", I(3));
+    vm_.set_global("ftPath", I(4));
+    vm_.set_global("dtLeft", I(0));
+    vm_.set_global("dtCenter", I(1));
+    vm_.set_global("dtRight", I(2));
+    vm_.set_global("dtTop", I(0));
+    vm_.set_global("dtMiddle", I(1));
+    vm_.set_global("dtBottom", I(2));
+    vm_.set_global("stOpaque", I(0));
+    vm_.set_global("stAlpha", I(1));
+    vm_.set_global("mbLeft", I(0));
+    vm_.set_global("mbRight", I(1));
+    vm_.set_global("mbMiddle", I(2));
+    vm_.set_global("mbX1", I(3));
+    vm_.set_global("mbX2", I(4));
+    vm_.set_global("mbShift", I(16));
+    vm_.set_global("mbCtrl", I(32));
+    vm_.set_global("mbAlt", I(64));
+    vm_.set_global("VK_LBUTTON", I(1));
+    vm_.set_global("VK_RBUTTON", I(2));
+    vm_.set_global("VK_RETURN", I(13));
+    vm_.set_global("VK_ESCAPE", I(27));
+    vm_.set_global("VK_SPACE", I(32));
+    vm_.set_global("VK_LEFT", I(37));
+    vm_.set_global("VK_UP", I(38));
+    vm_.set_global("VK_RIGHT", I(39));
+    vm_.set_global("VK_DOWN", I(40));
+    vm_.set_global("VK_CONTROL", I(17));
+    vm_.set_global("VK_SHIFT", I(16));
+}
+
+// 事件回调：obj 的 name 属性若为函数则调用
+void KrkrHost::fire_event(const std::shared_ptr<Object>& obj, const std::string& name, std::vector<Value> args) {
+    if (!obj) return;
+    auto it = obj->props.find(name);
+    if (it == obj->props.end()) return;
+    Value fn = it->second.value;
+    if (!(fn.isObj() && fn.o->func)) return;
+    try {
+        vm_.call(fn.o->func, Value::object(obj), std::move(args));
+    } catch (tjs2::ThrowSignal& ts) {
+        std::string msg = ts.v.asString();
+        if (ts.v.isObj()) {
+            bool found = false;
+            Value m;
+            if (vm_.get_property(ts.v, "message").isVoid()) {
+                // ignore
+            } else {
+                msg = vm_.get_property(ts.v, "message").asString();
+            }
+        }
+        log_line("uncaught exception in event " + name + ": " + msg);
+    }
+}
+
+// ============================================================ 原生类注册
+
+void KrkrHost::register_natives() {
+    // ---------------- Debug ----------------
+    auto debug_obj = vm_.make_object("Debug");
+    vm_.define_native_method(debug_obj, "message", [](Vm& v, const Value&, std::vector<Value>& a) {
+        host_of(v)->log_line(a.empty() ? "" : a[0].asString());
+        return Value::void_();
+    });
+    vm_.define_native_method(debug_obj, "notice", [](Vm& v, const Value&, std::vector<Value>& a) {
+        host_of(v)->log_line(a.empty() ? "" : a[0].asString());
+        return Value::void_();
+    });
+    vm_.define_native_method(debug_obj, "console", [](Vm& v, const Value&, std::vector<Value>& a) {
+        host_of(v)->log_line(a.empty() ? "" : a[0].asString());
+        return Value::void_();
+    });
+    vm_.define_native_method(debug_obj, "logAsError", [](Vm& v, const Value&, std::vector<Value>&) {
+        return Value::void_();
+    });
+    auto dbg_ctrl = vm_.make_object("DebugController");
+    vm_.define_native_method(dbg_ctrl, "visible", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    set_prop(debug_obj.get(), "controller", Value::object(dbg_ctrl));
+    vm_.set_global("Debug", Value::object(debug_obj));
+
+    // ---------------- System ----------------
+    auto sys_obj = vm_.make_object("System");
+    vm_.define_native_method(sys_obj, "getTickCount", [](Vm& v, const Value&, std::vector<Value>&) {
+        return Value::integer((int64_t)(now_ms_real() - host_of(v)->start_ms_));
+    });
+    vm_.define_native_method(sys_obj, "getArgument", [](Vm& v, const Value&, std::vector<Value>& a) {
+        return Value::void_();
+    });
+    vm_.define_native_method(sys_obj, "inform", [](Vm& v, const Value&, std::vector<Value>& a) {
+        host_of(v)->log_line("[inform] " + (a.empty() ? "" : a[0].asString()));
+        return Value::void_();
+    });
+    vm_.define_native_method(sys_obj, "exit", [](Vm& v, const Value&, std::vector<Value>&) {
+        host_of(v)->exited_ = true;
+        return Value::void_();
+    });
+    vm_.define_native_method(sys_obj, "createAppLock", [](Vm& v, const Value&, std::vector<Value>&) {
+        return Value::integer(1);
+    });
+    vm_.define_native_method(sys_obj, "createUUID", [](Vm& v, const Value&, std::vector<Value>&) {
+        static int n = 0;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "00000000-0000-0000-0000-%012d", ++n);
+        return Value::str(buf);
+    });
+    vm_.define_native_method(sys_obj, "getKeyState", [](Vm& v, const Value&, std::vector<Value>& a) {
+        int k = a.empty() ? 0 : (int)a[0].asInt();
+        auto it = host_of(v)->key_state_.find(k);
+        return Value::integer(it != host_of(v)->key_state_.end() && it->second ? 1 : 0);
+    });
+    vm_.define_native_method(sys_obj, "addContinuousHandler", [](Vm& v, const Value&, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        if (!a.empty() && a[0].isObj() && a[0].o->func) {
+            h->continuous_handlers_.push_back(a[0]);
+            return Value::integer(h->next_handler_id_++);
+        }
+        return Value::integer(0);
+    });
+    vm_.define_native_method(sys_obj, "removeContinuousHandler", [](Vm& v, const Value&, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        int id = a.empty() ? 0 : (int)a[0].asInt();
+        (void)id;
+        return Value::void_();
+    });
+    vm_.define_native_method(sys_obj, "shellExecute", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(sys_obj, "inputString", [](Vm& v, const Value&, std::vector<Value>&) { return Value::str(""); });
+    set_prop(sys_obj.get(), "exePath", S(root_ + "/"));
+    set_prop(sys_obj.get(), "exeName", S("krkr.exe"));
+    set_prop(sys_obj.get(), "title", S("VGEmu KiriKiri"));
+    set_prop(sys_obj.get(), "versionString", S("2.32.2.426"));
+    set_prop(sys_obj.get(), "platformName", S("iOS"));
+    set_prop(sys_obj.get(), "osName", S("iOS"));
+    set_prop(sys_obj.get(), "appDataPath", S(root_ + "/"));
+    set_prop(sys_obj.get(), "personalPath", S(root_ + "/"));
+    set_prop(sys_obj.get(), "dataPath", S(root_ + "/"));
+    set_prop(sys_obj.get(), "screenWidth", I(1280));
+    set_prop(sys_obj.get(), "screenHeight", I(720));
+    set_prop(sys_obj.get(), "desktopWidth", I(1280));
+    set_prop(sys_obj.get(), "desktopHeight", I(720));
+    set_prop(sys_obj.get(), "desktopLeft", I(0));
+    set_prop(sys_obj.get(), "desktopTop", I(0));
+    set_prop(sys_obj.get(), "eventDisabled", I(0));
+    set_prop(sys_obj.get(), "exceptionHandler", Value::void_());
+    set_prop(sys_obj.get(), "graphicCacheLimit", I(64 * 1024 * 1024));
+    vm_.set_global("System", Value::object(sys_obj));
+
+    // ---------------- Storages ----------------
+    auto st_obj = vm_.make_object("Storages");
+    vm_.define_native_method(st_obj, "addAutoPath", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (!a.empty()) host_of(v)->auto_paths_.push_back(norm_slashes(a[0].asString()));
+        return Value::void_();
+    });
+    vm_.define_native_method(st_obj, "isExistentStorage", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(host_of(v)->storage_exists(a[0].asString()) ? 1 : 0);
+    });
+    vm_.define_native_method(st_obj, "getLocalName", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::str("");
+        std::string n = norm_slashes(a[0].asString());
+        size_t gt = n.find('>');
+        if (gt != std::string::npos) n = n.substr(gt + 1);
+        return Value::str(basename_of(n));
+    });
+    vm_.define_native_method(st_obj, "extractStorageName", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::str("");
+        std::string n = norm_slashes(a[0].asString());
+        size_t p = n.find_last_of('/');
+        return Value::str(p == std::string::npos ? n : n.substr(p + 1));
+    });
+    vm_.define_native_method(st_obj, "extractStoragePath", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::str("");
+        std::string n = norm_slashes(a[0].asString());
+        size_t p = n.find_last_of('/');
+        return Value::str(p == std::string::npos ? "" : n.substr(0, p + 1));
+    });
+    vm_.define_native_method(st_obj, "extractFileName", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::str("");
+        std::string n = norm_slashes(a[0].asString());
+        size_t p = n.find_last_of('/');
+        return Value::str(p == std::string::npos ? n : n.substr(p + 1));
+    });
+    vm_.define_native_method(st_obj, "chopStorageExt", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::str("");
+        std::string n = norm_slashes(a[0].asString());
+        size_t dot = n.find_last_of('.');
+        size_t sl = n.find_last_of('/');
+        if (dot != std::string::npos && (sl == std::string::npos || dot > sl)) n = n.substr(0, dot);
+        return Value::str(n);
+    });
+    vm_.define_native_method(st_obj, "getPlacedPath", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::str("");
+        std::string n = a[0].asString();
+        return host_of(v)->storage_exists(n) ? Value::str(n) : Value::str("");
+    });
+    vm_.define_native_method(st_obj, "selectFile", [](Vm& v, const Value&, std::vector<Value>&) { return Value::str(""); });
+    vm_.define_native_method(st_obj, "searchCD", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.set_global("Storages", Value::object(st_obj));
+
+    // ---------------- Scripts ----------------
+    auto scr_obj = vm_.make_object("Scripts");
+    vm_.define_native_method(scr_obj, "execStorage", [](Vm& v, const Value&, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        if (a.empty()) return Value::void_();
+        std::string name = a[0].asString();
+        std::vector<uint8_t> raw;
+        if (!h->read_storage(name, raw)) {
+            v.raise("Scripts.execStorage: storage not found: " + name);
+            return Value::void_();
+        }
+        std::string src = tjs2::decode_script_text(raw);
+        return v.eval_script(src, name);
+    });
+    vm_.define_native_method(scr_obj, "evalStorage", [](Vm& v, const Value&, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        if (a.empty()) return Value::void_();
+        std::string name = a[0].asString();
+        std::vector<uint8_t> raw;
+        if (!h->read_storage(name, raw)) {
+            v.raise("Scripts.evalStorage: storage not found: " + name);
+            return Value::void_();
+        }
+        std::string src = tjs2::decode_script_text(raw);
+        return v.eval_script(src, name);
+    });
+    vm_.define_native_method(scr_obj, "exec", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::void_();
+        return v.eval_script(a[0].asString(), "<exec>");
+    });
+    vm_.define_native_method(scr_obj, "eval", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::void_();
+        return v.eval_script(a[0].asString(), "<eval>");
+    });
+    vm_.define_native_method(scr_obj, "dump", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.set_global("Scripts", Value::object(scr_obj));
+
+    // ---------------- Plugins ----------------
+    auto plg_obj = vm_.make_object("Plugins");
+    vm_.define_native_method(plg_obj, "link", [](Vm& v, const Value&, std::vector<Value>& a) {
+        // 内建/可选插件：krmovie/wuvorbis 等直接返回已链接
+        return Value::integer(1);
+    });
+    vm_.set_global("Plugins", Value::object(plg_obj));
+
+    // ---------------- Clipboard / Pad ----------------
+    auto clip = vm_.make_object("Clipboard");
+    vm_.define_native_method(clip, "asText", [](Vm& v, const Value&, std::vector<Value>&) { return Value::str(""); });
+    vm_.define_native_method(clip, "hasFormat", [](Vm& v, const Value&, std::vector<Value>&) { return Value::integer(0); });
+    vm_.set_global("Clipboard", Value::object(clip));
+    auto pad = vm_.make_object("Pad");
+    vm_.set_global("Pad", Value::object(pad));
+
+    // ---------------- Timer / AsyncTrigger ----------------
+    auto timer_cls = vm_.define_native_class("Timer", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        int id = h->next_timer_id_++;
+        set_prop(tv.o.get(), "interval", a.size() > 0 ? a[0] : Value::void_());
+        set_prop(tv.o.get(), "action", a.size() > 1 ? a[1] : Value::void_());
+        set_prop(tv.o.get(), "enabled", I(0));
+        set_prop(tv.o.get(), "_id", I(id));
+        return Value::void_();
+    });
+    vm_.define_native_method(timer_cls, "setInterval", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        if (!a.empty()) set_prop(tv.o.get(), "interval", a[0]);
+        return Value::void_();
+    });
+    vm_.define_native_method(timer_cls, "setEnabled", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        set_prop(tv.o.get(), "enabled", I(!a.empty() && a[0].truthy() ? 1 : 0));
+        return Value::void_();
+    });
+    vm_.define_native_method(timer_cls, "start", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        set_prop(tv.o.get(), "enabled", I(1));
+        return Value::void_();
+    });
+    vm_.define_native_method(timer_cls, "stop", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        set_prop(tv.o.get(), "enabled", I(0));
+        return Value::void_();
+    });
+    vm_.set_global("Timer", Value::object(timer_cls));
+
+    auto trig_cls = vm_.define_native_class("AsyncTrigger", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        set_prop(tv.o.get(), "action", a.size() > 0 ? a[0] : Value::void_());
+        set_prop(tv.o.get(), "enabled", I(1));
+        return Value::void_();
+    });
+    vm_.define_native_method(trig_cls, "trigger", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        Value act = v.get_property(tv, "action");
+        if (act.isObj() && act.o->func) {
+            try {
+                h->vm_.call(act.o->func, Value::object(v.global), {});
+            } catch (tjs2::ThrowSignal& ts) {
+                h->log_line("AsyncTrigger callback exception: " + ts.v.asString());
+            }
+        }
+        return Value::void_();
+    });
+    vm_.define_native_method(trig_cls, "cancel", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.set_global("AsyncTrigger", Value::object(trig_cls));
+
+    // ---------------- 基础图形类：Bitmap / Layer / Window ----------------
+    // 这些类较复杂，放到 register_graphics() 里（同文件下方定义）
+    register_graphics_natives();
+}
+
+// （图形/音频/KAGParser 等原生类实现在 krkr_natives.inc）
+#include "krkr_natives.inc"
+
+}  // namespace vgemu

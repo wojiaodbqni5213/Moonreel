@@ -1358,3 +1358,28 @@ vgtest library-scan <library_dir>
   - 回归：ハピメア `--sys=4000`、sky01 CN `--sys=60000`(texts=77)、天津罪 `--sys=40000`(texts=27)、青鸟 CN `--sys=40000`(texts=30) 均正常（ハピメア现在读松散 start.ps3，与 cpz 内版本字节不同，steps 略变属正常）。
   - 未实机验证：本地没有 CPZ1/2/3 游戏样本（まじぷり/秋色恋華/プリミティブ リンク等），格式完全按 cmvs-rs 移植并用合成包验证；如用户有这类游戏可直接试。
 - 产物：`core/build/vgtest.exe`、`core/build/vgplayer_new.exe`；iOS 需重新出包。
+
+## 67. krkr 引擎：TJS2 解释器 + KiriKiri 宿主，KAG3 启动脚本全流程跑通（2026-12-17 08:45）
+- 用户按推荐开始 krkr（自研路线，PocketKrKr 已放弃、不移植 krkr2 全家桶）。本轮完成 TJS2 运行时与 Kirikiri 宿主雏形，**冥契的牧神节（KR/PC 两版）能完整执行 startup.tjs → system/Initialize.tjs → KAGWindow 构造 → first.ks 开始处理**（日志：`OS : iOS`、`KAG : 3.28 stable rev. 3`、`Kirikiri : 2.32.2.426`、`KAGMainWindow のコンストラクタで 91ms`、`処理を開始します`、`STARTUP OK`）。
+- **TJS2 解析器补全**（`core/src/tjs2.cpp`、`core/include/vgemu/tjs2.h`）：真实 KAG3 的 33 个 .tjs（KR/PC 两版 patch.xp3 与 data.xp3）全部解析通过（33/33）。补的语法：相邻字符串字面量拼接、`1.`/`.5` 浮点、正则字面量 `/pat/flags`（按前 token 区分除号）、`...` 独立表达式（omit 实参）、`isvalid` 后缀、后缀 `!`（eval）、`<->` swap、`int/real/string` 类型转换（含 `(int)` 形式）、关键字成员名（`elm.for`）、字典 `%[ ident: v ]` 标识符键字面量化、尾逗号、空实参/空数组元素、`class extends A, B` 多继承、class 体内普通语句、`function { }` 省略参数表、函数参数默认值表达式保存（`param_defaults`）、后缀 if 判定移到分号前（修 `a=1; if(...) ... else` 被误吃成后缀 if 的 bug）。
+- **TJS2 解释器**（新 `core/include/vgemu/tjs2_vm.h` + `core/src/tjs2_vm.cpp` + `core/src/tjs2_builtins.inc`，`vgtest tjs-run <file> | --eval "code"`）：
+  - 值模型 Void/Int/Real/String/Octet/Object（`/` 实数除、`\` 整除、void 转字符串为 ""、bool(string)=AsInteger!=0 等按 krkr2 tjsVariant 核对）；
+  - 对象/类/多继承/属性访问器(getter/setter)/静态成员/构造函数（与类同名方法，`super.Base(...)` 调基类构造）/`instanceof`（支持类名字符串）/`typeof`（缺失成员→"undefined"，void→"void"，其余 Object/String/Integer/Real/Octet）；
+  - 函数闭包、`incontextof` 绑定、`with`、`.` 上下文成员、`...` 展开当前函数实参、类体内语句在类对象上下文执行、实例化时成员变量按"新鲜容器表达式重新求值"启发式（`var a=[]` 每实例独立，字符串常量+类体 `+=` 沿用类对象最终值）；
+  - **TJS2 函数成员绑定 this 语义**：从对象/实例/this 取出的函数成员会克隆并绑定 bound_this（KAG3 把方法塞进数组/回调后裸调仍保持实例上下文，如 `handlers[i]()`）；
+  - 无 setter 的属性访问器赋值 → 覆盖为普通数据属性（KAG3 懒加载 `property ButtonLayer { getter(){KAGLoadScript(...); return global.ButtonLayer;} }` 依赖此行为）；顶层脚本 var/function 定义到全局对象（execStorage 脚本共享全局）；逗号表达式；
+  - 内建：Array（add/insert/erase/remove/clear/reverse/sort/find/join/split(pattern 字符集或 RegExp, purgeempty)/each/map/assign(数组复制、字典展开为 k,v 对)/assignStruct 深拷贝/saveStruct/loadStruct）、Dictionary（count/clear/erase/assign/assignStruct/静态 clear/assign/assignStruct/saveStruct/loadStruct）、String（length/substring/substr/charAt/indexOf/lastIndexOf/toLowerCase/toUpperCase/trim/replace(字符串、RegExp 含 $1 与回调)/split/sprintf/match）、Math、Date、RegExp（std::regex 近似 ECMAScript，g/i/m）、Exception、全局 int/real/string/isNaN/eval；结构化数据读写用私有格式 `VGD1`（存档与真 KiriKiri 不互通，后续可换真 TJS2 二进制格式）。
+- **图像解码**：新增基线 JPEG 解码器 `core/src/jpeg.cpp`（8bit SOF0/SOF1、YCbCr/灰度、4:4:4/4:2:2/4:2:0；与 PIL 对比自然图平均误差 1.14，合成 4:4:4 maxdiff 3）；**发现游戏 .jpg/.png 实际大量是 WebP**（抽样 12 张 11 张 WEBP），引入 **libwebp 1.3.2 解码子集**（`core/third_party/libwebp/src/{dec,dsp,utils,webp,enc 头}`，BSD；`core/src/webp.cpp` 封装 `WebPDecodeBGRA`，与 PIL 像素完全一致）；`KrkrHost::decode_image` 按魔数分派 PNG/JPEG/WebP。Makefile 加 libwebp 编译规则与 `-Ithird_party/libwebp/src`，`ios/project.yml` 加两个 libwebp 头路径（libwebp .c 会被 XcodeGen 自动编入）。
+- **KiriKiri 宿主**（新 `core/include/vgemu/krkr_host.h` + `core/src/krkr_host.cpp` + `core/src/krkr_natives.inc`，`vgtest krkr-boot <game_dir> [--frames=N] [--out=x.ppm]`）：
+  - 存储：XP3 多包（后挂载优先）+ 松散文件 + `Storages.addAutoPath`（逆序优先、`arc>prefix` 语法）、`isExistentStorage/getLocalName/extract*/chopStorageExt/getPlacedPath`；
+  - 原生对象：Debug、System（exePath/appDataPath/personalPath/dataPath、getTickCount、inform、exit、createAppLock、createUUID、getKeyState、add/removeContinuousHandler、getArgument、shellExecute 等）、Storages、Scripts（execStorage/evalStorage/exec/eval/dump）、Plugins.link、Clipboard、Pad、Timer、AsyncTrigger、Bitmap、Layer、Window（含 menu/primaryLayer/focusedLayer）、KAGParser（骨架）、WaveSoundBuffer/MIDISoundBuffer/CDDASoundBuffer/Sound、VideoOverlay、Rect、MenuItem、Font、ImageFunction、KAGPlugin；TJS2 图层混合/键鼠常量（ltOpaque…、mbLeft、VK_* 等）已注册；
+  - 图层/位图：Layer 构造挂到父层或窗口 primaryLayer；setPos/setSize/setImageSize/setSizeToImageSize/loadImages(多图差分叠加)/fillRect/colorRect/copyRect/operateRect/clearImage/freeImage/assignImages/child add/remove 等；Window.add；`render()` 按 left/top/opacity/visible 递归合成 RGBA 帧；鼠标/键盘事件转发 primaryLayer 的 onMouse* / onKey*；
+  - tick：连续处理器 + 定时器/AsyncTrigger（Timer 目前未接入触发，下一步）。
+- **下一步（krkr 待办）**：
+  1. `KrkrEngine` 接入 `KrkrHost`（start 建 host、step 调 tick/render、input 转发），让库里的 krkr 游戏真正出画面；
+  2. **KAGParser 真实实现**（解析 .ks 文本：标签/属性/`*label`/`[iscript]`/`[endif]`/`[macro]`/`[eval]` 等，`getNextTag()` 返回含 tagname 与属性的字典，goToLabel/callLabel/store/restore/macroArgs/curLine/curStorage/curLabel 等），让 Conductor 能推进剧情；
+  3. Timer 触发接入 tick（Timer 对象注册表，enabled/interval 直接读 TJS 属性——KAG3 用 `timer.enabled = true; timer.interval = N` 直接赋值）；AsyncTrigger 支持 `mode=atmAtIdle` 等；
+  4. 文字渲染：Layer.drawText/getTextWidth/getTextHeight 目前是占位（返回估算值/不绘制），需要接入字体光栅（iOS CoreText / Windows GDI 或内置字体）与 KAG3 的字形/排版（ruby、禁则等）；
+  5. 音频：WaveSoundBuffer/MIDISoundBuffer/CDDASoundBuffer 接入 ogg/wav 解码与混音（VGEmu 已有 stb_vorbis 与 AudioChunk）；VideoOverlay（mpg）后续；
+  6. Layer 过渡/移动（beginTransition/startMove/fade）目前是立即返回，KAG 的转场会瞬切；HitTest/焦点链、Layer.on* 事件分发需按命中测试补全；
+  7. saveStruct 目前是私有格式 VGD1，要兼容原版存档需换 TJS2 二进制结构化格式（krkr2 tjsBinarySerializer.cpp 可参考）；KAGParser 的 store/restore 场景状态序列化也要跟着做。

@@ -157,7 +157,13 @@ public:
     Value get_global(const std::string& name);
     bool has_global(const std::string& name) const;
 
+    // 抛出 TJS 异常（供原生扩展使用）
+    void raise(const std::string& msg) { throw_error(msg); }
+
     // 原生扩展辅助
+    Value new_instance(const std::shared_ptr<Object>& cls_obj, std::vector<Value> args) {
+        return Value::object(make_instance(cls_obj, std::move(args)));
+    }
     std::shared_ptr<Object> make_object(const std::string& cls_name = "");
     std::shared_ptr<Object> make_array();
     std::shared_ptr<Object> make_dict();
@@ -169,6 +175,7 @@ public:
 
     std::string last_error;  // 最近一次异常信息（未捕获）
     int call_depth = 0;
+    void* userdata = nullptr;  // 宿主指针（KrkrHost）
 
     // 供宿主/内建模块访问内部工具
     Value get_property(const Value& obj, const std::string& name);
@@ -183,6 +190,7 @@ private:
         std::vector<Value> args;                       // 当前函数实参（... 用）
         std::shared_ptr<Object> cur_class_obj;         // 当前方法所属类对象（super 用）
         std::vector<std::shared_ptr<Object>> with_objs;
+        bool is_script_top = false;                    // 顶层脚本帧（var/function 定义到全局对象）
     };
     std::vector<Frame> frames_;
     Frame& fr() { return frames_.back(); }
@@ -225,6 +233,7 @@ private:
     bool find_class_prop(const std::shared_ptr<Object>& cls, const std::string& name, Property** out,
                          std::shared_ptr<Object>* owner, bool include_self);
     Value make_function_value(const std::shared_ptr<Function>& fn);
+    Value bind_member(Value v, const Value& thisv);
     Value lvalue_get(const ExprPtr& e);
     void lvalue_set(const ExprPtr& e, Value v);
     Value eval_with_this(const ExprPtr& e, const std::shared_ptr<Object>& this_obj);
