@@ -36,6 +36,7 @@ enum class Tok {
     AmpAssign, PipeAssign, CaretAssign, ShlAssign, ShrAssign, UShrAssign,
     PlusPlus, MinusMinus,
     OctetLit, Hash, FatArrow, Ellipsis, Backslash,
+    RegexLit, Swap,
 };
 
 struct Token {
@@ -44,6 +45,7 @@ struct Token {
     double num = 0.0;
     int line = 1;
     bool interp = false;  // @"..." 插值字符串
+    std::string flags;    // 正则字面量修饰符（g/i/m/s 等）
 };
 
 // 脚本文本解码：UTF-16LE/BE BOM → UTF-8；UTF-8 BOM → UTF-8；否则按 CP932 转 UTF-8
@@ -89,24 +91,33 @@ struct Expr {
         Delete,                   // delete expr
         IsValid,                  // isvalid expr
         TypeOf,                   // typeof expr
+        Omit,                     // ...（省略实参：调用基类方法时传递当前函数的全部参数）
+        Context,                  // .（当前上下文对象：with / incontextof 的作用对象）
+        RegexLit,                 // /pattern/flags
+        Swap,                     // a <-> b
+        Eval,                     // expr!（求值）
+        Cast,                     // int/real/string 类型转换
     };
     Kind kind = Kind::Null;
     int line = 0;
     bool interp = false;     // 插值字符串
     std::string text;        // ident/string/op
+    std::string flags;       // RegexLit 修饰符
     double num = 0.0;
     std::vector<ExprPtr> items;   // args / elements / dict keys / dict values(交错: k0,v0,k1,v1)
     std::vector<std::string> params;  // FuncExpr 参数
+    std::vector<ExprPtr> param_defaults;  // 参数默认值表达式（与 params 对齐，可为空）
     std::vector<StmtPtr> body;    // FuncExpr 函数体
 };
 
 struct ClassMember {
     bool is_static = false;
-    enum class Kind { Var, Function, Property } kind = Kind::Var;
+    enum class Kind { Var, Function, Property, Stmt } kind = Kind::Var;
     std::string name;
     int line = 0;
     ExprPtr init;                 // Var: 初始值; Property: 默认值
     std::vector<std::string> params;  // Function 参数
+    std::vector<ExprPtr> param_defaults;  // 参数默认值
     std::vector<StmtPtr> body;        // Function 函数体
     // property getter/setter
     std::vector<StmtPtr> getter_body;
@@ -131,8 +142,10 @@ struct Stmt {
     // 变量声明列表: name, init
     std::vector<std::pair<std::string, ExprPtr>> decls;
     std::vector<std::string> params;   // FuncDecl
+    std::vector<ExprPtr> param_defaults;  // FuncDecl 参数默认值
     std::string name;                  // FuncDecl / ClassDecl / ForIn 变量名 / catch 变量名
-    ExprPtr base;                      // ClassDecl extends
+    ExprPtr base;                      // ClassDecl extends（第一个基类）
+    std::vector<ExprPtr> bases;        // ClassDecl 全部基类（多继承）
     std::vector<ClassMember> members;  // ClassDecl
     // Switch
     struct Case { ExprPtr value; bool is_default = false; std::vector<StmtPtr> stmts; };
@@ -157,6 +170,7 @@ private:
     bool check(Tok k, size_t off = 0) const;
     bool match(Tok k);
     const Token& expect(Tok k, const char* what);
+    const Token& expect_name(const char* what);  // 标识符或关键字（.for 之类成员名）
     [[noreturn]] void error(const std::string& msg) const;
 
     StmtPtr parse_stmt();
@@ -171,7 +185,7 @@ private:
     StmtPtr parse_func_decl();
     StmtPtr parse_class_decl();
     std::vector<StmtPtr> parse_block_body();
-    std::vector<std::string> parse_params();
+    std::vector<std::string> parse_params(std::vector<ExprPtr>* defaults = nullptr);
     std::vector<ClassMember> parse_class_body();
     void parse_property_body(ClassMember& m);
 

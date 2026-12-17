@@ -109,7 +109,7 @@ Token Lexer::read_number() {
         return t;
     }
     while (p_ < src_.size() && std::isdigit((unsigned char)src_[p_])) ++p_;
-    if (p_ < src_.size() && src_[p_] == '.' && p_ + 1 < src_.size() && std::isdigit((unsigned char)src_[p_ + 1])) {
+    if (p_ < src_.size() && src_[p_] == '.' && !(p_ + 1 < src_.size() && src_[p_ + 1] == '.')) {
         real = true;
         ++p_;
         while (p_ < src_.size() && std::isdigit((unsigned char)src_[p_])) ++p_;
@@ -236,6 +236,18 @@ Token Lexer::read_ident() {
     return t;
 }
 
+static bool regex_allowed(Tok prev) {
+    switch (prev) {
+        case Tok::Ident: case Tok::IntLit: case Tok::RealLit: case Tok::StrLit: case Tok::OctetLit:
+        case Tok::RegexLit: case Tok::RParen: case Tok::RBracket: case Tok::RBrace:
+        case Tok::PlusPlus: case Tok::MinusMinus:
+        case Tok::KwThis: case Tok::KwSuper: case Tok::KwTrue: case Tok::KwFalse: case Tok::KwNull: case Tok::KwVoid:
+            return false;
+        default:
+            return true;
+    }
+}
+
 std::vector<Token> Lexer::tokenize() {
     std::vector<Token> out;
     for (;;) {
@@ -248,7 +260,34 @@ std::vector<Token> Lexer::tokenize() {
             return out;
         }
         char c = src_[p_];
-        if (std::isdigit((unsigned char)c)) {
+        Tok prev = out.empty() ? Tok::End : out.back().kind;
+        // 正则字面量：/pattern/flags（依据前一个 token 判断是除号还是正则）
+        if (c == '/' && regex_allowed(prev)) {
+            size_t start = p_ + 1;
+            size_t i = start;
+            bool in_class = false, closed = false;
+            while (i < src_.size()) {
+                char ch = src_[i];
+                if (ch == '\n') break;
+                if (ch == '\\' && i + 1 < src_.size()) { i += 2; continue; }
+                if (ch == '[') in_class = true;
+                else if (ch == ']') in_class = false;
+                else if (ch == '/' && !in_class) { closed = true; break; }
+                ++i;
+            }
+            if (closed) {
+                t.kind = Tok::RegexLit;
+                t.text = src_.substr(start, i - start);
+                ++i;
+                size_t fs = i;
+                while (i < src_.size() && std::isalpha((unsigned char)src_[i])) ++i;
+                t.flags = src_.substr(fs, i - fs);
+                p_ = i;
+                out.push_back(t);
+                continue;
+            }
+        }
+        if (std::isdigit((unsigned char)c) || (c == '.' && p_ + 1 < src_.size() && std::isdigit((unsigned char)src_[p_ + 1]))) {
             out.push_back(read_number());
             continue;
         }
@@ -282,7 +321,7 @@ std::vector<Token> Lexer::tokenize() {
         }
         struct Op { const char* s; Tok k; };
         static const Op ops[] = {
-            {"...", Tok::Ellipsis}, {">>>=", Tok::UShrAssign}, {"===", Tok::StrictEq}, {"=>", Tok::FatArrow}, {"!==", Tok::StrictNe}, {"<<=", Tok::ShlAssign},
+            {"<->", Tok::Swap}, {"...", Tok::Ellipsis}, {">>>=", Tok::UShrAssign}, {"===", Tok::StrictEq}, {"=>", Tok::FatArrow}, {"!==", Tok::StrictNe}, {"<<=", Tok::ShlAssign},
             {">>=", Tok::ShrAssign}, {">>>", Tok::UShr}, {"++", Tok::PlusPlus}, {"--", Tok::MinusMinus},
             {"&&", Tok::AmpAmp}, {"||", Tok::PipePipe}, {"<<", Tok::Shl}, {">>", Tok::Shr}, {"<=", Tok::Le},
             {">=", Tok::Ge}, {"==", Tok::Eq}, {"!=", Tok::Ne}, {"+=", Tok::PlusAssign}, {"-=", Tok::MinusAssign},
@@ -370,6 +409,32 @@ const Token& Parser::expect(Tok k, const char* what) {
     return next();
 }
 void Parser::error(const std::string& msg) const { throw TjsError{msg, peek().line}; }
+
+static bool is_name_token(Tok k) {
+    switch (k) {
+        case Tok::Ident:
+        case Tok::KwVar: case Tok::KwFunction: case Tok::KwClass: case Tok::KwExtends: case Tok::KwProperty:
+        case Tok::KwGetter: case Tok::KwSetter: case Tok::KwStatic: case Tok::KwIf: case Tok::KwElse:
+        case Tok::KwWhile: case Tok::KwDo: case Tok::KwFor: case Tok::KwIn: case Tok::KwSwitch: case Tok::KwCase:
+        case Tok::KwDefault: case Tok::KwBreak: case Tok::KwContinue: case Tok::KwReturn: case Tok::KwTry:
+        case Tok::KwCatch: case Tok::KwFinally: case Tok::KwThrow: case Tok::KwNew: case Tok::KwDelete:
+        case Tok::KwTypeof: case Tok::KwInstanceof: case Tok::KwIsvalid: case Tok::KwIncontextof:
+        case Tok::KwThis: case Tok::KwSuper: case Tok::KwGlobal: case Tok::KwTrue: case Tok::KwFalse:
+        case Tok::KwNull: case Tok::KwWith: case Tok::KwConst: case Tok::KwVoid: case Tok::KwInvalidate:
+            return true;
+        default:
+            return false;
+    }
+}
+
+const Token& Parser::expect_name(const char* what) {
+    if (!is_name_token(peek().kind)) {
+        std::ostringstream os;
+        os << "此处需要 " << what << "，但遇到 '" << (peek().text.empty() ? "EOF" : peek().text) << "'";
+        throw TjsError{os.str(), peek().line};
+    }
+    return next();
+}
 
 Script Parser::parse() {
     Script s;
@@ -567,15 +632,17 @@ StmtPtr Parser::parse_try() {
     return s;
 }
 
-std::vector<std::string> Parser::parse_params() {
+std::vector<std::string> Parser::parse_params(std::vector<ExprPtr>* defaults) {
     std::vector<std::string> out;
     expect(Tok::LParen, "'('");
     if (!check(Tok::RParen)) {
         for (;;) {
-            if (check(Tok::Amp)) next();  // 引用参数 &x
+            if (check(Tok::Amp)) next();  // 引用参数 &x（暂按值传递）
             const Token& id = expect(Tok::Ident, "参数名");
             out.push_back(id.text);
-            if (match(Tok::Assign)) parse_assign();  // 默认值（忽略）
+            ExprPtr def;
+            if (match(Tok::Assign)) def = parse_assign();
+            if (defaults) defaults->push_back(def);
             if (!match(Tok::Comma)) break;
         }
     }
@@ -588,7 +655,7 @@ StmtPtr Parser::parse_func_decl() {
     s->kind = Stmt::Kind::FuncDecl;
     s->line = peek().line;
     s->name = expect(Tok::Ident, "函数名").text;
-    s->params = parse_params();
+    s->params = parse_params(&s->param_defaults);
     s->body = parse_block_body();
     return s;
 }
@@ -646,7 +713,7 @@ std::vector<ClassMember> Parser::parse_class_body() {
         } else if (match(Tok::KwFunction)) {
             m.kind = ClassMember::Kind::Function;
             m.name = expect(Tok::Ident, "方法名").text;
-            m.params = parse_params();
+            m.params = parse_params(&m.param_defaults);
             m.body = parse_block_body();
             out.push_back(std::move(m));
         } else if (match(Tok::KwProperty)) {
@@ -655,7 +722,10 @@ std::vector<ClassMember> Parser::parse_class_body() {
             parse_property_body(m);
             out.push_back(std::move(m));
         } else {
-            error("class 中无法识别的内容");
+            // class 体内允许普通语句（类定义时执行，如 wwFollowing += wwFollowingWeak;）
+            m.kind = ClassMember::Kind::Stmt;
+            m.body.push_back(parse_stmt());
+            out.push_back(std::move(m));
         }
     }
     expect(Tok::RBrace, "'}'");
@@ -667,7 +737,11 @@ StmtPtr Parser::parse_class_decl() {
     s->kind = Stmt::Kind::ClassDecl;
     s->line = peek().line;
     s->name = expect(Tok::Ident, "类名").text;
-    if (match(Tok::KwExtends)) s->base = parse_postfix();
+    if (match(Tok::KwExtends)) {
+        s->base = parse_incontextof();
+        s->bases.push_back(s->base);
+        while (match(Tok::Comma)) s->bases.push_back(parse_incontextof());
+    }
     s->members = parse_class_body();
     return s;
 }
@@ -759,8 +833,7 @@ StmtPtr Parser::parse_stmt() {
             s->kind = Stmt::Kind::Expr;
             s->line = line;
             s->expr = parse_expr();
-            match(Tok::Semicolon);
-            // TJS2 后缀 if：stmt if (cond);
+            // TJS2 后缀 if：expr if (cond);（注意必须在吃掉分号之前判断，否则会把下一条 if 语句误当后缀）
             if (match(Tok::KwIf)) {
                 auto cond = parse_expr();
                 match(Tok::Semicolon);
@@ -771,6 +844,7 @@ StmtPtr Parser::parse_stmt() {
                 st->body.push_back(s);
                 return st;
             }
+            match(Tok::Semicolon);
             return s;
         }
     }
@@ -795,6 +869,17 @@ ExprPtr Parser::parse_expr() {
 ExprPtr Parser::parse_assign() {
     ExprPtr lhs = parse_incontextof();
     Tok k = peek().kind;
+    if (k == Tok::Swap) {
+        int line = peek().line;
+        next();
+        auto e = std::make_shared<Expr>();
+        e->kind = Expr::Kind::Swap;
+        e->text = "<->";
+        e->line = line;
+        e->items.push_back(lhs);
+        e->items.push_back(parse_incontextof());
+        return e;
+    }
     bool is_assign = k == Tok::Assign || k == Tok::PlusAssign || k == Tok::MinusAssign || k == Tok::StarAssign ||
                      k == Tok::SlashAssign || k == Tok::PercentAssign || k == Tok::AmpAssign || k == Tok::PipeAssign ||
                      k == Tok::CaretAssign || k == Tok::ShlAssign || k == Tok::ShrAssign || k == Tok::UShrAssign;
@@ -883,8 +968,37 @@ ExprPtr Parser::parse_binary(int prec) {
 ExprPtr Parser::parse_unary() {
     int line = peek().line;
     Tok k = peek().kind;
+    // 类型转换：int expr / real expr / string expr / (int) expr / (real) expr / (string) expr
+    if ((k == Tok::Ident && (peek().text == "int" || peek().text == "real" || peek().text == "string")) &&
+        !check(Tok::LParen, 1)) {
+        // 仅当后跟表达式开头（非运算符/分隔符）时按转换处理，避免把同名变量误判
+        Tok nk = peek(1).kind;
+        if (nk == Tok::Ident || nk == Tok::IntLit || nk == Tok::RealLit || nk == Tok::StrLit || nk == Tok::LParen ||
+            nk == Tok::KwThis || nk == Tok::KwSuper || nk == Tok::KwGlobal || nk == Tok::Bang || nk == Tok::Minus ||
+            nk == Tok::Plus || nk == Tok::Tilde) {
+            std::string ty = next().text;
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Cast;
+            e->text = ty;
+            e->line = line;
+            e->items.push_back(parse_unary());
+            return e;
+        }
+    }
+    if (k == Tok::LParen && peek(1).kind == Tok::Ident &&
+        (peek(1).text == "int" || peek(1).text == "real" || peek(1).text == "string") && peek(2).kind == Tok::RParen) {
+        next();
+        std::string ty = next().text;
+        next();
+        auto e = std::make_shared<Expr>();
+        e->kind = Expr::Kind::Cast;
+        e->text = ty;
+        e->line = line;
+        e->items.push_back(parse_unary());
+        return e;
+    }
     if (k == Tok::Bang || k == Tok::Tilde || k == Tok::Minus || k == Tok::Plus || k == Tok::PlusPlus ||
-        k == Tok::MinusMinus || k == Tok::Hash) {
+        k == Tok::MinusMinus || k == Tok::Hash || k == Tok::Amp || k == Tok::Star) {
         Token op = next();
         auto e = std::make_shared<Expr>();
         e->kind = Expr::Kind::Unary;
@@ -920,11 +1034,19 @@ ExprPtr Parser::parse_unary() {
         e->items.push_back(parse_unary());
         return e;
     }
-    if (k == Tok::KwInvalidate || k == Tok::Ellipsis) {
+    if (k == Tok::Ellipsis) {
+        next();
+        auto e = std::make_shared<Expr>();
+        e->kind = Expr::Kind::Omit;
+        e->text = "...";
+        e->line = line;
+        return e;
+    }
+    if (k == Tok::KwInvalidate) {
         next();
         auto e = std::make_shared<Expr>();
         e->kind = Expr::Kind::Unary;
-        e->text = t_[p_ - 1].text;
+        e->text = "invalidate";
         e->line = line;
         e->items.push_back(parse_unary());
         return e;
@@ -942,7 +1064,7 @@ ExprPtr Parser::parse_unary() {
                 m->kind = Expr::Kind::Member;
                 m->line = peek().line;
                 m->items.push_back(callee);
-                const Token& id = expect(Tok::Ident, "成员名");
+                const Token& id = expect_name("成员名");
                 m->text = id.text;
                 callee = m;
             } else {
@@ -962,7 +1084,14 @@ ExprPtr Parser::parse_unary() {
             next();
             if (!check(Tok::RParen)) {
                 for (;;) {
-                    e->items.push_back(parse_assign());
+                    if (check(Tok::Comma) || check(Tok::RParen)) {
+                        auto vd = std::make_shared<Expr>();
+                        vd->kind = Expr::Kind::Null;
+                        vd->line = peek().line;
+                        e->items.push_back(vd);
+                    } else {
+                        e->items.push_back(parse_assign());
+                    }
                     if (!match(Tok::Comma)) break;
                 }
             }
@@ -985,7 +1114,14 @@ ExprPtr Parser::parse_postfix() {
             c->items.push_back(e);
             if (!check(Tok::RParen)) {
                 for (;;) {
-                    c->items.push_back(parse_assign());
+                    if (check(Tok::Comma) || check(Tok::RParen)) {
+                        auto vd = std::make_shared<Expr>();
+                        vd->kind = Expr::Kind::Null;
+                        vd->line = peek().line;
+                        c->items.push_back(vd);
+                    } else {
+                        c->items.push_back(parse_assign());
+                    }
                     if (!match(Tok::Comma)) break;
                 }
             }
@@ -997,7 +1133,7 @@ ExprPtr Parser::parse_postfix() {
             m->kind = Expr::Kind::Member;
             m->line = line;
             m->items.push_back(e);
-            const Token& id = expect(Tok::Ident, "成员名");
+            const Token& id = expect_name("成员名");
             m->text = id.text;
             e = m;
         } else if (check(Tok::LBracket)) {
@@ -1017,6 +1153,23 @@ ExprPtr Parser::parse_postfix() {
             p->line = line;
             p->items.push_back(e);
             e = p;
+        } else if (check(Tok::KwIsvalid)) {
+            next();
+            auto p = std::make_shared<Expr>();
+            p->kind = Expr::Kind::IsValid;
+            p->text = "isvalid";
+            p->line = line;
+            p->items.push_back(e);
+            e = p;
+        } else if (check(Tok::Bang)) {
+            // 后缀 !（T_EVAL：强制求值，结果不变）
+            next();
+            auto p = std::make_shared<Expr>();
+            p->kind = Expr::Kind::Eval;
+            p->text = "!";
+            p->line = line;
+            p->items.push_back(e);
+            e = p;
         } else {
             break;
         }
@@ -1028,7 +1181,7 @@ ExprPtr Parser::parse_func_expr() {
     auto e = std::make_shared<Expr>();
     e->kind = Expr::Kind::FuncExpr;
     e->line = peek().line;
-    e->params = parse_params();
+    if (check(Tok::LParen)) e->params = parse_params(&e->param_defaults);  // function { } 可省略参数表
     e->body = parse_block_body();
     return e;
 }
@@ -1043,10 +1196,23 @@ ExprPtr Parser::parse_array_or_dict() {
         e->line = line;
         if (!check(Tok::RBracket)) {
             for (;;) {
-                e->items.push_back(parse_assign());
-                if (!match(Tok::Colon) && !match(Tok::FatArrow)) error("字典字面量需要 ':' 或 '=>'");
+                ExprPtr key = parse_assign();
+                if (match(Tok::Colon)) {
+                    // TJS2：%[ ident: value ] 的标识符键按字面字符串处理
+                    if (key->kind == Expr::Kind::Ident) {
+                        auto ks = std::make_shared<Expr>();
+                        ks->kind = Expr::Kind::StrLit;
+                        ks->text = key->text;
+                        ks->line = key->line;
+                        key = ks;
+                    }
+                } else if (!match(Tok::FatArrow)) {
+                    error("字典字面量需要 ':' 或 '=>'");
+                }
+                e->items.push_back(key);
                 e->items.push_back(parse_assign());
                 if (!match(Tok::Comma)) break;
+                if (check(Tok::RBracket)) break;
             }
         }
         expect(Tok::RBracket, "']'");
@@ -1058,8 +1224,16 @@ ExprPtr Parser::parse_array_or_dict() {
     e->line = line;
     if (!check(Tok::RBracket)) {
         for (;;) {
-            e->items.push_back(parse_assign());
+            if (check(Tok::Comma) || check(Tok::RBracket)) {
+                auto vd = std::make_shared<Expr>();
+                vd->kind = Expr::Kind::Null;
+                vd->line = peek().line;
+                e->items.push_back(vd);
+            } else {
+                e->items.push_back(parse_assign());
+            }
             if (!match(Tok::Comma)) break;
+            if (check(Tok::RBracket)) break;
         }
     }
     expect(Tok::RBracket, "']'");
@@ -1095,6 +1269,12 @@ ExprPtr Parser::parse_primary() {
             auto e = mk(Expr::Kind::StrLit);
             e->text = t.text;
             e->interp = t.interp;
+            // TJS2 相邻字符串字面量隐式拼接："abc" "def" == "abcdef"
+            while (check(Tok::StrLit)) {
+                const Token& nt = next();
+                e->text += nt.text;
+                if (nt.interp) e->interp = true;
+            }
             return e;
         }
         case Tok::OctetLit: {
@@ -1116,6 +1296,25 @@ ExprPtr Parser::parse_primary() {
         case Tok::KwFalse: next(); return mk(Expr::Kind::False);
         case Tok::KwNull: next(); return mk(Expr::Kind::Null);
         case Tok::KwVoid: next(); return mk(Expr::Kind::Null);  // void 值
+        case Tok::RegexLit: {
+            next();
+            auto e = mk(Expr::Kind::RegexLit);
+            e->text = t.text;
+            e->flags = t.flags;
+            return e;
+        }
+        case Tok::Dot: {
+            // .name = 当前上下文对象的成员（with / incontextof 的作用对象）
+            next();
+            auto ctx = mk(Expr::Kind::Context);
+            const Token& id = expect_name("成员名");
+            auto m = std::make_shared<Expr>();
+            m->kind = Expr::Kind::Member;
+            m->line = line;
+            m->items.push_back(ctx);
+            m->text = id.text;
+            return m;
+        }
         case Tok::LParen: {
             next();
             ExprPtr e = parse_expr();
@@ -1171,6 +1370,12 @@ const char* expr_kind_name(Expr::Kind k) {
         case Expr::Kind::Delete: return "delete";
         case Expr::Kind::IsValid: return "isvalid";
         case Expr::Kind::TypeOf: return "typeof";
+        case Expr::Kind::Omit: return "...";
+        case Expr::Kind::Context: return ".";
+        case Expr::Kind::RegexLit: return "Regex";
+        case Expr::Kind::Swap: return "Swap";
+        case Expr::Kind::Eval: return "Eval";
+        case Expr::Kind::Cast: return "Cast";
     }
     return "?";
 }
@@ -1335,6 +1540,7 @@ size_t count_stmt(const StmtPtr& s) {
     size_t n = 1;
     n += count_body(s->body) + count_body(s->body2) + count_body(s->body3);
     n += count_expr(s->expr) + count_expr(s->expr2) + count_expr(s->expr3) + count_expr(s->base);
+    for (const auto& b : s->bases) n += count_expr(b);
     for (const auto& d : s->decls) n += count_expr(d.second);
     for (const auto& m : s->members) {
         n += 1 + count_expr(m.init) + count_body(m.body) + count_body(m.getter_body) + count_body(m.setter_body);

@@ -24,6 +24,7 @@
 #include "vgemu/xp3.h"
 #include "vgemu/krkr_engine.h"
 #include "vgemu/tjs2.h"
+#include "vgemu/tjs2_vm.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -234,6 +235,7 @@ static int run_cli(int argc, char** argv) {
                      "  vgtest cmvs-image <game_dir> <pack> <name>\n"
                      "  vgtest ps2a-run <script_dir/start.ps3> <story.ps3> [--max-sys=N] [--seed-slots] [--quiet]\n"
                      "  vgtest cmvs-run <game_dir> [--story=X.ps3 [--seed-slots]] [--sys=N | --frames=N] [--out=frame.png] [--dump]\n"
+                     "  vgtest tjs-run <script.tjs> | --eval \"code\"\n"
                      "  vgtest zip-list <archive.zip>\n"
                      "  vgtest zip-extract <archive.zip> <out_dir>\n"
                      "  vgtest import <archive.zip> <library_dir>\n"
@@ -1156,6 +1158,40 @@ static int run_cli(int argc, char** argv) {
         }
         return 0;
     }
+    if (cmd == "tjs-run") {
+        if (argc < 3) return 2;
+        vgemu::tjs2::Vm vm;
+        // 提供 Debug 桩（print 到 stderr）
+        vm.set_global("Debug", vgemu::tjs2::Value::object(vm.make_object("Debug")));
+        auto dbg = vm.get_global("Debug");
+        vm.define_native_method(dbg.o, "message", [](vgemu::tjs2::Vm& v, const vgemu::tjs2::Value&, std::vector<vgemu::tjs2::Value>& a) {
+            std::fprintf(stderr, "[Debug.message] %s\n", a.empty() ? "" : a[0].asString().c_str());
+            return vgemu::tjs2::Value::void_();
+        });
+        vm.define_native_method(dbg.o, "print", [](vgemu::tjs2::Vm& v, const vgemu::tjs2::Value&, std::vector<vgemu::tjs2::Value>& a) {
+            std::string out;
+            for (auto& x : a) out += x.asString();
+            std::printf("%s\n", out.c_str());
+            return vgemu::tjs2::Value::void_();
+        });
+        // 支持 --eval "code" 或文件
+        try {
+            if (argc >= 4 && std::string(argv[2]) == "--eval") {
+                vgemu::tjs2::Value r = vm.eval_script(argv[3], "<eval>");
+                std::printf("OK result=%s\n", r.asString().c_str());
+            } else {
+                vgemu::tjs2::Value r = vm.eval_file(argv[2]);
+                std::printf("OK result=%s\n", r.asString().c_str());
+            }
+            return 0;
+        } catch (const vgemu::tjs2::ThrowSignal& ts) {
+            std::printf("TJS ERROR: %s\n", vm.last_error.c_str());
+            return 1;
+        } catch (const std::exception& ex) {
+            std::printf("C++ ERROR: %s\n", ex.what());
+            return 1;
+        }
+    }
     if (cmd == "tjs-parse") {
         if (argc < 3) return 2;
         std::vector<uint8_t> raw;
@@ -1221,8 +1257,9 @@ static int run_cli(int argc, char** argv) {
         std::string err;
         if (!arc.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
         std::printf("OK entries=%zu\n", arc.size());
+        bool all = argc >= 4 && std::string(argv[3]) == "-v";
         size_t shown = 0;
-        for (size_t i = 0; i < arc.size() && shown < 30; ++i, ++shown) {
+        for (size_t i = 0; i < arc.size() && (all || shown < 30); ++i, ++shown) {
             const Xp3Entry& e = arc.entries()[i];
             std::printf("  %10llu %s%s\n", (unsigned long long)e.size, e.name.c_str(), e.encrypted ? " [enc]" : "");
         }

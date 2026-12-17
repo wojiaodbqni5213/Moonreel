@@ -1,0 +1,1785 @@
+// VGEmu core — TJS2 脚本运行时实现（AST 解释器）
+#include "vgemu/tjs2_vm.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <functional>
+#include <map>
+#include <regex>
+#include <set>
+#include <sstream>
+
+#include "vgemu/fsutil.h"
+
+namespace vgemu {
+namespace tjs2 {
+
+// ============================================================ 工具函数
+
+std::string tjs_number_to_string(double v) {
+    if (std::isnan(v)) return "nan";
+    if (std::isinf(v)) return v > 0 ? "inf" : "-inf";
+    char buf[64];
+    if (std::fabs(v) < 9.0e15 && v == std::floor(v)) {
+        std::snprintf(buf, sizeof(buf), "%lld", (long long)v);
+        return buf;
+    }
+    std::snprintf(buf, sizeof(buf), "%.15g", v);
+    return buf;
+}
+
+static int64_t str_to_int(const std::string& s) {
+    const char* p = s.c_str();
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (!*p) return 0;
+    char* end = nullptr;
+    long long v = std::strtoll(p, &end, 0);
+    if (end == p) return 0;
+    return (int64_t)v;
+}
+
+static double str_to_real(const std::string& s) {
+    const char* p = s.c_str();
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (!*p) return 0.0;
+    char* end = nullptr;
+    double v = std::strtod(p, &end);
+    if (end == p) return 0.0;
+    return v;
+}
+
+// UTF-8 字符数（近似 TJS2 的字符长度；BMP 内与 UTF-16 单元数一致）
+static size_t utf8_len(const std::string& s) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        size_t step = 1;
+        if (c >= 0xF0) step = 4;
+        else if (c >= 0xE0) step = 3;
+        else if (c >= 0xC0) step = 2;
+        if (i + step > s.size()) step = 1;
+        i += step;
+        ++n;
+    }
+    return n;
+}
+
+// 按字符（UTF-8 码点）截取 [start, end)
+static std::string utf8_substr(const std::string& s, size_t start, size_t end) {
+    size_t pos = 0, n = 0;
+    size_t b = std::string::npos, e = std::string::npos;
+    for (size_t i = 0; i < s.size();) {
+        if (n == start) b = i;
+        if (n == end) { e = i; break; }
+        unsigned char c = (unsigned char)s[i];
+        size_t step = 1;
+        if (c >= 0xF0) step = 4;
+        else if (c >= 0xE0) step = 3;
+        else if (c >= 0xC0) step = 2;
+        if (i + step > s.size()) step = 1;
+        i += step;
+        ++n;
+        pos = i;
+    }
+    if (b == std::string::npos) b = (start >= n) ? s.size() : pos;
+    if (e == std::string::npos) e = (end >= n) ? s.size() : pos;
+    if (e < b) e = b;
+    return s.substr(b, e - b);
+}
+
+// ============================================================ Value
+
+bool Value::truthy() const {
+    switch (t) {
+        case VT::Void: return false;
+        case VT::Int: return i != 0;
+        case VT::Real: return r != 0.0;
+        case VT::String: return asInt() != 0;
+        case VT::Octet: return !s.empty();
+        case VT::Object: return o != nullptr;
+    }
+    return false;
+}
+
+int64_t Value::asInt() const {
+    switch (t) {
+        case VT::Void: return 0;
+        case VT::Int: return i;
+        case VT::Real: return (int64_t)r;
+        case VT::String: return str_to_int(s);
+        case VT::Octet: return 0;
+        case VT::Object: return 0;
+    }
+    return 0;
+}
+
+double Value::asReal() const {
+    switch (t) {
+        case VT::Void: return 0.0;
+        case VT::Int: return (double)i;
+        case VT::Real: return r;
+        case VT::String: return str_to_real(s);
+        case VT::Octet: return 0.0;
+        case VT::Object: return 0.0;
+    }
+    return 0.0;
+}
+
+std::string Value::asString() const {
+    switch (t) {
+        case VT::Void: return "";
+        case VT::Int: return std::to_string(i);
+        case VT::Real: return tjs_number_to_string(r);
+        case VT::String: return s;
+        case VT::Octet: return s;
+        case VT::Object:
+            if (o) {
+                if (o->type_tag == "Function") return "(function)";
+                if (!o->cls_name.empty()) return "[Object " + o->cls_name + "]";
+                return "[Object]";
+            }
+            return "";
+    }
+    return "";
+}
+
+// ============================================================ Vm 基础
+
+static bool is_fresh_expr(const ExprPtr& e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case Expr::Kind::ArrayLit:
+        case Expr::Kind::DictLit:
+        case Expr::Kind::New:
+        case Expr::Kind::FuncExpr:
+        case Expr::Kind::Call:
+        case Expr::Kind::RegexLit:
+            return true;
+        default:
+            return false;
+    }
+}
+
+Vm::Vm() {
+    global = make_object("Object");
+    global->cls_name = "global";
+    init_builtins();
+}
+
+Vm::~Vm() = default;
+
+std::shared_ptr<Object> Vm::make_object(const std::string& cls_name) {
+    auto o = std::make_shared<Object>();
+    o->cls_name = cls_name;
+    return o;
+}
+
+std::shared_ptr<Object> Vm::make_array() {
+    auto o = make_object("Array");
+    o->type_tag = "Array";
+    return o;
+}
+
+std::shared_ptr<Object> Vm::make_dict() {
+    auto o = make_object("Dictionary");
+    o->type_tag = "Dictionary";
+    return o;
+}
+
+std::shared_ptr<Function> Vm::make_native(const std::string& name, NativeFn fn) {
+    auto f = std::make_shared<Function>();
+    f->name = name;
+    f->is_native = true;
+    f->native = std::move(fn);
+    return f;
+}
+
+Value Vm::make_function_value(const std::shared_ptr<Function>& fn) {
+    auto o = make_object("Function");
+    o->type_tag = "Function";
+    o->func = fn;
+    return Value::object(o);
+}
+
+Value Vm::make_native_value(const std::string& name, NativeFn fn) {
+    return make_function_value(make_native(name, fn));
+}
+
+void Vm::define_native_method(const std::shared_ptr<Object>& obj, const std::string& name, NativeFn fn) {
+    Property p;
+    p.kind = Property::Kind::Data;
+    p.value = make_native_value(name, std::move(fn));
+    obj->props[name] = p;
+}
+
+std::shared_ptr<Object> Vm::define_native_class(const std::string& name, NativeFn ctor) {
+    auto cls = make_object(name);
+    cls->is_class = true;
+    auto cd = std::make_shared<ClassDef>();
+    cd->name = name;
+    cd->class_obj = cls;
+    cls->cls = cd;
+    if (ctor) {
+        Property p;
+        p.kind = Property::Kind::Data;
+        p.value = make_native_value(name, std::move(ctor));
+        cls->props[name] = p;
+    }
+    return cls;
+}
+
+void Vm::set_global(const std::string& name, Value v) {
+    Property p;
+    p.kind = Property::Kind::Data;
+    p.value = std::move(v);
+    global->props[name] = p;
+}
+
+Value Vm::get_global(const std::string& name) {
+    auto it = global->props.find(name);
+    if (it == global->props.end()) return Value::void_();
+    return it->second.value;
+}
+
+bool Vm::has_global(const std::string& name) const {
+    return global->props.count(name) != 0;
+}
+
+void Vm::throw_error(const std::string& msg) {
+    // 构造一个异常对象（Exception 实例），抛出 ThrowSignal
+    auto obj = make_object("Exception");
+    Property p;
+    p.kind = Property::Kind::Data;
+    p.value = Value::str(msg);
+    obj->props["message"] = p;
+    last_error = msg;
+    throw ThrowSignal{Value::object(obj)};
+}
+
+// ============================================================ 变量 / 作用域
+
+static std::vector<std::shared_ptr<Object>> class_chain_static(const std::shared_ptr<Object>& cls) {
+    std::vector<std::shared_ptr<Object>> out;
+    std::function<void(const std::shared_ptr<Object>&)> walk = [&](const std::shared_ptr<Object>& c) {
+        if (!c) return;
+        if (std::find(out.begin(), out.end(), c) != out.end()) return;
+        out.push_back(c);
+        if (c->cls)
+            for (auto& b : c->cls->bases) walk(b);
+    };
+    walk(cls);
+    return out;
+}
+
+// 从对象按"裸标识符"规则取成员（字典取 dict、实例/类取成员、普通对象取 props；不含方法表）
+static bool object_get_var(Object* o, const std::string& name, Value* out) {
+    if (!o) return false;
+    if (o->type_tag == "Dictionary") {
+        auto it = o->dict.find(name);
+        if (it != o->dict.end()) {
+            if (out) *out = it->second;
+            return true;
+        }
+        return false;
+    }
+    if (o->type_tag == "Array" || o->type_tag == "String") return false;
+    auto it = o->props.find(name);
+    if (it != o->props.end()) {
+        if (out) *out = it->second.value;
+        return true;
+    }
+    if (o->cls && o->cls->class_obj) {
+        auto chain = class_chain_static(o->cls->class_obj);
+        for (auto& c : chain) {
+            auto pit = c->props.find(name);
+            if (pit != c->props.end()) {
+                if (out) *out = pit->second.value;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Vm::lookup_var(const std::string& name, Value* out) {
+    if (!frames_.empty()) {
+        Frame& f = fr();
+        for (auto sc = f.scope; sc; sc = sc->parent) {
+            auto it = sc->vars.find(name);
+            if (it != sc->vars.end()) {
+                if (out) *out = it->second;
+                return true;
+            }
+        }
+        for (auto it = f.with_objs.rbegin(); it != f.with_objs.rend(); ++it) {
+            Value v;
+            if (object_get_var(it->get(), name, &v)) {
+                if (out) *out = v;
+                return true;
+            }
+        }
+        if (f.this_obj && f.this_obj != global) {
+            Value v;
+            if (object_get_var(f.this_obj.get(), name, &v)) {
+                if (out) *out = v;
+                return true;
+            }
+        }
+    }
+    auto it = global->props.find(name);
+    if (it != global->props.end()) {
+        if (out) *out = it->second.value;
+        return true;
+    }
+    return false;
+}
+
+void Vm::assign_var(const std::string& name, Value v) {
+    if (!frames_.empty()) {
+        Frame& f = fr();
+        for (auto sc = f.scope; sc; sc = sc->parent) {
+            auto it = sc->vars.find(name);
+            if (it != sc->vars.end()) {
+                it->second = std::move(v);
+                return;
+            }
+        }
+        if (!f.with_objs.empty()) {
+            auto& obj = f.with_objs.back();
+            if (obj->type_tag == "Array" || obj->type_tag == "Dictionary") {
+                set_member(Value::object(obj), name, v);
+            } else {
+                instance_set(obj, name, v);
+            }
+            return;
+        }
+        if (f.this_obj) {
+            instance_set(f.this_obj, name, v);
+            return;
+        }
+    }
+    set_global(name, std::move(v));
+}
+
+Value Vm::eval_ident(const std::string& name, bool* found) {
+    Value v;
+    bool ok = lookup_var(name, &v);
+    if (found) *found = ok;
+    return ok ? v : Value::void_();
+}
+
+std::shared_ptr<Object> Vm::resolve_context() {
+    if (!frames_.empty()) {
+        Frame& f = fr();
+        if (!f.with_objs.empty()) return f.with_objs.back();
+        if (f.this_obj) return f.this_obj;
+    }
+    return global;
+}
+
+// ============================================================ 类/实例成员
+
+std::vector<std::shared_ptr<Object>> Vm::class_chain(const std::shared_ptr<Object>& cls) {
+    std::vector<std::shared_ptr<Object>> out;
+    std::function<void(const std::shared_ptr<Object>&)> walk = [&](const std::shared_ptr<Object>& c) {
+        if (!c) return;
+        if (std::find(out.begin(), out.end(), c) != out.end()) return;
+        out.push_back(c);
+        if (c->cls) {
+            for (auto& b : c->cls->bases) walk(b);
+        }
+    };
+    walk(cls);
+    return out;
+}
+
+bool Vm::find_class_prop(const std::shared_ptr<Object>& cls, const std::string& name, Property** out,
+                         std::shared_ptr<Object>* owner, bool include_self) {
+    auto chain = class_chain(cls);
+    for (size_t i = 0; i < chain.size(); ++i) {
+        if (!include_self && i == 0) continue;
+        auto& c = chain[i];
+        auto it = c->props.find(name);
+        if (it != c->props.end()) {
+            if (out) *out = &it->second;
+            if (owner) *owner = c;
+            return true;
+        }
+        if (c->cls) {
+            auto ai = c->cls->accessors.find(name);
+            if (ai != c->cls->accessors.end()) {
+                if (out) *out = &ai->second;
+                if (owner) *owner = c;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Vm::instance_get(const std::shared_ptr<Object>& inst, const std::string& name, Value* out, bool* found) {
+    if (found) *found = false;
+    auto it = inst->props.find(name);
+    if (it != inst->props.end()) {
+        const Property& p = it->second;
+        if (p.kind == Property::Kind::Accessor) {
+            if (p.getter) *out = call(p.getter, Value::object(inst), {});
+            else *out = p.value;
+        } else {
+            *out = p.value;
+        }
+        if (found) *found = true;
+        return true;
+    }
+    if (inst->cls && inst->cls->class_obj) {
+        Property* p = nullptr;
+        std::shared_ptr<Object> owner;
+        if (find_class_prop(inst->cls->class_obj, name, &p, &owner, true)) {
+            if (p->kind == Property::Kind::Accessor) {
+                if (p->getter) *out = call(p->getter, Value::object(inst), {});
+                else *out = p->value;
+            } else {
+                *out = p->value;
+            }
+            if (found) *found = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Vm::instance_set(const std::shared_ptr<Object>& inst, const std::string& name, Value v) {
+    auto it = inst->props.find(name);
+    if (it != inst->props.end()) {
+        if (it->second.kind == Property::Kind::Accessor) {
+            if (it->second.setter) call(it->second.setter, Value::object(inst), {v});
+            else it->second.value = v;
+        } else {
+            it->second.value = v;
+        }
+        return true;
+    }
+    if (inst->cls && inst->cls->class_obj) {
+        Property* p = nullptr;
+        std::shared_ptr<Object> owner;
+        if (find_class_prop(inst->cls->class_obj, name, &p, &owner, true) && p->kind == Property::Kind::Accessor) {
+            if (p->setter) {
+                call(p->setter, Value::object(inst), {v});
+                return true;
+            }
+            p->value = v;
+            return true;
+        }
+    }
+    Property np;
+    np.kind = Property::Kind::Data;
+    np.value = std::move(v);
+    inst->props[name] = np;
+    return true;
+}
+
+Value Vm::make_super_proxy() {
+    if (frames_.empty() || !fr().cur_class_obj) throw_error("super used outside class method");
+    auto o = make_object("Super");
+    o->type_tag = "Super";
+    o->ref1 = fr().cur_class_obj;
+    o->ref2 = fr().this_obj ? fr().this_obj : global;
+    return Value::object(o);
+}
+
+Value Vm::make_super_member(const std::shared_ptr<Object>& proxy, const std::string& name, bool* missing) {
+    if (missing) *missing = true;
+    auto& cls = proxy->ref1;
+    if (!cls || !cls->cls) return Value::void_();
+    for (auto& b : cls->cls->bases) {
+        Property* p = nullptr;
+        std::shared_ptr<Object> owner;
+        if (find_class_prop(b, name, &p, &owner, true)) {
+            if (missing) *missing = false;
+            if (p->kind == Property::Kind::Accessor) {
+                if (p->getter) return call(p->getter, Value::object(proxy->ref2), {});
+                return p->value;
+            }
+            return p->value;
+        }
+    }
+    return Value::void_();
+}
+
+Value Vm::get_member(const Value& base, const std::string& name, bool* missing) {
+    if (missing) *missing = false;
+    if (base.t == VT::String) {
+        if (name == "length") return Value::integer((int64_t)utf8_len(base.s));
+        auto it = string_methods_->props.find(name);
+        if (it != string_methods_->props.end()) return it->second.value;
+        if (missing) *missing = true;
+        return Value::void_();
+    }
+    if (base.t != VT::Object || !base.o) {
+        if (missing) *missing = true;
+        return Value::void_();
+    }
+    auto& o = base.o;
+    if (o->type_tag == "Super") return make_super_member(o, name, missing);
+    if (o->type_tag == "Array") {
+        if (name == "count") return Value::integer((int64_t)o->arr.size());
+        // 数字下标
+        if (!name.empty() && std::isdigit((unsigned char)name[0])) {
+            char* end = nullptr;
+            long idx = std::strtol(name.c_str(), &end, 10);
+            if (end && *end == 0) {
+                if (idx >= 0 && (size_t)idx < o->arr.size()) return o->arr[(size_t)idx];
+                if (missing) *missing = true;
+                return Value::void_();
+            }
+        }
+        auto it = array_methods_->props.find(name);
+        if (it != array_methods_->props.end()) return it->second.value;
+        if (missing) *missing = true;
+        return Value::void_();
+    }
+    if (o->type_tag == "Dictionary") {
+        if (name == "count") return Value::integer((int64_t)o->dict.size());
+        auto it = o->dict.find(name);
+        if (it != o->dict.end()) return it->second;
+        auto mit = dict_methods_->props.find(name);
+        if (mit != dict_methods_->props.end()) return mit->second.value;
+        if (missing) *missing = true;
+        return Value::void_();
+    }
+    if (o->type_tag == "RegExp") {
+        auto it = regexp_methods_->props.find(name);
+        if (it != regexp_methods_->props.end()) return it->second.value;
+        if (name == "source") return Value::str(o->regex_src);
+        if (name == "global") return Value::integer(o->regex_flags.find('g') != std::string::npos ? 1 : 0);
+        if (name == "ignoreCase") return Value::integer(o->regex_flags.find('i') != std::string::npos ? 1 : 0);
+        if (missing) *missing = true;
+        return Value::void_();
+    }
+    if (o->type_tag == "Date") {
+        auto it = date_methods_->props.find(name);
+        if (it != date_methods_->props.end()) return it->second.value;
+        if (missing) *missing = true;
+        return Value::void_();
+    }
+    if (o->type_tag == "Function") {
+        auto it = function_methods_->props.find(name);
+        if (it != function_methods_->props.end()) return it->second.value;
+        if (missing) *missing = true;
+        return Value::void_();
+    }
+    if (o->is_class) {
+        Property* p = nullptr;
+        std::shared_ptr<Object> owner;
+        if (find_class_prop(o, name, &p, &owner, true)) return p->value;
+        // 类对象自身的 props 已含静态成员；再查内建 Object 方法
+        if (missing) *missing = true;
+        return Value::void_();
+    }
+    // 普通对象 / 类实例
+    Value v;
+    bool found = false;
+    if (instance_get(o, name, &v, &found)) return v;
+    // 数组/字典类型标签的宿主对象（native）
+    if (o->native && !o->native_name.empty()) {
+        // 宿主对象可直接以 native 回调处理成员访问：native(vm, this, args) 中 args[0] 为特殊标记？
+        // 为简化，宿主方法应通过 define_native_method 注册到 props
+    }
+    if (missing) *missing = true;
+    return Value::void_();
+}
+
+Value Vm::get_member_index(const Value& base, const Value& idx) {
+    if (base.t == VT::Object && base.o) {
+        auto& o = base.o;
+        if (o->type_tag == "Array") {
+            int64_t i = idx.asInt();
+            if (i >= 0 && (size_t)i < o->arr.size()) return o->arr[(size_t)i];
+            return Value::void_();
+        }
+        if (o->type_tag == "Dictionary") {
+            auto it = o->dict.find(idx.asString());
+            if (it != o->dict.end()) return it->second;
+            return Value::void_();
+        }
+    }
+    return get_member(base, idx.asString());
+}
+
+void Vm::set_member(const Value& base, const std::string& name, Value v) {
+    if (base.t != VT::Object || !base.o) return;
+    auto& o = base.o;
+    if (o->type_tag == "Array") {
+        if (name == "count") {
+            int64_t n = v.asInt();
+            if (n < 0) n = 0;
+            o->arr.resize((size_t)n);
+            return;
+        }
+        if (!name.empty() && std::isdigit((unsigned char)name[0])) {
+            char* end = nullptr;
+            long idx = std::strtol(name.c_str(), &end, 10);
+            if (end && *end == 0 && idx >= 0) {
+                if ((size_t)idx >= o->arr.size()) o->arr.resize((size_t)idx + 1);
+                o->arr[(size_t)idx] = std::move(v);
+                return;
+            }
+        }
+        // 其他名字：作为普通属性
+        Property p;
+        p.kind = Property::Kind::Data;
+        p.value = std::move(v);
+        o->props[name] = p;
+        return;
+    }
+    if (o->type_tag == "Dictionary") {
+        if (o->dict.find(name) == o->dict.end()) o->dict_order.push_back(name);
+        o->dict[name] = std::move(v);
+        return;
+    }
+    if (o->is_class) {
+        Property p;
+        p.kind = Property::Kind::Data;
+        p.value = std::move(v);
+        o->props[name] = p;
+        return;
+    }
+    if (o->cls) {
+        instance_set(o, name, std::move(v));
+        return;
+    }
+    Property p;
+    p.kind = Property::Kind::Data;
+    p.value = std::move(v);
+    o->props[name] = p;
+}
+
+void Vm::set_member_index(const Value& base, const Value& idx, Value v) {
+    if (base.t == VT::Object && base.o) {
+        auto& o = base.o;
+        if (o->type_tag == "Array") {
+            int64_t i = idx.asInt();
+            if (i < 0) return;
+            if ((size_t)i >= o->arr.size()) o->arr.resize((size_t)i + 1);
+            o->arr[(size_t)i] = std::move(v);
+            return;
+        }
+        if (o->type_tag == "Dictionary") {
+            std::string k = idx.asString();
+            if (o->dict.find(k) == o->dict.end()) o->dict_order.push_back(k);
+            o->dict[k] = std::move(v);
+            return;
+        }
+        if (o->cls) {
+            instance_set(o, idx.asString(), std::move(v));
+            return;
+        }
+    }
+    set_member(base, idx.asString(), std::move(v));
+}
+
+// 公开的成员访问（供宿主/内建使用）
+Value Vm::get_property(const Value& obj, const std::string& name) {
+    return get_member(obj, name);
+}
+void Vm::set_property(const Value& obj, const std::string& name, Value v) {
+    set_member(obj, name, std::move(v));
+}
+Value Vm::call_method(const Value& obj, const std::string& name, std::vector<Value> args) {
+    Value m = get_member(obj, name);
+    if (m.isObj() && m.o->func) return call(m.o->func, obj, std::move(args));
+    if (m.isObj() && m.o->native) return m.o->native(*this, obj, args);
+    throw_error("member not callable: " + name);
+    return Value::void_();
+}
+
+// ============================================================ 函数调用
+
+Value Vm::call(const std::shared_ptr<Function>& fn, const Value& thisval, std::vector<Value> args) {
+    if (!fn) {
+        throw_error("call null function");
+        return Value::void_();
+    }
+    if (fn->is_native) {
+        if (!fn->native) return Value::void_();
+        return fn->native(*this, thisval, args);
+    }
+    if (call_depth > 380) throw_error("call stack overflow");
+    Frame f;
+    f.scope = std::make_shared<Scope>();
+    f.scope->parent = fn->closure;
+    if (fn->bound_this) f.this_obj = fn->bound_this;
+    else if (thisval.isObj()) f.this_obj = thisval.o;
+    else f.this_obj = global;
+    f.args = args;
+    f.cur_class_obj = fn->owner_class;
+    // 先压入帧（默认参数表达式在函数作用域内求值）
+    frames_.push_back(std::move(f));
+    ++call_depth;
+    Value ret;
+    try {
+        Frame& cf = frames_.back();
+        for (size_t i = 0; i < fn->params.size(); ++i) {
+            Value v = i < args.size() ? args[i] : Value::void_();
+            if (v.isVoid() && i < fn->defaults.size() && fn->defaults[i]) {
+                try {
+                    v = eval(fn->defaults[i]);
+                } catch (ThrowSignal&) {
+                    throw;
+                }
+            }
+            cf.scope->vars[fn->params[i]] = v;
+        }
+        exec_body(fn->body);
+    } catch (ReturnSignal& r) {
+        ret = r.v;
+        frames_.pop_back();
+        --call_depth;
+        return ret;
+    } catch (...) {
+        frames_.pop_back();
+        --call_depth;
+        throw;
+    }
+    frames_.pop_back();
+    --call_depth;
+    return ret;
+}
+
+// ============================================================ 表达式求值
+
+Value Vm::eval_with_this(const ExprPtr& e, const std::shared_ptr<Object>& this_obj) {
+    // 在当前帧上临时替换 this（用于实例变量初始化表达式求值）
+    std::shared_ptr<Object> saved;
+    bool pushed = false;
+    if (frames_.empty()) {
+        Frame f;
+        f.scope = std::make_shared<Scope>();
+        f.this_obj = this_obj;
+        frames_.push_back(std::move(f));
+        pushed = true;
+    } else {
+        saved = fr().this_obj;
+        fr().this_obj = this_obj;
+    }
+    struct Restore {
+        Vm* vm;
+        std::shared_ptr<Object> saved;
+        bool pushed;
+        ~Restore() {
+            if (pushed) vm->frames_.pop_back();
+            else vm->fr().this_obj = saved;
+        }
+    } r{this, saved, pushed};
+    return eval(e);
+}
+
+Value Vm::eval_regex_literal(const ExprPtr& e) {
+    auto o = make_object("RegExp");
+    o->type_tag = "RegExp";
+    o->regex_src = e->text;
+    o->regex_flags = e->flags;
+    return Value::object(o);
+}
+
+Value Vm::eval_func_expr(const ExprPtr& e) {
+    auto fn = std::make_shared<Function>();
+    fn->name = "";
+    fn->params = e->params;
+    fn->defaults = e->param_defaults;
+    fn->body = e->body;
+    if (!frames_.empty()) {
+        fn->closure = fr().scope;
+        fn->owner_class = fr().cur_class_obj;
+    }
+    return make_function_value(fn);
+}
+
+Value Vm::eval(const ExprPtr& e) {
+    if (!e) return Value::void_();
+    switch (e->kind) {
+        case Expr::Kind::IntLit: return Value::integer((int64_t)e->num);
+        case Expr::Kind::RealLit: return Value::real(e->num);
+        case Expr::Kind::StrLit: return Value::str(e->text);
+        case Expr::Kind::OctetLit: return Value::octet(e->text);
+        case Expr::Kind::Ident: return eval_ident(e->text);
+        case Expr::Kind::This:
+            if (!frames_.empty() && fr().this_obj) return Value::object(fr().this_obj);
+            return Value::object(global);
+        case Expr::Kind::Global: return Value::object(global);
+        case Expr::Kind::Super: return make_super_proxy();
+        case Expr::Kind::Context: return Value::object(resolve_context());
+        case Expr::Kind::True: return Value::integer(1);
+        case Expr::Kind::False: return Value::integer(0);
+        case Expr::Kind::Null: return Value::void_();
+        case Expr::Kind::RegexLit: return eval_regex_literal(e);
+        case Expr::Kind::ArrayLit: {
+            auto o = make_array();
+            o->arr.reserve(e->items.size());
+            for (auto& it : e->items) o->arr.push_back(eval(it));
+            return Value::object(o);
+        }
+        case Expr::Kind::DictLit: {
+            auto o = make_dict();
+            for (size_t i = 0; i + 1 < e->items.size(); i += 2) {
+                std::string k = eval(e->items[i]).asString();
+                Value v = eval(e->items[i + 1]);
+                if (o->dict.find(k) == o->dict.end()) o->dict_order.push_back(k);
+                o->dict[k] = std::move(v);
+            }
+            return Value::object(o);
+        }
+        case Expr::Kind::FuncExpr: return eval_func_expr(e);
+        case Expr::Kind::Unary: return eval_unary(e);
+        case Expr::Kind::Postfix: {
+            Value old = lvalue_get(e->items[0]);
+            Value nv;
+            if (e->text == "++") {
+                if (old.t == VT::Int) nv = Value::integer(old.i + 1);
+                else if (old.t == VT::Real) nv = Value::real(old.r + 1.0);
+                else if (old.t == VT::String) nv = Value::real(old.asReal() + 1.0);
+                else nv = Value::integer(1);
+            } else {
+                if (old.t == VT::Int) nv = Value::integer(old.i - 1);
+                else if (old.t == VT::Real) nv = Value::real(old.r - 1.0);
+                else if (old.t == VT::String) nv = Value::real(old.asReal() - 1.0);
+                else nv = Value::integer(-1);
+            }
+            lvalue_set(e->items[0], nv);
+            return old;
+        }
+        case Expr::Kind::Binary: return eval_binary(e);
+        case Expr::Kind::Logical: {
+            Value l = eval(e->items[0]);
+            if (e->text == "&&") {
+                if (!l.truthy()) return Value::integer(0);
+                return Value::integer(eval(e->items[1]).truthy() ? 1 : 0);
+            }
+            if (l.truthy()) return Value::integer(1);
+            return Value::integer(eval(e->items[1]).truthy() ? 1 : 0);
+        }
+        case Expr::Kind::Assign: return eval_assign(e);
+        case Expr::Kind::Ternary: {
+            Value c = eval(e->items[0]);
+            return c.truthy() ? eval(e->items[1]) : eval(e->items[2]);
+        }
+        case Expr::Kind::Call: return eval_call(e);
+        case Expr::Kind::Member: {
+            Value base = eval(e->items[0]);
+            if (e->text.empty()) {
+                Value idx = eval(e->items[1]);
+                return get_member_index(base, idx);
+            }
+            return get_member(base, e->text);
+        }
+        case Expr::Kind::New: return eval_new(e);
+        case Expr::Kind::InContextOf: {
+            Value l = eval(e->items[0]);
+            Value r = eval(e->items[1]);
+            if (l.isObj() && l.o->type_tag == "Function" && l.o->func) {
+                auto nf = std::make_shared<Function>(*l.o->func);
+                nf->bound_this = r.isObj() ? r.o : global;
+                return make_function_value(nf);
+            }
+            if (l.isObj() && l.o->native) {
+                // 原生对象：返回带绑定的副本
+                auto no = std::make_shared<Object>(*l.o);
+                no->ref1 = r.isObj() ? r.o : global;
+                return Value::object(no);
+            }
+            return l;
+        }
+        case Expr::Kind::Delete: {
+            const ExprPtr& t = e->items[0];
+            if (t->kind == Expr::Kind::Member) {
+                Value base = eval(t->items[0]);
+                if (base.isObj()) {
+                    std::string name = t->text.empty() ? eval(t->items[1]).asString() : t->text;
+                    if (base.o->type_tag == "Dictionary") {
+                        auto it = base.o->dict.find(name);
+                        if (it != base.o->dict.end()) {
+                            base.o->dict.erase(it);
+                            base.o->dict_order.erase(
+                                std::remove(base.o->dict_order.begin(), base.o->dict_order.end(), name),
+                                base.o->dict_order.end());
+                            return Value::integer(1);
+                        }
+                        return Value::integer(0);
+                    }
+                    base.o->props.erase(name);
+                    return Value::integer(1);
+                }
+                return Value::integer(0);
+            }
+            if (t->kind == Expr::Kind::Ident) {
+                if (!frames_.empty()) {
+                    for (auto sc = fr().scope; sc; sc = sc->parent) {
+                        auto it = sc->vars.find(t->text);
+                        if (it != sc->vars.end()) {
+                            sc->vars.erase(it);
+                            return Value::integer(1);
+                        }
+                    }
+                }
+                global->props.erase(t->text);
+                return Value::integer(1);
+            }
+            return Value::integer(0);
+        }
+        case Expr::Kind::IsValid: {
+            try {
+                Value v;
+                if (e->items[0]->kind == Expr::Kind::Ident) {
+                    bool found = false;
+                    v = eval_ident(e->items[0]->text, &found);
+                    return Value::integer(found && !v.isVoid() ? 1 : 0);
+                }
+                v = eval(e->items[0]);
+                return Value::integer(v.isVoid() ? 0 : 1);
+            } catch (ThrowSignal&) {
+                return Value::integer(0);
+            }
+        }
+        case Expr::Kind::TypeOf: {
+            const ExprPtr& t = e->items[0];
+            if (t->kind == Expr::Kind::Member) {
+                bool missing = false;
+                Value base = eval(t->items[0]);
+                Value v;
+                if (t->text.empty()) {
+                    Value idx = eval(t->items[1]);
+                    v = get_member_index(base, idx);
+                    missing = v.isVoid();
+                } else {
+                    v = get_member(base, t->text, &missing);
+                }
+                if (missing) return Value::str("undefined");
+                return Value::str(type_of(v));
+            }
+            if (t->kind == Expr::Kind::Ident) {
+                bool found = false;
+                Value v = eval_ident(t->text, &found);
+                if (!found) return Value::str("undefined");
+                return Value::str(type_of(v));
+            }
+            return Value::str(type_of(eval(t)));
+        }
+        case Expr::Kind::Omit: return Value::void_();
+        case Expr::Kind::Swap: {
+            Value a = lvalue_get(e->items[0]);
+            Value b = lvalue_get(e->items[1]);
+            lvalue_set(e->items[0], b);
+            lvalue_set(e->items[1], a);
+            return Value::void_();
+        }
+        case Expr::Kind::Eval: return eval(e->items[0]);
+        case Expr::Kind::Cast: {
+            Value v = eval(e->items[0]);
+            if (e->text == "int") return Value::integer(v.asInt());
+            if (e->text == "real") return Value::real(v.asReal());
+            if (e->text == "string") return Value::str(v.asString());
+            return v;
+        }
+    }
+    return Value::void_();
+}
+
+std::string Vm::type_of(const Value& v, bool missing) {
+    if (missing) return "undefined";
+    switch (v.t) {
+        case VT::Void: return "void";
+        case VT::Int: return "Integer";
+        case VT::Real: return "Real";
+        case VT::String: return "String";
+        case VT::Octet: return "Octet";
+        case VT::Object: return "Object";
+    }
+    return "void";
+}
+
+Value Vm::lvalue_get(const ExprPtr& e) {
+    if (!e) return Value::void_();
+    if (e->kind == Expr::Kind::Ident) return eval_ident(e->text);
+    if (e->kind == Expr::Kind::Member) {
+        Value base = eval(e->items[0]);
+        if (e->text.empty()) return get_member_index(base, eval(e->items[1]));
+        return get_member(base, e->text);
+    }
+    return eval(e);
+}
+
+void Vm::lvalue_set(const ExprPtr& e, Value v) {
+    if (!e) return;
+    if (e->kind == Expr::Kind::Ident) {
+        assign_var(e->text, std::move(v));
+        return;
+    }
+    if (e->kind == Expr::Kind::Member) {
+        Value base = eval(e->items[0]);
+        if (e->text.empty()) set_member_index(base, eval(e->items[1]), std::move(v));
+        else set_member(base, e->text, std::move(v));
+        return;
+    }
+    throw_error("invalid assignment target");
+}
+
+Value Vm::eval_assign(const ExprPtr& e) {
+    const ExprPtr& lhs = e->items[0];
+    const std::string& op = e->text;
+    if (op == "=") {
+        Value v = eval(e->items[1]);
+        lvalue_set(lhs, v);
+        return v;
+    }
+    Value cur = lvalue_get(lhs);
+    Value rhs = eval(e->items[1]);
+    // 复用二元运算
+    std::string bop = op.substr(0, op.size() - 1);
+    // 构造临时表达式求值
+    auto tmp = std::make_shared<Expr>();
+    tmp->kind = Expr::Kind::Binary;
+    tmp->text = bop;
+    tmp->line = e->line;
+    tmp->items.push_back(std::make_shared<Expr>());
+    tmp->items[0]->kind = Expr::Kind::Null;  // 占位
+    // 直接计算
+    Value res;
+    if (bop == "+") {
+        if (cur.t == VT::String || rhs.t == VT::String) res = Value::str(cur.asString() + rhs.asString());
+        else if (cur.t == VT::Int && rhs.t == VT::Int) res = Value::integer(cur.i + rhs.i);
+        else res = Value::real(cur.asReal() + rhs.asReal());
+    } else if (bop == "-") {
+        if (cur.t == VT::Int && rhs.t == VT::Int) res = Value::integer(cur.i - rhs.i);
+        else res = Value::real(cur.asReal() - rhs.asReal());
+    } else if (bop == "*") {
+        if (cur.t == VT::Int && rhs.t == VT::Int) res = Value::integer(cur.i * rhs.i);
+        else res = Value::real(cur.asReal() * rhs.asReal());
+    } else if (bop == "/") {
+        double d = rhs.asReal();
+        res = Value::real(d == 0.0 ? 0.0 : cur.asReal() / d);
+    } else if (bop == "\\") {
+        int64_t d = rhs.asInt();
+        if (d == 0) throw_error("divide by zero");
+        res = Value::integer(cur.asInt() / d);
+    } else if (bop == "%") {
+        int64_t d = rhs.asInt();
+        if (d == 0) throw_error("divide by zero");
+        res = Value::integer(cur.asInt() % d);
+    } else if (bop == "&") res = Value::integer(cur.asInt() & rhs.asInt());
+    else if (bop == "|") res = Value::integer(cur.asInt() | rhs.asInt());
+    else if (bop == "^") res = Value::integer(cur.asInt() ^ rhs.asInt());
+    else if (bop == "<<") res = Value::integer((int64_t)((uint64_t)cur.asInt() << (rhs.asInt() & 63)));
+    else if (bop == ">>") res = Value::integer(cur.asInt() >> (rhs.asInt() & 63));
+    else if (bop == ">>>") res = Value::integer((int64_t)((uint64_t)cur.asInt() >> (rhs.asInt() & 63)));
+    else throw_error("unsupported assign op " + op);
+    lvalue_set(lhs, res);
+    return res;
+}
+
+bool Vm::value_equal(const Value& a, const Value& b, bool strict) {
+    if (strict) {
+        if (a.t == VT::Int && b.t == VT::Int) return a.i == b.i;
+        if (a.t == VT::Real && b.t == VT::Real) return a.r == b.r;
+        if (a.t != b.t) {
+            // TJS2: integer/real 相等比较允许混合
+            if (a.isNum() && b.isNum()) return a.asReal() == b.asReal();
+            return false;
+        }
+        switch (a.t) {
+            case VT::Void: return true;
+            case VT::String: case VT::Octet: return a.s == b.s;
+            case VT::Object: return a.o == b.o;
+            default: return true;
+        }
+    }
+    // 宽松比较（TJS2 NormalCompare：数值优先，字符串与数字比较转数值）
+    if (a.t == VT::String && b.t == VT::String) return a.s == b.s;
+    if (a.t == VT::Object || b.t == VT::Object) return a.t == VT::Object && b.t == VT::Object && a.o == b.o;
+    if (a.t == VT::Void || b.t == VT::Void) return a.t == b.t;
+    return a.asReal() == b.asReal();
+}
+
+Value Vm::eval_binary(const ExprPtr& e) {
+    const std::string& op = e->text;
+    if (op == "instanceof") {
+        Value l = eval(e->items[0]);
+        Value r = eval(e->items[1]);
+        return Value::integer(is_instance_of(l, r) ? 1 : 0);
+    }
+    if (op == "in") {
+        Value l = eval(e->items[0]);
+        Value r = eval(e->items[1]);
+        if (r.isObj() && r.o->type_tag == "Dictionary") return Value::integer(r.o->dict.count(l.asString()) ? 1 : 0);
+        if (r.isObj() && r.o->type_tag == "Array") {
+            int64_t i = l.asInt();
+            return Value::integer(i >= 0 && (size_t)i < r.o->arr.size() ? 1 : 0);
+        }
+        if (r.isObj()) return Value::integer(r.o->props.count(l.asString()) ? 1 : 0);
+        return Value::integer(0);
+    }
+    Value l = eval(e->items[0]);
+    Value r = eval(e->items[1]);
+    if (op == "+") {
+        if (l.t == VT::String || r.t == VT::String) return Value::str(l.asString() + r.asString());
+        if (l.t == VT::Int && r.t == VT::Int) return Value::integer(l.i + r.i);
+        return Value::real(l.asReal() + r.asReal());
+    }
+    if (op == "-") {
+        if (l.t == VT::Int && r.t == VT::Int) return Value::integer(l.i - r.i);
+        return Value::real(l.asReal() - r.asReal());
+    }
+    if (op == "*") {
+        if (l.t == VT::Int && r.t == VT::Int) return Value::integer(l.i * r.i);
+        return Value::real(l.asReal() * r.asReal());
+    }
+    if (op == "/") {
+        double d = r.asReal();
+        if (d == 0.0) throw_error("divide by zero");
+        return Value::real(l.asReal() / d);
+    }
+    if (op == "\\") {
+        int64_t d = r.asInt();
+        if (d == 0) throw_error("divide by zero");
+        return Value::integer(l.asInt() / d);
+    }
+    if (op == "%") {
+        int64_t d = r.asInt();
+        if (d == 0) throw_error("divide by zero");
+        return Value::integer(l.asInt() % d);
+    }
+    if (op == "&") return Value::integer(l.asInt() & r.asInt());
+    if (op == "|") return Value::integer(l.asInt() | r.asInt());
+    if (op == "^") return Value::integer(l.asInt() ^ r.asInt());
+    if (op == "<<") return Value::integer((int64_t)((uint64_t)l.asInt() << (r.asInt() & 63)));
+    if (op == ">>") return Value::integer(l.asInt() >> (r.asInt() & 63));
+    if (op == ">>>") return Value::integer((int64_t)((uint64_t)l.asInt() >> (r.asInt() & 63)));
+    if (op == "==") return Value::integer(value_equal(l, r, false) ? 1 : 0);
+    if (op == "!=") return Value::integer(value_equal(l, r, false) ? 0 : 1);
+    if (op == "===") return Value::integer(value_equal(l, r, true) ? 1 : 0);
+    if (op == "!==") return Value::integer(value_equal(l, r, true) ? 0 : 1);
+    if (op == "<" || op == ">" || op == "<=" || op == ">=") {
+        int cmp;
+        if (l.t == VT::String && r.t == VT::String) {
+            int c = l.s.compare(r.s);
+            cmp = c < 0 ? -1 : (c > 0 ? 1 : 0);
+        } else {
+            double a = l.asReal(), b = r.asReal();
+            cmp = a < b ? -1 : (a > b ? 1 : 0);
+        }
+        if (op == "<") return Value::integer(cmp < 0 ? 1 : 0);
+        if (op == ">") return Value::integer(cmp > 0 ? 1 : 0);
+        if (op == "<=") return Value::integer(cmp <= 0 ? 1 : 0);
+        return Value::integer(cmp >= 0 ? 1 : 0);
+    }
+    throw_error("unsupported binary op " + op);
+    return Value::void_();
+}
+
+Value Vm::eval_unary(const ExprPtr& e) {
+    const std::string& op = e->text;
+    if (op == "invalidate") {
+        const ExprPtr& t = e->items[0];
+        Value v = lvalue_get(t);
+        if (v.isObj() && v.o->cls) {
+            bool found = false;
+            Value fin;
+            if (instance_get(v.o, "finalize", &fin, &found) && fin.isObj() && fin.o->func) {
+                try {
+                    call(fin.o->func, v, {});
+                } catch (ThrowSignal&) {
+                }
+            }
+        }
+        if (t->kind == Expr::Kind::Ident || t->kind == Expr::Kind::Member) {
+            try {
+                lvalue_set(t, Value::void_());
+            } catch (ThrowSignal&) {
+            }
+        }
+        return Value::void_();
+    }
+    if (op == "&" || op == "*") return eval(e->items[0]);
+    Value v = eval(e->items[0]);
+    if (op == "!") return Value::integer(v.truthy() ? 0 : 1);
+    if (op == "~") return Value::integer(~v.asInt());
+    if (op == "-") {
+        if (v.t == VT::Int) return Value::integer(-v.i);
+        return Value::real(-v.asReal());
+    }
+    if (op == "+") {
+        if (v.t == VT::Int) return v;
+        if (v.t == VT::Real) return v;
+        if (v.t == VT::String) return Value::real(v.asReal());
+        return Value::integer(v.asInt());
+    }
+    if (op == "#") return Value::integer(~v.asInt());
+    if (op == "++" || op == "--") {
+        Value nv;
+        if (op == "++") {
+            if (v.t == VT::Int) nv = Value::integer(v.i + 1);
+            else if (v.t == VT::Real) nv = Value::real(v.r + 1.0);
+            else if (v.t == VT::String) nv = Value::real(v.asReal() + 1.0);
+            else nv = Value::integer(1);
+        } else {
+            if (v.t == VT::Int) nv = Value::integer(v.i - 1);
+            else if (v.t == VT::Real) nv = Value::real(v.r - 1.0);
+            else if (v.t == VT::String) nv = Value::real(v.asReal() - 1.0);
+            else nv = Value::integer(-1);
+        }
+        lvalue_set(e->items[0], nv);
+        return nv;
+    }
+    return v;
+}
+
+Value Vm::eval_call(const ExprPtr& e) {
+    const ExprPtr& callee = e->items[0];
+    Value thisval;
+    std::shared_ptr<Function> fn;
+    if (callee->kind == Expr::Kind::Member) {
+        Value base = eval(callee->items[0]);
+        if (base.isObj() && base.o->type_tag == "Super") {
+            bool missing = false;
+            Value mv = make_super_member(base.o, callee->text, &missing);
+            thisval = Value::object(base.o->ref2);
+            if (mv.isObj() && mv.o->func) fn = mv.o->func;
+            else if (mv.isObj() && mv.o->native) fn = nullptr;
+            else throw_error("super member not callable: " + callee->text);
+            if (!fn && mv.isObj() && mv.o->native) {
+                // 原生函数
+                std::vector<Value> args;
+                for (size_t i = 1; i < e->items.size(); ++i) {
+                    if (e->items[i]->kind == Expr::Kind::Omit) {
+                        for (auto& a : fr().args) args.push_back(a);
+                    } else args.push_back(eval(e->items[i]));
+                }
+                return mv.o->native(*this, thisval, args);
+            }
+        } else {
+            Value mv;
+            bool missing = false;
+            if (callee->text.empty()) {
+                Value idx = eval(callee->items[1]);
+                mv = get_member_index(base, idx);
+            } else {
+                mv = get_member(base, callee->text, &missing);
+            }
+            thisval = base;
+            if (mv.isObj() && mv.o->func) {
+                fn = mv.o->func;
+            } else if (mv.isObj() && mv.o->native) {
+                std::vector<Value> args;
+                for (size_t i = 1; i < e->items.size(); ++i) {
+                    if (e->items[i]->kind == Expr::Kind::Omit) {
+                        for (auto& a : fr().args) args.push_back(a);
+                    } else args.push_back(eval(e->items[i]));
+                }
+                return mv.o->native(*this, thisval, args);
+            } else {
+                // 宿主对象原生方法回调：obj->native(vm, this, args)，args[0] 特殊？不采用。
+                throw_error("member not callable: " + callee->text);
+            }
+        }
+    } else {
+        Value cv = eval(callee);
+        if (cv.isObj() && cv.o->func) fn = cv.o->func;
+        else if (cv.isObj() && cv.o->native) {
+            std::vector<Value> args;
+            for (size_t i = 1; i < e->items.size(); ++i) {
+                if (e->items[i]->kind == Expr::Kind::Omit) {
+                    for (auto& a : fr().args) args.push_back(a);
+                } else args.push_back(eval(e->items[i]));
+            }
+            Value tv = (!frames_.empty() && fr().this_obj) ? Value::object(fr().this_obj) : Value::object(global);
+            return cv.o->native(*this, tv, args);
+        } else {
+            throw_error("not callable");
+        }
+        if (!frames_.empty() && fr().this_obj) thisval = Value::object(fr().this_obj);
+        else thisval = Value::object(global);
+    }
+    std::vector<Value> args;
+    for (size_t i = 1; i < e->items.size(); ++i) {
+        if (e->items[i]->kind == Expr::Kind::Omit) {
+            if (!frames_.empty())
+                for (auto& a : fr().args) args.push_back(a);
+        } else {
+            args.push_back(eval(e->items[i]));
+        }
+    }
+    return call(fn, thisval, std::move(args));
+}
+
+Value Vm::eval_new(const ExprPtr& e) {
+    Value cv = eval(e->items[0]);
+    std::vector<Value> args;
+    for (size_t i = 1; i < e->items.size(); ++i) {
+        if (e->items[i]->kind == Expr::Kind::Omit) {
+            if (!frames_.empty())
+                for (auto& a : fr().args) args.push_back(a);
+        } else {
+            args.push_back(eval(e->items[i]));
+        }
+    }
+    if (cv.isObj() && cv.o->is_class) return Value::object(make_instance(cv.o, std::move(args)));
+    if (cv.isObj() && cv.o->type_tag == "Function" && cv.o->func) {
+        auto obj = make_object();
+        call(cv.o->func, Value::object(obj), std::move(args));
+        return Value::object(obj);
+    }
+    if (cv.isObj() && cv.o->native) {
+        auto obj = make_object(cv.o->cls_name);
+        obj->native = cv.o->native;
+        cv.o->native(*this, Value::object(obj), args);
+        return Value::object(obj);
+    }
+    throw_error("new: not a class");
+    return Value::void_();
+}
+
+bool Vm::is_instance_of(const Value& v, const Value& cls) {
+    if (!v.isObj()) return false;
+    std::string want;
+    std::shared_ptr<Object> want_cls;
+    if (cls.t == VT::String) {
+        want = cls.s;
+    } else if (cls.isObj()) {
+        if (cls.o->is_class) want_cls = cls.o;
+        else want = cls.o->cls_name;
+    } else return false;
+    auto& o = v.o;
+    if (!o->cls) {
+        if (!want.empty()) return o->cls_name == want || o->type_tag == want;
+        return false;
+    }
+    auto chain = class_chain(o->cls->class_obj);
+    for (auto& c : chain) {
+        if (want_cls && c == want_cls) return true;
+        if (!want.empty() && c->cls_name == want) return true;
+        if (!want.empty() && c->cls && c->cls->name == want) return true;
+    }
+    if (!want.empty() && o->cls->name == want) return true;
+    return false;
+}
+
+std::shared_ptr<Object> Vm::make_instance(const std::shared_ptr<Object>& cls_obj, std::vector<Value> args) {
+    auto inst = make_object(cls_obj->cls_name);
+    inst->cls = cls_obj->cls;
+    auto chain = class_chain(cls_obj);
+    // 成员变量：基类先、派生后
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        auto& c = *it;
+        if (!c->cls) continue;
+        for (auto& kv : c->props) {
+            if (c->cls->statics.count(kv.first)) continue;
+            if (kv.second.kind == Property::Kind::Accessor) continue;
+            if (kv.second.value.isObj() && kv.second.value.o->type_tag == "Function") continue;
+            Property np;
+            np.kind = Property::Kind::Data;
+            auto vi = c->cls->var_inits.find(kv.first);
+            if (vi != c->cls->var_inits.end() && vi->second && is_fresh_expr(vi->second)) {
+                try {
+                    np.value = eval_with_this(vi->second, inst);
+                } catch (...) {
+                    np.value = kv.second.value;
+                }
+            } else {
+                np.value = kv.second.value;
+            }
+            inst->props[kv.first] = np;
+        }
+    }
+    // 构造函数：与类同名的方法（沿继承链查找；找不到则用基类同名构造函数）
+    std::shared_ptr<Function> ctor;
+    for (auto& c : chain) {
+        auto it = c->props.find(cls_obj->cls_name);
+        if (it != c->props.end() && it->second.kind == Property::Kind::Data && it->second.value.isObj() &&
+            it->second.value.o->func) {
+            ctor = it->second.value.o->func;
+            break;
+        }
+    }
+    if (!ctor) {
+        for (auto& c : chain) {
+            if (c == cls_obj) continue;
+            auto it = c->props.find(c->cls_name);
+            if (it != c->props.end() && it->second.kind == Property::Kind::Data && it->second.value.isObj() &&
+                it->second.value.o->func) {
+                ctor = it->second.value.o->func;
+                break;
+            }
+        }
+    }
+    if (ctor) call(ctor, Value::object(inst), std::move(args));
+    return inst;
+}
+
+// ============================================================ 语句执行
+
+void Vm::exec_body(const std::vector<StmtPtr>& body) {
+    for (auto& s : body) exec(s);
+}
+
+void Vm::exec_class(const StmtPtr& s) {
+    auto cls_obj = make_object(s->name);
+    cls_obj->is_class = true;
+    cls_obj->cls_name = s->name;
+    auto cd = std::make_shared<ClassDef>();
+    cd->name = s->name;
+    cd->class_obj = cls_obj;
+    cls_obj->cls = cd;
+    for (auto& be : s->bases) {
+        Value bv = eval(be);
+        if (bv.isObj() && bv.o->is_class) cd->bases.push_back(bv.o);
+        else throw_error("class base is not a class: " + s->name);
+    }
+    // class 体在类对象上下文中执行
+    std::shared_ptr<Object> saved_this;
+    bool pushed = false;
+    if (frames_.empty()) {
+        Frame f;
+        f.scope = std::make_shared<Scope>();
+        f.this_obj = cls_obj;
+        frames_.push_back(std::move(f));
+        pushed = true;
+    } else {
+        saved_this = fr().this_obj;
+        fr().this_obj = cls_obj;
+    }
+    {
+    struct Restore {
+        Vm* vm;
+        std::shared_ptr<Object> saved;
+        bool pushed;
+        ~Restore() {
+            if (pushed) vm->frames_.pop_back();
+            else vm->fr().this_obj = saved;
+        }
+    } restore{this, saved_this, pushed};
+
+    for (auto& m : s->members) {
+        if (m.kind == ClassMember::Kind::Var) {
+            Value v = m.init ? eval(m.init) : Value::void_();
+            Property p;
+            p.kind = Property::Kind::Data;
+            p.value = v;
+            cls_obj->props[m.name] = p;
+            if (m.is_static) {
+                cd->statics[m.name] = true;
+            } else if (m.init) {
+                cd->var_inits[m.name] = m.init;
+            }
+        } else if (m.kind == ClassMember::Kind::Function) {
+            auto fn = std::make_shared<Function>();
+            fn->name = m.name;
+            fn->params = m.params;
+            fn->defaults = m.param_defaults;
+            fn->body = m.body;
+            fn->owner_class = cls_obj;
+            if (!frames_.empty()) fn->closure = fr().scope;
+            Property p;
+            p.kind = Property::Kind::Data;
+            p.value = make_function_value(fn);
+            cls_obj->props[m.name] = p;
+            if (m.is_static) cd->statics[m.name] = true;
+        } else if (m.kind == ClassMember::Kind::Property) {
+            Property acc;
+            acc.kind = Property::Kind::Accessor;
+            if (m.has_getter) {
+                auto gf = std::make_shared<Function>();
+                gf->name = m.name + ".getter";
+                gf->body = m.getter_body;
+                gf->owner_class = cls_obj;
+                if (!frames_.empty()) gf->closure = fr().scope;
+                acc.getter = gf;
+            }
+            if (m.has_setter) {
+                auto sf = std::make_shared<Function>();
+                sf->name = m.name + ".setter";
+                if (!m.setter_param.empty()) sf->params.push_back(m.setter_param);
+                sf->body = m.setter_body;
+                sf->owner_class = cls_obj;
+                if (!frames_.empty()) sf->closure = fr().scope;
+                acc.setter = sf;
+            }
+            if (m.init) acc.value = eval(m.init);
+            if (m.is_static) {
+                cls_obj->props[m.name] = acc;
+                cd->statics[m.name] = true;
+            } else {
+                cd->accessors[m.name] = acc;
+            }
+        } else {
+            for (auto& st : m.body) exec(st);
+        }
+    }
+    }
+    assign_var(s->name, Value::object(cls_obj));
+}
+
+void Vm::exec(const StmtPtr& s) {
+    if (!s) return;
+    switch (s->kind) {
+        case Stmt::Kind::Block: exec_body(s->body); break;
+        case Stmt::Kind::Empty: break;
+        case Stmt::Kind::Expr: eval(s->expr); break;
+        case Stmt::Kind::VarDecl: {
+            for (auto& d : s->decls) {
+                Value v;
+                if (d.second) v = eval(d.second);
+                if (!frames_.empty()) {
+                    fr().scope->vars[d.first] = v;
+                } else {
+                    set_global(d.first, v);
+                }
+            }
+            break;
+        }
+        case Stmt::Kind::If: {
+            if (eval(s->expr).truthy()) exec_body(s->body);
+            else exec_body(s->body2);
+            break;
+        }
+        case Stmt::Kind::While: {
+            while (eval(s->expr).truthy()) {
+                try {
+                    exec_body(s->body);
+                } catch (BreakSignal&) {
+                    break;
+                } catch (ContinueSignal&) {
+                    continue;
+                }
+            }
+            break;
+        }
+        case Stmt::Kind::DoWhile: {
+            do {
+                try {
+                    exec_body(s->body);
+                } catch (BreakSignal&) {
+                    break;
+                } catch (ContinueSignal&) {
+                    continue;
+                }
+            } while (eval(s->expr).truthy());
+            break;
+        }
+        case Stmt::Kind::For: {
+            bool var_init = !s->body.empty() && s->body[0]->kind == Stmt::Kind::VarDecl;
+            if (var_init) {
+                exec(s->body[0]);
+            } else if (s->expr) {
+                eval(s->expr);
+            }
+            const ExprPtr& cond = var_init ? s->expr : s->expr2;
+            const ExprPtr& step = var_init ? s->expr2 : s->expr3;
+            const StmtPtr& loop_body = s->body.back();
+            for (;;) {
+                if (cond && !eval(cond).truthy()) break;
+                try {
+                    exec(loop_body);
+                } catch (BreakSignal&) {
+                    break;
+                } catch (ContinueSignal&) {
+                }
+                if (step) eval(step);
+            }
+            break;
+        }
+        case Stmt::Kind::ForIn: {
+            Value obj = eval(s->expr);
+            std::vector<Value> keys;
+            if (obj.isObj()) {
+                auto& o = obj.o;
+                if (o->type_tag == "Array") {
+                    for (size_t i = 0; i < o->arr.size(); ++i) keys.push_back(Value::integer((int64_t)i));
+                } else if (o->type_tag == "Dictionary") {
+                    for (auto& k : o->dict_order) keys.push_back(Value::str(k));
+                } else {
+                    for (auto& kv : o->props) keys.push_back(Value::str(kv.first));
+                    if (o->cls && o->cls->class_obj) {
+                        for (auto& c : class_chain(o->cls->class_obj))
+                            for (auto& kv : c->props) keys.push_back(Value::str(kv.first));
+                    }
+                }
+            }
+            for (auto& k : keys) {
+                assign_var(s->name, k);
+                try {
+                    exec_body(s->body);
+                } catch (BreakSignal&) {
+                    break;
+                } catch (ContinueSignal&) {
+                    continue;
+                }
+            }
+            break;
+        }
+        case Stmt::Kind::Switch: {
+            Value v = eval(s->expr);
+            int match = -1;
+            int def = -1;
+            for (size_t i = 0; i < s->cases.size(); ++i) {
+                if (s->cases[i].is_default) {
+                    def = (int)i;
+                    continue;
+                }
+                if (match < 0 && value_equal(v, eval(s->cases[i].value), false)) match = (int)i;
+            }
+            if (match < 0) match = def;
+            if (match < 0) break;
+            try {
+                for (size_t i = (size_t)match; i < s->cases.size(); ++i) {
+                    for (auto& st : s->cases[i].stmts) exec(st);
+                }
+            } catch (BreakSignal&) {
+            }
+            break;
+        }
+        case Stmt::Kind::Break: throw BreakSignal{};
+        case Stmt::Kind::Continue: throw ContinueSignal{};
+        case Stmt::Kind::Return: {
+            Value v;
+            if (s->expr) v = eval(s->expr);
+            throw ReturnSignal{v};
+        }
+        case Stmt::Kind::Throw: {
+            Value v = eval(s->expr);
+            throw ThrowSignal{v};
+        }
+        case Stmt::Kind::Try: {
+            bool caught = false;
+            try {
+                exec_body(s->body);
+            } catch (ThrowSignal& ts) {
+                if (!s->body3.empty()) {
+                    if (!s->name.empty()) {
+                        if (!frames_.empty()) fr().scope->vars[s->name] = ts.v;
+                    }
+                    try {
+                        exec_body(s->body3);
+                    } catch (...) {
+                        if (!s->body2.empty()) exec_body(s->body2);
+                        throw;
+                    }
+                    caught = true;
+                } else {
+                    if (!s->body2.empty()) exec_body(s->body2);
+                    throw;
+                }
+            } catch (...) {
+                if (!s->body2.empty()) exec_body(s->body2);
+                throw;
+            }
+            if (!s->body2.empty()) exec_body(s->body2);
+            (void)caught;
+            break;
+        }
+        case Stmt::Kind::FuncDecl: {
+            auto fn = std::make_shared<Function>();
+            fn->name = s->name;
+            fn->params = s->params;
+            fn->defaults = s->param_defaults;
+            fn->body = s->body;
+            if (!frames_.empty()) {
+                fn->closure = fr().scope;
+                fn->owner_class = fr().cur_class_obj;
+            }
+            Value fv = make_function_value(fn);
+            if (!frames_.empty()) fr().scope->vars[s->name] = fv;
+            else set_global(s->name, fv);
+            break;
+        }
+        case Stmt::Kind::ClassDecl: exec_class(s); break;
+        case Stmt::Kind::With: {
+            Value obj = eval(s->expr);
+            if (!frames_.empty() && obj.isObj()) {
+                fr().with_objs.push_back(obj.o);
+                try {
+                    exec_body(s->body);
+                } catch (...) {
+                    fr().with_objs.pop_back();
+                    throw;
+                }
+                fr().with_objs.pop_back();
+            } else {
+                exec_body(s->body);
+            }
+            break;
+        }
+        case Stmt::Kind::PropertyDecl: break;
+    }
+}
+
+Value Vm::eval_script_body(const std::vector<StmtPtr>& body) {
+    Value ret;
+    try {
+        exec_body(body);
+    } catch (ReturnSignal& r) {
+        ret = r.v;
+    } catch (BreakSignal&) {
+    } catch (ContinueSignal&) {
+    }
+    return ret;
+}
+
+Value Vm::eval_script(const std::string& utf8_src, const std::string& name) {
+    Script sc;
+    try {
+        sc = parse_script(utf8_src);
+    } catch (const TjsError& e) {
+        last_error = name + " line " + std::to_string(e.line) + ": " + e.message;
+        auto obj = make_object("Exception");
+        Property p;
+        p.kind = Property::Kind::Data;
+        p.value = Value::str(last_error);
+        obj->props["message"] = p;
+        return Value::object(obj);
+    }
+    Frame f;
+    f.scope = std::make_shared<Scope>();
+    f.this_obj = global;
+    frames_.push_back(std::move(f));
+    Value r;
+    try {
+        r = eval_script_body(sc.body);
+    } catch (ThrowSignal& ts) {
+        frames_.pop_back();
+        last_error = ts.v.asString();
+        if (ts.v.isObj()) {
+            bool found = false;
+            Value m;
+            if (instance_get(ts.v.o, "message", &m, &found) && !m.isVoid()) last_error = m.asString();
+        }
+        throw;
+    } catch (...) {
+        frames_.pop_back();
+        throw;
+    }
+    frames_.pop_back();
+    return r;
+}
+
+Value Vm::eval_file(const std::string& path) {
+    std::vector<uint8_t> raw;
+    if (!read_file_utf8(path, raw)) {
+        last_error = "cannot read " + path;
+        return Value::void_();
+    }
+    std::string src = decode_script_text(raw);
+    return eval_script(src, path);
+}
+
+// ============================================================ 内建对象
+
+// （内建实现在文件后半部分）
+#include "tjs2_builtins.inc"
+
+}  // namespace tjs2
+}  // namespace vgemu
