@@ -1631,4 +1631,5 @@ vgtest library-scan <library_dir>
   - 对白文本**真实渲染**：蓝色消息框内日文对白「葵のことを『御老公』と呼べせる」清晰显示；底部另一窗口也输出「[……私がっ」（逐字显示中）。
   - 帧 `out_cvns/txt4000.png`；`--frames=1900`（指针移到消息区 (400,500)）时脚本在 `0x512` 等待逐字显示，随后在 `0x520` 等点击（需按帧注入点击推进）。
   - 提示：`VG_FRAME_INPUT` 的指针位置决定 `0xca` 命中区域——标题按钮在 (600,360)，消息框文本区在 (400,500)；`VG_FASTCLICK=1` 每帧点击会快速跳过对白。
+- **iOS/IPA**：首次 Codemagic 构建（`6b23ea2b4128a24dcef2eb48`，commit `1bdf30e`）在 `Build unsigned app` 失败：`error: Multiple commands produce .../VGEmu.app/Makefile.am`（`core/third_party/libwebp/src/{dec,dsp,utils}/Makefile.am` 三个同名文件被 Xcode 当资源复制）。已在 `ios/project.yml` 的 `../core/third_party` excludes 加 `**/Makefile.am`（提交 `50c0d2f`），重新触发构建 **`6b23efadb394e5fe5149438b`**（基于 `50c0d2f`，已包含 PB2/CVNS 场景、CVNS 音频、CVNS 消息文本与字形渲染、iOS PLzmaSDK 7z 导入等全部最新提交）。
 - **仍缺（CVNS 消息相关）**：消息框背景框/姓名牌/右侧 SAVE/LOAD 等按钮依赖本地消息图（`0x530/531/534/535`）与本地消息精灵（`0x538–0x54f`）及附属开关（`0x515/0x516`）——`0x530–0x54f` 仍是空操作（所以底部对白窗目前只有文字、没有蓝框底图；上方蓝框底图是脚本用场景精灵额外画的）；内嵌选项按钮 `0x550–0x557`（点击命中/使能/状态）未实现；等待光标精灵（`0x51a`）只记录不绘制；ruby 注音只跳过不显示；`0x608–0x60b` ruby 属性/`0x60f` 行数仅占位；`0x4fb` 格式化字符串未实现。
