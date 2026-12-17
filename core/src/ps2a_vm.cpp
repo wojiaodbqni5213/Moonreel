@@ -1699,6 +1699,7 @@ void Ps2aVm::reset_runtime() {
     fade_wait = false;
     cvns_wait_slot = -1;
     cvns_wait_cmd = 0;
+    cvns_wait_resume_cmd = 0;
     effects_enabled = true;
     // 注意：字体/音量/文本/自动播放/ducking 等设置属于用户偏好，reset 时保留（对应 cmvs-rs reset 保留 settings/fonts）
     pointer_moved = false;
@@ -1866,15 +1867,75 @@ int Ps2aVm::step() {
         }
         timed_done = true;
     }
-    // CVNS 场景等待（0x592 渐变等）：未完成时每帧推进时钟并让出
+    // CVNS 场景/消息等待（0x592 渐变、0x512/0x610 逐字显示、0x520/0x611 等待点击）：未完成时每帧推进时钟并让出
+    static const bool cvns_wait_dbg = std::getenv("VG_TRACE_CVNS") != nullptr;
+    if (cvns_wait_dbg && cvns_wait_slot >= 0) {
+        static int dbgn = 0;
+        if (dbgn++ < 20 || dbgn % 200 == 0)
+            std::fprintf(stderr, "[cvns wait] slot=%d(pc=%#x) wait_slot=%d wait_pc=%#x cmd=%#x win=%d active=%d\n",
+                         slot, pc, cvns_wait_slot, cvns_wait_pc, (unsigned)cvns_wait_cmd, cvns_wait_win,
+                         (cvns_wait_win >= 0 && cvns_wait_win < 8) ? (int)texts[cvns_wait_win].glyphs.size() : -1);
+    }
     if (cvns_wait_slot >= 0 && slot == cvns_wait_slot && pc == cvns_wait_pc) {
         bool done = true;
-        if (cvns_wait_cmd == 0x592) done = !cvns.fade_exists;
+        uint16_t wc = cvns_wait_cmd;
+        int ww = cvns_wait_win;
+        if (wc == 0x592) {
+            done = !cvns.fade_exists;
+        } else if (wc == 0x512 || wc == 0x610) {
+            done = true;
+            if (ww >= 0 && ww < 8) {
+                for (const auto& g : texts[ww].glyphs)
+                    if (g.active) { done = false; break; }
+                if (cvns_wait_dbg && !done) {
+                    static int d2 = 0;
+                    if (d2++ % 100 == 0) {
+                        int nact = 0; uint32_t mind = 0xffffffffu, dur = 0; uint32_t cd = 0;
+                        for (const auto& g : texts[ww].glyphs)
+                            if (g.active) { ++nact; if (g.delay_ms < mind) mind = g.delay_ms; dur = g.duration_ms; }
+                        std::fprintf(stderr, "[cvns wait512] pc=%#x win=%d glyphs=%zu active=%d min_delay=%u dur=%u delaycfg=%d speed=%u\n",
+                                     pc, ww, texts[ww].glyphs.size(), nact, mind, dur, texts[ww].char_delay, text_speed);
+                    }
+                }
+            }
+            bool click = input_pressed_set.count(0) != 0 || input_released_set.count(0) != 0 ||
+                         input_pressed_set.count(20) != 0 || input_released_set.count(20) != 0;
+            bool skip = message_skip || input_held(7) || input_held(8);
+            if (click || skip) done = true;
+            if (done) {
+                if (ww >= 0 && ww < 8)
+                    for (auto& g : texts[ww].glyphs) {
+                        g.active = false;
+                        g.delay_ms = 0;
+                        g.shown = true;
+                        g.opacity = 255;
+                        g.reveal_width = (uint32_t)g.size + 4;
+                    }
+                if (click) {
+                    input_pressed_set.erase(0);
+                    input_pressed_set.erase(20);
+                    input_released_set.erase(0);
+                    input_released_set.erase(20);
+                }
+            }
+        } else if (wc == 0x520 || wc == 0x611) {
+            bool click = input_pressed_set.count(0) != 0 || input_pressed_set.count(20) != 0;
+            bool skip = message_skip || input_held(7) || input_held(8);
+            done = click || skip;
+            if (done && click) {
+                input_pressed_set.erase(0);
+                input_pressed_set.erase(20);
+                input_released_set.erase(0);
+                input_released_set.erase(20);
+            }
+        }
         if (!done) {
             advance_clock(16);
             resume_run = true;
             return 1;
         }
+        cvns_wait_resume_cmd = wc;
+        cvns_wait_resume_pc = cvns_wait_pc;
         cvns_wait_slot = -1;
     }
     // 渐变等待（0x224）：渐变未完成时每帧推进时钟并让出；skippable 时点击可跳过

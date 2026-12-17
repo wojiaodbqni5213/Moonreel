@@ -1619,3 +1619,16 @@ vgtest library-scan <library_dir>
   3. CVNS 全屏电影 `0x4c0`（op.cmv CMV6）接入现有 full_movie，并在 CVNS 渲染路径中合成电影帧；`0x4fb` 格式化字符串。
   4. KR 引擎：PC 版渐进式 JPEG（SOF2）解码；`WaveSoundBuffer` 音频输出（目前 KR 无声）；转场/move 动画中间帧；ruby/竖排文字；性能优化。
   5. iOS：本轮 core/iOS 源码需在 Codemagic 重新出 IPA（GitHub Actions 已被禁用）；桌面 `source/Windows` 交付 zip 待按新 core 重打。
+
+## 73. CVNS 消息文本渲染：对白真正显示 + 消息框（2026-12-17 22:20）
+
+- **CVNS 消息/文本子系统（第一版）**（`core/include/vgemu/cvns_scene.h`、`core/src/cvns_scene.cpp`、`core/src/ps2a_vm.cpp`、`core/src/cmvs_render.cpp`）：
+  - 新增 `CvnsWindow[8]`（位置/尺寸/文本区/光标/字号/字距行距/颜色/渐变方向/逐字间隔/逐字显示模式/禁则/Z/可见/暂停）与 `CvnsMessageBox[4]`（win_slot/x/y/w/h/visible/paused）。
+  - 消息窗口命令 `0x4d0–0x4df/0x500/0x501/0x608–0x60b/0x60f`；消息框命令 `0x510–0x527/0x553/0x610/0x611/0x630/0x631`。文本写入 `cvns_write_text` 按 CVNS 规则逐字光标排版（行宽换行、`\n`、`{base/ruby}` 忽略 ruby、逐字 delay 计时、reveal 1 淡入/2 擦除），复用 `vm.texts[0..7]`，由 `cvns_sync_text` 同步属性；渲染在 CVNS 800×600 画布上调用现有 `draw_text_object`（需 `raw` 非空才走记录字形绘制分支）。
+  - 等待：`0x512/0x610`（输出对白并等待逐字显示完成/点击/快进）、`0x520/0x611`（等待点击/自动，消费点击边沿）加入 `step()` 的 CVNS 等待块；等待结束后用 `cvns_wait_resume_cmd/pc` 跳过重复副作用。
+  - 行宽/坐标/颜色实测：窗口 7 = 消息框（800×124，位置 (0,144)），脚本用 `0x522` 设光标、`0x517/0x512` 输出、`{…/…}` ruby 文本被正确跳过。
+- **验证**（`vgtest cmvs-run <秋色恋華> --frames=4000`，脚本化输入进入正文后）：
+  - 对白文本**真实渲染**：蓝色消息框内日文对白「葵のことを『御老公』と呼べせる」清晰显示；底部另一窗口也输出「[……私がっ」（逐字显示中）。
+  - 帧 `out_cvns/txt4000.png`；`--frames=1900`（指针移到消息区 (400,500)）时脚本在 `0x512` 等待逐字显示，随后在 `0x520` 等点击（需按帧注入点击推进）。
+  - 提示：`VG_FRAME_INPUT` 的指针位置决定 `0xca` 命中区域——标题按钮在 (600,360)，消息框文本区在 (400,500)；`VG_FASTCLICK=1` 每帧点击会快速跳过对白。
+- **仍缺（CVNS 消息相关）**：消息框背景框/姓名牌/右侧 SAVE/LOAD 等按钮依赖本地消息图（`0x530/531/534/535`）与本地消息精灵（`0x538–0x54f`）及附属开关（`0x515/0x516`）——`0x530–0x54f` 仍是空操作（所以底部对白窗目前只有文字、没有蓝框底图；上方蓝框底图是脚本用场景精灵额外画的）；内嵌选项按钮 `0x550–0x557`（点击命中/使能/状态）未实现；等待光标精灵（`0x51a`）只记录不绘制；ruby 注音只跳过不显示；`0x608–0x60b` ruby 属性/`0x60f` 行数仅占位；`0x4fb` 格式化字符串未实现。

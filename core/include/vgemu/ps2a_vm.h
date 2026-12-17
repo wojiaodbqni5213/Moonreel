@@ -606,6 +606,8 @@ public:
     int fade_slot = -1; uint32_t fade_pc = 0;
     // CVNS 场景等待（0x58c/0x58e/0x592）
     int cvns_wait_slot = -1; uint32_t cvns_wait_pc = 0; uint16_t cvns_wait_cmd = 0;
+    int cvns_wait_win = -1;            // 0x512/0x610 等待对应的文本窗口
+    uint16_t cvns_wait_resume_cmd = 0; uint32_t cvns_wait_resume_pc = 0;  // 等待结束后重新执行时跳过一次副作用
     // CVNS 场景状态（图像缓冲 / 精灵 / 渐变）
     CvnsScene cvns;
     int mask_slot = -1; uint32_t mask_pc = 0;

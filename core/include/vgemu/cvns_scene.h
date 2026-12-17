@@ -79,6 +79,34 @@ struct CvnsSprite {
     bool finish_move();
 };
 
+// CVNS 消息窗口（0x4d0..，8 个）与消息框（0x510..，4 个）
+struct CvnsWindow {
+    bool exists = false;
+    int position[2] = {0, 0};
+    int size[2] = {0, 0};
+    int area[4] = {0, 0, 0, 0};
+    int cursor[2] = {0, 0};
+    int glyph_size = 24;
+    int spacing[2] = {0, 0};
+    std::string face;
+    uint32_t colors[2] = {0xffffff, 0xffffff};
+    uint32_t gradient_dir = 0;
+    int char_delay_ms = 30;
+    int reveal[2] = {0, 0};
+    bool kinsoku = true;
+    bool visible = true;
+    bool paused = false;
+    int z = 1;
+};
+
+struct CvnsMessageBox {
+    bool exists = false;
+    int win_slot = -1;
+    int x = 0, y = 0, w = 0, h = 0;
+    bool visible = false;
+    bool paused = false;
+};
+
 struct CvnsScene {
     std::unique_ptr<CvnsImageBuffer> images[kCvnsImages];
     std::unique_ptr<CvnsSprite> sprites[kCvnsSprites];
@@ -91,6 +119,8 @@ struct CvnsScene {
     uint32_t fade_duration = 0;
     uint32_t fade_elapsed = 0;
     bool used = false;              // 是否执行过 CVNS 场景命令
+    CvnsWindow cv_win[8];
+    CvnsMessageBox cv_msg[4];
 };
 
 // 推进一帧（delta ms）：淡入淡出进度

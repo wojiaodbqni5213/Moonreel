@@ -1356,6 +1356,16 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
         std::vector<uint8_t> src;
         cvns_render_scene(vm.cvns, kW, kH, src);
         if ((int)src.size() >= kW * kH * 4) {
+            // CVNS 消息文本（窗口 0..7 同步在 vm.texts[0..7]）：复用 CMVS 文本光栅
+            if (glyph) {
+                Frame tf;
+                tf.width = kW;
+                tf.height = kH;
+                tf.rgba.swap(src);
+                for (int wi = 0; wi < 8; ++wi)
+                    if (vm.texts[wi].exists && vm.texts[wi].visible) draw_text_object(vm.texts[wi], kW, kH, tf, glyph);
+                src.swap(tf.rgba);
+            }
             // 等比缩放（保持 4:3 原生比例），不足部分留黑边居中
             int dw = width, dh = height;
             if ((long long)width * kH > (long long)height * kW) {

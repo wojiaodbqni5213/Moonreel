@@ -190,6 +190,189 @@ void cvns_advance(CvnsScene& s, uint32_t ms) {
     if (done) s.fade_exists = false;
 }
 
+// ---------------- CVNS 消息窗口文本 ----------------
+
+namespace {
+
+inline bool cvns_is_sjis_lead(uint8_t b) { return (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc); }
+
+// 把 CVNS 窗口状态同步到 vm.texts[w]（复用 CMVS 文本光栅 draw_text_object）
+void cvns_sync_text(Ps2aVm& vm, int w) {
+    CvnsWindow& win = vm.cvns.cv_win[w];
+    TextObject& t = vm.texts[w];
+    if (!win.exists) {
+        t.exists = false;
+        return;
+    }
+    t.exists = true;
+    t.position[0] = win.position[0];
+    t.position[1] = win.position[1];
+    t.area[0] = win.area[0];
+    t.area[1] = win.area[1];
+    t.area[2] = win.area[2];
+    t.area[3] = win.area[3];
+    t.cursor[0] = win.cursor[0];
+    t.cursor[1] = win.cursor[1];
+    t.glyph_size = win.glyph_size;
+    t.spacing[0] = win.spacing[0];
+    t.spacing[1] = win.spacing[1];
+    t.color = win.colors[0] & 0xffffffu;
+    t.decoration_color = win.colors[1] & 0xffffffu;
+    t.decoration = (int)std::min<uint32_t>(win.gradient_dir, 3);
+    t.reveal[0] = win.reveal[0];
+    t.reveal[1] = win.reveal[1];
+    t.char_delay = win.char_delay_ms;
+    t.layer = win.z;
+    t.visible = win.visible && !win.paused;
+    // draw_text_object 只有 t.raw 非空时才走「已记录字形」绘制路径（内容本身不参与排版），
+    // 因此这里放一个占位符，让 CVNS 记录的 glyphs 被绘制。
+    t.raw = "cvns";
+    t.runs.clear();
+    t.logical_size[0] = 800;
+    t.logical_size[1] = 600;
+    t.outline_mode = 2;
+    t.cn = 0;
+}
+
+// 写入文本到窗口 w（CVNS 排版：逐字光标 + 行宽换行 + 逐字显示计时），规则见 cmvs-rs write_text_to_window
+void cvns_write_text(Ps2aVm& vm, int w, const std::string& bytes, bool animated, bool instant) {
+    CvnsWindow& win = vm.cvns.cv_win[w];
+    if (!win.exists) return;
+    TextObject& t = vm.texts[w];
+    t.glyphs.clear();
+    int limit = win.area[0] + win.area[2] - (win.glyph_size + win.spacing[0]);
+    int line_step = win.glyph_size + win.spacing[1];
+    int full_step = win.glyph_size + win.spacing[0];
+    int half_step = (win.glyph_size >> 1) + win.spacing[0];
+    int base_step = 0;
+    if (animated && !instant) {
+        int spd = (int)vm.text_speed;
+        switch (spd) {
+            case 0: base_step = 0; break;
+            case 1: base_step = win.char_delay_ms >> 1; break;
+            case 2: base_step = win.char_delay_ms; break;
+            case 3: base_step = win.char_delay_ms * 3 / 2; break;
+            case 4: base_step = win.char_delay_ms * 2; break;
+            default: base_step = win.char_delay_ms; break;
+        }
+    }
+    uint32_t total_delay = 0;
+    bool wc_instant = false;
+    auto push = [&](uint32_t code, int px, int py) {
+        if (t.glyphs.size() >= 4096) return;
+        TextGlyph g;
+        g.code = code;
+        g.x = px;
+        g.y = py;
+        g.size = win.glyph_size;
+        g.color = win.colors[0] & 0xffffffu;
+        g.decoration_color = win.colors[1] & 0xffffffu;
+        g.gradient = std::min<uint32_t>(win.gradient_dir, 3);
+        g.outline_mode = 2;
+        bool is_anim = animated && !instant && !wc_instant && base_step > 0;
+        if (is_anim) {
+            g.active = true;
+            g.shown = (total_delay == 0);
+            g.delay_ms = total_delay;
+            g.elapsed_ms = 0;
+            g.duration_ms = win.reveal[1] > 0 ? (uint32_t)win.reveal[1] : 0;
+            if (win.reveal[0] == 1) {
+                g.reveal_mode = 1;
+                g.opacity = total_delay == 0 ? 255 : 0;
+                g.reveal_width = (uint32_t)win.glyph_size + 4;
+            } else if (win.reveal[0] == 2) {
+                g.reveal_mode = 2;
+                g.opacity = 255;
+                g.reveal_width = total_delay == 0 ? (uint32_t)win.glyph_size + 4 : 0;
+            } else {
+                g.reveal_mode = 0;
+                g.opacity = 255;
+                g.reveal_width = (uint32_t)win.glyph_size + 4;
+            }
+            total_delay += (uint32_t)base_step;
+        } else {
+            g.active = false;
+            g.shown = true;
+            g.opacity = 255;
+            g.reveal_width = (uint32_t)win.glyph_size + 4;
+        }
+        t.glyphs.push_back(g);
+    };
+    size_t i = 0, n = bytes.size();
+    while (i < n && bytes[i] != 0) {
+        uint8_t b = (uint8_t)bytes[i];
+        if (b == '\\') {
+            char nx = (i + 1 < n) ? bytes[i + 1] : 0;
+            if (nx == 'n') {
+                win.cursor[0] = win.area[0];
+                win.cursor[1] += line_step;
+                i += 2;
+                continue;
+            }
+            if (nx == 'c') {
+                t.glyphs.clear();
+                win.cursor[0] = win.area[0];
+                win.cursor[1] = win.area[1];
+                i += 2;
+                continue;
+            }
+            if (nx == 'w') {
+                char m = (i + 2 < n) ? bytes[i + 2] : 0;
+                if (m == 'c') { wc_instant = true; total_delay = 0; }
+                else if (m == 's') wc_instant = false;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (b == '{') {
+            ++i;
+            while (i < n && bytes[i] != 0 && bytes[i] != '/') {
+                if (cvns_is_sjis_lead((uint8_t)bytes[i]) && i + 1 < n && bytes[i + 1] != 0) {
+                    uint32_t code = ((uint32_t)(uint8_t)bytes[i] << 8) | (uint8_t)bytes[i + 1];
+                    push(code, win.cursor[0], win.cursor[1]);
+                    win.cursor[0] += full_step;
+                    i += 2;
+                } else {
+                    ++i;
+                }
+            }
+            if (i < n && bytes[i] == '/') ++i;
+            while (i < n && bytes[i] != 0 && bytes[i] != '}') ++i;
+            if (i < n && bytes[i] == '}') ++i;
+            continue;
+        }
+        if (cvns_is_sjis_lead(b) && i + 1 < n && bytes[i + 1] != 0) {
+            uint32_t code = ((uint32_t)b << 8) | (uint8_t)bytes[i + 1];
+            i += 2;
+            if (win.cursor[0] >= limit) {
+                win.cursor[0] = win.area[0];
+                win.cursor[1] += line_step;
+            }
+            push(code, win.cursor[0], win.cursor[1]);
+            win.cursor[0] += full_step;
+        } else {
+            uint32_t code = b;
+            i += 1;
+            if (win.cursor[0] >= limit) {
+                win.cursor[0] = win.area[0];
+                win.cursor[1] += line_step;
+            }
+            push(code, win.cursor[0], win.cursor[1]);
+            win.cursor[0] += half_step;
+        }
+    }
+    t.cursor[0] = win.cursor[0];
+    t.cursor[1] = win.cursor[1];
+}
+
+void cvns_win_default(CvnsWindow& win) {
+    win = CvnsWindow{};
+}
+
+}  // namespace
+
 // ---------------- 命令处理（由 Ps2aVm::handle_system 调用） ----------------
 
 int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
@@ -219,6 +402,14 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
         case 0x4b7: case 0x4b8: case 0x4b9: case 0x4ba: case 0x4bb: case 0x4bc: case 0x4bd:
         case 0x4be: case 0x4bf: case 0x4c0: case 0x4c5: case 0x4c6: case 0x4c7: case 0x4ef:
         case 0x4ff:
+        // CVNS 消息窗口（0x4d0..）与消息框（0x510..）
+        case 0x4d0: case 0x4d1: case 0x4d2: case 0x4d3: case 0x4d4: case 0x4d5: case 0x4d6:
+        case 0x4d7: case 0x4d8: case 0x4d9: case 0x4dc: case 0x4dd: case 0x4de: case 0x4df:
+        case 0x500: case 0x501: case 0x608: case 0x609: case 0x60a: case 0x60b: case 0x60f:
+        case 0x510: case 0x511: case 0x512: case 0x513: case 0x514: case 0x515: case 0x516:
+        case 0x517: case 0x518: case 0x519: case 0x51a: case 0x51b: case 0x51d: case 0x51e:
+        case 0x51f: case 0x520: case 0x521: case 0x522: case 0x523: case 0x524: case 0x525:
+        case 0x526: case 0x527: case 0x553: case 0x610: case 0x611: case 0x630: case 0x631:
             break;
         // 0x4a0+ 音频 / 0x4c0 电影 / 消息窗口等在别处处理
         default:
@@ -239,6 +430,11 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
             return std::string();
         }
     };
+    // 等待结束后重新执行同一条命令：跳过副作用直接完成
+    if (cvns_wait_resume_cmd != 0 && cmd == cvns_wait_resume_cmd && sys_pc == cvns_wait_resume_pc) {
+        cvns_wait_resume_cmd = 0;
+        return 0;
+    }
     switch (cmd) {
         // ---- 计时/启动/输入 ----
         case 0x402: sc.used = true; sys_int[0] = A(0); return 0;  // 帧间隔设置
@@ -774,6 +970,432 @@ int Ps2aVm::handle_cvns(uint32_t sys_pc, uint16_t cmd, int nargs) {
             cvns_wait_pc = sys_pc;
             cvns_wait_cmd = cmd;
             return 1;
+        }
+        // ---- CVNS 消息窗口 0x4d0.. / 消息框 0x510.. ----
+        case 0x4d0: {  // 创建消息窗口
+            int w = (int)A(0);
+            if (w >= 0 && w < 8) {
+                sc.used = true;
+                cvns_win_default(sc.cv_win[w]);
+                sc.cv_win[w].exists = true;
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x4d1: {  // 删除消息窗口
+            int w = (int)A(0);
+            if (w >= 0 && w < 8) {
+                sc.cv_win[w].exists = false;
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x4d2: {  // 窗口位置
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            sc.cv_win[w].position[0] = (int)S32(A(1));
+            sc.cv_win[w].position[1] = (int)S32(A(2));
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x4d3: {  // 窗口尺寸
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            sc.cv_win[w].size[0] = (int)S32(A(1));
+            sc.cv_win[w].size[1] = (int)S32(A(2));
+            return 0;
+        }
+        case 0x4d4: {  // 文本区域
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            CvnsWindow& win = sc.cv_win[w];
+            win.area[0] = (int)S32(A(1)); win.area[1] = (int)S32(A(2));
+            win.area[2] = (int)S32(A(3)); win.area[3] = (int)S32(A(4));
+            win.cursor[0] = win.area[0]; win.cursor[1] = win.area[1];
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x4d5: {  // 清空窗口文本
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            texts[w].glyphs.clear();
+            sc.cv_win[w].cursor[0] = sc.cv_win[w].area[0];
+            sc.cv_win[w].cursor[1] = sc.cv_win[w].area[1];
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x4d6: {  // 字体大小/字距/行距
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            int size = (int)S32(A(1)), sx = (int)S32(A(2)), sy = (int)S32(A(3));
+            if (size > 0) sc.cv_win[w].glyph_size = size;
+            if (sx >= 0) sc.cv_win[w].spacing[0] = sx;
+            if (sy >= 0) sc.cv_win[w].spacing[1] = sy;
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x4d7: {  // 字体名
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            sc.cv_win[w].face = str(A(1));
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x4d8: {  // 文本颜色（上/下渐变）
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            uint32_t top = A(1), bottom = A(2);
+            if ((top & 0xff000000u) == 0) sc.cv_win[w].colors[0] = top;
+            if ((bottom & 0xff000000u) == 0) sc.cv_win[w].colors[1] = bottom;
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x4d9: {  // 禁则开关
+            int w = (int)A(0);
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) sc.cv_win[w].kinsoku = A(1) != 0;
+            return 0;
+        }
+        case 0x4dc: {  // 逐字显示模式/时长
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            sc.cv_win[w].reveal[0] = (int)S32(A(1));
+            sc.cv_win[w].reveal[1] = (int)S32(A(2));
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x4dd: {  // 逐字间隔
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            sc.cv_win[w].char_delay_ms = (int)S32(A(1));
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x4de: {  // 光标位置
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            sc.cv_win[w].cursor[0] = (int)S32(A(1));
+            sc.cv_win[w].cursor[1] = (int)S32(A(2));
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x4df: {  // 立即显示窗口文本
+            int w = (int)A(0);
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            sc.used = true;
+            cvns_write_text(*this, w, str(A(1)), false, true);
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x500: {  // 渐变方向
+            int w = (int)A(0);
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                sc.cv_win[w].gradient_dir = A(1);
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x501: {  // Z 优先级
+            int w = (int)A(0);
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                sc.cv_win[w].z = (int)S32(A(1));
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x608: case 0x609: case 0x60a: case 0x60b:  // ruby 开关/尺寸/间距/强制
+            return 0;
+        case 0x60f:  // 行数查询：粗略按区域高度/行高
+            sys_int[0] = 1;
+            return 0;
+        case 0x510: {  // 创建消息框：msg(A0), win(A1), x,y,w,h
+            int m = (int)A(0), w = (int)A(1);
+            if (m < 0 || m >= 4 || w < 0 || w >= 8) return 0;
+            sc.used = true;
+            cvns_win_default(sc.cv_win[w]);
+            CvnsWindow& win = sc.cv_win[w];
+            win.exists = true;
+            win.visible = true;
+            win.size[0] = (int)S32(A(4));
+            win.size[1] = (int)S32(A(5));
+            win.position[0] = (int)S32(A(2));
+            win.position[1] = (int)S32(A(3));
+            win.area[0] = 0; win.area[1] = 0;
+            win.area[2] = win.size[0]; win.area[3] = win.size[1];
+            win.cursor[0] = 0; win.cursor[1] = 0;
+            win.glyph_size = 24;
+            win.colors[0] = 0xffffff; win.colors[1] = 0xffffff;
+            win.gradient_dir = 0;
+            win.char_delay_ms = 30;
+            win.reveal[0] = 0; win.reveal[1] = 0;
+            win.kinsoku = true;
+            win.z = 1;
+            win.paused = false;
+            cvns_sync_text(*this, w);
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            msg = CvnsMessageBox{};
+            msg.exists = true;
+            msg.win_slot = w;
+            msg.x = (int)S32(A(2)); msg.y = (int)S32(A(3));
+            msg.w = (int)S32(A(4)); msg.h = (int)S32(A(5));
+            msg.visible = false;
+            msg.paused = false;
+            return 0;
+        }
+        case 0x511: {  // 显示/隐藏消息框：msg(A0), show(A1)
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            bool show = A(1) != 0;
+            msg.visible = show;
+            msg.paused = false;
+            int w = msg.win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                sc.cv_win[w].visible = show;
+                sc.cv_win[w].paused = false;
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x512: case 0x610: {  // 输出消息文本并等待：0x512(msg, read_id, text) / 0x610(msg, text)
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            sc.used = true;
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            int w = msg.win_slot;
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            uint32_t txt_ref = (cmd == 0x512) ? A(2) : A(1);
+            cvns_write_text(*this, w, str(txt_ref), true, false);
+            cvns_sync_text(*this, w);
+            bool active = false;
+            for (const auto& g : texts[w].glyphs)
+                if (g.active) { active = true; break; }
+            if (!active) return 0;
+            cvns_wait_slot = slot;
+            cvns_wait_pc = sys_pc;
+            cvns_wait_cmd = cmd;
+            cvns_wait_win = w;
+            return 1;
+        }
+        case 0x520: case 0x611: {  // 等待点击/自动推进：0x520(msg, read_id, voice) / 0x611(msg, voice)
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            if (input_pressed_set.count(0) || input_pressed_set.count(20) || message_skip || input_held(7) ||
+                input_held(8)) {
+                input_pressed_set.erase(0);
+                input_pressed_set.erase(20);
+                input_released_set.erase(0);
+                input_released_set.erase(20);
+                return 0;
+            }
+            cvns_wait_slot = slot;
+            cvns_wait_pc = sys_pc;
+            cvns_wait_cmd = cmd;
+            cvns_wait_win = sc.cv_msg[m].win_slot;
+            return 1;
+        }
+        case 0x513: {  // 销毁消息框
+            int m = (int)A(0);
+            if (m >= 0 && m < 4 && sc.cv_msg[m].exists) {
+                int w = sc.cv_msg[m].win_slot;
+                sc.cv_msg[m] = CvnsMessageBox{};
+                if (w >= 0 && w < 8) {
+                    sc.cv_win[w].exists = false;
+                    cvns_sync_text(*this, w);
+                }
+            }
+            return 0;
+        }
+        case 0x514: {  // 消息字体大小
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            int size = (int)S32(A(1));
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists && size > 0) {
+                sc.cv_win[w].glyph_size = size;
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x515: case 0x516:  // 消息框附属精灵（未实现本地精灵，只记参数）
+            return 0;
+        case 0x517: {  // 立即显示消息文本：msg(A0), text(A1)
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            if (w < 0 || w >= 8 || !sc.cv_win[w].exists) return 0;
+            sc.used = true;
+            cvns_write_text(*this, w, str(A(1)), false, true);
+            cvns_sync_text(*this, w);
+            return 0;
+        }
+        case 0x518: {  // 消息字距/行距
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            int sx = (int)S32(A(1)), sy = (int)S32(A(2));
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                if (sx >= 0) sc.cv_win[w].spacing[0] = sx;
+                if (sy >= 0) sc.cv_win[w].spacing[1] = sy;
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x519: {  // 消息逐字间隔
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                sc.cv_win[w].char_delay_ms = (int)S32(A(1));
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x51a:  // 等待光标模式：仅记录（无光标精灵）
+            return 0;
+        case 0x51b: {  // 暂停/恢复消息文本显示：msg(A0), paused(A1)
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            int w = msg.win_slot;
+            if (msg.visible && w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                msg.paused = A(1) != 0;
+                sc.cv_win[w].paused = msg.paused;
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x51d: {  // 消息文本区域：msg(A0), x,y,w,h
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                CvnsWindow& win = sc.cv_win[w];
+                win.area[0] = (int)S32(A(1)); win.area[1] = (int)S32(A(2));
+                win.area[2] = (int)S32(A(3)); win.area[3] = (int)S32(A(4));
+                win.cursor[0] = win.area[0]; win.cursor[1] = win.area[1];
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x51e: {  // 消息文本颜色
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                uint32_t top = A(1), bottom = A(2);
+                if ((top & 0xff000000u) == 0) sc.cv_win[w].colors[0] = top;
+                if ((bottom & 0xff000000u) == 0) sc.cv_win[w].colors[1] = bottom;
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x51f: {  // 查询是否暂停
+            int m = (int)A(0);
+            sys_int[0] = (m >= 0 && m < 4 && sc.cv_msg[m].exists && sc.cv_msg[m].paused) ? 1 : 0;
+            return 0;
+        }
+        case 0x521: {  // 清空消息文本
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                texts[w].glyphs.clear();
+                sc.cv_win[w].cursor[0] = sc.cv_win[w].area[0];
+                sc.cv_win[w].cursor[1] = sc.cv_win[w].area[1];
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x522: {  // 文本光标位置
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                sc.cv_win[w].cursor[0] = (int)S32(A(1));
+                sc.cv_win[w].cursor[1] = (int)S32(A(2));
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x523: {  // 逐字显示模式/时长
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                sc.cv_win[w].reveal[0] = (int)S32(A(1));
+                sc.cv_win[w].reveal[1] = (int)S32(A(2));
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x524: {  // 渐变方向
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                sc.cv_win[w].gradient_dir = A(1);
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x525: {  // Z 优先级
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            int w = sc.cv_msg[m].win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                sc.cv_win[w].z = (int)S32(A(1));
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x526: {  // 移动消息框：msg(A0), mode(A1), x(A2), y(A3)
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            CvnsMessageBox& msg = sc.cv_msg[m];
+            int mode = (int)S32(A(1)), x = (int)S32(A(2)), y = (int)S32(A(3));
+            int nx = msg.x, ny = msg.y;
+            if (mode == 0) { nx = x; ny = y; }
+            else if (mode == 1) { nx = msg.x + x; ny = msg.y + y; }
+            msg.x = nx; msg.y = ny;
+            int w = msg.win_slot;
+            if (w >= 0 && w < 8 && sc.cv_win[w].exists) {
+                sc.cv_win[w].position[0] = nx;
+                sc.cv_win[w].position[1] = ny;
+                cvns_sync_text(*this, w);
+            }
+            return 0;
+        }
+        case 0x527: {  // 消息框是否激活
+            int m = (int)A(0);
+            sys_int[0] = (m >= 0 && m < 4 && sc.cv_msg[m].exists) ? 1 : 0;
+            return 0;
+        }
+        case 0x553:  // 轮询内嵌选项按钮（未实现按钮）：sys_int[4]=命中序号(-1)，sys_int[5]=点击
+            sys_int[4] = 0xffffffffu;
+            sys_int[5] = 0;
+            return 0;
+        case 0x630: {  // 消息框矩形
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) return 0;
+            const CvnsMessageBox& msg = sc.cv_msg[m];
+            sys_int[1] = (uint32_t)msg.x;
+            sys_int[2] = (uint32_t)msg.y;
+            sys_int[3] = (uint32_t)msg.w;
+            sys_int[4] = (uint32_t)msg.h;
+            return 0;
+        }
+        case 0x631: {  // 消息框相对矩形命中测试：msg(A0), x,y,w,h(A1..A4)
+            int m = (int)A(0);
+            if (m < 0 || m >= 4 || !sc.cv_msg[m].exists) {
+                sys_int[0] = 0;
+                return 0;
+            }
+            const CvnsMessageBox& msg = sc.cv_msg[m];
+            int rx = msg.x + (int)S32(A(1)), ry = msg.y + (int)S32(A(2));
+            int rw = (int)S32(A(3)), rh = (int)S32(A(4));
+            int px = pointer[0], py = pointer[1];
+            sys_int[0] = (px >= rx && py >= ry && px < rx + rw && py < ry + rh) ? 1 : 0;
+            return 0;
         }
         // ---- CVNS 音频（0x4a0..0x4c7）：转成现有 AudioEvent（0xa0/BGM、0xb0/SE、0xa6/语音） ----
         case 0x4a0: case 0x4a7: {  // 播放 BGM：name(4), fade_ms(8), loop(12)
