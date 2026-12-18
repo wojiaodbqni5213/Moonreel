@@ -2307,3 +2307,13 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 ### 4. 遗留 / 下一步
 - 头像未做 `face_fade=150` 淡入淡出与 `zoom` 缩放、`config_mw_face` 开关、`scr.faceflag=="del"` 立即清除（当前靠换句/msgoff 清除）；`blogface/favoface`（履历/收藏）头像待做。
 - 其余长期项不变：音频（AAC/Vorbis）、Artemis `select` 跳 label、mw 变体切换、按钮 hover/按下态、存档/履历/设置界面、ONS 英文硬拆行、KrkrZ/Hxv4 运行时。
+
+
+## 76.15 同步到 GitHub（2026-12-18）
+
+- 用户要求把成果同步到 `wojiaodbqni5213/VGEmu`（消息里写 `VGEm`，实际仓库为 `VGEmu`）。
+- 本次提交：`0e562da feat(artemis/ons/tyrano/video): engines + H.264/OGV/IPT + dialog face avatars (sections 76.0-76.14)`（92 文件，+41251/-1863：Artemis/ONS/Tyrano 引擎、edge264/ogg/theora、hxv4、image_io/soft_surface、iOS 桥接、HANDOFF 76.0-76.14）；再与远端快照提交 `f6f964a`（上次 API 快照）以 `-s ours` 合并为 `1d341d2`（保持本地树），已推送到 `main`，工作树干净。
+- 推送方法（本机 github.com:443 DNS 被污染、api.github.com 配额仅 60/h 不够传 92 文件）：
+  - `api.github.com` 可连但核心配额 60/h（本次创建 blob 中途触限）；
+  - `github.com` 用 `curl --resolve github.com:443:20.27.177.113` 可通；写了本地 CONNECT 代理 `G:/VGEmuTmp/connect_proxy_github.py`（127.0.0.1:18444 → 20.27.177.113:443），随后 `git -c http.proxy=http://127.0.0.1:18444 push origin main` 成功；
+  - 已在 `.git/config` 添加 `origin = https://github.com/wojiaodbqni5213/VGEmu.git`；凭据沿用 Windows 凭据管理器里的 `git:https://github.com`（wojiaodbqni5213）。
