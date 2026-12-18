@@ -2347,6 +2347,7 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - `vgplayer.exe G:/VGEmu/core/tests/generic_smoke --seconds=2`：日志 `[auto] pick engine=generic (probe=15)`、`player exit: engine=generic frames=125 … elapsed=2.00s`、退出码 0；`--engine=generic` 同样 0。
 - `bash out/net/regress_s767.sh` 全通过（退出码 0；krkr/ons/tyrano smoke、hxv4、plain xp3、tjs-run、pfs-info、probe artemis 95 / ons 78、generic-smoke/run；完整日志 `G:/VGEmuTmp/regress_7616.log`）。
 - 构建：`make -j4 all` → `build/vgtest.exe`、`build/vgplayer.exe` 成功（仅既有 warning）。
+- 同步：本次提交 `d8d38a0 feat(generic): fallback generic engine + cross-platform list_dir_utf8 + smoke (section 76.16)` 已直接 `git push origin main` 到 `wojiaodbqni5213/VGEmu`（d8d38a00634411b952ff361585eb624133828eaa	refs/heads/main 校验为 d8d38a0）；本次 DNS 解析恢复正常，未再使用 18444 CONNECT 代理（旧 IP 20.27.177.113 已不可达，`nslookup github.com` 给出 20.247.166.64）。
 
 ### 4. 遗留 / 下一步
 - 通用模式暂不支持：视频（mp4/ogv）直接当场景、docx/pdf/zip/字幕（srt/ass）、更多图片格式（avif/tga/gif 动图）、GBK/Shift-JIS 中文/日文文本自动转码（目前只保留 ASCII 并清洗）、点击热点/缩放/旋转/多图拼贴、手动播放列表/目录切换、按脚本或文件名识别标题（当前标题=目录名）。
