@@ -8,6 +8,7 @@
 #include "GlyphRaster.h"
 #include "vgemu/cmvs_engine.h"
 #include "vgemu/engine.h"
+#include "vgemu/generic_engine.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/library.h"
 #include "vgemu/krkr_engine.h"
@@ -23,6 +24,7 @@ using namespace vgemu;
     KrkrEngine *_krkr;
     OnsEngine *_ons;
     TyranoEngine *_tyrano;
+    GenericEngine *_generic;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -62,6 +64,7 @@ using namespace vgemu;
     _krkr = dynamic_cast<KrkrEngine *>(_holder.get());
     _ons = dynamic_cast<OnsEngine *>(_holder.get());
     _tyrano = dynamic_cast<TyranoEngine *>(_holder.get());
+    _generic = dynamic_cast<GenericEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
@@ -69,6 +72,7 @@ using namespace vgemu;
     if (_krkr) _krkr->set_glyph_raster(make_ios_krkr_glyph_raster());
     if (_ons) _ons->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_tyrano) _tyrano->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_generic) _generic->set_glyph_raster(make_ios_soft_glyph_raster());
     _serial = 0;
     return self;
 }
@@ -90,6 +94,7 @@ using namespace vgemu;
         if (_cmvs && _cmvs->vm()) _cmvs->vm()->auto_click = false;
         if (_ons) _ons->set_auto_click(false);
         if (_tyrano) _tyrano->set_auto_click(false);
+        if (_generic) _generic->set_auto_click(false);
         _lastError = @"";
         return YES;
     } catch (const std::exception &e) {
@@ -132,7 +137,7 @@ using namespace vgemu;
 - (int)frameSerial { return _serial; }
 - (BOOL)exited {
     return (_cmvs && _cmvs->exited()) || (_krkr && _krkr->exited()) || (_ons && _ons->exited()) ||
-           (_tyrano && _tyrano->exited());
+           (_tyrano && _tyrano->exited()) || (_generic && _generic->exited());
 }
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
@@ -144,12 +149,14 @@ using namespace vgemu;
     else if (_krkr) _krkr->set_pointer(x, y);
     else if (_ons) _ons->set_pointer(x, y);
     else if (_tyrano) _tyrano->set_pointer(x, y);
+    else if (_generic) _generic->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
     else if (_krkr) _krkr->input(action, down);
     else if (_ons) _ons->input(action, down);
     else if (_tyrano) _tyrano->input(action, down);
+    else if (_generic) _generic->input(action, down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);

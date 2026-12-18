@@ -17,4 +17,11 @@ bool file_size_utf8(const std::string& path, uint64_t& size);
 std::FILE* open_file_utf8(const std::string& path, const char* mode);
 bool remove_file_utf8(const std::string& path);
 
+// 单层目录列举（UTF-8 路径；name 为 UTF-8 名称，含子目录，不含 . / ..）
+struct DirEntry {
+    std::string name;
+    bool is_dir = false;
+};
+bool list_dir_utf8(const std::string& dir, std::vector<DirEntry>& out);
+
 }  // namespace vgemu

@@ -34,6 +34,7 @@
 #include "vgemu/ons_engine.h"
 #include "vgemu/tyrano_engine.h"
 #include "vgemu/artemis_engine.h"
+#include "vgemu/generic_engine.h"
 #include "vgemu/pfs.h"
 #include "vgemu/mp4_video.h"
 #include "vgemu/ogv_video.h"
@@ -503,6 +504,72 @@ static int run_artemis_engine(const std::string& dir, int frames, const std::str
     return 0;
 }
 
+// Generic 兜底引擎跑测：扫描目录里的图片/文本/ogg 做成幻灯片 + 文本页 + 背景音
+static int run_generic_engine(const std::string& dir, int frames, const std::string& out,
+                              const std::vector<ShellShot>& shots, bool auto_click, int maxw,
+                              const std::vector<ShellClick>& clicks, bool smoke) {
+    auto engine = EngineRegistry::instance().create("generic");
+    if (!engine) { std::printf("no generic engine registered\n"); return 1; }
+    auto* ge = dynamic_cast<GenericEngine*>(engine.get());
+    auto src = make_dir_source(dir);
+    int score = engine->probe(src);
+    std::printf("engine=generic probe=%d\n", score);
+    if (std::getenv("VG_NO_GLYPH") == nullptr) ge->set_glyph_raster(make_unicode_glyph_raster());
+    std::string err;
+    if (!engine->start(src, &err)) {
+        std::printf("STARTUP FAIL: %s\n", err.c_str());
+        std::printf("%s", ge->log_text().c_str());
+        return 1;
+    }
+    std::printf("STARTUP OK %s\n", ge->status_text().c_str());
+    if (auto_click || smoke) ge->set_auto_click(true);
+    Frame f; AudioChunk audio;
+    std::set<uint64_t> hashes;
+    double best_ratio = 0.0;
+    int distinct = 0, ran = 0;
+    for (ran = 0; ran < frames; ++ran) {
+        for (const auto& c : clicks)
+            if (c.frame == ran) {
+                engine->set_pointer(c.x, c.y);
+                engine->input(0, true);
+                engine->input(0, false);
+            }
+        bool ok = engine->step(f, audio);
+        for (const auto& s : shots)
+            if (s.frame == ran && ok) { Frame sf = scale_frame_maxw(f, maxw); write_png(s.path, sf); }
+        if (!ok) {
+            if (ge->exited()) break;
+            std::printf("STEP FAIL at frame %d: %s\n", ran, engine->last_error().c_str());
+            std::printf("%s", ge->log_text().c_str());
+            return 1;
+        }
+        double ratio = frame_nonblack_ratio(f);
+        if (ratio > best_ratio) best_ratio = ratio;
+        if (hashes.insert(fnv1a(f.rgba.data(), f.rgba.size())).second) ++distinct;
+    }
+    const auto& st = ge->stats();
+    std::printf("frames=%d size=%dx%d exited=%d distinct=%d max_nonblack=%.3f\n",
+                ran, f.width, f.height, (int)ge->exited(), distinct, best_ratio);
+    std::printf("stats: images_found=%d images_loaded=%d images_failed=%d text_files=%d text_pages=%d audio_files=%d scenes=%d title=%s first=%s\n",
+                st.images_found, st.images_loaded, st.images_failed, st.text_files, st.text_pages,
+                st.audio_files, st.scenes, st.title.c_str(), st.first_scene.c_str());
+    if (!out.empty() && ran > 0) {
+        Frame sf = scale_frame_maxw(f, maxw);
+        if (!write_png(out, sf)) { std::printf("write png failed: %s\n", out.c_str()); return 1; }
+    }
+    std::printf("%s", ge->log_text().c_str());
+    if (smoke) {
+        if (ran < frames) { std::printf("SMOKE FAIL: stopped early at frame %d\n", ran); return 1; }
+        if (st.images_loaded <= 0) { std::printf("SMOKE FAIL: no image decoded\n"); return 1; }
+        if (st.images_failed > 0) { std::printf("SMOKE FAIL: %d image(s) failed to decode\n", st.images_failed); return 1; }
+        if (st.scenes < 2) { std::printf("SMOKE FAIL: too few scenes (%d)\n", st.scenes); return 1; }
+        if (best_ratio < 0.2) { std::printf("SMOKE FAIL: frame too dark (nonblack=%.3f)\n", best_ratio); return 1; }
+        if (distinct < 2) { std::printf("SMOKE FAIL: no visual change (distinct=%d)\n", distinct); return 1; }
+        std::printf("SMOKE OK\n");
+    }
+    return 0;
+}
+
 static int run_cli(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage:\n"
@@ -519,7 +586,9 @@ static int run_cli(int argc, char** argv) {
                      "  vgtest zip-list <archive.zip>\n"
                      "  vgtest zip-extract <archive.zip> <out_dir>\n"
                      "  vgtest import <archive.zip> <library_dir>\n"
-                     "  vgtest library-scan <library_dir>\n";
+                     "  vgtest library-scan <library_dir>\n"
+                     "  vgtest generic-run <dir> [--frames=N] [--auto] [--out=frame.png] [--shot=N:path]\n"
+                     "  vgtest generic-smoke <dir>\n";
         return 2;
     }
     std::string cmd = argv[1];
@@ -1658,6 +1727,31 @@ static int run_cli(int argc, char** argv) {
             else if (a.rfind("--maxw=", 0) == 0) maxw = std::atoi(a.c_str() + 7);
         }
         return run_artemis_engine(argv[2], frames, out, shots, auto_click, maxw, clicks);
+    }
+    if (cmd == "generic-run") {
+        if (argc < 3) return 2;
+        int frames = 60; std::string out; std::vector<ShellShot> shots;
+        std::vector<ShellClick> clicks;
+        bool auto_click = false; int maxw = 0;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--frames=", 0) == 0) frames = std::atoi(a.c_str() + 9);
+            else if (a.rfind("--out=", 0) == 0) out = a.substr(6);
+            else if (a.rfind("--shot=", 0) == 0) {
+                std::string rest = a.substr(7);
+                size_t c = rest.find(':');
+                if (c != std::string::npos) shots.push_back({std::atoi(rest.substr(0, c).c_str()), rest.substr(c + 1)});
+            } else if (a.rfind("--click=", 0) == 0) {
+                int fr = 0, cx = 0, cy = 0;
+                if (std::sscanf(a.c_str() + 8, "%d:%d:%d", &fr, &cx, &cy) == 3) clicks.push_back({fr, cx, cy});
+            } else if (a == "--auto") auto_click = true;
+            else if (a.rfind("--maxw=", 0) == 0) maxw = std::atoi(a.c_str() + 7);
+        }
+        return run_generic_engine(argv[2], frames, out, shots, auto_click, maxw, clicks, false);
+    }
+    if (cmd == "generic-smoke") {
+        if (argc < 3) return 2;
+        return run_generic_engine(argv[2], 360, "", {}, true, 0, {}, true);
     }
     if (cmd == "video-decode") {
         // video-decode <file.mp4> [--frames=N] [--shot=N:path]

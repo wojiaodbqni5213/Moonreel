@@ -1,0 +1,114 @@
+// VGEmu core — 通用引擎（Generic）：未识别出专用引擎时的兜底播放模式
+//   - 递归扫描目录里的图片（png/jpg/jpeg/bmp/webp）、文本（txt/md）、音频（ogg）
+//   - 图片按路径顺序做成幻灯片（点击/确认键或自动推进，带淡入效果）
+//   - 文本文件按页显示（自动换行分页）；首个 ogg（优先 bgm/title 等）循环播放
+//   - 顶部信息条 + 底部进度条；probe 只在有可播放内容时给低分（<=20），永远让位于专用引擎
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "vgemu/audio.h"
+#include "vgemu/engine.h"
+#include "vgemu/pb3.h"
+#include "vgemu/soft_surface.h"
+
+namespace vgemu {
+
+struct GenericStats {
+    int images_found = 0;    // 扫描到的图片数
+    int images_loaded = 0;   // 成功解码的图片数（去重）
+    int images_failed = 0;   // 解码失败数（去重）
+    int text_files = 0;      // 扫描到的文本文件数
+    int text_pages = 0;      // 文本分页数
+    int audio_files = 0;     // 扫描到的 ogg 数
+    int scenes = 0;          // 总场景数（图片 + 文本页）
+    int width = 0, height = 0;
+    std::string title;
+    std::string first_scene;
+};
+
+class GenericEngine : public IEngine {
+public:
+    GenericEngine() = default;
+
+    const char* id() const override { return "generic"; }
+    const char* display_name() const override { return "通用引擎 (Generic)"; }
+    int probe(const GameSource& src) const override;
+    bool start(const GameSource& src, std::string* err) override;
+    bool step(Frame& frame, AudioChunk& audio) override;
+    void input(int action, bool down) override;
+    void set_pointer(int x, int y) override;
+    std::string last_error() const override { return err_; }
+
+    void set_glyph_raster(SoftGlyphRaster r);
+    void set_auto_click(bool v) { auto_click_ = v; }
+    bool exited() const { return finished_; }
+    const GenericStats& stats() const { return stats_; }
+    const std::string& status_text() const { return status_; }
+    const std::string& log_text() const { return log_; }
+    void log_line(const std::string& s);
+
+private:
+    struct Scene {
+        bool is_text = false;
+        std::string rel;    // 图片或文本文件的相对路径
+        std::string label;  // 显示用短名
+        int page = 0;       // 文本页号
+        std::string text;   // 文本页内容（已换行）
+    };
+    struct Scan {
+        std::vector<std::string> images, texts, audios;
+        bool truncated = false;
+    };
+    struct Bgm {
+        OggPcm pcm;
+        size_t pos = 0;
+        bool playing = false;
+        std::string rel;
+    };
+
+    static void scan_dir(const std::string& root, const std::string& rel, int depth, Scan& out, bool probe_mode);
+    static std::string to_lower_ascii(std::string s);
+    static std::string base_name(const std::string& path);
+    static bool decode_text(const std::vector<uint8_t>& raw, std::string& out);
+    static std::vector<std::string> wrap_lines(const std::string& text, int size, int max_width);
+    void build_text_scenes(const std::string& rel);
+    void advance_scene(int delta);
+    bool ensure_image(const std::string& rel);
+    void pump_audio(AudioChunk& audio);
+    void render(Frame& frame);
+    const SoftGlyph* get_glyph(uint32_t cp, int size);
+
+    GameSource src_;
+    bool running_ = false;
+    bool finished_ = false;
+    std::string err_, status_, log_;
+    GenericStats stats_;
+
+    int width_ = 1280, height_ = 720;
+    std::string title_;
+    std::vector<Scene> scenes_;
+    int scene_ = 0;
+    int fade_ = 0;
+    int auto_timer_ = 0;
+    int auto_interval_ = 150;  // 自动推进间隔（帧，60fps 下 2.5s）
+    bool auto_click_ = false;
+    int pointer_x_ = 0, pointer_y_ = 0;
+    bool pointer_valid_ = false;
+
+    std::map<std::string, Image> img_cache_;
+    std::vector<std::string> img_cache_order_;
+    std::map<std::string, bool> img_tried_;
+    std::string cur_img_rel_;
+
+    SoftGlyphRaster glyph_;
+    std::map<uint64_t, SoftGlyph> glyph_cache_;
+    SoftSurface surface_;
+    int font_size_ = 28;
+    Bgm bgm_;
+};
+
+}  // namespace vgemu

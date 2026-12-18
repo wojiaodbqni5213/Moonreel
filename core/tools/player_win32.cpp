@@ -20,6 +20,7 @@
 #include <shellapi.h>
 
 #include "vgemu/artemis_engine.h"
+#include "vgemu/generic_engine.h"
 #include "vgemu/cmvs_engine.h"
 #include "vgemu/engine.h"
 #include "vgemu/krkr_engine.h"
@@ -517,6 +518,7 @@ void key_action(int action, bool down) {
         if (auto* o = dynamic_cast<OnsEngine*>(p->eng)) o->set_auto_click(down);
         else if (auto* a = dynamic_cast<ArtemisEngine*>(p->eng)) a->set_auto_click(down);
         else if (auto* t = dynamic_cast<TyranoEngine*>(p->eng)) t->set_auto_click(down);
+        else if (auto* g = dynamic_cast<GenericEngine*>(p->eng)) g->set_auto_click(down);
         return;
     }
     p->eng->input(action, down);
@@ -683,7 +685,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     GameSource src = make_dir_source(game_dir);
     // 未指定引擎时按指纹自动挑最匹配的（CMVS 优先，其次 ONS/Artemis/Tyrano/Krkr）
     if (engine_id.empty()) {
-        static const char* order[] = {"cmvs", "artemis", "ons", "tyrano", "krkr"};
+        // generic 放最后：probe 分数 <=20，只有专用引擎都不认识时才兜底
+        static const char* order[] = {"cmvs", "artemis", "ons", "tyrano", "krkr", "generic"};
         auto best_of = [&](const GameSource& s, int* score_out) -> std::string {
             std::string best_id;
             int best = -1;
@@ -738,7 +741,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 }
             }
         }
-        if (best <= 0) engine_id = "cmvs";
+        if (best <= 0) engine_id = "generic";
         std::fprintf(stderr, "[auto] pick engine=%s (probe=%d) dir=%s\n", engine_id.c_str(), best, game_dir.c_str());
     }
 
@@ -752,6 +755,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     ArtemisEngine* artemis = dynamic_cast<ArtemisEngine*>(eng.get());
     TyranoEngine* tyrano = dynamic_cast<TyranoEngine*>(eng.get());
     KrkrEngine* krkr = dynamic_cast<KrkrEngine*>(eng.get());
+    GenericEngine* generic = dynamic_cast<GenericEngine*>(eng.get());
     if (cmvs) {
         if (!story.empty()) cmvs->set_story_override(story, seed);
         // 真实交互时关闭自动点击/自动选按钮
@@ -762,6 +766,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (artemis) artemis->set_glyph_raster(make_unicode_glyph_raster());
     if (tyrano) tyrano->set_glyph_raster(make_unicode_glyph_raster());
     if (krkr) krkr->set_glyph_raster(make_krkr_glyph_raster());
+    if (generic) generic->set_glyph_raster(make_unicode_glyph_raster());
     std::string err;
     if (!eng->start(src, &err)) {
         std::fprintf(stderr, "start FAIL: %s\n", err.c_str());
@@ -915,6 +920,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             else if (artemis) exited = artemis->exited();
             else if (tyrano) exited = tyrano->exited();
             else if (krkr) exited = krkr->exited();
+            else if (generic) exited = generic->exited();
             if (exited) {
                 player.running = false;
                 break;

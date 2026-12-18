@@ -12,6 +12,7 @@
 #include <direct.h>
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <unistd.h>
 #endif
 
@@ -140,8 +141,46 @@ bool write_file_utf8(const std::string& path, const void* data, size_t size) {
     return ok;
 }
 
-bool read_file_utf8(const std::string& path, std::vector<uint8_t>& out) {
-    FILE* f = open_file_utf8(path, "rb");
+bool list_dir_utf8(const std::string& dir, std::vector<DirEntry>& out) {
+    out.clear();
+#ifdef _WIN32
+    std::wstring w = utf8_to_wide(dir);
+    if (w.empty()) return false;
+    if (w.back() != L'/' && w.back() != L'\\') w.push_back(L'/');
+    w.push_back(L'*');
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(w.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        std::wstring n = fd.cFileName;
+        if (n == L"." || n == L"..") continue;
+        int need = WideCharToMultiByte(CP_UTF8, 0, n.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (need <= 1) continue;
+        DirEntry e;
+        e.name.assign((size_t)(need - 1), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, n.c_str(), -1, &e.name[0], need, nullptr, nullptr);
+        e.is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        out.push_back(std::move(e));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return true;
+#else
+    DIR* d = opendir(dir.c_str());
+    if (!d) return false;
+    while (struct dirent* de = readdir(d)) {
+        if (std::strcmp(de->d_name, ".") == 0 || std::strcmp(de->d_name, "..") == 0) continue;
+        DirEntry e;
+        e.name = de->d_name;
+        struct stat st;
+        e.is_dir = stat((dir + "/" + e.name).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+        out.push_back(std::move(e));
+    }
+    closedir(d);
+    return true;
+#endif
+}
+
+bool read_file_utf8(const std::string& path, std::vector<uint8_t>& out) {    FILE* f = open_file_utf8(path, "rb");
     if (!f) return false;
 #ifdef _WIN32
     _fseeki64(f, 0, SEEK_END);
