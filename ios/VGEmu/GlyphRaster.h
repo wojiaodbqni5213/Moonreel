@@ -2,6 +2,7 @@
 
 #include "vgemu/cmvs_render.h"
 #include "vgemu/krkr_host.h"
+#include "vgemu/soft_surface.h"
 
 namespace vgemu {
 
@@ -10,5 +11,8 @@ GlyphRaster make_ios_glyph_raster();
 
 // iOS KiriKiri 字形光栅器：CoreText 按 Font.face/字号/粗斜体把 Unicode 码点画成覆盖度位图
 KrkrGlyphRaster make_ios_krkr_glyph_raster();
+
+// iOS ONS / TyranoScript 共用字形光栅器：CoreText 按 Unicode 码点画成覆盖度位图（2px 边距，与 Windows GDI 版一致）
+SoftGlyphRaster make_ios_soft_glyph_raster();
 
 }  // namespace vgemu

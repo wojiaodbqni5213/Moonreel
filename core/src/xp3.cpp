@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/hxv4.h"
 
 #ifndef MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
@@ -92,6 +94,12 @@ struct Xp3Archive::Impl {
     FILE* fp = nullptr;
     std::vector<Xp3Entry> entries;
     uint64_t file_size = 0;
+    Xp3Hxv4Info hxv4;
+    int hxv4_entry_base = 0;
+    std::unique_ptr<Hxv4Program> hxv4_prog;
+    bool hxv4_decrypted = false;
+    size_t hxv4_protected = 0;
+    std::map<std::string, std::string> hxv4_names;  // hash(hex) → 真实文件名
 
     bool read_at(uint64_t off, void* buf, size_t len) const {
         if (!fp) return false;
@@ -121,6 +129,12 @@ void Xp3Archive::close() {
     impl_->entries.clear();
     impl_->path.clear();
     impl_->file_size = 0;
+    impl_->hxv4 = Xp3Hxv4Info{};
+    impl_->hxv4_entry_base = 0;
+    impl_->hxv4_prog.reset();
+    impl_->hxv4_decrypted = false;
+    impl_->hxv4_protected = 0;
+    impl_->hxv4_names.clear();
 }
 
 bool is_xp3_archive(const std::string& path) {
@@ -257,6 +271,13 @@ bool Xp3Archive::open(const std::string& path, std::string* err) {
             for (auto& c : e.name)
                 if (c == '\\') c = '/';
             if (!e.name.empty() && !e.segments.empty()) impl_->entries.push_back(std::move(e));
+        } else if (sig == 0x34767848) {  // "Hxv4"（KrkrZ Hxv4/CxdecV2 描述符：u64 payload_offset + u32 size + u16 flags）
+            if (entry_size >= 14 && r.p + 14 <= r.n) {
+                impl_->hxv4.present = true;
+                impl_->hxv4.payload_offset = r.u64();
+                impl_->hxv4.payload_size = r.u32();
+                impl_->hxv4.flags = r.u16();
+            }
         } else if ((sig >> 24) == 0x3A) {  // "yuz:" / "sen:" / "dls:" 附加信息，跳过
         } else if (entry_size > 7) {
             // 哈希 → 文件名映射（部分游戏 info 里只有 MD5 名）
@@ -281,6 +302,9 @@ bool Xp3Archive::open(const std::string& path, std::string* err) {
         }
     }
     if (impl_->entries.empty()) return fail("XP3 archive has no readable entries");
+    // Hxv4 条目序号基准：entry 1 字面为 "startup.tjs" 时记录序号整体 +1
+    if (impl_->hxv4.present && impl_->entries.size() > 1 && lower_ascii(impl_->entries[1].name) == "startup.tjs")
+        impl_->hxv4_entry_base = 1;
     if (err) err->clear();
     return true;
 }
@@ -329,6 +353,12 @@ bool Xp3Archive::read(size_t index, std::vector<uint8_t>& out, std::string* err)
             out.insert(out.end(), raw.begin(), raw.end());
         }
     }
+    if (e.hxv4_protected && impl_->hxv4_prog && impl_->hxv4_decrypted && !out.empty()) {
+        if (!impl_->hxv4_prog->apply_filter(e.hxv4_key, impl_->hxv4.flags, out.data(), out.size())) {
+            if (err) *err = "Hxv4 filter failed: " + e.name;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -340,5 +370,102 @@ bool Xp3Archive::read_by_name(const std::string& name, std::vector<uint8_t>& out
     }
     return read((size_t)idx, out, err);
 }
+
+bool Xp3Archive::is_hxv4() const { return impl_ && impl_->hxv4.present; }
+
+const Xp3Hxv4Info& Xp3Archive::hxv4() const {
+    static const Xp3Hxv4Info kEmpty{};
+    return impl_ ? impl_->hxv4 : kEmpty;
+}
+
+int Xp3Archive::hxv4_entry_base() const { return impl_ ? impl_->hxv4_entry_base : 0; }
+
+bool Xp3Archive::load_hxv4_keys(const std::string& drip_json_path, std::string* err) {
+    if (!impl_ || !impl_->fp || impl_->entries.empty()) {
+        if (err) *err = "xp3 archive not open";
+        return false;
+    }
+    if (!impl_->hxv4.present || impl_->hxv4.payload_size == 0) {
+        if (err) *err = "archive has no Hxv4 table";
+        return false;
+    }
+    auto prog = std::make_unique<Hxv4Program>();
+    std::string e;
+    if (!prog->load_json(drip_json_path, &e)) {
+        if (err) *err = e;
+        return false;
+    }
+    if (impl_->hxv4.payload_offset >= impl_->file_size ||
+        (uint64_t)impl_->hxv4.payload_size > impl_->file_size - impl_->hxv4.payload_offset) {
+        if (err) *err = "Hxv4 payload out of range";
+        return false;
+    }
+    std::vector<uint8_t> payload((size_t)impl_->hxv4.payload_size);
+    if (!impl_->read_at(impl_->hxv4.payload_offset, payload.data(), payload.size())) {
+        if (err) *err = "Hxv4 payload unreadable";
+        return false;
+    }
+    std::vector<Hxv4Record> recs;
+    if (!prog->decrypt_table(payload.data(), payload.size(), impl_->hxv4.flags, recs, &e)) {
+        if (err) *err = e;
+        return false;
+    }
+    const int base = impl_->hxv4_entry_base;
+    size_t n = 0;
+    for (const auto& rec : recs) {
+        if (rec.slot != 0) continue;
+        long long idx = (long long)rec.flag + base;
+        if (idx <= 0 || (size_t)idx >= impl_->entries.size()) continue;
+        auto& en = impl_->entries[(size_t)idx];
+        en.hxv4_protected = true;
+        en.hxv4_key = rec.key;
+        en.hxv4_hash = hxv4_hex(rec.file_hash, 32);
+        auto it = impl_->hxv4_names.find(en.hxv4_hash);
+        if (it != impl_->hxv4_names.end() && !it->second.empty()) en.name = it->second;
+        ++n;
+    }
+    impl_->hxv4_prog = std::move(prog);
+    impl_->hxv4_decrypted = true;
+    impl_->hxv4_protected = n;
+    if (err) err->clear();
+    return true;
+}
+
+size_t Xp3Archive::load_hxv4_names(const std::string& names_lst_path) {
+    if (!impl_) return 0;
+    std::vector<uint8_t> bytes;
+    if (!read_file_utf8(names_lst_path, bytes)) return 0;
+    std::string cur;
+    for (size_t i = 0; i <= bytes.size(); ++i) {
+        if (i == bytes.size() || bytes[i] == '\n') {
+            while (!cur.empty() && (cur.back() == '\r' || cur.back() == ' ' || cur.back() == '\t')) cur.pop_back();
+            if (cur.size() > 65 && cur[64] == ':') {
+                std::string h = lower_ascii(cur.substr(0, 64));
+                std::string nm = cur.substr(65);
+                for (auto& c : nm)
+                    if (c == '\\') c = '/';
+                impl_->hxv4_names[h] = nm;
+            }
+            cur.clear();
+        } else {
+            cur.push_back((char)bytes[i]);
+        }
+    }
+    size_t renamed = 0;
+    if (impl_->hxv4_decrypted) {
+        for (auto& en : impl_->entries) {
+            if (!en.hxv4_protected) continue;
+            auto it = impl_->hxv4_names.find(en.hxv4_hash);
+            if (it != impl_->hxv4_names.end() && !it->second.empty()) {
+                en.name = it->second;
+                ++renamed;
+            }
+        }
+    }
+    return renamed;
+}
+
+bool Xp3Archive::hxv4_decrypted() const { return impl_ && impl_->hxv4_decrypted; }
+size_t Xp3Archive::hxv4_protected_count() const { return impl_ ? impl_->hxv4_protected : 0; }
 
 }  // namespace vgemu

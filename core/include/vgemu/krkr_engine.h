@@ -16,7 +16,7 @@ public:
     KrkrEngine();
     ~KrkrEngine() override;
     void input(int action, bool down) override;
-    void set_pointer(int x, int y);  // 平台逻辑坐标 1280×720
+    void set_pointer(int x, int y) override;  // 平台逻辑坐标 1280×720
     void set_glyph_raster(KrkrGlyphRaster r);  // 字形光栅器（可在 start 前或之后设置）
     bool exited() const;
     std::string log_text() const;
@@ -34,8 +34,11 @@ public:
         size_t images = 0;  // png/jpg/bmp/tlg/webp
         size_t audio = 0;   // ogg/wav/mp3
         size_t other = 0;
+        size_t hxv4 = 0;    // 使用 Hxv4/CxdecV2 加密的归档数（KrkrZ 保护）
+        size_t hxv4_decrypted = 0;  // 已加载 drip_program.json 并完成映射表解密的 Hxv4 归档数
     };
     const Stats& stats() const { return stats_; }
+    bool hxv4_protected() const { return hxv4_protected_; }
     const std::vector<std::string>& mounts() const { return mounts_; }
     // 状态说明（启动后可用）：例如 "data.xp3: 1234 files ..."
     const std::string& status_text() const { return status_; }
@@ -54,6 +57,7 @@ private:
     uint64_t elapsed_ms_ = 0;
     int pointer_x_ = 0, pointer_y_ = 0;
     bool running_ = false;
+    bool hxv4_protected_ = false;
 };
 
 }  // namespace vgemu

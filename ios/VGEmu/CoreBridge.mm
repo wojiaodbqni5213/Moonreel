@@ -11,6 +11,8 @@
 #include "vgemu/fsutil.h"
 #include "vgemu/library.h"
 #include "vgemu/krkr_engine.h"
+#include "vgemu/ons_engine.h"
+#include "vgemu/tyrano_engine.h"
 #include "vgemu/ps2a_vm.h"
 
 using namespace vgemu;
@@ -19,6 +21,8 @@ using namespace vgemu;
     std::unique_ptr<IEngine> _holder;
     CmvsEngine *_cmvs;
     KrkrEngine *_krkr;
+    OnsEngine *_ons;
+    TyranoEngine *_tyrano;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -34,7 +38,7 @@ using namespace vgemu;
     self = [super init];
     if (!self) return nil;
     _root = std::string(root.UTF8String ?: "");
-    // 遍历已注册引擎按 probe 选最佳（cmvs / krkr / ...）
+    // 遍历已注册引擎按 probe 选最佳（cmvs / krkr / ons / tyrano）
     GameSource src = make_dir_source(_root);
     std::string best_id;
     int best = 0;
@@ -56,11 +60,15 @@ using namespace vgemu;
     _holder = std::move(best_eng);
     _cmvs = dynamic_cast<CmvsEngine *>(_holder.get());
     _krkr = dynamic_cast<KrkrEngine *>(_holder.get());
+    _ons = dynamic_cast<OnsEngine *>(_holder.get());
+    _tyrano = dynamic_cast<TyranoEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
     }
     if (_krkr) _krkr->set_glyph_raster(make_ios_krkr_glyph_raster());
+    if (_ons) _ons->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_tyrano) _tyrano->set_glyph_raster(make_ios_soft_glyph_raster());
     _serial = 0;
     return self;
 }
@@ -80,6 +88,8 @@ using namespace vgemu;
         }
         // 真实交互：关闭自动点击
         if (_cmvs && _cmvs->vm()) _cmvs->vm()->auto_click = false;
+        if (_ons) _ons->set_auto_click(false);
+        if (_tyrano) _tyrano->set_auto_click(false);
         _lastError = @"";
         return YES;
     } catch (const std::exception &e) {
@@ -120,7 +130,10 @@ using namespace vgemu;
 - (int)frameWidth { return _frame.width; }
 - (int)frameHeight { return _frame.height; }
 - (int)frameSerial { return _serial; }
-- (BOOL)exited { return (_cmvs && _cmvs->exited()) || (_krkr && _krkr->exited()); }
+- (BOOL)exited {
+    return (_cmvs && _cmvs->exited()) || (_krkr && _krkr->exited()) || (_ons && _ons->exited()) ||
+           (_tyrano && _tyrano->exited());
+}
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
 - (NSUInteger)audioSamples { return (NSUInteger)_audio.pcm.size(); }
@@ -129,10 +142,14 @@ using namespace vgemu;
 - (void)setPointerX:(int)x y:(int)y {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->set_pointer(x, y);
     else if (_krkr) _krkr->set_pointer(x, y);
+    else if (_ons) _ons->set_pointer(x, y);
+    else if (_tyrano) _tyrano->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
     else if (_krkr) _krkr->input(action, down);
+    else if (_ons) _ons->input(action, down);
+    else if (_tyrano) _tyrano->input(action, down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);

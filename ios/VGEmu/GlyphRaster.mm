@@ -230,4 +230,81 @@ KrkrGlyphRaster make_ios_krkr_glyph_raster() {
     };
 }
 
+
+SoftGlyphRaster make_ios_soft_glyph_raster() {
+    return [](uint32_t cp, int size, SoftGlyph& out) -> bool {
+        if (cp == 0 || cp > 0x10FFFF || size <= 0 || size > 256) return false;
+        char u8[4];
+        int n = 0;
+        if (cp < 0x80) {
+            u8[n++] = (char)cp;
+        } else if (cp < 0x800) {
+            u8[n++] = (char)(0xC0 | (cp >> 6));
+            u8[n++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            u8[n++] = (char)(0xE0 | (cp >> 12));
+            u8[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            u8[n++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            u8[n++] = (char)(0xF0 | (cp >> 18));
+            u8[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            u8[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            u8[n++] = (char)(0x80 | (cp & 0x3F));
+        }
+        CFStringRef str = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8*)u8, n,
+                                                  kCFStringEncodingUTF8, false);
+        if (!str) return false;
+        CTFontRef font = CTFontCreateWithName(CFSTR("HiraginoSans-W3"), (CGFloat)size, nullptr);
+        if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("ja"));
+        if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("zh-Hans"));
+        if (!font) {
+            CFRelease(str);
+            return false;
+        }
+        const void* keys[] = {kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
+        const void* vals[] = {font, kCFBooleanTrue};
+        CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
+                                                   &kCFTypeDictionaryKeyCallBacks,
+                                                   &kCFTypeDictionaryValueCallBacks);
+        CFAttributedStringRef attrStr = CFAttributedStringCreate(kCFAllocatorDefault, str, attrs);
+        CFRelease(attrs);
+        CFRelease(str);
+        if (!attrStr) {
+            CFRelease(font);
+            return false;
+        }
+        CTLineRef line = CTLineCreateWithAttributedString(attrStr);
+        CFRelease(attrStr);
+        if (!line) {
+            CFRelease(font);
+            return false;
+        }
+        int dim = size + 4;
+        std::vector<uint8_t> buf((size_t)dim * (size_t)dim, 0);
+        CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+        CGContextRef ctx = CGBitmapContextCreate(buf.data(), (size_t)dim, (size_t)dim, 8, (size_t)dim,
+                                                 gray, kCGImageAlphaNone);
+        CGColorSpaceRelease(gray);
+        if (!ctx) {
+            CFRelease(line);
+            CFRelease(font);
+            return false;
+        }
+        CGContextSetGrayFillColor(ctx, 0.0, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0, 0, dim, dim));
+        CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        CGFloat ascent = CTFontGetAscent(font);
+        CGContextSetTextPosition(ctx, 2.0, (CGFloat)dim - 2.0 - ascent);
+        CTLineDraw(line, ctx);
+        CGContextFlush(ctx);
+        CGContextRelease(ctx);
+        CFRelease(line);
+        CFRelease(font);
+        out.width = dim;
+        out.height = dim;
+        out.alpha = std::move(buf);
+        return true;
+    };
+}
+
 }  // namespace vgemu

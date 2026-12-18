@@ -75,6 +75,7 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
     stats_ = Stats{};
     status_.clear();
     err_.clear();
+    hxv4_protected_ = false;
     if (src.root.empty()) {
         err_ = "empty game root";
         if (err) *err = err_;
@@ -124,6 +125,28 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
             else ++stats_.other;
         }
     }
+    for (const auto& p : packs_) {
+        if (p->is_hxv4()) {
+            hxv4_protected_ = true;
+            ++stats_.hxv4;
+        }
+    }
+    // Hxv4 解密：游戏目录下放 drip_program.json（Key）与可选 hxnames.lst（档名对照表）即可自动启用
+    if (hxv4_protected_) {
+        const std::string keys_path = src.root + "/drip_program.json";
+        const std::string names_path = src.root + "/hxnames.lst";
+        uint64_t ksz = 0;
+        if (file_size_utf8(keys_path, ksz) && ksz > 0) {
+            for (auto& p : packs_) {
+                if (!p->is_hxv4()) continue;
+                std::string ke;
+                if (p->load_hxv4_keys(keys_path, &ke)) {
+                    ++stats_.hxv4_decrypted;
+                    p->load_hxv4_names(names_path);
+                }
+            }
+        }
+    }
     std::vector<std::pair<std::string, Xp3Archive*>> mounts;
     for (size_t i = 0; i < packs_.size(); ++i) mounts.emplace_back(mounts_[i], packs_[i].get());
     host_ = std::make_unique<KrkrHost>();
@@ -135,9 +158,17 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
     } catch (const std::exception& ex) {
         err_ = std::string("startup.tjs: ") + ex.what();
     }
+    if (!running_ && hxv4_protected_ && err_.find("字节码") != std::string::npos) {
+        // Wamsoft Hxv4 / CxdecV2（KrkrZ）：脚本编译为 TJS2 字节码，归档含 Hxv4 加密映射表与内容过滤器
+        err_ = "Hxv4/CxdecV2（KrkrZ）加密游戏：脚本为 TJS2 字节码，归档为 Hxv4 加密，当前 krkr 引擎不支持";
+    }
     if (err) *err = err_;
     status_ = "KiriKiri (XP3): " + std::to_string(packs_.size()) + " packs, " +
               std::to_string(stats_.files) + " files, startup.tjs " + (running_ ? "OK" : "failed");
+    if (hxv4_protected_)
+        status_ += ", Hxv4/CxdecV2 protected (" + std::to_string(stats_.hxv4) + " packs)";
+    if (stats_.hxv4_decrypted)
+        status_ += ", Hxv4 decrypted (" + std::to_string(stats_.hxv4_decrypted) + " packs)";
     return running_;
 }
 

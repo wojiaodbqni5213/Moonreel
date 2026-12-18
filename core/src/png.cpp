@@ -25,6 +25,11 @@ uint8_t paeth(int a, int b, int c) {
     return (uint8_t)c;
 }
 
+// Adam7 七趟扫描的起点与步长（x_start, y_start, x_step, y_step）
+const int kAdam7[7][4] = {
+    {0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2},
+};
+
 }  // namespace
 
 bool png_decode(const uint8_t* data, size_t size, Image& out, std::string* err) {
@@ -62,7 +67,7 @@ bool png_decode(const uint8_t* data, size_t size, Image& out, std::string* err) 
         pos += 12 + (size_t)len;
     }
     if (!have_ihdr || width <= 0 || height <= 0) return fail("bad png header");
-    if (interlace != 0) return fail("unsupported png format");
+    if (interlace != 0 && interlace != 1) return fail("unsupported png interlace");
     int channels = 0;
     switch (color_type) {
         case 0: channels = 1; break;
@@ -84,77 +89,90 @@ bool png_decode(const uint8_t* data, size_t size, Image& out, std::string* err) 
     if (!raw) return fail("png inflate failed");
 
     const int bits_per_pixel = channels * bit_depth;
-    const size_t stride = ((size_t)width * (size_t)bits_per_pixel + 7) / 8;
     const size_t filter_bpp = (size_t)((bits_per_pixel + 7) / 8);  // 过滤用字节步长（>=1）
-    const size_t need = (stride + 1) * (size_t)height;
-    if (raw_len < need) {
-        std::free(raw);
-        return fail("png data too short");
-    }
-    const uint8_t* src = (const uint8_t*)raw;
-    std::vector<uint8_t> cur(stride, 0);
-    std::vector<uint8_t> prev(stride, 0);
-    std::vector<uint8_t> bgra((size_t)width * (size_t)height * 4);
     const size_t pal_n = plte.size() / 3;
-    for (int y = 0; y < height; ++y) {
-        uint8_t ft = src[(size_t)y * (stride + 1)];
-        const uint8_t* line = src + (size_t)y * (stride + 1) + 1;
-        for (size_t x = 0; x < stride; ++x) {
-            int a = x >= filter_bpp ? cur[x - filter_bpp] : 0;
-            int b = prev[x];
-            int c = x >= filter_bpp ? prev[x - filter_bpp] : 0;
-            uint8_t v = line[x];
-            switch (ft) {
-                case 0: break;
-                case 1: v = (uint8_t)(v + a); break;
-                case 2: v = (uint8_t)(v + b); break;
-                case 3: v = (uint8_t)(v + ((a + b) >> 1)); break;
-                case 4: v = (uint8_t)(v + paeth(a, b, c)); break;
-                default: break;
-            }
-            cur[x] = v;
-        }
-        uint8_t* dst = bgra.data() + (size_t)y * (size_t)width * 4;
-        if (color_type == 3) {
-            for (int x = 0; x < width; ++x) {
-                int idx = 0;
-                if (bit_depth == 8) {
-                    idx = cur[(size_t)x];
-                } else {
-                    size_t bit = (size_t)x * (size_t)bit_depth;
-                    uint8_t byte = cur[bit >> 3];
-                    int shift = 8 - bit_depth - (int)(bit & 7);
-                    idx = (byte >> shift) & ((1 << bit_depth) - 1);
+    const uint8_t* src = (const uint8_t*)raw;
+    size_t off = 0;
+    std::vector<uint8_t> bgra((size_t)width * (size_t)height * 4, 0);
+
+    auto run_pass = [&](int xs, int ys, int xst, int yst) -> bool {
+        if (xs >= width || ys >= height) return true;
+        int pw = (width - xs + xst - 1) / xst;
+        int ph = (height - ys + yst - 1) / yst;
+        if (pw <= 0 || ph <= 0) return true;
+        const size_t stride = ((size_t)pw * (size_t)bits_per_pixel + 7) / 8;
+        const size_t need = (stride + 1) * (size_t)ph;
+        if (raw_len < off + need) return false;
+        const uint8_t* psrc = src + off;
+        std::vector<uint8_t> cur(stride, 0);
+        std::vector<uint8_t> prev(stride, 0);
+        for (int y = 0; y < ph; ++y) {
+            uint8_t ft = psrc[(size_t)y * (stride + 1)];
+            const uint8_t* line = psrc + (size_t)y * (stride + 1) + 1;
+            for (size_t x = 0; x < stride; ++x) {
+                int a = x >= filter_bpp ? cur[x - filter_bpp] : 0;
+                int b = prev[x];
+                int c = x >= filter_bpp ? prev[x - filter_bpp] : 0;
+                uint8_t v = line[x];
+                switch (ft) {
+                    case 0: break;
+                    case 1: v = (uint8_t)(v + a); break;
+                    case 2: v = (uint8_t)(v + b); break;
+                    case 3: v = (uint8_t)(v + ((a + b) >> 1)); break;
+                    case 4: v = (uint8_t)(v + paeth(a, b, c)); break;
+                    default: break;
                 }
-                uint8_t r = 0, g = 0, b = 0, a = 255;
-                if ((size_t)idx < pal_n) {
-                    r = plte[idx * 3 + 0];
-                    g = plte[idx * 3 + 1];
-                    b = plte[idx * 3 + 2];
-                    if ((size_t)idx < trns.size()) a = trns[idx];
+                cur[x] = v;
+            }
+            int dst_y = ys + y * yst;
+            uint8_t* dst_row = bgra.data() + (size_t)dst_y * (size_t)width * 4;
+            if (color_type == 3) {
+                for (int x = 0; x < pw; ++x) {
+                    int idx = 0;
+                    if (bit_depth == 8) {
+                        idx = cur[(size_t)x];
+                    } else {
+                        size_t bit = (size_t)x * (size_t)bit_depth;
+                        uint8_t byte = cur[bit >> 3];
+                        int shift = 8 - bit_depth - (int)(bit & 7);
+                        idx = (byte >> shift) & ((1 << bit_depth) - 1);
+                    }
+                    uint8_t r = 0, g = 0, b = 0, a = 255;
+                    if ((size_t)idx < pal_n) {
+                        r = plte[idx * 3 + 0];
+                        g = plte[idx * 3 + 1];
+                        b = plte[idx * 3 + 2];
+                        if ((size_t)idx < trns.size()) a = trns[idx];
+                    }
+                    uint8_t* d = dst_row + ((size_t)(xs + x * xst)) * 4;
+                    d[0] = b; d[1] = g; d[2] = r; d[3] = a;
                 }
-                dst[x * 4 + 0] = b;
-                dst[x * 4 + 1] = g;
-                dst[x * 4 + 2] = r;
-                dst[x * 4 + 3] = a;
+            } else {
+                for (int x = 0; x < pw; ++x) {
+                    uint8_t r = 0, g = 0, b = 0, a = 255;
+                    const uint8_t* p = &cur[(size_t)x * (size_t)channels];
+                    if (channels == 4) { r = p[0]; g = p[1]; b = p[2]; a = p[3]; }
+                    else if (channels == 3) { r = p[0]; g = p[1]; b = p[2]; }
+                    else if (channels == 2) { r = g = b = p[0]; a = p[1]; }
+                    else { r = g = b = p[0]; }
+                    uint8_t* d = dst_row + ((size_t)(xs + x * xst)) * 4;
+                    d[0] = b; d[1] = g; d[2] = r; d[3] = a;
+                }
             }
-        } else {
-            for (int x = 0; x < width; ++x) {
-                uint8_t r = 0, g = 0, b = 0, a = 255;
-                const uint8_t* p = &cur[(size_t)x * (size_t)channels];
-                if (channels == 4) { r = p[0]; g = p[1]; b = p[2]; a = p[3]; }
-                else if (channels == 3) { r = p[0]; g = p[1]; b = p[2]; }
-                else if (channels == 2) { r = g = b = p[0]; a = p[1]; }
-                else { r = g = b = p[0]; }
-                dst[x * 4 + 0] = b;
-                dst[x * 4 + 1] = g;
-                dst[x * 4 + 2] = r;
-                dst[x * 4 + 3] = a;
-            }
+            prev.swap(cur);
         }
-        prev.swap(cur);
+        off += need;
+        return true;
+    };
+
+    bool ok = true;
+    if (interlace == 0) {
+        ok = run_pass(0, 0, 1, 1);
+    } else {
+        for (int p = 0; p < 7 && ok; ++p) ok = run_pass(kAdam7[p][0], kAdam7[p][1], kAdam7[p][2], kAdam7[p][3]);
     }
     std::free(raw);
+    if (!ok) return fail("png data too short");
     out.width = width;
     out.height = height;
     out.has_alpha = (channels == 2 || channels == 4 || color_type == 3);

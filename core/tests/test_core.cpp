@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,13 @@
 #include "vgemu/krkr_gdi_glyph.h"
 #include "vgemu/tjs2.h"
 #include "vgemu/tjs2_vm.h"
+#include "vgemu/ons_engine.h"
+#include "vgemu/tyrano_engine.h"
+#include "vgemu/artemis_engine.h"
+#include "vgemu/pfs.h"
+#include "vgemu/mp4_video.h"
+#include "vgemu/ogv_video.h"
+#include "vgemu/soft_surface.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -134,6 +142,76 @@ static GlyphRaster make_glyph_raster() {
 #endif
 }
 
+// ---------------- 测试用 Unicode 字形光栅（Windows GDI，码点 → alpha 掩码），供 ONS / Tyrano 引擎使用 ----------------
+static SoftGlyphRaster make_unicode_glyph_raster() {
+#ifdef _WIN32
+    struct GdiState {
+        HDC dc = nullptr;
+        HFONT font = nullptr;
+        HBITMAP bmp = nullptr;
+        void* bits = nullptr;
+        int size = -1, w = 0, h = 0;
+    };
+    static GdiState st;
+    return [](uint32_t cp, int size, SoftGlyph& out) -> bool {
+        if (cp == 0 || cp > 0xFFFF) return false;
+        if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
+        if (st.size != size || !st.bmp) {
+            if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
+            if (st.font) { DeleteObject(st.font); st.font = nullptr; }
+            const wchar_t* faces[] = {L"Microsoft YaHei", L"SimHei", L"MS Gothic", L"SimSun"};
+            for (const wchar_t* face : faces) {
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      DEFAULT_PITCH, face);
+                if (st.font) break;
+            }
+            int tm_h = size;
+            if (st.font) {
+                TEXTMETRICW tm{};
+                HGDIOBJ of = SelectObject(st.dc, st.font);
+                GetTextMetricsW(st.dc, &tm);
+                SelectObject(st.dc, of);
+                if (tm.tmHeight > tm_h) tm_h = tm.tmHeight;
+            }
+            st.w = size + 4;
+            st.h = tm_h + 4;
+            BITMAPINFO bi;
+            std::memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = st.w;
+            bi.bmiHeader.biHeight = -st.h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            st.bmp = CreateDIBSection(st.dc, &bi, DIB_RGB_COLORS, &st.bits, nullptr, 0);
+            st.size = size;
+        }
+        if (!st.bmp) return false;
+        wchar_t wc[2] = {(wchar_t)cp, 0};
+        HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
+        HGDIOBJ oldfont = SelectObject(st.dc, st.font);
+        RECT rc = {0, 0, st.w, st.h};
+        HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        FillRect(st.dc, &rc, black);
+        SetBkMode(st.dc, TRANSPARENT);
+        SetTextColor(st.dc, RGB(255, 255, 255));
+        TextOutW(st.dc, 2, 2, wc, 1);
+        GdiFlush();
+        out.width = st.w;
+        out.height = st.h;
+        out.alpha.assign((size_t)st.w * (size_t)st.h, 0);
+        const uint8_t* px = (const uint8_t*)st.bits;
+        for (int i = 0; i < st.w * st.h; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
+        SelectObject(st.dc, oldfont);
+        SelectObject(st.dc, oldbmp);
+        return true;
+    };
+#else
+    return SoftGlyphRaster();
+#endif
+}
+
 static void render_frame_with_glyphs(const Ps2aVm& vm, int w, int h, Frame& frame, const ImageFetch& fetch) {
     static GlyphRaster gr = make_glyph_raster();
     render_vm_frame(vm, w, h, frame, fetch, gr);
@@ -227,6 +305,202 @@ static bool read_file(const std::string& path, std::vector<uint8_t>& out) {
 static std::string dirname_of(const std::string& p) {
     size_t s = p.find_last_of("/\\");
     return s == std::string::npos ? "." : p.substr(0, s);
+}
+
+struct ShellClick { int frame; int x, y; };
+struct ShellShot { int frame; std::string path; };
+
+static double frame_nonblack_ratio(const Frame& f) {
+    size_t total = f.rgba.size() / 4;
+    if (!total) return 0.0;
+    size_t nb = 0;
+    for (size_t i = 0; i < total; ++i) {
+        const uint8_t* p = f.rgba.data() + i * 4;
+        if ((int)p[0] + (int)p[1] + (int)p[2] > 24) ++nb;
+    }
+    return (double)nb / (double)total;
+}
+
+static Frame scale_frame_maxw(const Frame& f, int maxw) {
+    if (maxw <= 0 || f.width <= maxw || f.width <= 0 || f.height <= 0) return f;
+    Frame o;
+    o.width = maxw;
+    o.height = std::max(1, f.height * maxw / f.width);
+    o.rgba.resize((size_t)o.width * (size_t)o.height * 4);
+    for (int y = 0; y < o.height; ++y) {
+        int sy = y * f.height / o.height;
+        for (int x = 0; x < o.width; ++x) {
+            int sx = x * f.width / o.width;
+            const uint8_t* sp = f.rgba.data() + ((size_t)sy * f.width + sx) * 4;
+            uint8_t* dp = o.rgba.data() + ((size_t)y * o.width + x) * 4;
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
+        }
+    }
+    return o;
+}
+
+static int run_shell_engine(const std::string& id, const std::string& dir, int frames, const std::string& out,
+                            const std::vector<ShellClick>& clicks, const std::vector<ShellShot>& shots,
+                            bool auto_click, bool smoke, int maxw = 0) {
+    auto engine = EngineRegistry::instance().create(id);
+    if (!engine) { std::printf("no %s engine registered\n", id.c_str()); return 1; }
+    auto* ons = dynamic_cast<OnsEngine*>(engine.get());
+    auto* ty = dynamic_cast<TyranoEngine*>(engine.get());
+    if (!ons && !ty) { std::printf("engine %s has unexpected type\n", id.c_str()); return 1; }
+    auto src = make_dir_source(dir);
+    int score = engine->probe(src);
+    std::printf("engine=%s probe=%d\n", id.c_str(), score);
+    if (smoke && score < (id == "ons" ? 40 : 60)) { std::printf("SMOKE FAIL: probe=%d\n", score); return 1; }
+    const bool glyph_ok = std::getenv("VG_NO_GLYPH") == nullptr;
+    if (glyph_ok) {
+        if (ons) ons->set_glyph_raster(make_unicode_glyph_raster());
+        else ty->set_glyph_raster(make_unicode_glyph_raster());
+    }
+    std::string err;
+    if (!engine->start(src, &err)) {
+        std::printf("STARTUP FAIL: %s\n", err.c_str());
+        if (ons) std::printf("%s", ons->log_text().c_str());
+        if (ty) std::printf("%s", ty->log_text().c_str());
+        return 1;
+    }
+    std::printf("STARTUP OK %s\n", (ons ? ons->status_text() : ty->status_text()).c_str());
+    auto set_auto = [&](bool v) {
+        if (ons) ons->set_auto_click(v);
+        if (ty) ty->set_auto_click(v);
+    };
+    if (auto_click && !smoke) set_auto(true);
+    Frame f;
+    AudioChunk audio;
+    std::set<uint64_t> hashes;
+    double best_ratio = 0.0;
+    int distinct = 0, ran = 0;
+    for (ran = 0; ran < frames; ++ran) {
+        if (smoke && ran == 10) set_auto(true);
+        for (const auto& c : clicks) {
+            if (c.frame != ran) continue;
+            if (ons) ons->set_pointer(c.x, c.y);
+            else ty->set_pointer(c.x, c.y);
+            engine->input(0, true);
+            engine->input(0, false);
+        }
+        bool ok = engine->step(f, audio);
+        for (const auto& s : shots)
+            if (s.frame == ran && ok) { Frame sf = scale_frame_maxw(f, maxw); write_png(s.path, sf); }
+        if (!ok) {
+            if (ons ? ons->exited() : ty->exited()) break;  // script ended normally
+            std::printf("STEP FAIL at frame %d: %s\n", ran, engine->last_error().c_str());
+            if (ons) std::printf("%s", ons->log_text().c_str());
+            if (ty) std::printf("%s", ty->log_text().c_str());
+            return 1;
+        }
+        double ratio = frame_nonblack_ratio(f);
+        if (ratio > best_ratio) best_ratio = ratio;
+        if (hashes.insert(fnv1a(f.rgba.data(), f.rgba.size())).second) ++distinct;
+    }
+    const bool exited = ons ? ons->exited() : ty->exited();
+    std::printf("frames=%d size=%dx%d exited=%d distinct=%d max_nonblack=%.3f\n", ran, f.width, f.height,
+                (int)exited, distinct, best_ratio);
+    if (ons) {
+        const auto& st = ons->stats();
+        std::printf("stats: lines=%d labels=%d cmds=%d images=%d failed=%d unsupported=%d videos=%d musics=%d enc=%s script=%s title=%s\n",
+                    st.lines, st.labels, st.commands, st.images_loaded, st.images_failed, st.unsupported,
+                    st.videos, st.musics_played,
+                    st.encoding.c_str(), st.script_name.c_str(), st.title.c_str());
+    }
+    if (ty) {
+        auto& st = ty->stats();
+        std::printf("stats: tokens=%d tags=%d labels=%d images=%d failed=%d unsupported=%d title=%s first=%s\n",
+                    st.lines, st.tags, st.labels, st.images_loaded, st.images_failed, st.unsupported,
+                    st.title.c_str(), st.first_script.c_str());
+    }
+    if (smoke) {
+        const int ew = ons ? 800 : 1280, eh = ons ? 600 : 720;
+        if (f.width != ew || f.height != eh) {
+            std::printf("SMOKE FAIL: size %dx%d expected %dx%d\n", f.width, f.height, ew, eh);
+            return 1;
+        }
+        if (best_ratio < 0.30) { std::printf("SMOKE FAIL: title frame nonblack %.3f\n", best_ratio); return 1; }
+        if (distinct < 2) { std::printf("SMOKE FAIL: only %d distinct frame(s)\n", distinct); return 1; }
+        set_auto(false);
+        std::string e2;
+        if (!engine->start(src, &e2)) { std::printf("SMOKE FAIL: restart: %s\n", e2.c_str()); return 1; }
+        if (glyph_ok) {
+            if (ons) ons->set_glyph_raster(make_unicode_glyph_raster());
+            else ty->set_glyph_raster(make_unicode_glyph_raster());
+        }
+        if (!engine->step(f, audio)) { std::printf("SMOKE FAIL: restart step\n"); return 1; }
+        double r2 = frame_nonblack_ratio(f);
+        if (r2 < 0.30) { std::printf("SMOKE FAIL: restart frame nonblack %.3f\n", r2); return 1; }
+        std::printf("%s SMOKE OK (distinct=%d restart_nonblack=%.3f)\n", ons ? "ONS" : "TYRANO", distinct, r2);
+        return 0;
+    }
+    if (!out.empty() && ran > 0) {
+        Frame sf = scale_frame_maxw(f, maxw);
+        if (!write_png(out, sf)) { std::printf("write png failed: %s\n", out.c_str()); return 1; }
+    }
+    if (ons) std::printf("%s", ons->log_text().c_str());
+    if (ty) std::printf("%s", ty->log_text().c_str());
+    return 0;
+}
+
+
+// Artemis (PFS/.ast) 独立跑测：不走 run_shell_engine（其 smoke 逻辑绑定 ONS/Tyrano）
+static int run_artemis_engine(const std::string& dir, int frames, const std::string& out,
+                               const std::vector<ShellShot>& shots, bool auto_click, int maxw,
+                               const std::vector<ShellClick>& clicks) {
+    auto engine = EngineRegistry::instance().create("artemis");
+    if (!engine) { std::printf("no artemis engine registered\n"); return 1; }
+    auto* ar = dynamic_cast<ArtemisEngine*>(engine.get());
+    auto src = make_dir_source(dir);
+    int score = engine->probe(src);
+    std::printf("engine=artemis probe=%d\n", score);
+    if (std::getenv("VG_NO_GLYPH") == nullptr) ar->set_glyph_raster(make_unicode_glyph_raster());
+    std::string err;
+    if (!engine->start(src, &err)) {
+        std::printf("STARTUP FAIL: %s\n", err.c_str());
+        std::printf("%s", ar->log_text().c_str());
+        return 1;
+    }
+    std::printf("STARTUP OK %s\n", ar->status_text().c_str());
+    if (auto_click) ar->set_auto_click(true);
+    if (std::getenv("VG_ARTEMIS_KEEP_WAIT")) ar->set_wait_skippable(false);
+    Frame f; AudioChunk audio;
+    std::set<uint64_t> hashes;
+    double best_ratio = 0.0;
+    int distinct = 0, ran = 0;
+    for (ran = 0; ran < frames; ++ran) {
+        for (const auto& c : clicks)
+            if (c.frame == ran) {
+                engine->set_pointer(c.x, c.y);
+                engine->input(0, true);
+                engine->input(0, false);
+            }
+        bool ok = engine->step(f, audio);
+        for (const auto& s : shots)
+            if (s.frame == ran && ok) { Frame sf = scale_frame_maxw(f, maxw); write_png(s.path, sf); }
+        if (!ok) {
+            if (ar->exited()) break;
+            std::printf("STEP FAIL at frame %d: %s\n", ran, engine->last_error().c_str());
+            std::printf("%s", ar->log_text().c_str());
+            return 1;
+        }
+        double ratio = frame_nonblack_ratio(f);
+        if (ratio > best_ratio) best_ratio = ratio;
+        if (hashes.insert(fnv1a(f.rgba.data(), f.rgba.size())).second) ++distinct;
+    }
+    const auto& st = ar->stats();
+    std::printf("frames=%d size=%dx%d exited=%d distinct=%d max_nonblack=%.3f\n",
+                ran, f.width, f.height, (int)ar->exited(), distinct, best_ratio);
+    std::printf("stats: cmds=%d texts=%d images=%d failed=%d unsupported=%d faces=%d mwfaces=%d waits=%d audios=%d scripts=%d selects=%d events=%d title=%s script=%s\n",
+                st.commands, st.texts, st.images_loaded, st.images_failed, st.unsupported,
+                st.faces, st.mw_faces, st.waits, st.audios, st.scripts, st.selects, st.events,
+                st.title.c_str(), st.script.c_str());
+    if (!out.empty() && ran > 0) {
+        Frame sf = scale_frame_maxw(f, maxw);
+        if (!write_png(out, sf)) { std::printf("write png failed: %s\n", out.c_str()); return 1; }
+    }
+    std::printf("%s", ar->log_text().c_str());
+    return 0;
 }
 
 static int run_cli(int argc, char** argv) {
@@ -1275,6 +1549,7 @@ static int run_cli(int argc, char** argv) {
         auto src = make_dir_source(argv[2]);
         if (!engine->start(src, &err)) {
             std::printf("STARTUP FAIL: %s\n%s", err.c_str(), krkr->log_text().c_str());
+            if (!krkr->status_text().empty()) std::printf("STATUS: %s\n", krkr->status_text().c_str());
             return 1;
         }
         std::printf("%sSTARTUP OK %s\n", krkr->log_text().c_str(), krkr->status_text().c_str());
@@ -1330,6 +1605,200 @@ static int run_cli(int argc, char** argv) {
                 ok = std::fwrite(f.rgba.data() + i, 1, 3, fp) == 3;
             if (std::fclose(fp) || !ok) return 1;
         }
+        return 0;
+    }
+    if (cmd == "ons-run" || cmd == "tyrano-run") {
+        if (argc < 3) return 2;
+        int frames = 30;
+        std::string out;
+        std::vector<ShellClick> clicks;
+        std::vector<ShellShot> shots;
+        bool auto_click = false;
+        int maxw = 0;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--frames=", 0) == 0) frames = std::atoi(a.c_str() + 9);
+            else if (a.rfind("--out=", 0) == 0) out = a.substr(6);
+            else if (a.rfind("--click=", 0) == 0) {
+                int fr = 0, x = 0, y = 0;
+                if (std::sscanf(a.c_str() + 8, "%d:%d:%d", &fr, &x, &y) == 3) clicks.push_back({fr, x, y});
+            } else if (a.rfind("--shot=", 0) == 0) {
+                std::string rest = a.substr(7);
+                size_t c = rest.find(':');
+                if (c != std::string::npos) shots.push_back({std::atoi(rest.substr(0, c).c_str()), rest.substr(c + 1)});
+            } else if (a == "--auto") {
+                auto_click = true;
+            } else if (a.rfind("--maxw=", 0) == 0) {
+                maxw = std::atoi(a.c_str() + 7);
+            }
+        }
+        return run_shell_engine(cmd == "ons-run" ? "ons" : "tyrano", argv[2], frames, out, clicks, shots, auto_click, false, maxw);
+    }
+    if (cmd == "ons-smoke" || cmd == "tyrano-smoke") {
+        if (argc < 3) return 2;
+        return run_shell_engine(cmd == "ons-smoke" ? "ons" : "tyrano", argv[2], 360, "", {}, {}, false, true);
+    }
+    if (cmd == "artemis-run") {
+        if (argc < 3) return 2;
+        int frames = 60; std::string out; std::vector<ShellShot> shots;
+        std::vector<ShellClick> clicks;
+        bool auto_click = false; int maxw = 0;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--frames=", 0) == 0) frames = std::atoi(a.c_str() + 9);
+            else if (a.rfind("--out=", 0) == 0) out = a.substr(6);
+            else if (a.rfind("--shot=", 0) == 0) {
+                std::string rest = a.substr(7);
+                size_t c = rest.find(':');
+                if (c != std::string::npos) shots.push_back({std::atoi(rest.substr(0, c).c_str()), rest.substr(c + 1)});
+            } else if (a.rfind("--click=", 0) == 0) {
+                int fr = 0, cx = 0, cy = 0;
+                if (std::sscanf(a.c_str() + 8, "%d:%d:%d", &fr, &cx, &cy) == 3) clicks.push_back({fr, cx, cy});
+            } else if (a == "--auto") auto_click = true;
+            else if (a.rfind("--maxw=", 0) == 0) maxw = std::atoi(a.c_str() + 7);
+        }
+        return run_artemis_engine(argv[2], frames, out, shots, auto_click, maxw, clicks);
+    }
+    if (cmd == "video-decode") {
+        // video-decode <file.mp4> [--frames=N] [--shot=N:path]
+        if (argc < 3) return 2;
+        int frames = 8;
+        int down = 1;
+        std::vector<ShellShot> shots;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--frames=", 0) == 0) frames = std::atoi(a.c_str() + 9);
+            else if (a.rfind("--down=", 0) == 0) down = std::max(1, std::atoi(a.c_str() + 7));
+            else if (a.rfind("--shot=", 0) == 0) {
+                std::string rest = a.substr(7);
+                size_t c = rest.find(':');
+                if (c != std::string::npos) shots.push_back({std::atoi(rest.substr(0, c).c_str()), rest.substr(c + 1)});
+            }
+        }
+        Mp4VideoFile vf;
+        std::string err;
+        if (!vf.open_file(argv[2], &err)) { std::printf("OPEN FAIL: %s\n", err.c_str()); return 1; }
+        std::printf("OK format=%s %dx%d fps=%.2f samples=%zu sync=%zu dur=%.0fms\n", vf.format().c_str(),
+                    vf.width(), vf.height(), vf.fps(), vf.sample_count(), vf.sync_samples_hint(),
+                    vf.duration_ms());
+        int got = 0, tries = 0;
+        while (got < frames && tries < frames * 6) {
+            ++tries;
+            if (!vf.decode_next(&err)) continue;
+            if (!shots.empty()) {
+                for (const auto& s : shots) {
+                    if (s.frame != got) continue;
+                    Frame f;
+                    f.width = vf.width() / down;
+                    f.height = vf.height() / down;
+                    f.rgba.resize((size_t)f.width * f.height * 4);
+                    const uint8_t* b = vf.frame_bgra();
+                    const int sw = vf.width();
+                    for (int yy = 0; yy < f.height; ++yy) {
+                        for (int xx = 0; xx < f.width; ++xx) {
+                            int r = 0, g = 0, bl = 0;
+                            for (int dy = 0; dy < down; ++dy)
+                                for (int dx = 0; dx < down; ++dx) {
+                                    const uint8_t* q = b + ((size_t)(yy * down + dy) * sw + (xx * down + dx)) * 4;
+                                    bl += q[0]; g += q[1]; r += q[2];
+                                }
+                            int cnt = down * down;
+                            size_t o = ((size_t)yy * f.width + xx) * 4;
+                            f.rgba[o + 0] = (uint8_t)(r / cnt);
+                            f.rgba[o + 1] = (uint8_t)(g / cnt);
+                            f.rgba[o + 2] = (uint8_t)(bl / cnt);
+                            f.rgba[o + 3] = 255;
+                        }
+                    }
+                    if (!write_png(s.path, f)) std::printf("write png failed: %s\n", s.path.c_str());
+                    else std::printf("shot %d -> %s\n", got, s.path.c_str());
+                }
+            }
+            ++got;
+        }
+        std::printf("decoded=%d tries=%d internal=%zu\n", got, tries, vf.decoded_count());
+        return got > 0 ? 0 : 1;
+    }
+    if (cmd == "ogv-decode") {
+        // ogv-decode <file.ogv> [--frames=N] [--down=N] [--shot=N:path]
+        if (argc < 3) return 2;
+        int frames = 8;
+        int down = 1;
+        std::vector<ShellShot> shots;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--frames=", 0) == 0) frames = std::atoi(a.c_str() + 9);
+            else if (a.rfind("--down=", 0) == 0) down = std::max(1, std::atoi(a.c_str() + 7));
+            else if (a.rfind("--shot=", 0) == 0) {
+                std::string rest = a.substr(7);
+                size_t c = rest.find(':');
+                if (c != std::string::npos) shots.push_back({std::atoi(rest.substr(0, c).c_str()), rest.substr(c + 1)});
+            }
+        }
+        OgvVideoFile vf;
+        std::string err;
+        if (!vf.open_file(argv[2], &err)) { std::printf("OPEN FAIL: %s\n", err.c_str()); return 1; }
+        std::printf("OK format=ogv/theora %dx%d fps=%.2f frames=%d\n", vf.width(), vf.height(), vf.fps(), vf.frame_count());
+        int got = 0;
+        while (got < frames && vf.decode_next()) {
+            if (!shots.empty()) {
+                for (const auto& s : shots) {
+                    if (s.frame != got) continue;
+                    Frame f;
+                    f.width = vf.width() / down;
+                    f.height = vf.height() / down;
+                    f.rgba.resize((size_t)f.width * f.height * 4);
+                    const uint8_t* b = vf.frame_bgra();
+                    const int sw = vf.width();
+                    for (int yy = 0; yy < f.height; ++yy) {
+                        for (int xx = 0; xx < f.width; ++xx) {
+                            int r = 0, g = 0, bl = 0;
+                            for (int dy = 0; dy < down; ++dy)
+                                for (int dx = 0; dx < down; ++dx) {
+                                    const uint8_t* q = b + ((size_t)(yy * down + dy) * sw + (xx * down + dx)) * 4;
+                                    bl += q[0]; g += q[1]; r += q[2];
+                                }
+                            int cnt = down * down;
+                            size_t o = ((size_t)yy * f.width + xx) * 4;
+                            f.rgba[o + 0] = (uint8_t)(r / cnt);
+                            f.rgba[o + 1] = (uint8_t)(g / cnt);
+                            f.rgba[o + 2] = (uint8_t)(bl / cnt);
+                            f.rgba[o + 3] = 255;
+                        }
+                    }
+                    if (!write_png(s.path, f)) std::printf("write png failed: %s\n", s.path.c_str());
+                    else std::printf("shot %d -> %s\n", got, s.path.c_str());
+                }
+            }
+            ++got;
+        }
+        std::printf("decoded=%d frames=%d\n", got, vf.frame_count());
+        return got > 0 ? 0 : 1;
+    }
+    if (cmd == "pfs-info") {
+        if (argc < 3) return 2;
+        bool all = false;
+        for (int i = 3; i < argc; ++i) if (std::string(argv[i]) == "-v") all = true;
+        PfsArchive arc; std::string err;
+        if (!arc.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        std::printf("OK entries=%zu format=%s index_size=%u key=%s\n", arc.count(),
+                    arc.is_pf8() ? "pf8" : "pf6", arc.index_size(), arc.key_hex().c_str());
+        size_t shown = 0;
+        for (const auto& e : arc.entries()) {
+            if (!all && shown >= 30) break;
+            std::printf("  %10u %s%s\n", (unsigned)e.size, e.name.c_str(), e.encrypted ? "" : " [plain]");
+            ++shown;
+        }
+        return 0;
+    }
+    if (cmd == "pfs-extract") {
+        if (argc < 5) return 2;
+        PfsArchive arc; std::string err;
+        if (!arc.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        std::vector<uint8_t> data;
+        if (!arc.read(argv[3], data, &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        if (!write_file_utf8(argv[4], data.data(), data.size())) { std::cout << "FAIL write\n"; return 1; }
+        std::printf("OK %zu bytes -> %s\n", data.size(), argv[4]);
         return 0;
     }
     if (cmd == "tjs-run") {
@@ -1427,29 +1896,68 @@ static int run_cli(int argc, char** argv) {
     }
     if (cmd == "xp3-info") {
         if (argc < 3) return 2;
+        bool all = false;
+        std::string keys, names;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "-v") all = true;
+            else if (a.rfind("--hxv4-keys=", 0) == 0) keys = a.substr(12);
+            else if (a.rfind("--hxv4-names=", 0) == 0) names = a.substr(13);
+        }
         Xp3Archive arc;
         std::string err;
         if (!arc.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
         std::printf("OK entries=%zu\n", arc.size());
-        bool all = argc >= 4 && std::string(argv[3]) == "-v";
+        if (arc.is_hxv4()) {
+            const auto& h = arc.hxv4();
+            std::printf("Hxv4: payload_offset=%llu payload_size=%u flags=%u entry_base=%d\n",
+                        (unsigned long long)h.payload_offset, (unsigned)h.payload_size, (unsigned)h.flags,
+                        arc.hxv4_entry_base());
+            if (!keys.empty()) {
+                std::string ke;
+                if (arc.load_hxv4_keys(keys, &ke)) {
+                    std::printf("Hxv4 decrypted: protected=%zu entries\n", arc.hxv4_protected_count());
+                    if (!names.empty()) {
+                        size_t rn = arc.load_hxv4_names(names);
+                        std::printf("Hxv4 names: renamed=%zu\n", rn);
+                    }
+                } else {
+                    std::printf("Hxv4 keys FAIL: %s\n", ke.c_str());
+                }
+            }
+        }
         size_t shown = 0;
         for (size_t i = 0; i < arc.size() && (all || shown < 30); ++i, ++shown) {
             const Xp3Entry& e = arc.entries()[i];
-            std::printf("  %10llu %s%s\n", (unsigned long long)e.size, e.name.c_str(), e.encrypted ? " [enc]" : "");
+            std::printf("  %10llu %s%s%s\n", (unsigned long long)e.size, e.name.c_str(), e.encrypted ? " [enc]" : "",
+                        e.hxv4_protected ? " [hxv4]" : "");
         }
         return 0;
     }
     if (cmd == "xp3-extract") {
-        if (argc < 5) return 2;
+        std::string keys, names;
+        std::vector<std::string> pos;
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--hxv4-keys=", 0) == 0) keys = a.substr(12);
+            else if (a.rfind("--hxv4-names=", 0) == 0) names = a.substr(13);
+            else pos.push_back(a);
+        }
+        if (pos.size() < 3) return 2;
         Xp3Archive arc;
         std::string err;
-        if (!arc.open(argv[2], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
-        int idx = arc.find(argv[3]);
-        if (idx < 0) { std::cout << "FAIL entry not found: " << argv[3] << "\n"; return 1; }
+        if (!arc.open(pos[0], &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
+        if (!keys.empty() && arc.is_hxv4()) {
+            std::string ke;
+            if (!arc.load_hxv4_keys(keys, &ke)) { std::cout << "FAIL " << ke << "\n"; return 1; }
+            if (!names.empty()) arc.load_hxv4_names(names);
+        }
+        int idx = (!pos[1].empty() && pos[1][0] == '#') ? std::atoi(pos[1].c_str() + 1) : arc.find(pos[1]);
+        if (idx < 0 || (size_t)idx >= arc.size()) { std::cout << "FAIL entry not found: " << pos[1] << "\n"; return 1; }
         std::vector<uint8_t> data;
         if (!arc.read((size_t)idx, data, &err)) { std::cout << "FAIL " << err << "\n"; return 1; }
-        if (!write_file_utf8(argv[4], data.data(), data.size())) { std::cout << "FAIL write\n"; return 1; }
-        std::printf("OK %zu bytes -> %s\n", data.size(), argv[4]);
+        if (!write_file_utf8(pos[2], data.data(), data.size())) { std::cout << "FAIL write\n"; return 1; }
+        std::printf("OK %zu bytes -> %s\n", data.size(), pos[2].c_str());
         return 0;
     }
     if (cmd == "probe" || cmd == "cmvs-image") {

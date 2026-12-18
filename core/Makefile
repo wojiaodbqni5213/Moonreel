@@ -6,11 +6,11 @@
 
 CC       ?= gcc
 CXX      ?= g++
-CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Ithird_party/libwebp/src
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Ithird_party/libwebp/src -Ithird_party/edge264 -Ithird_party/ogg/include -Ithird_party/theora/include
 LDFLAGS  ?= -lgdi32 -lpowrprof -municode
 
 BUILD    := build
-SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp
+SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/hxv4.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp src/image_io.cpp src/soft_surface.cpp src/nsa.cpp src/ons_engine.cpp src/tyrano_engine.cpp src/pfs.cpp src/artemis_engine.cpp src/mp4_video.cpp src/ogv_video.cpp
 CSRC     := third_party/stb_vorbis.c third_party/miniz.c
 HDR      := $(wildcard include/vgemu/*.h)
 # 第三方解压库：7-Zip LZMA SDK（7z/xz）与 unrar 7.0.9（rar，RARDLL 接口）
@@ -21,7 +21,14 @@ UNRAR_OBJ := $(patsubst %.cpp,$(BUILD)/unrar/%.o,$(UNRAR_CPP))
 # libwebp 解码子集（dec/dsp/utils）
 LIBWEBP_C := $(wildcard third_party/libwebp/src/dec/*.c third_party/libwebp/src/dsp/*.c third_party/libwebp/src/utils/*.c)
 LIBWEBP_OBJ := $(patsubst third_party/libwebp/src/%.c,$(BUILD)/webp/%.o,$(LIBWEBP_C))
-OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRC)) $(patsubst third_party/%.c,$(BUILD)/%.o,$(CSRC)) $(LZMA_OBJ) $(UNRAR_OBJ) $(LIBWEBP_OBJ)
+# edge264：H.264 High profile 软解（unity build，只编 src/edge264.c）
+H264_OBJ := $(BUILD)/edge264/edge264.o
+# libogg + libtheora 解码子集（.ogv 动画过场，纯 C 无 asm）
+OGG_C := bitwise.c framing.c
+THEORA_C := apiwrapper.c bitpack.c decapiwrapper.c decinfo.c decode.c dequant.c fragment.c huffdec.c idct.c info.c internal.c quant.c state.c
+OGG_OBJ := $(addprefix $(BUILD)/ogg/,$(OGG_C:.c=.o))
+THEORA_OBJ := $(addprefix $(BUILD)/theora/,$(THEORA_C:.c=.o))
+OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRC)) $(patsubst third_party/%.c,$(BUILD)/%.o,$(CSRC)) $(LZMA_OBJ) $(UNRAR_OBJ) $(LIBWEBP_OBJ) $(H264_OBJ) $(OGG_OBJ) $(THEORA_OBJ)
 TEST_SRC := tests/test_core.cpp
 TEST_OBJ := $(BUILD)/test_core.o
 PLAYER_SRC := tools/player_win32.cpp
@@ -45,6 +52,18 @@ $(BUILD)/%.o: third_party/%.c | $(BUILD)
 $(BUILD)/webp/%.o: third_party/libwebp/src/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -w -Ithird_party/libwebp -Ithird_party/libwebp/src -c $< -o $@
+
+$(BUILD)/edge264/edge264.o: third_party/edge264/src/edge264.c | $(BUILD)
+	@mkdir -p $(BUILD)/edge264
+	$(CC) -O2 -w -flax-vector-conversions -march=x86-64-v2 -Ithird_party/edge264 -Ithird_party/edge264/src -c $< -o $@
+
+$(BUILD)/ogg/%.o: third_party/ogg/src/%.c | $(BUILD)
+	@mkdir -p $(BUILD)/ogg
+	$(CC) -O2 -w -Ithird_party/ogg/include -c $< -o $@
+
+$(BUILD)/theora/%.o: third_party/theora/lib/%.c | $(BUILD)
+	@mkdir -p $(BUILD)/theora
+	$(CC) -O2 -w -Ithird_party/theora/include -Ithird_party/theora/lib -Ithird_party/ogg/include -c $< -o $@
 
 $(BUILD)/lzma/%.o: third_party/lzma/%.c | $(BUILD)
 	@mkdir -p $(BUILD)/lzma

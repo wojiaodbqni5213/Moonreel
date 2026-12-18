@@ -43,6 +43,8 @@ public:
     // 推进一帧；返回 false 表示当前没有新帧（等待输入/未实现）
     virtual bool step(Frame& frame, AudioChunk& audio) = 0;
     virtual void input(int key, bool down) { (void)key; (void)down; }
+    // 指针/触摸坐标（脚本坐标系）。触屏与鼠标共用：移动/按下前先更新坐标，再调 input()
+    virtual void set_pointer(int x, int y) { (void)x; (void)y; }
     virtual std::string last_error() const { return {}; }
 };
 

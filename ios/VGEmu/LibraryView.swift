@@ -14,6 +14,8 @@ struct LibraryItem: Identifiable, Hashable {
         switch engine.lowercased() {
         case "cmvs": return "CMVS"
         case "krkr": return "KiriKiri"
+        case "ons": return "ONScripter"
+        case "tyrano": return "TyranoScript"
         case "": return "未识别引擎"
         default: return engine.uppercased()
         }
@@ -23,6 +25,8 @@ struct LibraryItem: Identifiable, Hashable {
         switch engine.lowercased() {
         case "cmvs": return Color(red: 0.86, green: 0.32, blue: 0.52)
         case "krkr": return Color(red: 0.30, green: 0.55, blue: 0.95)
+        case "ons": return Color(red: 0.93, green: 0.60, blue: 0.20)
+        case "tyrano": return Color(red: 0.18, green: 0.70, blue: 0.62)
         default: return Color(red: 0.55, green: 0.55, blue: 0.60)
         }
     }

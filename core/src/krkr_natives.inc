@@ -1736,11 +1736,14 @@ void KrkrHost::mouse_up(int x, int y, int button) {
 void KrkrHost::key_down(int vk) {
     key_state_[vk] = true;
     if (main_window_) fire_event(main_window_, "onKeyDown", {I(vk), I(0)});
+    // KiriKiri：按键同时派发给焦点层（骨架以主图层/primaryLayer 视为默认焦点层）
+    if (primary_layer_) fire_layer_event(primary_layer_, "onKeyDown", {I(vk), I(0)});
 }
 
 void KrkrHost::key_up(int vk) {
     key_state_[vk] = false;
     if (main_window_) fire_event(main_window_, "onKeyUp", {I(vk), I(0)});
+    if (primary_layer_) fire_layer_event(primary_layer_, "onKeyUp", {I(vk), I(0)});
 }
 
 void KrkrHost::shutdown() {

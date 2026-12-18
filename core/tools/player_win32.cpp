@@ -19,9 +19,13 @@
 #include <mmsystem.h>
 #include <shellapi.h>
 
+#include "vgemu/artemis_engine.h"
 #include "vgemu/cmvs_engine.h"
 #include "vgemu/engine.h"
+#include "vgemu/krkr_engine.h"
+#include "vgemu/ons_engine.h"
 #include "vgemu/ps2a_vm.h"
+#include "vgemu/tyrano_engine.h"
 
 using namespace vgemu;
 
@@ -122,6 +126,164 @@ static GlyphRaster make_glyph_raster() {
 
 const int kWidth = 1280;
 const int kHeight = 720;
+
+// ---------------- ONS / Tyrano / Artemis 的 Unicode 字形光栅（GDI） ----------------
+static SoftGlyphRaster make_unicode_glyph_raster() {
+#ifdef _WIN32
+    struct GdiState {
+        HDC dc = nullptr;
+        HFONT font = nullptr;
+        HBITMAP bmp = nullptr;
+        void* bits = nullptr;
+        int size = -1, w = 0, h = 0;
+    };
+    static GdiState st;
+    return [](uint32_t cp, int size, SoftGlyph& out) -> bool {
+        if (cp == 0 || cp > 0xFFFF) return false;
+        if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
+        if (st.size != size || !st.bmp) {
+            if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
+            if (st.font) { DeleteObject(st.font); st.font = nullptr; }
+            // 汉化 AVG 常见字体：雅黑 > 黑体 > SimSun（与 vgtest 的测试光栅一致）
+            const wchar_t* faces[] = {L"Microsoft YaHei", L"SimHei", L"MS Gothic", L"SimSun"};
+            for (const wchar_t* face : faces) {
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      DEFAULT_PITCH, face);
+                if (st.font) break;
+            }
+            int tm_h = size;
+            if (st.font) {
+                TEXTMETRICW tm{};
+                HGDIOBJ of = SelectObject(st.dc, st.font);
+                GetTextMetricsW(st.dc, &tm);
+                SelectObject(st.dc, of);
+                if (tm.tmHeight > tm_h) tm_h = tm.tmHeight;
+            }
+            st.w = size + 4;
+            st.h = tm_h + 4;
+            BITMAPINFO bi;
+            std::memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = st.w;
+            bi.bmiHeader.biHeight = -st.h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            st.bmp = CreateDIBSection(st.dc, &bi, DIB_RGB_COLORS, &st.bits, nullptr, 0);
+            st.size = size;
+        }
+        if (!st.bmp) return false;
+        wchar_t wc[2] = {(wchar_t)cp, 0};
+        HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
+        HGDIOBJ oldfont = SelectObject(st.dc, st.font);
+        RECT rc = {0, 0, st.w, st.h};
+        HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        FillRect(st.dc, &rc, black);
+        SetBkMode(st.dc, TRANSPARENT);
+        SetTextColor(st.dc, RGB(255, 255, 255));
+        TextOutW(st.dc, 2, 2, wc, 1);
+        GdiFlush();
+        out.width = st.w;
+        out.height = st.h;
+        out.alpha.assign((size_t)st.w * (size_t)st.h, 0);
+        const uint8_t* px = (const uint8_t*)st.bits;
+        for (int i = 0; i < st.w * st.h; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
+        SelectObject(st.dc, oldfont);
+        SelectObject(st.dc, oldbmp);
+        return true;
+    };
+#else
+    return SoftGlyphRaster();
+#endif
+}
+
+// ---------------- Krkr 字形光栅（带 face/bold/italic/advance/ascent） ----------------
+static KrkrGlyphRaster make_krkr_glyph_raster() {
+#ifdef _WIN32
+    struct KState {
+        HDC dc = nullptr;
+        HFONT font = nullptr;
+        HBITMAP bmp = nullptr;
+        void* bits = nullptr;
+        int height = -1, w = 0, h = 0, ascent = 0, advance = 0;
+        std::string face;
+        bool bold = false, italic = false;
+    };
+    static KState st;
+    return [](uint32_t cp, const std::string& face, int height, bool bold, bool italic, bool antialias,
+              KrkrGlyph& out) -> bool {
+        if (cp == 0 || cp > 0xFFFF || height <= 0) return false;
+        if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
+        if (st.height != height || st.face != face || st.bold != bold || st.italic != italic || !st.bmp) {
+            if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
+            if (st.font) { DeleteObject(st.font); st.font = nullptr; }
+            wchar_t facew[LF_FACESIZE] = L"MS Gothic";
+            if (!face.empty()) {
+                int n = MultiByteToWideChar(CP_UTF8, 0, face.c_str(), (int)face.size(), facew, LF_FACESIZE - 1);
+                if (n > 0) { facew[n] = 0; } else { wcscpy(facew, L"MS Gothic"); }
+            }
+            st.font = CreateFontW(-height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, italic ? TRUE : FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  antialias ? ANTIALIASED_QUALITY : NONANTIALIASED_QUALITY, DEFAULT_PITCH, facew);
+            if (!st.font)
+                st.font = CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      DEFAULT_PITCH, L"Microsoft YaHei");
+            if (!st.font) return false;
+            TEXTMETRICW tm{};
+            HGDIOBJ of = SelectObject(st.dc, st.font);
+            GetTextMetricsW(st.dc, &tm);
+            SelectObject(st.dc, of);
+            st.w = height * 3;  // 全角字宽最多 2em，留余量
+            st.h = tm.tmHeight + 4;
+            st.ascent = tm.tmAscent;
+            st.advance = tm.tmAveCharWidth;
+            BITMAPINFO bi;
+            std::memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = st.w;
+            bi.bmiHeader.biHeight = -st.h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            st.bmp = CreateDIBSection(st.dc, &bi, DIB_RGB_COLORS, &st.bits, nullptr, 0);
+            st.height = height;
+            st.face = face;
+            st.bold = bold;
+            st.italic = italic;
+        }
+        if (!st.bmp) return false;
+        wchar_t wc[2] = {(wchar_t)cp, 0};
+        HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
+        HGDIOBJ oldfont = SelectObject(st.dc, st.font);
+        RECT rc = {0, 0, st.w, st.h};
+        HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        FillRect(st.dc, &rc, black);
+        SetBkMode(st.dc, TRANSPARENT);
+        SetTextColor(st.dc, RGB(255, 255, 255));
+        TextOutW(st.dc, 0, 2, wc, 1);
+        GdiFlush();
+        // 量出实际墨迹范围，收紧到字形外框（krkr 需要 origin/advance）
+        SIZE sz{};
+        GetTextExtentPoint32W(st.dc, wc, 1, &sz);
+        out.width = st.w;
+        out.height = st.h;
+        out.origin_x = 0;
+        out.origin_y = 0;
+        out.advance = sz.cx;  // 全角通常 = height
+        out.ascent = st.ascent;
+        out.alpha.assign((size_t)st.w * (size_t)st.h, 0);
+        const uint8_t* px = (const uint8_t*)st.bits;
+        for (int i = 0; i < st.w * st.h; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
+        SelectObject(st.dc, oldfont);
+        SelectObject(st.dc, oldbmp);
+        return true;
+    };
+#else
+    return KrkrGlyphRaster();
+#endif
+}
 
 // ---------------- 音频输出（waveOut，独立线程 + 环形缓冲，8 块 16ms 轮转） ----------------
 struct AudioOut {
@@ -289,12 +451,19 @@ struct AudioOut {
 
 // ---------------- 播放器状态 ----------------
 struct Player {
-    CmvsEngine* cmvs = nullptr;
-    Ps2aVm* vm = nullptr;
+    CmvsEngine* cmvs = nullptr;  // CMVS 专用（可为空）
+    Ps2aVm* vm = nullptr;        // CMVS 虚拟机的按键通道（可为空）
+    IEngine* eng = nullptr;      // 通用引擎（CMVS 自己也算通用引擎）
     bool running = true;
     HCURSOR game_cursor = nullptr;
     int client_w = kWidth, client_h = kHeight;
+    int src_w = kWidth, src_h = kHeight;  // 脚本坐标系尺寸（随引擎不同）
+    int frame_w = kWidth, frame_h = kHeight;
     std::vector<uint32_t> bgra;
+    // 触屏/鼠标：按下与抬起分别记录，抬起时才算一次点击（与触摸一致）
+    bool left_down = false;
+    int down_x = 0, down_y = 0;
+    bool ctrl_skip = false;
 };
 
 Player* g_player = nullptr;
@@ -304,8 +473,53 @@ void to_script_coords(int cx, int cy, int& sx, int& sy) {
     if (!p) { sx = cx; sy = cy; return; }
     int cw = p->client_w > 0 ? p->client_w : kWidth;
     int ch = p->client_h > 0 ? p->client_h : kHeight;
-    sx = (int)((int64_t)cx * kWidth / cw);
-    sy = (int)((int64_t)cy * kHeight / ch);
+    int sw = p->src_w > 0 ? p->src_w : kWidth;
+    int sh = p->src_h > 0 ? p->src_h : kHeight;
+    sx = (int)((int64_t)cx * sw / cw);
+    sy = (int)((int64_t)cy * sh / ch);
+}
+
+// 指针移动：CMVS 走 vm->set_pointer，其余引擎走 IEngine::set_pointer（触屏与鼠标同路径）
+void pointer_move(int cx, int cy) {
+    Player* p = g_player;
+    if (!p || !p->eng) return;
+    int sx, sy;
+    to_script_coords(cx, cy, sx, sy);
+    p->eng->set_pointer(sx, sy);
+}
+
+void pointer_button(int cx, int cy, int action, bool down) {
+    Player* p = g_player;
+    if (!p || !p->eng) return;
+    int sx, sy;
+    to_script_coords(cx, cy, sx, sy);
+    p->eng->set_pointer(sx, sy);
+    if (p->vm) {
+        // CMVS：0=确认 1=取消 6=手势菜单
+        p->vm->press(action, down);
+        if (action == 1) p->vm->press(6, down);
+        return;
+    }
+    p->eng->input(action, down);
+}
+
+// 键盘动作：0=确认 1=取消 8=快进（按住 Ctrl）
+void key_action(int action, bool down) {
+    Player* p = g_player;
+    if (!p || !p->eng) return;
+    if (p->vm) {
+        p->vm->press(action, down);
+        return;
+    }
+    if (action == 8) {
+        // 通用引擎：Ctrl 按住 = 自动快进
+        p->ctrl_skip = down;
+        if (auto* o = dynamic_cast<OnsEngine*>(p->eng)) o->set_auto_click(down);
+        else if (auto* a = dynamic_cast<ArtemisEngine*>(p->eng)) a->set_auto_click(down);
+        else if (auto* t = dynamic_cast<TyranoEngine*>(p->eng)) t->set_auto_click(down);
+        return;
+    }
+    p->eng->input(action, down);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -331,51 +545,46 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_MOUSEMOVE:
-            if (p && p->vm) {
-                int sx, sy;
-                to_script_coords((short)LOWORD(lp), (short)HIWORD(lp), sx, sy);
-                p->vm->set_pointer(sx, sy);
-            }
+            pointer_move((short)LOWORD(lp), (short)HIWORD(lp));
             return 0;
         case WM_LBUTTONDOWN:
-            if (p && p->vm) {
-                int sx, sy;
-                to_script_coords((short)LOWORD(lp), (short)HIWORD(lp), sx, sy);
-                p->vm->set_pointer(sx, sy);
-                p->vm->press(0, true);
+            if (p) {
+                p->left_down = true;
+                p->down_x = (short)LOWORD(lp);
+                p->down_y = (short)HIWORD(lp);
+                SetCapture(hwnd);  // 触屏/拖出窗口也能收到抬起事件
+                pointer_button(p->down_x, p->down_y, 0, true);
             }
             return 0;
         case WM_LBUTTONUP:
-            if (p && p->vm) {
-                int sx, sy;
-                to_script_coords((short)LOWORD(lp), (short)HIWORD(lp), sx, sy);
-                p->vm->set_pointer(sx, sy);
-                p->vm->press(0, false);
+            if (p) {
+                p->left_down = false;
+                ReleaseCapture();
+                pointer_button((short)LOWORD(lp), (short)HIWORD(lp), 0, false);
             }
             return 0;
         case WM_RBUTTONDOWN:
-            if (p && p->vm) {
-                // key.cfg：鼠标右键同时绑定 action 1（取消/返回）与 action 6（手势/菜单）
-                p->vm->press(1, true);
-                p->vm->press(6, true);
-            }
+            pointer_button((short)LOWORD(lp), (short)HIWORD(lp), 1, true);
             return 0;
         case WM_RBUTTONUP:
-            if (p && p->vm) {
-                p->vm->press(1, false);
-                p->vm->press(6, false);
-            }
+            pointer_button((short)LOWORD(lp), (short)HIWORD(lp), 1, false);
             return 0;
         case WM_MOUSEWHEEL: {
-            if (p && p->vm) {
+            if (p && p->eng) {
+                // CMVS 的滚轮映射到功能动作；通用引擎滚轮 = 上/下（历史记录/选择）
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                // key.cfg：滚轮上=action 10/16/23，滚轮下=action 17/24/20
-                static const int up_actions[] = {10, 16, 23};
-                static const int down_actions[] = {17, 24, 20};
-                const int* acts = delta > 0 ? up_actions : down_actions;
-                for (int i = 0; i < 3; ++i) {
-                    p->vm->press(acts[i], true);
-                    p->vm->press(acts[i], false);
+                if (p->vm) {
+                    static const int up_actions[] = {10, 16, 23};
+                    static const int down_actions[] = {17, 24, 20};
+                    const int* acts = delta > 0 ? up_actions : down_actions;
+                    for (int i = 0; i < 3; ++i) {
+                        p->vm->press(acts[i], true);
+                        p->vm->press(acts[i], false);
+                    }
+                } else {
+                    int action = delta > 0 ? 2 : 3;
+                    p->eng->input(action, true);
+                    p->eng->input(action, false);
                 }
             }
             return 0;
@@ -397,6 +606,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     default: break;
                 }
                 if (action >= 0 && !(lp & (1 << 30))) p->vm->press(action, true);
+            } else if (p && p->eng) {
+                int action = -1;
+                switch (wp) {
+                    case VK_SPACE: case VK_RETURN: action = 0; break;
+                    case VK_ESCAPE: action = 1; break;
+                    case VK_UP: case VK_PRIOR: action = 2; break;
+                    case VK_DOWN: case VK_NEXT: action = 3; break;
+                    case VK_CONTROL: action = 8; break;  // 按住快进
+                    default: break;
+                }
+                if (action >= 0 && !(lp & (1 << 30))) key_action(action, true);
             }
             return 0;
         }
@@ -412,6 +632,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     default: break;
                 }
                 if (action >= 0) p->vm->press(action, false);
+            } else if (p && p->eng) {
+                int action = -1;
+                switch (wp) {
+                    case VK_SPACE: case VK_RETURN: action = 0; break;
+                    case VK_ESCAPE: action = 1; break;
+                    case VK_UP: case VK_PRIOR: action = 2; break;
+                    case VK_DOWN: case VK_NEXT: action = 3; break;
+                    case VK_CONTROL: action = 8; break;
+                    default: break;
+                }
+                if (action >= 0) key_action(action, false);
             }
             return 0;
         }
@@ -437,34 +668,108 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // 不传游戏目录时默认用本机路径（方便直接双击/快捷方式启动）
     std::string game_dir = "D:/幸福噩梦/ハピメア";
     std::string story;
+    std::string engine_id;  // --engine=ons / artemis / tyrano / krkr / cmvs
     bool seed = false;
     int exit_after_sec = 0;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a.rfind("--story=", 0) == 0) story = a.substr(8);
+        else if (a.rfind("--engine=", 0) == 0) engine_id = a.substr(9);
         else if (a == "--seed-slots") seed = true;
         else if (a.rfind("--seconds=", 0) == 0) exit_after_sec = atoi(a.c_str() + 10);
         else if (!a.empty() && a[0] != '-') game_dir = a;
     }
 
     GameSource src = make_dir_source(game_dir);
-    auto eng = EngineRegistry::instance().create("cmvs");
+    // 未指定引擎时按指纹自动挑最匹配的（CMVS 优先，其次 ONS/Artemis/Tyrano/Krkr）
+    if (engine_id.empty()) {
+        static const char* order[] = {"cmvs", "artemis", "ons", "tyrano", "krkr"};
+        auto best_of = [&](const GameSource& s, int* score_out) -> std::string {
+            std::string best_id;
+            int best = -1;
+            for (const char* id : order) {
+                auto probe_eng = EngineRegistry::instance().create(id);
+                if (!probe_eng) continue;
+                int score = probe_eng->probe(s);
+                if (score > best) { best = score; best_id = id; }
+            }
+            if (score_out) *score_out = best;
+            return best_id;
+        };
+        int best = 0;
+        engine_id = best_of(src, &best);
+        // 整包目录常多套一层（如 【Ty】xxx/【Ty】xxx/root.pfs）：整包探测无果时再看一级子目录
+        if (best <= 0) {
+            std::vector<std::string> subs;
+            // 用宽字符 API 遍历：游戏目录常含中文，ANSI 版本会因代码页失配而找不到
+            std::wstring wdir;
+            {
+                int n = MultiByteToWideChar(CP_UTF8, 0, game_dir.c_str(), -1, nullptr, 0);
+                wdir.assign((size_t)(n > 0 ? n - 1 : 0), L'\0');
+                if (n > 1) MultiByteToWideChar(CP_UTF8, 0, game_dir.c_str(), -1, &wdir[0], n);
+            }
+            WIN32_FIND_DATAW fd;
+            std::wstring pattern = wdir + L"/*";
+            HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        std::wstring n = fd.cFileName;
+                        if (n == L"." || n == L"..") continue;
+                        if (!n.empty() && n[0] == L'.') continue;
+                        int need = WideCharToMultiByte(CP_UTF8, 0, n.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                        std::string sn((size_t)(need > 0 ? need - 1 : 0), '\0');
+                        if (need > 1) WideCharToMultiByte(CP_UTF8, 0, n.c_str(), -1, &sn[0], need, nullptr, nullptr);
+                        subs.push_back(game_dir + "/" + sn);
+                    }
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            for (const auto& sub : subs) {
+                GameSource s2 = make_dir_source(sub);
+                int sc = 0;
+                std::string id = best_of(s2, &sc);
+                std::fprintf(stderr, "[auto] sub %s -> %s probe=%d\n", sub.c_str(), id.c_str(), sc);
+                if (sc > best) {
+                    best = sc;
+                    engine_id = id;
+                    src = s2;
+                    game_dir = sub;
+                }
+            }
+        }
+        if (best <= 0) engine_id = "cmvs";
+        std::fprintf(stderr, "[auto] pick engine=%s (probe=%d) dir=%s\n", engine_id.c_str(), best, game_dir.c_str());
+    }
+
+    auto eng = EngineRegistry::instance().create(engine_id);
     if (!eng) {
-        std::fprintf(stderr, "cmvs engine not registered\n");
+        std::fprintf(stderr, "engine %s not registered\n", engine_id.c_str());
         return 1;
     }
-    auto* cmvs = static_cast<CmvsEngine*>(eng.get());
-    if (!story.empty()) cmvs->set_story_override(story, seed);
-    // 真实交互时关闭自动点击/自动选按钮
-    if (cmvs->vm()) cmvs->vm()->auto_click = false;
-    cmvs->set_glyph_raster(make_glyph_raster());
+    CmvsEngine* cmvs = dynamic_cast<CmvsEngine*>(eng.get());
+    OnsEngine* ons = dynamic_cast<OnsEngine*>(eng.get());
+    ArtemisEngine* artemis = dynamic_cast<ArtemisEngine*>(eng.get());
+    TyranoEngine* tyrano = dynamic_cast<TyranoEngine*>(eng.get());
+    KrkrEngine* krkr = dynamic_cast<KrkrEngine*>(eng.get());
+    if (cmvs) {
+        if (!story.empty()) cmvs->set_story_override(story, seed);
+        // 真实交互时关闭自动点击/自动选按钮
+        if (cmvs->vm()) cmvs->vm()->auto_click = false;
+        cmvs->set_glyph_raster(make_glyph_raster());
+    }
+    if (ons) ons->set_glyph_raster(make_unicode_glyph_raster());
+    if (artemis) artemis->set_glyph_raster(make_unicode_glyph_raster());
+    if (tyrano) tyrano->set_glyph_raster(make_unicode_glyph_raster());
+    if (krkr) krkr->set_glyph_raster(make_krkr_glyph_raster());
     std::string err;
-    if (!cmvs->start(src, &err)) {
+    if (!eng->start(src, &err)) {
         std::fprintf(stderr, "start FAIL: %s\n", err.c_str());
         return 1;
     }
-    cmvs->vm()->auto_click = false;
-    // 0x13d 字体选择对话框：当前字体名（Shift-JIS）→ ChooseFontW → 新字体名（Shift-JIS）
+    if (cmvs && cmvs->vm()) {
+        cmvs->vm()->auto_click = false;
+        // 0x13d 字体选择对话框：当前字体名（Shift-JIS）→ ChooseFontW → 新字体名（Shift-JIS）
     cmvs->vm()->font_dialog_cb = [](const std::string& cur) -> std::string {
         wchar_t curw[LF_FACESIZE] = L"MS Gothic";
         if (!cur.empty())
@@ -483,6 +788,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (n <= 1) return std::string();
         return std::string(sj, (size_t)(n - 1));
     };
+    }
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
@@ -505,7 +811,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     Player player;
     player.cmvs = cmvs;
-    player.vm = cmvs->vm();
+    player.vm = cmvs ? cmvs->vm() : nullptr;
+    player.eng = eng.get();
     player.bgra.assign((size_t)kWidth * kHeight, 0);
     g_player = &player;
 
@@ -521,7 +828,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
-
+    // 帧尺寸随引擎变化（CMVS 1280×720 / ONS 800×450 / Artemis 1920×1080），这里记最近一次的尺寸
+    int cur_fw = kWidth, cur_fh = kHeight;
     // 提高定时器精度到 1ms（否则 Sleep(1) 实际 ~15.6ms，音频会周期性断流）
     timeBeginPeriod(1);
 
@@ -537,7 +845,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     double t_step = 0.0, t_conv = 0.0, t_blit = 0.0;
     Frame frame;
     AudioChunk chunk;
-    size_t n_pixels = (size_t)kWidth * kHeight;
 
     while (player.running) {
         MSG msg;
@@ -593,29 +900,57 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             ++ran;
             LARGE_INTEGER a0, a1;
             QueryPerformanceCounter(&a0);
-            bool step_ok = cmvs->step(frame, chunk);
+            bool step_ok = eng->step(frame, chunk);
             QueryPerformanceCounter(&a1);
             t_step += (double)(a1.QuadPart - a0.QuadPart) / (double)freq.QuadPart;
             if (!step_ok) {
-                std::fprintf(stderr, "step FAIL: %s\n", cmvs->last_error().c_str());
+                std::fprintf(stderr, "step FAIL: %s\n", eng->last_error().c_str());
                 player.running = false;
                 break;
             }
-            if (cmvs->exited()) {
-                // 脚本请求退出（标题/配置页的「ゲーム終了」）
+            // 脚本请求退出（标题/配置页的「ゲーム終了」、脚本正常结束）
+            bool exited = false;
+            if (cmvs) exited = cmvs->exited();
+            else if (ons) exited = ons->exited();
+            else if (artemis) exited = artemis->exited();
+            else if (tyrano) exited = tyrano->exited();
+            else if (krkr) exited = krkr->exited();
+            if (exited) {
                 player.running = false;
                 break;
+            }
+            // 帧尺寸同步（ONS 800×450 / Artemis 1920×1080 / CMVS 1280×720）
+            if (frame.width > 0 && frame.height > 0 &&
+                (frame.width != player.frame_w || frame.height != player.frame_h)) {
+                player.frame_w = frame.width;
+                player.frame_h = frame.height;
+                player.src_w = frame.width;
+                player.src_h = frame.height;
             }
             audio.push(chunk);
             ++shown_frames;
             if (player.vm) total_steps = player.vm->steps;
         }
         if (ran > 0 && player.running) {
+            int fw = player.frame_w > 0 ? player.frame_w : kWidth;
+            int fh = player.frame_h > 0 ? player.frame_h : kHeight;
+            size_t npx = (size_t)fw * (size_t)fh;
+            if (player.bgra.size() < npx) player.bgra.resize(npx, 0);
+            if (fw != cur_fw || fh != cur_fh) {  // 尺寸变了，重建 DIB 描述
+                cur_fw = fw;
+                cur_fh = fh;
+                player.bgra.assign(npx, 0);
+                bmi.bmiHeader.biWidth = fw;
+                bmi.bmiHeader.biHeight = -fh;
+            }
             // RGBA -> BGRA（GDI 32bpp BI_RGB 内存字节序 B,G,R,A）并显示最新一帧
             LARGE_INTEGER c0, c1, b0, b1;
             QueryPerformanceCounter(&c0);
-            for (size_t i = 0; i < n_pixels; ++i) {
-                const uint8_t* s = &frame.rgba[i * 4];
+            const uint8_t* src_px = frame.rgba.data();
+            size_t src_n = frame.rgba.size() / 4;
+            if (src_n > npx) src_n = npx;
+            for (size_t i = 0; i < src_n; ++i) {
+                const uint8_t* s = &src_px[i * 4];
                 player.bgra[i] = ((uint32_t)s[2]) | ((uint32_t)s[1] << 8) | ((uint32_t)s[0] << 16) |
                                  ((uint32_t)s[3] << 24);
             }
@@ -626,7 +961,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             RECT crc;
             GetClientRect(hwnd, &crc);
             SetStretchBltMode(hdc, COLORONCOLOR);
-            StretchDIBits(hdc, 0, 0, crc.right - crc.left, crc.bottom - crc.top, 0, 0, kWidth, kHeight,
+            StretchDIBits(hdc, 0, 0, crc.right - crc.left, crc.bottom - crc.top, 0, 0, fw, fh,
                           player.bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
             ReleaseDC(hwnd, hdc);
             QueryPerformanceCounter(&b1);
@@ -639,12 +974,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     timeEndPeriod(1);
     audio.close();
     g_player = nullptr;
-    std::printf("player exit: frames=%d steps=%llu audio=%s underruns=%d elapsed=%.2fs avg_step=%.2fms avg_conv=%.2fms avg_blit=%.2fms\n",
-                shown_frames, (unsigned long long)total_steps, audio.hwo ? "on" : "OFF", (int)audio.underruns,
-                elapsed_sec, shown_frames ? t_step * 1000.0 / shown_frames : 0.0,
+    std::printf("player exit: engine=%s frames=%d steps=%llu audio=%s underruns=%d elapsed=%.2fs avg_step=%.2fms avg_conv=%.2fms avg_blit=%.2fms\n",
+                engine_id.c_str(), shown_frames, (unsigned long long)total_steps, audio.hwo ? "on" : "OFF",
+                (int)audio.underruns, elapsed_sec,
+                shown_frames ? t_step * 1000.0 / shown_frames : 0.0,
                 shown_frames ? t_conv * 1000.0 / shown_frames : 0.0,
                 shown_frames ? t_blit * 1000.0 / shown_frames : 0.0);
-    if (shown_frames > 0) {
+    if (shown_frames > 0 && cmvs) {
         double n = (double)shown_frames;
         std::printf("  engine breakdown: vm=%.2fms events=%.2fms render=%.2fms mix=%.2fms\n", cmvs->prof_vm * 1000.0 / n,
                     cmvs->prof_events * 1000.0 / n, cmvs->prof_render * 1000.0 / n, cmvs->prof_mix * 1000.0 / n);
