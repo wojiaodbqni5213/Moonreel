@@ -2355,3 +2355,22 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 ### 4. 遗留 / 下一步
 - 通用模式暂不支持：视频音轨（mp4 的 AAC / ogv 的 Vorbis 均静音播放，仅有 ogg 背景音；也不支持 mkv/webm/avi/rmvb）、docx/pdf/zip/字幕（srt/ass）、更多图片格式（avif/tga/gif 动图）、GBK/Shift-JIS 中文/日文文本自动转码（目前只保留 ASCII 并清洗）、点击热点/缩放/旋转/多图拼贴、手动播放列表/目录切换、按脚本或文件名识别标题（当前标题=目录名）。
 - 其余长期项不变：音频（AAC/Vorbis 音轨）、Artemis `select` 跳 label、mw 头像淡入淡出/config 开关、按钮 hover/按下态、存档/履历/设置界面、ONS 英文硬拆行、KrkrZ/Hxv4 运行时、Codemagic IPA。
+
+
+## 76.17 修复 Codemagic iOS 构建失败（xcodebuild exit 65，2026-12-18）
+
+- 现象：Codemagic 应用 `6b21cf8e8cb3e895e2c9b5dd` 的 `ios-unsigned` 工作流在 `Build unsigned app`（xcodebuild）步骤失败（exit code 65）；最近失败构建 `6b25161b6ab779f54a43638c`。本会话环境无 `CM_TOKEN`，`api.codemagic.io` 无 token 返回 401，拿不到失败日志，按代码静态排查定位。
+- 根因（上次成功 iOS 构建 `b444988` 之后新增、此前从未在 iOS 编译过的部分）：
+  - `ios/project.yml` 的 `HEADER_SEARCH_PATHS` 只有 `core/include`、`ios/VGEmu`、`libwebp`；新增的 `core/src/mp4_video.cpp`（`#include "edge264.h"`）与 `core/src/ogv_video.cpp`（`<ogg/ogg.h>`、`<theora/codec.h>`、`<theora/theoradec.h>`）找不到头文件，直接编译失败。
+  - `sources` 里 `../core/third_party` 是整目录纳入，只排除了 `unrar/*.cpp`、`*.def`、`*.rc`、`**/Makefile.am`；edge264 是 unity build（`src/edge264.c` 内部 `#include` 其余 `edge264_bitstream.c` 等），其余 `edge264_*.c` 被单独编译会重复定义符号；`edge264_test.c` 依赖 `dlopen/SDL`、`edge264_validate_structs.c` 依赖 CBMC 的 `__CPROVER_POINTER_OFFSET`，在 iOS 上必然编译失败。
+- 修复（仅改 `ios/project.yml`，桌面构建/Makefile 不变）：
+  - `HEADER_SEARCH_PATHS` 追加 `$(SRCROOT)/../core/third_party/edge264`、`.../edge264/src`、`.../ogg/include`、`.../theora/include`、`.../theora/lib`。
+  - `../core/third_party` 的 excludes 增加 `"edge264/src/*.c"`，再单独加入 `- path: ../core/third_party/edge264/src/edge264.c`，并给该文件 `compilerFlags: "-std=gnu11 -flax-vector-conversions -Wno-override-init -w"`（对应上游 Makefile 的 CFLAGS，iPhone arm64 走 `__ARM_NEON` NEON 向量分支，需要 lax vector conversions）。
+  - `ogg/src` 只有 `bitwise.c`、`framing.c`，`theora/lib` 只有解码子集 13 个 `.c`（与 `core/Makefile` 的 `OGG_C`/`THEORA_C` 完全一致），整目录纳入即正确，无需额外排除。
+  - 顺手核对：自 `b444988` 起新增的 `core/src/*.cpp`（artemis/ons/tyrano/generic/hxv4/pfs/nsa/xp3/soft_surface/image_io/mp4_video/ogv_video 等）与 `ios/VGEmu/GlyphRaster.*`/`CoreBridge.mm` 的平台条件编译、标准头文件包含（启发式扫描脚本 `G:/VGEmuTmp/audit_inc.py` 无缺失）均未见 iOS 不兼容用法；`fsutil.cpp`/`xp3.cpp` 的 POSIX 分支（`opendir/readdir`、`fseeko/ftello`）在 iOS 可用。
+  - `ios/project.yml` 已用 PyYAML 解析校验（YAML ok），保持 LF。
+- 验证状态：**待重新跑 Codemagic 确认**。本会话无 `CM_TOKEN`，未能触发/读取日志；重启构建任选其一：
+  - Codemagic 控制台对 `wojiaodbqni5213/VGEmu` 的 `ios-unsigned` 工作流点 Start build（branch main）；或
+  - 环境变量设 `CM_TOKEN` 后 `python C:/Temp/cm_build.py build ios-unsigned` → `python C:/Temp/cm_build.py status <buildId>` → `python C:/Temp/cm_build.py log <buildId>`（失败日志写 `C:/Temp/cm_failed.log`）。
+  - 若仍有新报错，按 `log` 输出的 `error:` 行逐个补齐（优先怀疑 iOS clang/libc++ 对新增大文件的细节挑剔）。
+- 提醒：任何新增 `core/third_party` 的 C 库如果也是 unity build 或带测试/示例文件，必须在 `ios/project.yml` 的 excludes 中排除后再按单文件加入，并补对应 `HEADER_SEARCH_PATHS` 与编译选项，否则桌面 `make` 通过但 iOS 会挂。
