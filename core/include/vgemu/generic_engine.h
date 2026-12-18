@@ -1,12 +1,14 @@
 // VGEmu core — 通用引擎（Generic）：未识别出专用引擎时的兜底播放模式
-//   - 递归扫描目录里的图片（png/jpg/jpeg/bmp/webp）、文本（txt/md）、音频（ogg）
+//   - 递归扫描目录里的图片（png/jpg/jpeg/bmp/webp）、视频（mp4/m4v/ogv）、文本（txt/md）、音频（ogg）
 //   - 图片按路径顺序做成幻灯片（点击/确认键或自动推进，带淡入效果）
+//   - 视频场景按 fps 播放，播完自动进入下一场景（点击可跳过）
 //   - 文本文件按页显示（自动换行分页）；首个 ogg（优先 bgm/title 等）循环播放
 //   - 顶部信息条 + 底部进度条；probe 只在有可播放内容时给低分（<=20），永远让位于专用引擎
 #pragma once
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -21,10 +23,12 @@ struct GenericStats {
     int images_found = 0;    // 扫描到的图片数
     int images_loaded = 0;   // 成功解码的图片数（去重）
     int images_failed = 0;   // 解码失败数（去重）
+    int videos_found = 0;    // 扫描到的视频数（mp4/m4v/ogv）
+    int videos_played = 0;   // 成功打开的视频数
     int text_files = 0;      // 扫描到的文本文件数
     int text_pages = 0;      // 文本分页数
     int audio_files = 0;     // 扫描到的 ogg 数
-    int scenes = 0;          // 总场景数（图片 + 文本页）
+    int scenes = 0;          // 总场景数（图片 + 视频 + 文本页）
     int width = 0, height = 0;
     std::string title;
     std::string first_scene;
@@ -32,7 +36,8 @@ struct GenericStats {
 
 class GenericEngine : public IEngine {
 public:
-    GenericEngine() = default;
+    GenericEngine();
+    ~GenericEngine() override;
 
     const char* id() const override { return "generic"; }
     const char* display_name() const override { return "通用引擎 (Generic)"; }
@@ -54,15 +59,17 @@ public:
 private:
     struct Scene {
         bool is_text = false;
-        std::string rel;    // 图片或文本文件的相对路径
+        bool is_video = false;
+        std::string rel;    // 图片/视频/文本文件的相对路径
         std::string label;  // 显示用短名
         int page = 0;       // 文本页号
         std::string text;   // 文本页内容（已换行）
     };
     struct Scan {
-        std::vector<std::string> images, texts, audios;
+        std::vector<std::string> images, videos, texts, audios;
         bool truncated = false;
     };
+    struct VideoState;
     struct Bgm {
         OggPcm pcm;
         size_t pos = 0;
@@ -78,6 +85,8 @@ private:
     void build_text_scenes(const std::string& rel);
     void advance_scene(int delta);
     bool ensure_image(const std::string& rel);
+    bool ensure_video(const std::string& rel);
+    void pump_video();
     void pump_audio(AudioChunk& audio);
     void render(Frame& frame);
     const SoftGlyph* get_glyph(uint32_t cp, int size);
@@ -103,6 +112,7 @@ private:
     std::vector<std::string> img_cache_order_;
     std::map<std::string, bool> img_tried_;
     std::string cur_img_rel_;
+    std::unique_ptr<VideoState> video_;
 
     SoftGlyphRaster glyph_;
     std::map<uint64_t, SoftGlyph> glyph_cache_;

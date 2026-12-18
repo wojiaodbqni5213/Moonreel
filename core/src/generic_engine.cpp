@@ -8,6 +8,8 @@
 
 #include "vgemu/fsutil.h"
 #include "vgemu/image_io.h"
+#include "vgemu/mp4_video.h"
+#include "vgemu/ogv_video.h"
 
 namespace vgemu {
 
@@ -15,6 +17,7 @@ namespace {
 
 constexpr int kMaxDepth = 5;
 constexpr int kMaxImages = 400;
+constexpr int kMaxVideos = 16;
 constexpr int kMaxTexts = 16;
 constexpr int kMaxAudios = 16;
 constexpr int kMaxScenes = 520;
@@ -46,6 +49,25 @@ bool is_skip_dir(const std::string& lower) {
 
 }  // namespace
 
+// 视频播放状态（mp4/ogv 解码器只在当前场景是视频时持有）
+struct GenericEngine::VideoState {
+    enum Kind { MP4, OGV } kind = MP4;
+    std::unique_ptr<Mp4VideoFile> mp4;
+    std::unique_ptr<OgvVideoFile> ogv;
+    std::string rel;
+    int w = 0, h = 0;
+    double fps = 30.0;
+    double frame_ms = 33.3;
+    double accum_ms = 0.0;
+    bool ok = false;
+    bool finished = false;
+    int frames_decoded = 0;
+    Image frame;
+};
+
+GenericEngine::GenericEngine() = default;
+GenericEngine::~GenericEngine() = default;
+
 std::string GenericEngine::to_lower_ascii(std::string s) {
     for (auto& c : s)
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
@@ -61,6 +83,7 @@ void GenericEngine::scan_dir(const std::string& root, const std::string& rel, in
                              bool probe_mode) {
     if (depth > kMaxDepth) return;
     if ((int)out.images.size() >= (probe_mode ? 8 : kMaxImages) &&
+        (int)out.videos.size() >= (probe_mode ? 1 : kMaxVideos) &&
         (int)out.texts.size() >= (probe_mode ? 1 : kMaxTexts) &&
         (int)out.audios.size() >= (probe_mode ? 1 : kMaxAudios))
         return;
@@ -78,7 +101,9 @@ void GenericEngine::scan_dir(const std::string& root, const std::string& rel, in
         if (e.is_dir) {
             if (is_skip_dir(low)) continue;
             scan_dir(root, full_rel, depth + 1, out, probe_mode);
-            if (probe_mode && out.images.size() >= 4 && (!out.texts.empty() || !out.audios.empty())) return;
+            if (probe_mode && out.images.size() >= 4 &&
+                (!out.texts.empty() || !out.audios.empty() || !out.videos.empty()))
+                return;
             continue;
         }
         size_t dot = low.find_last_of('.');
@@ -90,6 +115,8 @@ void GenericEngine::scan_dir(const std::string& root, const std::string& rel, in
             if ((int)out.texts.size() < (probe_mode ? 4 : kMaxTexts)) out.texts.push_back(full_rel);
         } else if (ext == ".ogg") {
             if ((int)out.audios.size() < (probe_mode ? 4 : kMaxAudios)) out.audios.push_back(full_rel);
+        } else if (ext == ".mp4" || ext == ".m4v" || ext == ".ogv") {
+            if ((int)out.videos.size() < (probe_mode ? 4 : kMaxVideos)) out.videos.push_back(full_rel);
         }
     }
 }
@@ -98,11 +125,11 @@ int GenericEngine::probe(const GameSource& src) const {
     if (src.root.empty()) return 0;
     Scan sc;
     scan_dir(src.root, "", 0, sc, true);
-    if (sc.images.empty() && sc.texts.empty() && sc.audios.empty()) return 0;
+    if (sc.images.empty() && sc.texts.empty() && sc.audios.empty() && sc.videos.empty()) return 0;
     // 低分兜底：专用引擎（ons 40+/artemis 95 等）永远优先
     int score = 10;
     if ((int)sc.images.size() >= 4) score += 5;
-    if (!sc.texts.empty() || !sc.audios.empty()) score += 5;
+    if (!sc.texts.empty() || !sc.audios.empty() || !sc.videos.empty()) score += 5;
     return std::min(score, 20);
 }
 
@@ -261,6 +288,7 @@ bool GenericEngine::start(const GameSource& src, std::string* err) {
     img_cache_order_.clear();
     img_tried_.clear();
     cur_img_rel_.clear();
+    video_.reset();
     glyph_cache_.clear();
     bgm_ = Bgm{};
     scene_ = 0;
@@ -277,16 +305,18 @@ bool GenericEngine::start(const GameSource& src, std::string* err) {
     Scan sc;
     scan_dir(src_.root, "", 0, sc, false);
     std::sort(sc.images.begin(), sc.images.end());
+    std::sort(sc.videos.begin(), sc.videos.end());
     std::sort(sc.texts.begin(), sc.texts.end());
     std::sort(sc.audios.begin(), sc.audios.end());
     stats_.images_found = (int)sc.images.size();
+    stats_.videos_found = (int)sc.videos.size();
     stats_.text_files = (int)sc.texts.size();
     stats_.audio_files = (int)sc.audios.size();
-    log_line("scan: images=" + std::to_string(sc.images.size()) + " texts=" + std::to_string(sc.texts.size()) +
-             " audios=" + std::to_string(sc.audios.size()) + " root=" + src_.root +
-             (sc.truncated ? " (truncated)" : ""));
-    if (sc.images.empty() && sc.texts.empty() && sc.audios.empty()) {
-        err_ = "generic: no playable files (image / text / audio) in directory";
+    log_line("scan: images=" + std::to_string(sc.images.size()) + " videos=" + std::to_string(sc.videos.size()) +
+             " texts=" + std::to_string(sc.texts.size()) + " audios=" + std::to_string(sc.audios.size()) +
+             " root=" + src_.root + (sc.truncated ? " (truncated)" : ""));
+    if (sc.images.empty() && sc.texts.empty() && sc.audios.empty() && sc.videos.empty()) {
+        err_ = "generic: no playable files (image / video / text / audio) in directory";
         if (err) *err = err_;
         return false;
     }
@@ -307,11 +337,19 @@ bool GenericEngine::start(const GameSource& src, std::string* err) {
     }
     font_size_ = std::clamp(height_ / 25, 18, 44);
 
-    // 场景：图片在前、文本页在后
+    // 场景：图片在前、视频其次、文本页在后
     for (const auto& rel : sc.images) {
         if ((int)scenes_.size() >= kMaxScenes) break;
         Scene s;
         s.is_text = false;
+        s.rel = rel;
+        s.label = base_name(rel);
+        scenes_.push_back(std::move(s));
+    }
+    for (const auto& rel : sc.videos) {
+        if ((int)scenes_.size() >= kMaxScenes) break;
+        Scene s;
+        s.is_video = true;
         s.rel = rel;
         s.label = base_name(rel);
         scenes_.push_back(std::move(s));
@@ -358,11 +396,14 @@ bool GenericEngine::start(const GameSource& src, std::string* err) {
     running_ = true;
     log_line("generic: title=" + title_ + " scenes=" + std::to_string(scenes_.size()) + " canvas=" +
              std::to_string(width_) + "x" + std::to_string(height_));
-    int img_scenes = 0;
-    for (const auto& s : scenes_) if (!s.is_text) ++img_scenes;
+    int img_scenes = 0, vid_scenes = 0;
+    for (const auto& s : scenes_) {
+        if (s.is_video) ++vid_scenes;
+        else if (!s.is_text) ++img_scenes;
+    }
     status_ = "generic scenes=" + std::to_string(scenes_.size()) + " images=" + std::to_string(img_scenes) +
-              " text_pages=" + std::to_string(stats_.text_pages) + " texts=" + std::to_string(sc.texts.size()) +
-              " root=" + src_.root;
+              " videos=" + std::to_string(vid_scenes) + " text_pages=" + std::to_string(stats_.text_pages) +
+              " texts=" + std::to_string(sc.texts.size()) + " root=" + src_.root;
     return true;
 }
 
@@ -419,6 +460,81 @@ bool GenericEngine::ensure_image(const std::string& rel) {
     return true;
 }
 
+bool GenericEngine::ensure_video(const std::string& rel) {
+    if (video_ && video_->rel == rel) return video_->ok;
+    video_.reset(new VideoState());
+    video_->rel = rel;
+    std::vector<uint8_t> bytes;
+    if (!read_file_utf8(src_.root + "/" + rel, bytes) || bytes.empty()) {
+        log_line("video read fail: " + rel);
+        return false;
+    }
+    const std::string low = to_lower_ascii(rel);
+    const bool is_ogv = low.size() >= 4 && low.compare(low.size() - 4, 4, ".ogv") == 0;
+    const uint8_t* bgra = nullptr;
+    std::string verr;
+    if (is_ogv) {
+        video_->kind = VideoState::OGV;
+        video_->ogv.reset(new OgvVideoFile());
+        if (video_->ogv->open(bytes, &verr) && video_->ogv->decode_next()) {
+            bgra = video_->ogv->frame_bgra();
+            video_->w = video_->ogv->width();
+            video_->h = video_->ogv->height();
+            video_->fps = video_->ogv->fps() > 1.0 ? video_->ogv->fps() : 25.0;
+            video_->ok = bgra != nullptr && video_->w > 0 && video_->h > 0;
+        }
+    } else {
+        video_->kind = VideoState::MP4;
+        video_->mp4.reset(new Mp4VideoFile());
+        if (video_->mp4->open(bytes, &verr) && video_->mp4->decode_next()) {
+            bgra = video_->mp4->frame_bgra();
+            video_->w = video_->mp4->width();
+            video_->h = video_->mp4->height();
+            video_->fps = video_->mp4->fps() > 1.0 ? video_->mp4->fps() : 30.0;
+            video_->ok = bgra != nullptr && video_->w > 0 && video_->h > 0;
+        }
+    }
+    if (!video_->ok) {
+        log_line("video fail: " + rel + (verr.empty() ? std::string() : " (" + verr + ")"));
+        return false;
+    }
+    video_->frame_ms = 1000.0 / video_->fps;
+    video_->accum_ms = 0.0;
+    video_->frame.width = video_->w;
+    video_->frame.height = video_->h;
+    video_->frame.has_alpha = false;
+    video_->frame.bgra.assign(bgra, bgra + (size_t)video_->w * (size_t)video_->h * 4);
+    video_->frames_decoded = 1;
+    ++stats_.videos_played;
+    log_line("video: " + rel + " " + std::to_string(video_->w) + "x" + std::to_string(video_->h) + " @" +
+             std::to_string((int)(video_->fps + 0.5)) + "fps " + (is_ogv ? "ogv" : "mp4"));
+    return true;
+}
+
+void GenericEngine::pump_video() {
+    if (!video_ || !video_->ok || video_->finished) return;
+    // 固定按 60fps 步进累加时间（与 player 主循环一致）
+    video_->accum_ms += 1000.0 / 60.0;
+    if (video_->accum_ms < video_->frame_ms) return;
+    video_->accum_ms -= video_->frame_ms;
+    if (video_->accum_ms > video_->frame_ms * 2.0) video_->accum_ms = 0.0;
+    const uint8_t* bgra = nullptr;
+    if (video_->kind == VideoState::MP4) {
+        if (!video_->mp4->finished() && video_->mp4->decode_next()) bgra = video_->mp4->frame_bgra();
+        else video_->finished = true;
+    } else {
+        if (!video_->ogv->finished() && video_->ogv->decode_next()) bgra = video_->ogv->frame_bgra();
+        else video_->finished = true;
+    }
+    if (bgra && video_->w > 0 && video_->h > 0) {
+        video_->frame.width = video_->w;
+        video_->frame.height = video_->h;
+        video_->frame.has_alpha = false;
+        video_->frame.bgra.assign(bgra, bgra + (size_t)video_->w * (size_t)video_->h * 4);
+        ++video_->frames_decoded;
+    }
+}
+
 void GenericEngine::advance_scene(int delta) {
     if (scenes_.empty()) return;
     const int n = (int)scenes_.size();
@@ -426,6 +542,7 @@ void GenericEngine::advance_scene(int delta) {
     if (scene_ < 0) scene_ += n;
     fade_ = 0;
     auto_timer_ = 0;
+    video_.reset();
 }
 
 void GenericEngine::input(int action, bool down) {
@@ -462,18 +579,31 @@ void GenericEngine::pump_audio(AudioChunk& audio) {
 void GenericEngine::render(Frame& frame) {
     surface_.clear(13, 14, 20);
     const Scene& sc = scenes_[(size_t)std::clamp(scene_, 0, (int)scenes_.size() - 1)];
-    if (!sc.is_text) {
+    auto draw_contained = [&](const Image& img, uint8_t opacity) {
+        if (img.width <= 0 || img.height <= 0) return;
+        const double fx = (double)width_ / img.width, fy = (double)height_ / img.height;
+        const double f = std::min(fx, fy);
+        int dw = std::max(1, (int)(img.width * f));
+        int dh = std::max(1, (int)(img.height * f));
+        int dx = (width_ - dw) / 2, dy = (height_ - dh) / 2;
+        surface_.blit_bgra_scaled(img, dx, dy, dw, dh, opacity);
+    };
+    if (sc.is_video) {
+        if (video_ && video_->rel == sc.rel && video_->ok && video_->frame.width > 0) {
+            draw_contained(video_->frame, 255);
+        } else if (glyph_) {
+            SoftTextStyle st;
+            st.size = font_size_;
+            st.r = 200; st.g = 200; st.b = 208;
+            st.shadow = true;
+            soft_draw_text(surface_, glyph_, "无法解码视频: " + sc.rel, 60, height_ / 2 - font_size_, width_ - 120,
+                           st, 2);
+        }
+    } else if (!sc.is_text) {
         if (ensure_image(sc.rel)) {
             const Image& img = img_cache_[sc.rel];
-            if (img.width > 0 && img.height > 0) {
-                const double fx = (double)width_ / img.width, fy = (double)height_ / img.height;
-                const double f = std::min(fx, fy);
-                int dw = std::max(1, (int)(img.width * f));
-                int dh = std::max(1, (int)(img.height * f));
-                int dx = (width_ - dw) / 2, dy = (height_ - dh) / 2;
-                const uint8_t op = (uint8_t)std::clamp(255 * fade_ / kFadeFrames, 0, 255);
-                surface_.blit_bgra_scaled(img, dx, dy, dw, dh, op);
-            }
+            const uint8_t op = (uint8_t)std::clamp(255 * fade_ / kFadeFrames, 0, 255);
+            draw_contained(img, op);
         } else if (glyph_) {
             SoftTextStyle st;
             st.size = font_size_;
@@ -555,12 +685,19 @@ bool GenericEngine::step(Frame& frame, AudioChunk& audio) {
         return false;
     }
     const Scene& sc = scenes_[(size_t)std::clamp(scene_, 0, (int)scenes_.size() - 1)];
-    if (auto_click_) {
+    if (sc.is_video) {
+        if (!video_ || video_->rel != sc.rel) ensure_video(sc.rel);
+        pump_video();
+    }
+    if (auto_click_ && !sc.is_video) {
         const int interval = sc.is_text ? 240 : auto_interval_;
         if (++auto_timer_ >= interval) advance_scene(1);
     }
     render(frame);
     pump_audio(audio);
+    if (sc.is_video && scenes_.size() > 1 && (!video_ || !video_->ok || video_->finished)) {
+        advance_scene(1);  // 视频播完/解码失败自动进入下一场景
+    }
     status_ = "generic scene=" + std::to_string(scene_ + 1) + "/" + std::to_string(scenes_.size()) +
               " loaded=" + std::to_string(stats_.images_loaded) + " failed=" + std::to_string(stats_.images_failed);
     return true;

@@ -550,9 +550,9 @@ static int run_generic_engine(const std::string& dir, int frames, const std::str
     const auto& st = ge->stats();
     std::printf("frames=%d size=%dx%d exited=%d distinct=%d max_nonblack=%.3f\n",
                 ran, f.width, f.height, (int)ge->exited(), distinct, best_ratio);
-    std::printf("stats: images_found=%d images_loaded=%d images_failed=%d text_files=%d text_pages=%d audio_files=%d scenes=%d title=%s first=%s\n",
-                st.images_found, st.images_loaded, st.images_failed, st.text_files, st.text_pages,
-                st.audio_files, st.scenes, st.title.c_str(), st.first_scene.c_str());
+    std::printf("stats: images_found=%d images_loaded=%d images_failed=%d videos_found=%d videos_played=%d text_files=%d text_pages=%d audio_files=%d scenes=%d title=%s first=%s\n",
+                st.images_found, st.images_loaded, st.images_failed, st.videos_found, st.videos_played,
+                st.text_files, st.text_pages, st.audio_files, st.scenes, st.title.c_str(), st.first_scene.c_str());
     if (!out.empty() && ran > 0) {
         Frame sf = scale_frame_maxw(f, maxw);
         if (!write_png(out, sf)) { std::printf("write png failed: %s\n", out.c_str()); return 1; }

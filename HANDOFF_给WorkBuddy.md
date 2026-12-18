@@ -2319,19 +2319,19 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
   - 已在 `.git/config` 添加 `origin = https://github.com/wojiaodbqni5213/VGEmu.git`；凭据沿用 Windows 凭据管理器里的 `git:https://github.com`（wojiaodbqni5213）。
 
 
-## 76.16 通用引擎（Generic 兜底播放模式，2026-12-18）
+## 76.16 通用引擎（Generic 兜底播放模式 + 视频场景，2026-12-18）
 
 - 背景：用户提出「加通用引擎模式」，在 AI 推荐的两个方案里选了 ①「未知/不支持格式的兜底通用引擎（按目录结构自动探测图片/文本/音频来播放，保证能跑起来）」。目标是：任何目录只要里面有能看/能听的内容，VGEmu 都能退到通用模式播放，不再因为引擎不认识而直接失败；同时绝不抢专用引擎。
 
 ### 1. 设计
 - 注册：`core/src/generic_engine.cpp` 末尾 `REGISTER_ENGINE(GenericEngine, "generic", "通用引擎 (Generic)")`，编译期静态注册自动生效；`vgtest engines`、`library.cpp` 的 `probe_dir`、iOS `CoreBridge.mm` 的 `initWithRoot` 遍历 `EngineRegistry::ids()` 都会自动包含。
-- probe（永远 <=20，专用引擎优先）：无内容 0；否则 10 +（图片>=4 再加 5）+（有文本或音频再加 5），`std::min(score, 20)`。实测：`generic_smoke` 15；`ons_template` generic 20 vs ons 43；`tyrano_official` generic 15 vs tyrano 95；真实「罚抄」generic 15 vs ons 78；Artemis「世界末日陨落之星」generic 0 vs artemis 95。均选专用引擎。
-- 扫描：`fsutil.h/.cpp` 新增跨平台 `DirEntry{name,is_dir}` 与 `list_dir_utf8(dir, out)`（Windows `FindFirstFileW` + UTF-8 转换，POSIX `opendir/readdir + stat`）。`GenericEngine::scan_dir` 递归深度<=5，跳过 `__macosx/node_modules/.git/save/core/build/win32/...` 与 `.` 开头项，按名排序；分类：图片 png/jpg/jpeg/bmp/webp（上限 400）、文本 txt/md（上限 16，取前 4 个生成场景）、音频 ogg（上限 16）；总场景上限 520；probe 模式只探浅层/少量文件。
+- probe（永远 <=20，专用引擎优先）：无内容 0；否则 10 +（图片>=4 再加 5）+（有文本/音频/视频再加 5），`std::min(score, 20)`。实测：`generic_smoke` 15；`ons_template` generic 20 vs ons 43；`tyrano_official` generic 15 vs tyrano 95；真实「罚抄」generic 15 vs ons 78；Artemis「世界末日陨落之星」generic 0 vs artemis 95。均选专用引擎。
+- 扫描：`fsutil.h/.cpp` 新增跨平台 `DirEntry{name,is_dir}` 与 `list_dir_utf8(dir, out)`（Windows `FindFirstFileW` + UTF-8 转换，POSIX `opendir/readdir + stat`）。`GenericEngine::scan_dir` 递归深度<=5，跳过 `__macosx/node_modules/.git/save/core/build/win32/...` 与 `.` 开头项，按名排序；分类：图片 png/jpg/jpeg/bmp/webp（上限 400）、视频 mp4/m4v/ogv（上限 16）、文本 txt/md（上限 16，取前 4 个生成场景）、音频 ogg（上限 16）；总场景上限 520；probe 模式只探浅层/少量文件。
 - 画布：按首张可解码图片的尺寸，超过 1920x1080 等比缩小，小于 640x360 回退 1280x720；`font_size = clamp(height/25, 18, 44)`；`surface_.reset(width_, height_)`。
-- 场景：图片场景在前（按相对路径排序），文本页在后。文本解码 `decode_text`：UTF-8 BOM、UTF-16LE/BE（含代理对）、其余按 UTF-8 校验并清洗非法字节（GBK/Shift-JIS 至少保留 ASCII 与换行）；512KB 截断；`soft_wrap_text` 自动换行、合并连续空行、去行尾 `\r`/空白；每页行数 `(height-160)/line_h`。
-- 渲染：背景 `(13,14,20)`；图片场景 `ensure_image` 解码（LRU 缓存 3 张，失败记 `images_failed` 并显示「无法解码图片: rel」），contain 等比缩放居中，14 帧淡入（`opacity=255*fade_/14`）；文本页 margin 96/64、顶部 76、行高 `max(size+8, size*1.5)`；顶部信息条 44px（alpha 185）「通用模式 | 标题 | i/N | 文件名」；底部操作提示条 + 最底部 4px 进度条。
+- 场景：图片场景在前（按相对路径排序），视频场景其次，文本页在后。视频场景 `is_video=true`，首次进入时 `ensure_video` 读文件：`.mp4/.m4v` 走 `Mp4VideoFile`、`.ogv` 走 `OgvVideoFile`，解码首帧后保存尺寸/fps/首帧，日志 `video: <rel> WxH @Nfps mp4|ogv`（失败 `video fail: <rel>`）；`pump_video` 按 60fps 固定步进累加时间，每到 `1000/fps` ms 解一帧（一次最多追一帧防卡顿）；播完/解码失败时 `advance_scene(1)` 自动进入下一场景（单场景目录停在最后一帧）；切场景 `advance_scene` 会释放解码器（`video_.reset()`）。文本解码 `decode_text`：UTF-8 BOM、UTF-16LE/BE（含代理对）、其余按 UTF-8 校验并清洗非法字节（GBK/Shift-JIS 至少保留 ASCII 与换行）；512KB 截断；`soft_wrap_text` 自动换行、合并连续空行、去行尾 `\r`/空白；每页行数 `(height-160)/line_h`。
+- 渲染：背景 `(13,14,20)`；图片场景 `ensure_image` 解码（LRU 缓存 3 张，失败记 `images_failed` 并显示「无法解码图片: rel」），contain 等比缩放居中，14 帧淡入（`opacity=255*fade_/14`）；视频场景把当前解码帧按同样 contain 缩放居中直接满不透明输出（不淡入），打不开显示「无法解码视频: rel」；文本页 margin 96/64、顶部 76、行高 `max(size+8, size*1.5)`；顶部信息条 44px（alpha 185）「通用模式 | 标题 | i/N | 文件名」；底部操作提示条 + 最底部 4px 进度条。
   - 踩坑（已修）：首版底部提示 `hint.size=18`、x=`width-470`、max_lines=1，在 800x600 画布上文本右侧被裁成「… 返回 · Ctrl」且贴到最底边；改为按宽度选文案/字号（<1000 用短文案 15 号，>=1200 18 号），加半透明底条，估算文本宽度后水平居中，排在进度条上方。
-- 输入/交互：`input` 收到 down 时：action 0（确认/点击）与 3（下/滚轮下）→ 下一场景；action 1（取消/右键）与 2（上/滚轮上）→ 上一场景；首尾循环；`set_auto_click(true)`（player 里按住 Ctrl → action 8）自动推进（图片 150 帧、文本 240 帧）；鼠标/触屏点击经 player `pointer_button` → `input(0)` 切换，`set_pointer` 记录坐标（当前未做热点）。
+- 输入/交互：`input` 收到 down 时：action 0（确认/点击）与 3（下/滚轮下）→ 下一场景；action 1（取消/右键）与 2（上/滚轮上）→ 上一场景；首尾循环；`set_auto_click(true)`（player 里按住 Ctrl → action 8）自动推进（图片 150 帧、文本 240 帧；视频场景按自身 fps 播完自动切换，不受 auto 计时影响）；视频播放中任意点击/方向键直接切场景（跳过）；鼠标/触屏点击经 player `pointer_button` → `input(0)` 切换，`set_pointer` 记录坐标（当前未做热点）。
 - 音频：`start` 里选第一个名字含 bgm/title/theme/main 的 ogg（否则第一个）`decode_ogg`；`pump_audio` 每帧 16ms、2ch 交错、到结尾循环（单声道复制到左右）。
 
 ### 2. 接入改动
@@ -2339,16 +2339,19 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - `core/tests/test_core.cpp`：新增 `generic-run <dir> [--frames= --auto --out= --shot= --click= --maxw=]` 与 `generic-smoke <dir>`（360 帧自动推进；断言跑满帧数、图片至少解码 1 张、失败 0、场景>=2、max_nonblack>=0.2、distinct>=2，否则 SMOKE FAIL），usage 增两行。
 - `core/tools/player_win32.cpp`：include `vgemu/generic_engine.h`；自动选择 `order[] = {"cmvs","artemis","ons","tyrano","krkr","generic"}`（generic 垫底），`best<=0` 回退从 `cmvs` 改 `generic`；`generic->set_glyph_raster(make_unicode_glyph_raster())`；Ctrl(action 8) 分支加 `set_auto_click(down)`；`exited` 链加 generic。
 - iOS：`ios/VGEmu/CoreBridge.mm` 加 `GenericEngine *_generic`，注入 `make_ios_soft_glyph_raster()`，处理 auto_click=false / exited / setPointer / pressAction；`ios/VGEmu/LibraryView.swift` 加 `generic → 「通用模式」` 名称与灰蓝色 tint。
-- 样例：新增 `core/tests/generic_smoke/`（`images/01..03.jpg` 800x600 来自 ONS 开源 Demo Game 背景、`text/story.txt` 1693B 中文多段、`audio/bgm_title.ogg` 4295B 来自 TyranoScript 开源素材）；`out/net/regress_s767.sh` 追加 `generic-smoke` / `generic-run` 两项。
+- 样例：新增 `core/tests/generic_smoke/`（`images/01..03.jpg` 800x600 来自 ONS 开源 Demo Game 背景、`text/story.txt` 1693B 中文多段、`audio/bgm_title.ogg` 4295B 来自 TyranoScript 开源素材）；`out/net/regress_s767.sh` 追加 `generic-smoke` / `generic-run` 两项。视频功能用本地素材单独验证（`G:/VGEmuTmp/gen_video/clip.mp4` 取自 Artemis 过场 `movie/y485tcj2.dat` 15.6MB；`G:/VGEmuTmp/gen_ogv/clip2.ogv` 取自 Artemis 的 `image/anime/*.ogv` 2.4MB），因体积大未入库。
 
 ### 3. 验证（全部通过）
-- `vgtest generic-smoke core/tests/generic_smoke`：`engine=generic probe=15`、`STARTUP OK generic scenes=6 images=3 text_pages=3 texts=1`、`frames=360 size=800x600 exited=0 distinct=45 max_nonblack=0.998`、`stats: images_found=3 images_loaded=3 images_failed=0 text_files=1 text_pages=3 audio_files=1 scenes=6 title=generic_smoke first=images/01.jpg`、`SMOKE OK`。
+- `vgtest generic-smoke core/tests/generic_smoke`：`engine=generic probe=15`、`STARTUP OK generic scenes=6 images=3 text_pages=3 texts=1`、`frames=360 size=800x600 exited=0 distinct=45 max_nonblack=0.998`、`stats: images_found=3 images_loaded=3 images_failed=0 videos_found=0 videos_played=0 text_files=1 text_pages=3 audio_files=1 scenes=6 title=generic_smoke first=images/01.jpg`、`SMOKE OK`。
 - `vgtest generic-run … --frames=760 --auto`：`distinct=47 max_nonblack=0.998`；截图核对 `G:/VGEmuTmp/art_gen/`：`v_img1.png`（图片完整居中、顶部信息条「通用模式 | generic_smoke | 1/6 | 01.jpg」、底部提示条居中「点击/确认切换 · 滚轮/取消返回 · Ctrl 自动」+ 进度条）、`v_text1.png`/`v_text2.png`（中文正文自动换行分页、页码 4/6、5/6，第三页含 ASCII/符号混排）、`v_img2.png`。
 - `vgplayer.exe G:/VGEmu/core/tests/generic_smoke --seconds=2`：日志 `[auto] pick engine=generic (probe=15)`、`player exit: engine=generic frames=125 … elapsed=2.00s`、退出码 0；`--engine=generic` 同样 0。
+- 视频场景验证（本地素材，`--auto`）：
+  - mp4：`generic-run G:/VGEmuTmp/gen_video --frames=420 --auto` → `scenes=3 images=1 videos=2`、`video: clip.mp4 1920x1080 @60fps mp4`、`frames=420 size=800x600 distinct=186 max_nonblack=0.996`；截图 `art_gen/v_mp4a.png`（影片白场）/`v_mp4b.png`（蓝天白云画面，边缘留有 800x600 contain 黑边）。
+  - ogv：`generic-run G:/VGEmuTmp/gen_ogv --frames=640 --auto` → `video: clip2.ogv 1920x1080 @30fps ogv`、`distinct=137 max_nonblack=0.996`；`v_ogv2.png`（红色光点动画帧 2/2）、`v_ogv3.png`（播完自动回到 1/2 pic.jpg 图片场景，videos_played=2 说明绕回后再次打开）。
 - `bash out/net/regress_s767.sh` 全通过（退出码 0；krkr/ons/tyrano smoke、hxv4、plain xp3、tjs-run、pfs-info、probe artemis 95 / ons 78、generic-smoke/run；完整日志 `G:/VGEmuTmp/regress_7616.log`）。
 - 构建：`make -j4 all` → `build/vgtest.exe`、`build/vgplayer.exe` 成功（仅既有 warning）。
 - 同步：本次提交 `d8d38a0 feat(generic): fallback generic engine + cross-platform list_dir_utf8 + smoke (section 76.16)` 已直接 `git push origin main` 到 `wojiaodbqni5213/VGEmu`（d8d38a00634411b952ff361585eb624133828eaa	refs/heads/main 校验为 d8d38a0）；本次 DNS 解析恢复正常，未再使用 18444 CONNECT 代理（旧 IP 20.27.177.113 已不可达，`nslookup github.com` 给出 20.247.166.64）。
 
 ### 4. 遗留 / 下一步
-- 通用模式暂不支持：视频（mp4/ogv）直接当场景、docx/pdf/zip/字幕（srt/ass）、更多图片格式（avif/tga/gif 动图）、GBK/Shift-JIS 中文/日文文本自动转码（目前只保留 ASCII 并清洗）、点击热点/缩放/旋转/多图拼贴、手动播放列表/目录切换、按脚本或文件名识别标题（当前标题=目录名）。
+- 通用模式暂不支持：视频音轨（mp4 的 AAC / ogv 的 Vorbis 均静音播放，仅有 ogg 背景音；也不支持 mkv/webm/avi/rmvb）、docx/pdf/zip/字幕（srt/ass）、更多图片格式（avif/tga/gif 动图）、GBK/Shift-JIS 中文/日文文本自动转码（目前只保留 ASCII 并清洗）、点击热点/缩放/旋转/多图拼贴、手动播放列表/目录切换、按脚本或文件名识别标题（当前标题=目录名）。
 - 其余长期项不变：音频（AAC/Vorbis 音轨）、Artemis `select` 跳 label、mw 头像淡入淡出/config 开关、按钮 hover/按下态、存档/履历/设置界面、ONS 英文硬拆行、KrkrZ/Hxv4 运行时、Codemagic IPA。
