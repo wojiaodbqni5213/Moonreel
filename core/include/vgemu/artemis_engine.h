@@ -46,7 +46,7 @@ struct ArtemisStats {
 
 // 极简 Lua 值（解析 .ast / .tbl 的表构造式）
 struct LuaVal {
-    enum Type { Nil, Bool, Num, Str, Table } type = Nil;
+    enum Type { None, Bool, Num, Str, Table } type = None;
     bool b = false;
     double num = 0;
     std::string s;
@@ -72,6 +72,7 @@ public:
     bool start(const GameSource& src, std::string* err) override;
     bool step(Frame& frame, AudioChunk& audio) override;
     void input(int action, bool down) override;
+    void set_pointer(int x, int y) override;
     std::string last_error() const override { return err_; }
 
     void set_glyph_raster(SoftGlyphRaster r) { glyph_ = std::move(r); }
@@ -223,7 +224,6 @@ private:
     void on_ui_exec(const std::string& exec);
     void fade_out_mw_face();                       // 开始头像淡出（仍绘制旧头像直到透明）
     void draw_mw_face();                           // 按当前 alpha 绘制对话框头像
-    void set_pointer(int x, int y) override;
     bool load_bg(const Cmd& c);
     bool load_fg(const Cmd& c);
     // 新版（iMel / list_android.tbl + pa/ja UI + PNG comment 定位）

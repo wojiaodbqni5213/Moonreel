@@ -122,7 +122,7 @@ struct LuaParser {
             v = LuaVal{};
             if (id == "true") { v.type = LuaVal::Bool; v.b = true; }
             else if (id == "false") { v.type = LuaVal::Bool; v.b = false; }
-            else if (id == "nil") { v.type = LuaVal::Nil; }
+            else if (id == "nil") { v.type = LuaVal::None; }
             else { v.type = LuaVal::Str; v.s = id; }
             return true;
         }
