@@ -34,8 +34,10 @@ targets:
     type: application
     dependencies:
       - package: PLzmaSDK
-        # 静态链接 PLzmaSDK：避免 @rpath/PLzmaSDK-Dynamic.framework 未嵌入导致 iPad 启动 dyld 崩溃
-        product: PLzmaSDK-Static
+        product: PLzmaSDK-Dynamic
+        # 必须嵌入 Frameworks/：主程序以 @rpath/PLzmaSDK-Dynamic.framework 链接该动态库，
+        # 未嵌入时 iOS 启动阶段 dyld 报 Library not loaded 并闪退（iPad .ips 已确认）
+        embed: true
     platform: iOS
     sources:
       - path: VGEmu
