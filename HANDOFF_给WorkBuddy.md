@@ -2776,3 +2776,19 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - PASS（数据层完整）：E 盘 罚抄_PLUS（Scene.chs 160/160、110 场景差异、Gameexe 1074 条）；D:/甘神様の恋祭 overlay 审计（生效 368 条、read-all 368/368、unused=0；但引擎运行仍 FAIL，未出画面）；虜ノ旋律/虜ノ鎖 数据层（生效 1245 条、read-all 1245/1245；运行仅到达部分脚本）；Rance4/5D/4.1/4.2 中文数据覆盖统计（FM/MIDI 不渲染、字体走平台）。
 - PARTIAL（有缺口，不得算已适配）：終のステラ（80 张菜单/画廊 `.chs` 与 19 个视频未使用）；在月/月彼 SSR（EVB 封装汉化 exe 未解包 → 日文原版）；BGI D:/dgg（无外部补丁；内置 OTF/`._bsi` 未消费；缺 `._bp` VM → 不可玩）；PAC 5 作（patch.pac/loose 覆盖正确；缺 SCRIPT.SRC VM/正文/存档；二进制注入补丁未支持）；Rance01/03/08/09/10（GUI/解析缺口）与 krkr 4 作（运行时阻塞未解、EVB detected-only、ATRI 未启动）；CMVS 补丁未条目级审计、FD 自循环 text_log=0；ONS 罚抄未适配。
 - 下一轮优先缺口：EVB 容器实际解包接入（在月/月彼 SSR 汉化、献神中文）、BGI `._bp` VM、PAC SCRIPT.SRC Sv20 VM、krkr 4 作 `on void` 运行时、System4 GUI 类补齐。
+
+## 80. iPad 启动闪退修复（2026-12-20，commit `010a77a`）
+
+- **现象**：用户在 iPad（iPad16,4，iPadOS 27.2.1 / 24B156）验证第四轮桌面 IPA（commit `29e81f3`，Codemagic `6b26e2ddd266d0f7e677fcd9`，2,609,442 B）时，App 启动即闪退。
+- **证据（用户提供的 `.ips`：`C:\Users\我叫对不起你\Desktop\新建文件夹 (3)\VGEmu-2026-12-20-033130.ips`）**：
+  - `exception`: `EXC_CRASH / SIGABRT`；`termination`: `namespace DYLD, indicator "Library missing"`, `details: "(terminated at launch; ignore backtrace)"`；
+  - `reasons`: `Library not loaded: @rpath/PLzmaSDK-Dynamic.framework/PLzmaSDK-Dynamic`，`Referenced from: .../VGEmu.app/VGEmu`，`Reason: tried: ... VGEmu.app/Frameworks/PLzmaSDK-Dynamic.framework/PLzmaSDK-Dynamic (no such file), ...`；
+  - 崩溃线程 0 全在 dyld（`dyld4::prepare` / `halt` / `abort_with_payload`），发生在 `main()` 之前。
+- **静态复核根因**：解析 r4 IPA 的 Mach-O 加载命令，主程序 `LC_LOAD_DYLIB` 含 `@rpath/PLzmaSDK-Dynamic.framework/PLzmaSDK-Dynamic`（`LayeredImport.swift` 使用 `PLzmaSDK.Decoder/InStream/OutStream`），`LC_RPATH` 为 `/usr/lib/swift`、`@executable_path/Frameworks`；但 IPA 中 `Payload/VGEmu.app/` 下**没有任何 `Frameworks/`**（r3 备份 IPA 同样缺失，说明该缺陷在引入 PLzmaSDK 动态依赖时即存在）。根因：`ios/project.yml` 声明 `product: PLzmaSDK-Dynamic` 时未设置 `embed: true`，XcodeGen 只链接、不生成 Embed Frameworks 拷贝阶段。
+- **修复尝试与最终方案**：
+  1. 先尝试改静态产品 `PLzmaSDK-Static`（commit `e3ee7c9`）→ Codemagic `6b26ed8ff4a53d37b6b56ef2` 链接失败：`duplicate symbol _Ppmd7z_DecodeSymbol/_XzUnpacker_Code/_Crc64GenerateTable/...`——静态 PLzmaSDK 自带 LZMA SDK 与仓库 `core/third_party/lzma` 已编译对象冲突，弃用（保留在历史中）。
+  2. **最终修复（commit `010a77a`）**：`ios/project.yml` 恢复 `product: PLzmaSDK-Dynamic` 并加 `embed: true`（并注释说明原因）。Codemagic `ios-unsigned` build **`6b26efab89cc275734b1c9f7`** 全 action success（commit `010a77a686f17a9989ab9c5e66e5bc87a8a5537f`；日志 `G:/VGEmuTmp/lead/cm_{trigger_fix2,status_fix2}.json`、`cm_buildlog_fix1.txt`）。
+- **新 IPA 静态审计（Windows 侧，通过）**：`VGEmu-unsigned.ipa` 2,991,337 B，md5 `e9b7276aece1f429df909f4051e14f31`，zip `testzip()` 通过；`Payload/VGEmu.app/VGEmu` 8,169,120 B；新增 `Payload/VGEmu.app/Frameworks/PLzmaSDK-Dynamic.framework/PLzmaSDK-Dynamic`（1,080,048 B，Mach-O 64 `0xfeedfacf`，cputype `0x0100000c` arm64）与 `Info.plist`（767 B）；`PLzmaSDK_PLzmaSDK.bundle` 仍在；主程序 `LC_LOAD_DYLIB` 含 `@rpath/PLzmaSDK-Dynamic.framework/PLzmaSDK-Dynamic` 与 `/usr/lib/libiconv.2.dylib`（系统库），`LC_RPATH` 含 `@executable_path/Frameworks`，与嵌入路径对应；`Info.plist`：`CFBundleIdentifier com.vgemu.app`、`CFBundleExecutable VGEmu`、`MinimumOSVersion 16.0`、`CFBundleLocalizations [zh-Hans]`、iPad 四方向。
+- **桌面替换**：旧桌面 IPA（r4 崩溃包 2,609,442 B）备份至 `G:/VGEmuTmp/lead/backup/VGEmu-unsigned.old-r4-crash-20261220-0515.ipa`；`C:\Users\我叫对不起你\Desktop\VGEmu-unsigned.ipa` 已替换为修复包（md5 一致；本机副本 `G:/VGEmuTmp/lead/VGEmu-unsigned.r5fix.ipa` / `VGEmu-unsigned.new.ipa`）。
+- **待用户真机复验**：在 iPad 安装新包确认可进入游戏库/设置/启动游戏；若仍异常，请再提供新的 `.ips`。
+- 团队清理：`vgemu-squad4` 已 `TeamDelete` 清理完成；第五轮新团队 `vgemu-squad5` 已获批启动（§81）。
