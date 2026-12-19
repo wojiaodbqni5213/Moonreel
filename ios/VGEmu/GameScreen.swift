@@ -589,7 +589,7 @@ final class GameMTKView: MTKView {
             // 垂直滑动 = 滚轮（翻页 / 推进）：上滑（dy<0）= 向下滚（下一页）；下滑 = 向上滚（上一页）
             let notches = max(1, min(5, Int(dist / 70)))
             for _ in 0..<notches {
-                controller?.wheel(up: dy > 0)
+                controller?.wheel(dy > 0)
             }
         } else if adx > ady * 1.25 {
             // 水平滑动 = 菜单 / 取消（右键）
