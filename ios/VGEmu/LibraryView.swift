@@ -275,7 +275,8 @@ final class LibraryModel: ObservableObject {
         for game in out {
             let audit = patchInfo[game.root] ?? PatchInventory(entries: [])
             let names = audit.entries.prefix(24).map { "\($0.kind):\($0.path)@\($0.priority)" }.joined(separator: ",")
-            VGLog.write("patch-scan title=\(game.title) root=\(game.root) total=\(audit.entries.count) files=\(names.isEmpty ? \"none\" : names)")
+            let namesText = names.isEmpty ? "none" : names
+            VGLog.write("patch-scan title=\(game.title) root=\(game.root) total=\(audit.entries.count) files=\(namesText)")
         }
     }
 
