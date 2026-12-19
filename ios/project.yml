@@ -137,3 +137,4 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.vgemu.app
         PRODUCT_NAME: VGEmu
         SWIFT_OBJC_BRIDGING_HEADER: "$(SRCROOT)/VGEmu/VGEmu-Bridging-Header.h"
+        OTHER_LDFLAGS: "$(inherited) -liconv"
