@@ -1,17 +1,22 @@
 // VGEmu — Siglus 验收/演示 harness（纯 core API，不依赖 Win32 窗口）
 //
+// 两种模式：
+//  A) 回归模式（默认，不带 --frames）：旧 Rewrite+ 流程 —— 标题 → 确认进入正文 → 同句对白切换字体像素差
+//     → 逐次确认最多 --max-confirms 次，输出每句对白/背景/立绘/BGM 变化与旧版 summary。
+//  B) 帧驱动自动模式（--frames N）：标题截图 → 确认进入正文 → set_auto_click(true) 自动推进 N 帧
+//     （新 ABI 游戏默认开启逐字显示），统计 texts/bg/sprite/cg/bgm/scene/distinct，并按 --shot=N:path 截图。
+//
 // 编译（Git Bash）：
 //   export PATH=/g/dev/w64devkit/bin:$PATH
-//   g++ -std=c++17 -O2 -I G:/VGEmu/core/include -c G:/VGEmu/core/src/siglus_format.cpp -o G:/VGEmuTmp/build_siglus/siglus_format.o
-//   g++ -std=c++17 -O2 -I G:/VGEmu/core/include -c G:/VGEmu/core/src/siglus_engine.cpp -o G:/VGEmuTmp/build_siglus/siglus_engine.o
-//   g++ -std=c++17 -O2 -I G:/VGEmu/core/include -c G:/VGEmu/core/tests/harness_siglus.cpp -o G:/VGEmuTmp/build_siglus/harness_siglus.o
-//   g++ -std=c++17 -O2 -I G:/VGEmu/core/include G:/VGEmuTmp/build_siglus/siglus_format.o G:/VGEmuTmp/build_siglus/siglus_engine.o \
-//       G:/VGEmuTmp/build_siglus/harness_siglus.o G:/VGEmu/core/build/engine.o G:/VGEmu/core/build/fsutil.o \
-//       G:/VGEmu/core/build/audio.o G:/VGEmu/core/build/stb_vorbis.o G:/VGEmu/core/build/jpeg.o G:/VGEmu/core/build/soft_surface.o \
-//       -o G:/VGEmuTmp/build_siglus/harness_siglus.exe -lgdi32 -lpowrprof
-// 运行：
-//   G:/VGEmuTmp/build_siglus/harness_siglus.exe --out G:/VGEmuTmp/siglus > G:/VGEmuTmp/siglus/v2_harness.log 2>&1
-//   可选: --root <游戏目录> --font <字体名> --max-confirms N
+//   cd /g/VGEmu/core && make -j8 BUILD=/g/VGEmuTmp/build_siglus all
+//   # harness 不加入 vgplayer/vgtest；单独链接：
+//   g++ -std=c++17 -O2 -I include tests/harness_siglus.cpp G:/VGEmuTmp/build_siglus/siglus_format.o \
+//       G:/VGEmuTmp/build_siglus/siglus_engine.o G:/VGEmuTmp/build_siglus/engine.o G:/VGEmuTmp/build_siglus/fsutil.o \
+//       G:/VGEmuTmp/build_siglus/audio.o G:/VGEmuTmp/build_siglus/stb_vorbis.o G:/VGEmuTmp/build_siglus/jpeg.o \
+//       G:/VGEmuTmp/build_siglus/soft_surface.o G:/VGEmuTmp/build_siglus/pb3.o -o G:/VGEmuTmp/build_siglus/harness_siglus.exe -lgdi32 -lpowrprof
+// 运行示例：
+//   harness_siglus.exe --root <游戏目录> --out <输出目录> --frames 900 --shot=120:shots/a.png
+//   harness_siglus.exe --root <罚抄_PLUS目录> --out <输出目录>            （旧回归流程）
 #include "vgemu/engine.h"
 #include "vgemu/siglus_engine.h"
 #include "vgemu/fsutil.h"
@@ -21,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -96,30 +102,140 @@ static std::string flat(std::string s) {
     for (char& c : s) if (c == '\n' || c == '\r') c = ' ';
     return s;
 }
+struct Shot { int frame; std::string path; };
 
-int main(int argc, char** argv) {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::string root = "E:/新建文件夹 (16)/【PC】罚抄_PLUS/罚抄_PLUS";
-    std::string out = "G:/VGEmuTmp/siglus";
-    std::string font;
-    int max_confirms = 70;
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--root" && i + 1 < argc) root = argv[++i];
-        else if (a == "--out" && i + 1 < argc) out = argv[++i];
-        else if (a.rfind("--font=", 0) == 0) font = a.substr(7);
-        else if (a == "--font" && i + 1 < argc) font = argv[++i];
-        else if (a == "--max-confirms" && i + 1 < argc) max_confirms = std::atoi(argv[++i]);
+// 自动登记 `out/auto_XX_<tag>.png` 供 verifier 查看（最多 per_kind 张）
+static std::string save_auto(const std::string& out, const std::string& tag, int index, const Frame& frame) {
+    std::string p = out + "/" + tag + "_" + (index < 10 ? "0" : "") + std::to_string(index) + ".png";
+    return write_png(p, frame) ? p : std::string("WRITE_FAIL");
+}
+
+// ---------------- 模式 B：帧驱动自动推进 ----------------
+static int run_frames(SiglusEngine& engine, const std::string& out, int frames, bool auto_on,
+                      bool tw_off, const std::vector<Shot>& shots, int max_msgs) {
+    Frame frame, title_frame, last_frame;
+    AudioChunk audio;
+    bool audio_logged = false;
+    auto pump = [&]() {
+        if (!engine.step(frame, audio)) return false;
+        if (!audio_logged && !audio.pcm.empty()) {
+            audio_logged = true;
+            std::printf("audio: sample_rate=%d channels=%d first_chunk_samples=%zu (real decoded PCM)\n",
+                        audio.sample_rate, audio.channels, audio.pcm.size());
+        }
+        return true;
+    };
+    if (tw_off) engine.set_typewriter(false);
+    // 1) 标题
+    pump();
+    bool title_ok = engine.showing_title();
+    std::printf("title: shown=%d canvas=%dx%d face=%s hash=%016llx png=%s\n", title_ok ? 1 : 0,
+                frame.width, frame.height, engine.current_font_face().c_str(), (unsigned long long)fnv1a(frame),
+                write_png(out + "/auto_title.png", frame) ? "auto_title.png" : "WRITE_FAIL");
+    title_frame = frame;
+    if (!title_ok) {
+        std::printf("ERROR: not at title after first step: err=%s\n", engine.last_error().c_str());
+        return 3;
     }
-    ensure_dir_utf8(out);
-    auto src = make_dir_source(root);
-    SiglusEngine engine;
-    int score = engine.probe(src);
-    std::printf("probe=%d\n", score);
-    std::string err;
-    if (!engine.start(src, &err)) { std::printf("start=FAIL %s\n", err.c_str()); return 2; }
-    std::printf("start=OK id=%s display=%s\n", engine.id(), engine.display_name());
-    if (!font.empty()) engine.set_font_face(font);
+    // 2) 确认进入正文，随后开启自动推进
+    engine.input(0, true);
+    if (auto_on) engine.set_auto_click(true);
+
+    std::set<uint64_t> frame_hashes;
+    frame_hashes.insert(fnv1a(frame));
+    int texts = 0, bg_sw = 0, chr_sw = 0, cg_sw = 0, bgm_sw = 0, scene_sw = 0, choice_seen = 0;
+    int saved_bg = 0, saved_chr = 0, saved_cg = 0, saved_text = 0;
+    std::string last_full, last_bg = engine.current_background(), last_spr = engine.current_sprite(),
+                last_cg = engine.current_cg(), last_bgm = engine.current_bgm(), last_scene = engine.current_scene_name();
+    bool left_title = false;
+    int typing_seen = 0;
+    for (int f = 0; f < frames; ++f) {
+        pump();
+        if (engine.showing_title()) continue;
+        if (!left_title) {
+            left_title = true;
+            last_bg = engine.current_background(); last_spr = engine.current_sprite();
+            last_cg = engine.current_cg(); last_bgm = engine.current_bgm(); last_scene = engine.current_scene_name();
+            std::printf("enter story: scene=%s canvas=%dx%d bg=%s sprite=%s cg=%s bgm=%s tw=%d\n",
+                        engine.current_scene_name().c_str(), frame.width, frame.height,
+                        last_bg.c_str(), last_spr.c_str(), last_cg.c_str(), last_bgm.c_str(),
+                        engine.typewriter_enabled() ? 1 : 0);
+        }
+        if (engine.text_typing()) ++typing_seen;
+        std::string full = engine.current_full_text();
+        if (!full.empty() && full != last_full) {
+            last_full = full; ++texts;
+            if (texts <= max_msgs) {
+                std::printf("text %03d f=%d scene=%s speaker=[%s] text=[%s]\n", texts, f,
+                            engine.current_scene_name().c_str(), engine.current_speaker().c_str(), flat(full).c_str());
+            }
+        }
+        if (full.empty()) last_full.clear();
+        if (saved_text == 0 && texts > 0 && !full.empty() && !engine.text_typing()) {
+            saved_text = 1;
+            std::printf("shot: first_text (typed) -> %s\n", save_auto(out, "auto_text", 1, frame).c_str());
+        }
+        if (engine.current_scene_name() != last_scene) {
+            last_scene = engine.current_scene_name(); ++scene_sw;
+            std::printf("scene #%d -> %s (f=%d)\n", scene_sw, last_scene.c_str(), f);
+        }
+        if (engine.current_background() != last_bg) {
+            last_bg = engine.current_background(); ++bg_sw;
+            std::string png = saved_bg < 6 ? save_auto(out, "auto_bg", ++saved_bg, frame) : std::string("(not saved)");
+            std::printf("bg #%d -> [%s] (f=%d png=%s)\n", bg_sw, last_bg.c_str(), f, png.c_str());
+        }
+        if (engine.current_sprite() != last_spr) {
+            last_spr = engine.current_sprite(); ++chr_sw;
+            std::string png = saved_chr < 6 ? save_auto(out, "auto_chr", ++saved_chr, frame) : std::string("(not saved)");
+            std::printf("sprite #%d -> [%s] (f=%d png=%s)\n", chr_sw, last_spr.c_str(), f, png.c_str());
+        }
+        if (engine.current_cg() != last_cg) {
+            last_cg = engine.current_cg(); ++cg_sw;
+            std::string png = saved_cg < 6 ? save_auto(out, "auto_cg", ++saved_cg, frame) : std::string("(not saved)");
+            std::printf("cg #%d -> [%s] (f=%d png=%s)\n", cg_sw, last_cg.c_str(), f, png.c_str());
+        }
+        if (engine.current_bgm() != last_bgm) {
+            last_bgm = engine.current_bgm(); ++bgm_sw;
+            std::printf("bgm #%d -> [%s] (f=%d)\n", bgm_sw, last_bgm.c_str(), f);
+        }
+        if (engine.in_choices()) {
+            if (choice_seen == 0 || engine.choices().size() != 0) {
+                if (choice_seen <= 3) {
+                    ++choice_seen;
+                    std::printf("choices #%d count=%d:", choice_seen, engine.choice_count());
+                    for (const auto& c : engine.choices()) std::printf(" [%s]", flat(c).c_str());
+                    std::printf(" (f=%d png=%s)\n", f, save_auto(out, "auto_choice", choice_seen, frame).c_str());
+                }
+            }
+        }
+        frame_hashes.insert(fnv1a(frame));
+        last_frame = frame;
+        for (const auto& s : shots) {
+            if (s.frame == f) {
+                bool ok = write_png(s.path, frame);
+                std::printf("shot: frame=%d -> %s (%s)\n", f, s.path.c_str(), ok ? "ok" : "WRITE_FAIL");
+            }
+        }
+        if (engine.last_error().size() && engine.exited() && full.empty()) {
+            std::printf("note: engine stopped at f=%d error=[%s]\n", f, engine.last_error().c_str());
+            break;
+        }
+    }
+    if (last_frame.width > 0) write_png(out + "/auto_final.png", last_frame);
+    int distinct = int(frame_hashes.size());
+    bool ok = left_title && texts > 0;
+    std::printf("summary: mode=frames frames=%d canvas=%dx%d scene=%s texts=%d bg_switches=%d sprite_switches=%d "
+                "cg_switches=%d bgm_switches=%d scene_switches=%d choices=%d distinct=%d typing_frames=%d "
+                "tw=%d exited=%d error=[%s] result=%s\n",
+                frames, frame.width, frame.height, engine.current_scene_name().c_str(), texts, bg_sw, chr_sw, cg_sw,
+                bgm_sw, scene_sw, choice_seen, distinct, typing_seen, engine.typewriter_enabled() ? 1 : 0,
+                engine.exited() ? 1 : 0, engine.last_error().c_str(), ok ? "OK" : "FAIL");
+    return ok ? 0 : 6;
+}
+
+// ---------------- 模式 A：旧 Rewrite+ 回归流程 ----------------
+static int run_legacy(SiglusEngine& engine, const std::string& out, int max_confirms,
+                      const std::vector<Shot>& shots) {
     Frame frame, title_frame, first_line_frame, font_before;
     AudioChunk audio;
     int frames_done = 0;
@@ -132,14 +248,20 @@ int main(int argc, char** argv) {
             std::printf("audio: sample_rate=%d channels=%d first_chunk_samples=%zu (real decoded BGM PCM)\n",
                         audio.sample_rate, audio.channels, audio.pcm.size());
         }
+        for (const auto& s : shots) {
+            if (s.frame == frames_done - 1) {
+                bool ok = write_png(s.path, frame);
+                std::printf("shot: frame=%d -> %s (%s)\n", s.frame, s.path.c_str(), ok ? "ok" : "WRITE_FAIL");
+            }
+        }
     };
     // 1) 启动 → 标题
     pump(false);
     if (!engine.showing_title()) { std::printf("title=FAIL %s\n", engine.last_error().c_str()); return 3; }
     title_frame = frame;
     bool ok = write_png(out + "/v2_title.png", frame);
-    std::printf("title frame: title=1 face=%s hash=%016llx png=%s\n", engine.current_font_face().c_str(),
-                (unsigned long long)fnv1a(frame), ok ? "v2_title.png" : "WRITE_FAIL");
+    std::printf("title frame: title=1 canvas=%dx%d face=%s hash=%016llx png=%s\n", frame.width, frame.height,
+                engine.current_font_face().c_str(), (unsigned long long)fnv1a(frame), ok ? "v2_title.png" : "WRITE_FAIL");
 
     // 2) 真实确认键进入正文（seen01001 来自 Scene.chs 字节码）
     pump(true);
@@ -173,7 +295,6 @@ int main(int argc, char** argv) {
         prev_face = face;
     }
     if (engine.current_speaker() != "" || engine.current_text() != line2) {
-        // 字体切换期间对白/说话人不得变化
         std::printf("ERROR: dialogue changed during font switch\n"); return 5;
     }
 
@@ -218,9 +339,51 @@ int main(int argc, char** argv) {
         }
         if (engine.last_error().size()) break;
     }
-    std::printf("summary: frames=%d scene=%s bg=%s sprite=%s bgm=%s lines_shown=%d bg_changes=%d chr_changes=%d exited=%d error=[%s]\n",
-                frames_done, engine.current_scene_name().c_str(), engine.current_background().c_str(),
+    std::printf("summary: mode=legacy frames=%d canvas=%dx%d scene=%s bg=%s sprite=%s bgm=%s lines_shown=%d "
+                "bg_changes=%d chr_changes=%d exited=%d error=[%s]\n",
+                frames_done, frame.width, frame.height, engine.current_scene_name().c_str(), engine.current_background().c_str(),
                 engine.current_sprite().c_str(), engine.current_bgm().c_str(), line_no, bg_changes, chr_changes,
                 engine.exited() ? 1 : 0, engine.last_error().c_str());
     return (engine.showing_title() || !first_line_frame.width || bg_changes < 1 || chr_changes < 1) ? 6 : 0;
+}
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::string root = "E:/新建文件夹 (16)/【PC】罚抄_PLUS/罚抄_PLUS";
+    std::string out = "G:/VGEmuTmp/siglus";
+    std::string font;
+    int max_confirms = 70;
+    int frames = -1;
+    bool auto_on = true, tw_off = false;
+    int max_msgs = 40;
+    std::vector<Shot> shots;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--root" && i + 1 < argc) root = argv[++i];
+        else if (a == "--out" && i + 1 < argc) out = argv[++i];
+        else if (a.rfind("--font=", 0) == 0) font = a.substr(7);
+        else if (a == "--font" && i + 1 < argc) font = argv[++i];
+        else if (a == "--max-confirms" && i + 1 < argc) max_confirms = std::atoi(argv[++i]);
+        else if (a == "--frames" && i + 1 < argc) frames = std::atoi(argv[++i]);
+        else if (a == "--max-messages" && i + 1 < argc) max_msgs = std::atoi(argv[++i]);
+        else if (a == "--no-auto") auto_on = false;
+        else if (a == "--no-tw") tw_off = true;
+        else if (a.rfind("--shot=", 0) == 0) {
+            std::string v = a.substr(7);
+            size_t c = v.find(':');
+            if (c != std::string::npos) shots.push_back({std::atoi(v.substr(0, c).c_str()), v.substr(c + 1)});
+        }
+    }
+    ensure_dir_utf8(out);
+    auto src = make_dir_source(root);
+    SiglusEngine engine;
+    int score = engine.probe(src);
+    std::printf("probe=%d root=%s\n", score, root.c_str());
+    std::string err;
+    if (!engine.start(src, &err)) { std::printf("start=FAIL %s\n", err.c_str()); return 2; }
+    std::printf("start=OK id=%s display=%s canvas=%dx%d\n", engine.id(), engine.display_name(),
+                engine.canvas_width(), engine.canvas_height());
+    if (!font.empty()) engine.set_font_face(font);
+    if (frames >= 0) return run_frames(engine, out, frames, auto_on, tw_off, shots, max_msgs);
+    return run_legacy(engine, out, max_confirms, shots);
 }

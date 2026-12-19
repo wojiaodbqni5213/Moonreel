@@ -763,15 +763,37 @@ bool Vm::hll_impl(int libno, int fno) {
         if (fn == "SP_IsPtIn" || fn == "SP_IsPtInRect") {
             int sp = A(0), x = A(1), y = A(2);
             bool in = false;
+            int ox = 0, oy = 0, sw = 0, sh = 0;
             if (g && g->sprites.count(sp)) {
                 auto& spr = g->sprites[sp];
-                int ox = spr.origin_x ? spr.x - spr.origin_x : spr.x, oy = spr.origin_y ? spr.y - spr.origin_y : spr.y;
-                in = x >= ox && y >= oy && x < ox + spr.w && y < oy + spr.h;
+                ox = spr.origin_x ? spr.x - spr.origin_x : spr.x; oy = spr.origin_y ? spr.y - spr.origin_y : spr.y;
+                sw = spr.w; sh = spr.h;
+                in = x >= ox && y >= oy && x < ox + sw && y < oy + sh;
+                if (fn == "SP_IsPtIn" && spr.img) {
+                    // pixel-accurate: transparent pixels do not count
+                    int lx = x - ox, ly = y - oy;
+                    if (in && lx >= 0 && ly >= 0 && lx < spr.img->width && ly < spr.img->height) {
+                        const uint8_t* p = &spr.img->bgra[((size_t)ly * spr.img->width + lx) * 4];
+                        if (spr.img->has_alpha && p[3] < 16) in = false;
+                    }
+                }
+            }
+            if (std::getenv("VG_SYS4_DBG")) {
+                static int logged = 0;
+                if (logged++ < 40) std::fprintf(stderr, "[SP_IsPtIn] %s sp=%d pt=%d,%d rect=%d,%d %dx%d -> %d\n", fn.c_str(), sp, x, y, ox, oy, sw, sh, (int)in);
             }
             ret_int(in ? 1 : 0);
             return true;
         }
-        if (fn == "Mouse_GetPos") { if (hargs.size() >= 2) { href_i(0) = mouse_x; href_i(1) = mouse_y; } ret_int(1); return true; }
+        if (fn == "Mouse_GetPos") {
+            if (hargs.size() >= 2) { href_i(0) = mouse_x; href_i(1) = mouse_y; }
+            if (std::getenv("VG_SYS4_DBG")) {
+                static int lx = -99999, ly = -99999;
+                if (mouse_x != lx || mouse_y != ly) { std::fprintf(stderr, "[Mouse_GetPos] -> %d,%d\n", mouse_x, mouse_y); lx = mouse_x; ly = mouse_y; }
+            }
+            ret_int(1);
+            return true;
+        }
         if (fn == "Mouse_ClearWheel") { ret_void(); return true; }
         if (fn == "Mouse_GetWheel") { if (hargs.size() >= 2) { href_i(0) = 0; href_i(1) = 0; } ret_void(); return true; }
         if (fn == "Key_ClearFlag") { ret_int(1); return true; }
@@ -785,6 +807,14 @@ bool Vm::hll_impl(int libno, int fno) {
         if (fn == "KEY_GetState") {
             int kc = A(0);
             bool down = (kc >= 0 && kc < 256) ? key_state[kc] != 0 : false;
+            if (std::getenv("VG_SYS4_DBG")) {
+                static std::set<int> seen;
+                if (seen.insert(kc).second) std::fprintf(stderr, "[KEY_GetState] kc=%d first_ret=%d\n", kc, (int)down);
+                if (kc == 1) {
+                    static int last = -1;
+                    if ((int)down != last) { std::fprintf(stderr, "[KEY_GetState] kc=1 -> %d\n", (int)down); last = (int)down; }
+                }
+            }
             ret_bool(down);
             return true;
         }
@@ -800,6 +830,111 @@ bool Vm::hll_impl(int libno, int fno) {
             fn == "SP_SetTextSpriteBoldWeight" || fn == "SP_SetTextSpriteEdgeWeight" || fn == "SP_SetTextSpriteEdgeColor") {
             ret_bool(true);
             return true;
+        }
+        // CharSprite manager (Stoat engine): per-character text sprites. Each
+        // handle maps to a GfxState sprite id 500000+handle; engine step()
+        // rasterizes the glyph lazily with the injected glyph raster.
+        {
+            auto char_sprite = [&](int handle, bool create) -> SpriteState* {
+                if (!g) return nullptr;
+                int id = 500000 + handle;
+                auto it = g->sprites.find(id);
+                if (it == g->sprites.end()) {
+                    if (!create) return nullptr;
+                    SpriteState& sp = g->sprites[id];
+                    sp.id = id;
+                    sp.exists = true;
+                    sp.show = true;
+                    sp.alpha = 255;
+                    sp.blend_rate = 255;
+                    sp.z = 100;
+                    sp.font_size = 16;
+                    sp.font_color = 0xffffff;
+                    sp.font_edge = 0;
+                    sp.font_edge_w = 0;
+                    return &sp;
+                }
+                return &it->second;
+            };
+            auto apply_prop = [&](SpriteState& sp, int argi) {
+                if (argi >= (int)hargs.size()) return;
+                Page* prop = hpage(argi);
+                if (!prop || prop->v.size() < 6) return;
+                sp.font_type = prop->v[0];
+                int sz = prop->v[1];
+                if (sz > 0 && sz < 300) sp.font_size = sz;
+                Page* col = page(prop->v[2]);
+                if (col && col->v.size() >= 3) {
+                    int r = std::clamp(col->v[0], 0, 255), gg = std::clamp(col->v[1], 0, 255), b = std::clamp(col->v[2], 0, 255);
+                    sp.font_color = (r << 16) | (gg << 8) | b;
+                }
+                sp.font_weight = (int)(bits_to_float(prop->v[3]) * 10.0f);
+                float ew = bits_to_float(prop->v[4]);
+                sp.font_edge_w = std::clamp((int)std::lround(ew), 0, 8);
+                Page* ec = page(prop->v[5]);
+                if (ec && ec->v.size() >= 3) {
+                    int r = std::clamp(ec->v[0], 0, 255), gg = std::clamp(ec->v[1], 0, 255), b = std::clamp(ec->v[2], 0, 255);
+                    sp.font_edge = (r << 16) | (gg << 8) | b;
+                } else if (ec && ec->v.size() >= 3) {
+                    sp.font_edge = 0;
+                }
+                if (sp.font_edge_w > 0 && sp.font_edge == 0 && ec && ec->v.size() >= 3) {
+                    // keep black edge
+                }
+            };
+            if (fn == "CharSpriteManager_CreateHandle") { ret_int(s.next_char_handle++); return true; }
+            if (fn == "CharSpriteManager_ReleaseHandle") { int id = 500000 + A(0); if (g && g->sprites.count(id)) g->sprites.erase(id); ret_bool(true); return true; }
+            if (fn == "CharSpriteManager_Clear") {
+                if (g) for (auto it = g->sprites.begin(); it != g->sprites.end();) { if (it->first >= 500000) it = g->sprites.erase(it); else ++it; }
+                ret_void();
+                return true;
+            }
+            if (fn == "CharSpriteManager_Rebuild") { ret_void(); return true; }
+            if (fn == "CharSprite_Release") { int id = 500000 + A(0); if (g && g->sprites.count(id)) g->sprites.erase(id); ret_void(); return true; }
+            if (fn == "CharSprite_SetChar") {
+                int h = A(0);
+                SpriteState* sp = char_sprite(h, true);
+                if (sp) {
+                    sp->text = hargs.size() > 1 ? hutf8(1) : std::string();
+                    if (std::getenv("VG_SYS4_DBG")) {
+                        std::string raw = hraw(1);
+                        std::fprintf(stderr, "[CharSprite_SetChar] h=%d raw(%zu)=", h, raw.size());
+                        for (unsigned char ch : raw) std::fprintf(stderr, "%02x ", ch);
+                        std::fprintf(stderr, " utf8=%s nargs=%zu pslot=%d", sp->text.c_str(), hargs.size(), hargs.size() > 2 ? hargs[2].raw : -999);
+                        Page* pr = hargs.size() > 2 ? hpage(2) : nullptr;
+                        std::fprintf(stderr, " pvsz=%zu", pr ? pr->v.size() : (size_t)0);
+                        if (pr && pr->v.size() >= 6) {
+                            Page* c0 = page(pr->v[2]);
+                            std::fprintf(stderr, " type=%d size=%d col=%d,%d,%d,%d bold=%.2f ew=%.2f", pr->v[0], pr->v[1],
+                                         c0 ? c0->v[0] : -1, c0 ? c0->v[1] : -1, c0 ? c0->v[2] : -1, c0 ? c0->v[3] : -1,
+                                         bits_to_float(pr->v[3]), bits_to_float(pr->v[4]));
+                        }
+                        std::fprintf(stderr, "\n");
+                    }
+                    apply_prop(*sp, 2);
+                    sp->img.reset();
+                    sp->origin_x = 0;
+                    sp->origin_y = 0;
+                    if (sp->text.size() > 64) sp->text = sp->text.substr(0, 64);
+                }
+                ret_void();
+                return true;
+            }
+            if (fn == "CharSprite_SetPos") {
+                SpriteState* sp = char_sprite(A(0), true);
+                if (sp) { sp->x = A(1); sp->y = A(2); }
+                ret_void();
+                return true;
+            }
+            if (fn == "CharSprite_SetZ") { if (auto* sp = char_sprite(A(0), true)) sp->z = A(1); ret_void(); return true; }
+            if (fn == "CharSprite_SetAlphaRate") {
+                if (auto* sp = char_sprite(A(0), true)) { sp->alpha = std::clamp(A(1), 0, 255); sp->blend_rate = sp->alpha; sp->img.reset(); }
+                ret_void();
+                return true;
+            }
+            if (fn == "CharSprite_SetShow") { if (auto* sp = char_sprite(A(0), true)) sp->show = A(1) != 0; ret_void(); return true; }
+            if (fn == "CharSprite_GetChar") { if (hargs.size() > 1 && char_sprite(A(0), false)) set_str(hargs[1].raw, hraw(1)); ret_void(); return true; }
+            if (fn == "CharSprite_GetAlphaRate") { auto* sp = char_sprite(A(0), false); ret_int(sp ? sp->alpha : 0); return true; }
         }
         // MultiSprite (Stoat engine): (type, n) pairs rendered as sprites
         {
@@ -884,6 +1019,36 @@ bool Vm::hll_impl(int libno, int fno) {
             if (fn == "MultiSprite_SetText") {
                 SpriteState& sp = msp(A(0), A(1));
                 sp.text = hutf8(2);
+                if (std::getenv("VG_SYS4_DBG")) {
+                    std::string raw = hraw(2);
+                    std::fprintf(stderr, "[MultiSprite_SetText] t=%d n=%d raw(%zu)=", A(0), A(1), raw.size());
+                    for (unsigned char ch : raw) std::fprintf(stderr, "%02x ", ch);
+                    std::fprintf(stderr, " utf8=%s\n", sp.text.c_str());
+                }
+                sp.img.reset();
+                sp.origin_x = 0;
+                sp.origin_y = 0;
+                ret_bool(true);
+                return true;
+            }
+            if (fn == "MultiSprite_SetCharSpace") { msp(A(0), A(1)).font_space = A(2); ret_bool(true); return true; }
+            if (fn == "MultiSprite_CharSpriteProperty_SetType") { auto& sp = msp(A(0), A(1)); sp.font_type = A(2); sp.img.reset(); ret_bool(true); return true; }
+            if (fn == "MultiSprite_CharSpriteProperty_SetSize") { auto& sp = msp(A(0), A(1)); int sz = A(2); if (sz > 0 && sz < 300) sp.font_size = sz; sp.img.reset(); ret_bool(true); return true; }
+            if (fn == "MultiSprite_CharSpriteProperty_SetColor") {
+                auto& sp = msp(A(0), A(1));
+                int r = std::clamp(A(2), 0, 255), gg = std::clamp(A(3), 0, 255), b = std::clamp(A(4), 0, 255);
+                sp.font_color = (r << 16) | (gg << 8) | b;
+                sp.img.reset();
+                ret_bool(true);
+                return true;
+            }
+            if (fn == "MultiSprite_CharSpriteProperty_SetBoldWeight") { auto& sp = msp(A(0), A(1)); sp.font_weight = (int)(hfloat(2) * 10.0f); sp.img.reset(); ret_bool(true); return true; }
+            if (fn == "MultiSprite_CharSpriteProperty_SetEdgeWeight") { auto& sp = msp(A(0), A(1)); sp.font_edge_w = std::clamp((int)std::lround(hfloat(2)), 0, 8); sp.img.reset(); ret_bool(true); return true; }
+            if (fn == "MultiSprite_CharSpriteProperty_SetEdgeColor") {
+                auto& sp = msp(A(0), A(1));
+                int r = std::clamp(A(2), 0, 255), gg = std::clamp(A(3), 0, 255), b = std::clamp(A(4), 0, 255);
+                sp.font_edge = (r << 16) | (gg << 8) | b;
+                sp.img.reset();
                 ret_bool(true);
                 return true;
             }

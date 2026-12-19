@@ -97,6 +97,7 @@ struct Expr {
         Swap,                     // a <-> b
         Eval,                     // expr!（求值）
         Cast,                     // int/real/string 类型转换
+        Spread,                   // expr*（调用实参展开：数组元素逐个作为实参）
     };
     Kind kind = Kind::Null;
     int line = 0;

@@ -373,6 +373,8 @@ struct AudioOut {
     bool started = false;
     bool starved = false;
     volatile LONG underruns = 0;
+    // 外置主音量（辅助）：0..100，只衰减不放大；游戏内音量/静音仍以游戏自身为准
+    volatile LONG volume = 100;
 
     static DWORD WINAPI thread_proc(LPVOID p) {
         static_cast<AudioOut*>(p)->worker();
@@ -414,7 +416,14 @@ struct AudioOut {
         if (!hwo || chunk.pcm.empty()) return;
         EnterCriticalSection(&cs);
         size_t max_pending = (size_t)sample_rate * (size_t)channels / 2;  // 最多 500ms
-        pending.insert(pending.end(), chunk.pcm.begin(), chunk.pcm.end());
+        const LONG vol = volume;
+        if (vol >= 100) {
+            pending.insert(pending.end(), chunk.pcm.begin(), chunk.pcm.end());
+        } else if (vol <= 0) {
+            pending.insert(pending.end(), chunk.pcm.size(), (short)0);
+        } else {
+            for (int16_t s : chunk.pcm) pending.push_back((short)((int)s * vol / 100));
+        }
         while (pending.size() > max_pending) pending.pop_front();
         LeaveCriticalSection(&cs);
         if (ev) SetEvent(ev);
@@ -522,12 +531,16 @@ struct Player {
     CmvsEngine* cmvs = nullptr;  // CMVS 专用（可为空）
     Ps2aVm* vm = nullptr;        // CMVS 虚拟机的按键通道（可为空）
     IEngine* eng = nullptr;      // 通用引擎（CMVS 自己也算通用引擎）
+    HWND hwnd = nullptr;
     bool running = true;
     HCURSOR game_cursor = nullptr;
     int client_w = kWidth, client_h = kHeight;
     int src_w = kWidth, src_h = kHeight;  // 脚本坐标系尺寸（随引擎不同）
     int frame_w = kWidth, frame_h = kHeight;
     std::vector<uint32_t> bgra;
+    AudioOut* audio = nullptr;   // 外置主音量控制（F11/F12 调节，F10 静音）
+    int volume = 100;
+    int volume_before_mute = 100;
     // 触屏/鼠标：按下与抬起分别记录，抬起时才算一次点击（与触摸一致）
     bool left_down = false;
     int down_x = 0, down_y = 0;
@@ -535,6 +548,24 @@ struct Player {
 };
 
 Player* g_player = nullptr;
+
+void update_player_title(HWND hwnd, int volume) {
+    wchar_t title[160];
+    _snwprintf(title, 159, L"VGEmu 播放器 — 外置音量 %d%%%s（游戏内设置优先，F11/F12 调节，F10 静音）",
+               volume, volume == 0 ? L" 已静音" : L"");
+    title[159] = 0;
+    if (hwnd) SetWindowTextW(hwnd, title);
+}
+
+void apply_player_volume(Player* p, int v) {
+    if (!p) return;
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    p->volume = v;
+    if (v > 0) p->volume_before_mute = v;
+    if (p->audio) p->audio->volume = v;
+    update_player_title(p->hwnd, v);
+}
 
 void to_script_coords(int cx, int cy, int& sx, int& sy) {
     Player* p = g_player;
@@ -663,6 +694,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_KEYDOWN: {
+            // 外置音量辅助键：F11/加号 增大，F12/减号 减小，F10 静音切换（不影响游戏内音量设置）
+            if (p && !(lp & (1 << 30))) {
+                if (wp == VK_F11 || wp == VK_ADD || wp == VK_OEM_PLUS) {
+                    apply_player_volume(p, p->volume + 5);
+                    return 0;
+                }
+                if (wp == VK_F12 || wp == VK_SUBTRACT || wp == VK_OEM_MINUS) {
+                    apply_player_volume(p, p->volume - 5);
+                    return 0;
+                }
+                if (wp == VK_F10) {
+                    apply_player_volume(p, p->volume > 0 ? 0 : (p->volume_before_mute > 0 ? p->volume_before_mute : 100));
+                    return 0;
+                }
+            }
             if (p && p->vm) {
                 // F1..F12 → 功能键（工具栏按钮 1..12；0x34e 读取）
                 if (wp >= VK_F1 && wp <= VK_F12) {
@@ -688,6 +734,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case VK_UP: case VK_PRIOR: action = 2; break;
                     case VK_DOWN: case VK_NEXT: action = 3; break;
                     case VK_CONTROL: action = 8; break;  // 按住快进
+                    case VK_F9: action = 9; break;       // Siglus 循环字体（其它引擎忽略）
                     default: break;
                 }
                 if (action >= 0 && !(lp & (1 << 30))) key_action(action, true);
@@ -715,6 +762,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case VK_UP: case VK_PRIOR: action = 2; break;
                     case VK_DOWN: case VK_NEXT: action = 3; break;
                     case VK_CONTROL: action = 8; break;
+                    case VK_F9: action = 9; break;
                     default: break;
                 }
                 if (action >= 0) key_action(action, false);
@@ -746,14 +794,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::string engine_id;  // --engine=ons / artemis / tyrano / krkr / cmvs
     bool seed = false;
     int exit_after_sec = 0;
+    int start_volume = 100;  // 外置主音量（--volume=0..100，仅衰减/辅助）
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a.rfind("--story=", 0) == 0) story = a.substr(8);
         else if (a.rfind("--engine=", 0) == 0) engine_id = a.substr(9);
         else if (a == "--seed-slots") seed = true;
         else if (a.rfind("--seconds=", 0) == 0) exit_after_sec = atoi(a.c_str() + 10);
+        else if (a.rfind("--volume=", 0) == 0) start_volume = atoi(a.c_str() + 9);
+        else if (a == "--mute") start_volume = 0;
         else if (!a.empty() && a[0] != '-') game_dir = a;
     }
+    if (start_volume < 0) start_volume = 0;
+    if (start_volume > 100) start_volume = 100;
 
     GameSource src = make_dir_source(game_dir);
     // 未指定引擎时按指纹自动挑最匹配的（CMVS 优先，其次 ONS/Artemis/Tyrano/Krkr）
@@ -887,7 +940,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     RegisterClassW(&wc);
     RECT rc = {0, 0, kWidth, kHeight};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND hwnd = CreateWindowW(L"VGEmuPlayer", L"VGEmu Player", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+    HWND hwnd = CreateWindowW(L"VGEmuPlayer", L"VGEmu 播放器", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                               CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr,
                               wc.hInstance, nullptr);
     if (!hwnd) {
@@ -901,6 +954,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     player.cmvs = cmvs;
     player.vm = cmvs ? cmvs->vm() : nullptr;
     player.eng = eng.get();
+    player.hwnd = hwnd;
     player.bgra.assign((size_t)kWidth * kHeight, 0);
     g_player = &player;
 
@@ -908,6 +962,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!audio.open(44100, 2)) {
         std::fprintf(stderr, "warning: waveOutOpen failed (no audio output device?), running silently\n");
     }
+    player.audio = &audio;
+    player.volume_before_mute = start_volume > 0 ? start_volume : 100;
+    apply_player_volume(&player, start_volume);
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);

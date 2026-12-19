@@ -123,6 +123,16 @@ size_t pixel_bytes(int w, int h) {
 }  // namespace
 
 const Key rewrite_key = {0x36,0x0f,0xc9,0x37,0x2e,0xba,0x09,0xdc,0xe4,0x0d,0xf2,0x00,0x23,0xa3,0x6e,0x94};
+// 以下密钥由 siglus-static-key-tool（resource-crack 模式，已知 Scene.pck/Gameexe.dat 样本）恢复并硬校验；
+// 仅用于解密归档自身，不随附任何游戏数据。
+const Key stella_key = {0x4e,0x2a,0xb3,0x14,0x4c,0x8c,0x7d,0xed,0xbb,0x08,0xbe,0x12,0xd1,0x4e,0x8b,0x1e};
+const Key tsukikana_key = {0x7d,0x32,0x9b,0x22,0x17,0xf2,0x7d,0xf2,0xac,0x04,0xa7,0x0c,0xe9,0x5f,0xbe,0x2d};
+const Key ssr_key = {0x64,0x34,0xfd,0x2b,0x6a,0xc2,0x78,0xdd,0xb6,0x21,0xc6,0x32,0xe6,0x43,0x9d,0x1b};
+
+const std::vector<Key>& builtin_keys() {
+    static const std::vector<Key> keys = {rewrite_key, stella_key, tsukikana_key, ssr_key};
+    return keys;
+}
 
 uint16_t le16(const uint8_t* b) { return uint16_t(b[0] | (uint16_t(b[1]) << 8)); }
 uint32_t le32(const uint8_t* b) { return uint32_t(le16(b)) | (uint32_t(le16(b + 2)) << 16); }
@@ -195,17 +205,54 @@ bool Archive::open(Bytes bytes) {
     std::vector<std::string> names;
     if (!strings(bytes, h[13], h[14], h[15], false, names)) return false;
     std::unordered_map<std::string, uint32_t> next;
-    for (uint32_t i = 0; i < names.size(); ++i) next.emplace(lower_ascii(std::move(names[i])), i);
+    for (uint32_t i = 0; i < names.size(); ++i) next.emplace(lower_ascii(names[i]), i);
     ids.swap(next);
+    order = std::move(names);
+    // 包级用户命令表：inc_cmd_list (scn_no, offset) 与 inc_cmd_name_index_list。
+    cmd_names.clear();
+    std::vector<std::string> cnames;
+    if (strings(bytes, h[9], h[10], h[11], false, cnames)) cmd_names = std::move(cnames);
+    inc_cmds.clear();
+    if (range(bytes.size(), h[7], size_t(h[8]) * 8) && h[8] <= 100000) {
+        inc_cmds.reserve(h[8]);
+        for (uint32_t i = 0; i < h[8]; ++i)
+            inc_cmds.emplace_back(int32_t(le32(bytes.data() + h[7] + i * 8)),
+                                  int32_t(le32(bytes.data() + h[7] + i * 8 + 4)));
+    }
     header = h;
     packed.swap(bytes);
     return true;
 }
+const std::string& Archive::name_at(size_t i) const {
+    static const std::string empty;
+    return i < order.size() ? order[i] : empty;
+}
+const std::string& Archive::cmd_name(size_t i) const {
+    static const std::string empty;
+    return i < cmd_names.size() ? cmd_names[i] : empty;
+}
+bool Archive::inc_cmd_target(size_t i, int32_t& scene_no, int32_t& offset) const {
+    if (i >= inc_cmds.size()) return false;
+    scene_no = inc_cmds[i].first;
+    offset = inc_cmds[i].second;
+    return true;
+}
 bool Archive::has(const std::string& name) const { return ids.count(lower_ascii(name)) != 0; }
-bool Archive::scene(const std::string& name, const Key& key, Scene& out) const {
-    const auto it = ids.find(lower_ascii(name));
-    if (it == ids.end()) return false;
-    const uint8_t* entry = packed.data() + header[17] + size_t(it->second) * 8;
+bool Archive::probe_key(const Key& key) const {
+    if (!keyed()) { (void)key; return true; }
+    if (order.empty()) return false;
+    // 取最短的若干场景做校验（小场景解码快且同样受密钥保护）。
+    size_t tested = 0;
+    for (size_t i = 0; i < order.size() && tested < 6; ++i) {
+        Scene s;
+        if (!scene_by_index(i, key, s) || s.code.empty()) return false;
+        ++tested;
+    }
+    return tested > 0;
+}
+bool Archive::scene_by_index(size_t idx, const Key& key, Scene& out) const {
+    if (idx >= order.size()) return false;
+    const uint8_t* entry = packed.data() + header[17] + idx * 8;
     const size_t off = le32(entry), size = le32(entry + 4), base = header[19];
     if (size > kChunkLimit || !range(packed.size() - base, off, size)) return false;
     const uint8_t* start = packed.data() + base + off;
@@ -226,6 +273,11 @@ bool Archive::scene(const std::string& name, const Key& key, Scene& out) const {
     s.code.assign(b.data() + h[1], b.data() + h[1] + h[2]);
     out = std::move(s);
     return true;
+}
+bool Archive::scene(const std::string& name, const Key& key, Scene& out) const {
+    const auto it = ids.find(lower_ascii(name));
+    if (it == ids.end()) return false;
+    return scene_by_index(it->second, key, out);
 }
 
 bool g00(Bytes b, uint32_t index, G00Cut& out) {

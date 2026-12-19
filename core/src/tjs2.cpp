@@ -621,7 +621,10 @@ StmtPtr Parser::parse_try() {
     s->body = parse_block_body();
     if (match(Tok::KwCatch)) {
         if (match(Tok::LParen)) {
-            s->name = expect(Tok::Ident, "异常变量名").text;
+            // TJS2 允许 catch (e) { }（绑定异常变量）与 catch (...) { } / catch () { }（不关心异常值）
+            if (!match(Tok::Ellipsis) && !check(Tok::RParen)) {
+                s->name = expect(Tok::Ident, "异常变量名").text;
+            }
             expect(Tok::RParen, "')'");
         }
         s->body3 = parse_block_body();
@@ -637,11 +640,24 @@ std::vector<std::string> Parser::parse_params(std::vector<ExprPtr>* defaults) {
     expect(Tok::LParen, "'('");
     if (!check(Tok::RParen)) {
         for (;;) {
+            // TJS2 匿名可变参数：function f(a, *)  （接收剩余实参但不绑定名字）
+            if (check(Tok::Star)) {
+                next();
+                out.push_back("*");
+                if (defaults) defaults->push_back(nullptr);
+                if (!match(Tok::Comma)) break;
+                continue;
+            }
             if (check(Tok::Amp)) next();  // 引用参数 &x（暂按值传递）
             const Token& id = expect(Tok::Ident, "参数名");
-            out.push_back(id.text);
+            std::string pname = id.text;
+            // TJS2 可变参数：name* 收集从该位置起的所有剩余实参为 Array（在 Vm::call 里绑定）
+            if (match(Tok::Star)) pname += "*";
+            out.push_back(pname);
             ExprPtr def;
-            if (match(Tok::Assign)) def = parse_assign();
+            if (pname.empty() || pname.back() != '*') {
+                if (match(Tok::Assign)) def = parse_assign();
+            }
             if (defaults) defaults->push_back(def);
             if (!match(Tok::Comma)) break;
         }
@@ -952,6 +968,8 @@ ExprPtr Parser::parse_binary(int prec) {
     for (;;) {
         int p = bin_prec(peek().kind);
         if (p != prec) break;
+        // 调用实参后缀 `expr*`（TJS2 展开语法）：乘号后紧跟 ',' 或 ')' 时不是乘法，留给实参解析器处理
+        if (peek().kind == Tok::Star && (peek(1).kind == Tok::Comma || peek(1).kind == Tok::RParen)) break;
         int line = peek().line;
         Token op = next();
         auto e = std::make_shared<Expr>();
@@ -1089,8 +1107,26 @@ ExprPtr Parser::parse_unary() {
                         vd->kind = Expr::Kind::Null;
                         vd->line = peek().line;
                         e->items.push_back(vd);
+                    } else if (check(Tok::Star) && (peek(1).kind == Tok::Comma || peek(1).kind == Tok::RParen)) {
+                        // 裸 `*` 实参：展开当前函数的全部实参
+                        int ln = peek().line;
+                        next();
+                        auto se = std::make_shared<Expr>();
+                        se->kind = Expr::Kind::Spread;
+                        se->text = "*";
+                        se->line = ln;
+                        e->items.push_back(se);
                     } else {
-                        e->items.push_back(parse_assign());
+                        ExprPtr a = parse_assign();
+                        if (match(Tok::Star)) {  // 实参展开 arr*
+                            auto se = std::make_shared<Expr>();
+                            se->kind = Expr::Kind::Spread;
+                            se->text = "*";
+                            se->line = a ? a->line : peek().line;
+                            se->items.push_back(a);
+                            a = se;
+                        }
+                        e->items.push_back(a);
                     }
                     if (!match(Tok::Comma)) break;
                 }
@@ -1119,8 +1155,26 @@ ExprPtr Parser::parse_postfix() {
                         vd->kind = Expr::Kind::Null;
                         vd->line = peek().line;
                         c->items.push_back(vd);
+                    } else if (check(Tok::Star) && (peek(1).kind == Tok::Comma || peek(1).kind == Tok::RParen)) {
+                        // 裸 `*` 实参：展开当前函数的全部实参
+                        int ln = peek().line;
+                        next();
+                        auto se = std::make_shared<Expr>();
+                        se->kind = Expr::Kind::Spread;
+                        se->text = "*";
+                        se->line = ln;
+                        c->items.push_back(se);
                     } else {
-                        c->items.push_back(parse_assign());
+                        ExprPtr a = parse_assign();
+                        if (match(Tok::Star)) {  // 实参展开 arr*
+                            auto se = std::make_shared<Expr>();
+                            se->kind = Expr::Kind::Spread;
+                            se->text = "*";
+                            se->line = a ? a->line : peek().line;
+                            se->items.push_back(a);
+                            a = se;
+                        }
+                        c->items.push_back(a);
                     }
                     if (!match(Tok::Comma)) break;
                 }
@@ -1388,6 +1442,7 @@ const char* expr_kind_name(Expr::Kind k) {
         case Expr::Kind::Swap: return "Swap";
         case Expr::Kind::Eval: return "Eval";
         case Expr::Kind::Cast: return "Cast";
+        case Expr::Kind::Spread: return "Spread";
     }
     return "?";
 }

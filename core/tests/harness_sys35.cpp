@@ -209,7 +209,7 @@ int main(int argc, char** argv) {
     }
     auto arg = [&](int i) -> std::string { return (i >= 0 && i < (int)wargs.size()) ? wargs[i] : std::string(); };
     if (argc < 2) {
-        std::printf("usage: %s <game-dir> [--frames=N] [--auto] [--shot=PATH] [--shot-at=N:PATH] [--click=N:X:Y] [--log] [--sleep=MS]\n", argv[0]);
+        std::printf("usage: %s <game-dir|parent-dir> [--list] [--game=NAME|INDEX] [--stats-out=PATH] [--frames=N] [--auto] [--shot=PATH] [--shot-at=N:PATH] [--click=N:X:Y] [--log] [--sleep=MS]\n", argv[0]);
         return 2;
     }
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -219,8 +219,9 @@ int main(int argc, char** argv) {
     std::string dir = arg(1);
     int frames = 300;
     bool autoclk = false, log = false, probe_only = false;
+    bool list_dirs = false;
     int sleep_ms = 16;
-    std::string shot_path;
+    std::string shot_path, game_sel, stats_out;
     std::vector<std::pair<int, std::string>> shot_at;
     struct Click { int frame, x, y; };
     std::vector<Click> clicks;
@@ -230,6 +231,9 @@ int main(int argc, char** argv) {
         else if (a == "--auto") autoclk = true;
         else if (a == "--probe") probe_only = true;
         else if (a == "--log") log = true;
+        else if (a == "--list") list_dirs = true;
+        else if (a.rfind("--game=", 0) == 0) game_sel = a.substr(7);
+        else if (a.rfind("--stats-out=", 0) == 0) stats_out = a.substr(12);
         else if (a.rfind("--sleep=", 0) == 0) sleep_ms = atoi(a.c_str() + 8);
         else if (a.rfind("--shot=", 0) == 0) shot_path = a.substr(7);
         else if (a.rfind("--shot-at=", 0) == 0) {
@@ -243,9 +247,46 @@ int main(int argc, char** argv) {
     }
     if (std::getenv("VG_AUTO")) autoclk = true;
     if (std::getenv("VG_FRAMES")) frames = std::atoi(std::getenv("VG_FRAMES"));
-    GameSource src = make_dir_source(dir);
+    auto to_utf8_arg = [](const std::string& s) { return s; };
+    (void)to_utf8_arg;
     Sys35Engine engine;
+    GameSource src = make_dir_source(dir);
     int probe = engine.probe(src);
+    // If the given directory is a collection of game folders (no sys35 files directly),
+    // enumerate sub-directories and pick one (--game=<name-substring|1-based index>).
+    std::vector<DirEntry> subdirs;
+    if (probe <= 0) {
+        std::vector<DirEntry> ents;
+        if (list_dir_utf8(dir, ents)) {
+            for (auto& e : ents) {
+                if (!e.is_dir) continue;
+                std::string full = dir + "/" + e.name;
+                int sc = engine.probe(make_dir_source(full));
+                if (sc > 0) subdirs.push_back(e);
+                if (list_dirs) std::printf("[sys35] candidate dir=%s probe=%d\n", full.c_str(), sc);
+            }
+        }
+        if (list_dirs) return 0;
+        if (!subdirs.empty()) {
+            int chosen = -1;
+            if (!game_sel.empty()) {
+                bool numeric = true;
+                for (char c : game_sel) if (c < '0' || c > '9') numeric = false;
+                if (numeric) {
+                    int idx = atoi(game_sel.c_str());
+                    if (idx >= 1 && idx <= (int)subdirs.size()) chosen = idx - 1;
+                } else {
+                    for (int i = 0; i < (int)subdirs.size(); i++)
+                        if (subdirs[i].name.find(game_sel) != std::string::npos) { chosen = i; break; }
+                }
+            }
+            if (chosen < 0) chosen = 0;
+            dir = dir + "/" + subdirs[chosen].name;
+            std::printf("[sys35] selected dir=%s (candidate %d/%d '%s')\n", dir.c_str(), chosen + 1, (int)subdirs.size(), subdirs[chosen].name.c_str());
+            src = make_dir_source(dir);
+            probe = engine.probe(src);
+        }
+    }
     std::printf("[sys35] probe=%d dir=%s\n", probe, dir.c_str());
     if (probe_only || probe <= 0) {
         std::printf("[sys35] probe=%d %s\n", probe, probe > 0 ? "(sys35 candidate)" : "(not sys35)");
@@ -303,9 +344,34 @@ int main(int argc, char** argv) {
         if (write_png_rgba(shot_path, frame)) std::printf("[sys35] shot -> %s\n", shot_path.c_str());
     }
     print_stats(engine);
-    if (std::getenv("VG_SYS35_HIST")) std::printf("[sys35] lastcmds: %s\n", engine.debug_history(120).c_str());
+    if (const char* hist = std::getenv("VG_SYS35_HIST")) {
+        int hn = 120;
+        if (hist[0] >= '0' && hist[0] <= '9') hn = atoi(hist);
+        std::printf("[sys35] lastcmds: %s\n", engine.debug_history(hn).c_str());
+    }
     std::printf("[sys35] frames=%d distinct=%d nonblack_frames=%d exited=%d\n", frames, distinct, nonblack_frames, engine.exited() ? 1 : 0);
     if (!engine.last_error().empty()) std::printf("[sys35] last_error: %s\n", engine.last_error().c_str());
+    if (!stats_out.empty()) {
+        const Sys35Stats& s = engine.stats();
+        std::string clean = s.last_text;
+        for (char& c : clean) if (c == '\n' || c == '\r') c = ' ';
+        FILE* fp = open_file_utf8(stats_out, "wb");
+        if (fp) {
+            std::fprintf(fp, "dir=%s\n", dir.c_str());
+            std::fprintf(fp, "probe=%d\n", probe);
+            std::fprintf(fp, "variant=%s\n", s.variant.c_str());
+            std::fprintf(fp, "page=%d\nindex=0x%x\n", s.page, s.index);
+            std::fprintf(fp, "cmds=%lld\ntexts=%lld\ncg_loads=%lld\ncg_fail=%lld\nunknown=%lld\nwaits=%lld\n",
+                         s.cmds, s.texts, s.cg_loads, s.cg_fail, s.unknown, s.waits);
+            std::fprintf(fp, "width=%d\nheight=%d\n", s.width, s.height);
+            std::fprintf(fp, "title=%s\nlast_text=%s\n", engine.title().c_str(), clean.c_str());
+            std::fprintf(fp, "frames=%d\ndistinct=%d\nnonblack_frames=%d\nexited=%d\n", frames, distinct, nonblack_frames,
+                         engine.exited() ? 1 : 0);
+            std::fprintf(fp, "last_error=%s\n", engine.last_error().c_str());
+            std::fclose(fp);
+            std::printf("[sys35] stats written -> %s\n", stats_out.c_str());
+        }
+    }
     if (log) {
         const std::string& lg = engine.log();
         size_t start = lg.size() > 20000 ? lg.size() - 20000 : 0;

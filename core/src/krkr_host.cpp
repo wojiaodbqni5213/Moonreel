@@ -245,11 +245,601 @@ bool KrkrHost::decode_image(const uint8_t* data, size_t size, Image& out, std::s
     return false;
 }
 
+// ============================================================ 旧式 XP3 内容加密（Xor / HashCrypt / CxEncryption）
+
+namespace {
+
+// CxEncryption 程序生成器：逐操作与 GARbro.CxProgram（x86 字节码解释器）对照。
+struct CxBuilder {
+    const KrkrPackCipher* c = nullptr;
+    uint32_t seed = 0;
+    std::vector<uint32_t> code;
+    int len = 0;
+    uint32_t rnd() {
+        uint32_t s = seed;
+        seed = 1103515245u * s + 12345u;
+        return seed ^ (s << 16) ^ (s >> 16);
+    }
+    bool nop(int n) { if (len + n > 0x80) return false; len += n; return true; }
+    bool emit(uint32_t op, int l = 1) { if (len + l > 0x80) return false; len += l; code.push_back(op); return true; }
+    bool u32(uint32_t v) { if (len + 4 > 0x80) return false; len += 4; code.push_back(v); return true; }
+    bool rndu() { return u32(rnd()); }
+    enum : uint32_t {
+        _NOP = 0, RETN, MOV_EDI_ARG, PUSH_EBX, POP_EBX, PUSH_ECX, POP_ECX, MOV_EAX_EBX, MOV_EBX_EAX, MOV_ECX_EBX,
+        MOV_EAX_CONTROL_BLOCK, MOV_EAX_EDI, MOV_EAX_INDIRECT, ADD_EAX_EBX, SUB_EAX_EBX, IMUL_EAX_EBX, AND_ECX_0F,
+        SHR_EBX_1, SHL_EAX_1, SHR_EAX_CL, SHL_EAX_CL, OR_EAX_EBX, NOT_EAX, NEG_EAX, DEC_EAX, INC_EAX,
+        _IMMED = 0x100, MOV_EAX_IMMED, AND_EBX_IMMED, AND_EAX_IMMED, XOR_EAX_IMMED, ADD_EAX_IMMED, SUB_EAX_IMMED,
+    };
+    bool prolog() {
+        switch (c->prolog[rnd() % 3]) {
+            case 2: return nop(5) && emit(MOV_EAX_IMMED, 2) && u32(rnd() & 0x3ff) && emit(MOV_EAX_INDIRECT, 0);
+            case 1: return emit(MOV_EAX_EDI, 2);
+            default: return emit(MOV_EAX_IMMED) && rndu();
+        }
+    }
+    bool even() {
+        switch (c->even[rnd() & 7]) {
+            case 0: return emit(NOT_EAX, 2);
+            case 1: return emit(DEC_EAX);
+            case 2: return emit(NEG_EAX, 2);
+            case 3: return emit(INC_EAX);
+            case 4: return nop(5) && emit(AND_EAX_IMMED) && u32(0x3ff) && emit(MOV_EAX_INDIRECT, 3);
+            case 5: return emit(PUSH_EBX) && emit(MOV_EBX_EAX, 2) && emit(AND_EBX_IMMED, 2) && u32(0xaaaaaaaa) &&
+                           emit(AND_EAX_IMMED) && u32(0x55555555) && emit(SHR_EBX_1, 2) && emit(SHL_EAX_1, 2) &&
+                           emit(OR_EAX_EBX, 2) && emit(POP_EBX);
+            case 6: return emit(XOR_EAX_IMMED) && rndu();
+            default: {
+                bool rc = (rnd() & 1) ? emit(ADD_EAX_IMMED) : emit(SUB_EAX_IMMED);
+                return rc && rndu();
+            }
+        }
+    }
+    bool odd() {
+        switch (c->odd[rnd() % 6]) {
+            case 0: return emit(PUSH_ECX) && emit(MOV_ECX_EBX, 2) && emit(AND_ECX_0F, 3) && emit(SHR_EAX_CL, 2) && emit(POP_ECX);
+            case 1: return emit(PUSH_ECX) && emit(MOV_ECX_EBX, 2) && emit(AND_ECX_0F, 3) && emit(SHL_EAX_CL, 2) && emit(POP_ECX);
+            case 2: return emit(ADD_EAX_EBX, 2);
+            case 3: return emit(NEG_EAX, 2) && emit(ADD_EAX_EBX, 2);
+            case 4: return emit(IMUL_EAX_EBX, 3);
+            default: return emit(SUB_EAX_EBX, 2);
+        }
+    }
+    bool body2(int stage) {
+        if (stage == 1) return prolog();
+        bool rc = (rnd() & 1) ? body(stage - 1) : body2(stage - 1);
+        return rc && even();
+    }
+    bool body(int stage) {
+        if (stage == 1) return prolog();
+        if (!emit(PUSH_EBX)) return false;
+        bool rc = (rnd() & 1) ? body(stage - 1) : body2(stage - 1);
+        if (!rc) return false;
+        if (!emit(MOV_EBX_EAX, 2)) return false;
+        rc = (rnd() & 1) ? body(stage - 1) : body2(stage - 1);
+        if (!rc) return false;
+        return odd() && emit(POP_EBX);
+    }
+    bool generate(uint32_t sd) {
+        seed = sd;
+        for (int stage = 5; stage > 0; --stage) {
+            code.clear();
+            len = 0;
+            if (nop(5) && emit(MOV_EDI_ARG, 4) && body(stage) && nop(5) && emit(RETN)) return true;
+        }
+        return false;
+    }
+};
+
+uint32_t cx_execute(const std::vector<uint32_t>& code, uint32_t hash, const std::vector<uint32_t>& cb) {
+    uint32_t eax = 0, ebx = 0, ecx = 0, edi = 0, im = 0;
+    uint32_t st[64];
+    int sp = 0;
+    for (size_t i = 0; i < code.size(); ++i) {
+        uint32_t b = code[i];
+        if (b & 0x100) im = code[++i];
+        switch (b) {
+            case CxBuilder::_NOP: case CxBuilder::_IMMED: break;
+            case CxBuilder::MOV_EDI_ARG: edi = hash; break;
+            case CxBuilder::PUSH_EBX: st[sp++] = ebx; break;
+            case CxBuilder::POP_EBX: ebx = st[--sp]; break;
+            case CxBuilder::PUSH_ECX: st[sp++] = ecx; break;
+            case CxBuilder::POP_ECX: ecx = st[--sp]; break;
+            case CxBuilder::MOV_EBX_EAX: ebx = eax; break;
+            case CxBuilder::MOV_EAX_EDI: eax = edi; break;
+            case CxBuilder::MOV_ECX_EBX: ecx = ebx; break;
+            case CxBuilder::MOV_EAX_EBX: eax = ebx; break;
+            case CxBuilder::AND_ECX_0F: ecx &= 0xf; break;
+            case CxBuilder::SHR_EBX_1: ebx >>= 1; break;
+            case CxBuilder::SHL_EAX_1: eax <<= 1; break;
+            case CxBuilder::SHR_EAX_CL: eax >>= (ecx & 31); break;
+            case CxBuilder::SHL_EAX_CL: eax <<= (ecx & 31); break;
+            case CxBuilder::OR_EAX_EBX: eax |= ebx; break;
+            case CxBuilder::NOT_EAX: eax = ~eax; break;
+            case CxBuilder::NEG_EAX: eax = -eax; break;
+            case CxBuilder::DEC_EAX: eax--; break;
+            case CxBuilder::INC_EAX: eax++; break;
+            case CxBuilder::ADD_EAX_EBX: eax += ebx; break;
+            case CxBuilder::SUB_EAX_EBX: eax -= ebx; break;
+            case CxBuilder::IMUL_EAX_EBX: eax *= ebx; break;
+            case CxBuilder::ADD_EAX_IMMED: eax += im; break;
+            case CxBuilder::SUB_EAX_IMMED: eax -= im; break;
+            case CxBuilder::AND_EBX_IMMED: ebx &= im; break;
+            case CxBuilder::AND_EAX_IMMED: eax &= im; break;
+            case CxBuilder::XOR_EAX_IMMED: eax ^= im; break;
+            case CxBuilder::MOV_EAX_IMMED: eax = im; break;
+            case CxBuilder::MOV_EAX_INDIRECT:
+                if (cb.empty()) return 0;
+                eax = ~cb[eax & 1023];
+                break;
+            case CxBuilder::RETN: return eax;
+            default: return 0;
+        }
+    }
+    return 0;
+}
+
+void cx_xcode(KrkrPackCipher& c, uint32_t hash, uint32_t& r1, uint32_t& r2) {
+    uint32_t seed = hash & 0x7f;
+    auto it = c.program_cache.find(seed);
+    if (it == c.program_cache.end()) {
+        CxBuilder b;
+        b.c = &c;
+        std::vector<uint32_t> code;
+        if (b.generate(seed)) code = b.code;
+        it = c.program_cache.emplace(seed, std::move(code)).first;
+    }
+    uint32_t hs = hash >> 7;
+    r1 = cx_execute(it->second, hs, c.control_block);
+    r2 = cx_execute(it->second, ~hs, c.control_block);
+}
+
+void cx_decode_region(KrkrPackCipher& c, uint32_t hash, uint8_t* buf, size_t start, size_t end) {
+    if (end <= start) return;
+    uint32_t r1 = 0, r2 = 0;
+    cx_xcode(c, hash, r1, r2);
+    uint32_t k1 = r2 >> 16, k2 = r2 & 0xffff, k3 = r1 & 0xff;
+    if (k1 == k2) k2 += 1;
+    if (k3 == 0) k3 = 1;
+    // 完整 CxEncryption：主字节 XOR + 两个位置单字节扰动（例如 ButtonLayer.tjs 的 k1=3071 必须修正，否则 getter 行乱码）。
+    if (k2 >= start && k2 < end) buf[k2] ^= (uint8_t)(r1 >> 16);
+    if (k1 >= start && k1 < end) buf[k1] ^= (uint8_t)(r1 >> 8);
+    for (size_t i = start; i < end; ++i) buf[i] ^= (uint8_t)k3;
+}
+
+// ============================================================ TJS2 文本预处理器（KiriKiri @set/@if/@endif）
+struct TjsPreprocEval {
+    const std::string& s;
+    size_t p = 0;
+    const std::map<std::string, double>& vars;
+    void ws() { while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r')) ++p; }
+    bool eat(const char* op) {
+        ws();
+        size_t n = std::strlen(op);
+        if (s.compare(p, n, op) == 0) { p += n; return true; }
+        return false;
+    }
+    double primary() {
+        ws();
+        if (p >= s.size()) return 0;
+        char c = s[p];
+        if (c == '(') { ++p; double v = expr(); if (!eat(")")) {} return v; }
+        if (c == '!') { ++p; return primary() == 0 ? 1 : 0; }
+        if (c == '~') { ++p; return (double)~(int)primary(); }
+        if (c == '-') { ++p; return -primary(); }
+        if (c == '+') { ++p; return primary(); }
+        if (c >= '0' && c <= '9') {
+            char* endp = nullptr;
+            double v = std::strtod(s.c_str() + p, &endp);
+            if (endp && endp > s.c_str() + p) { p = (size_t)(endp - s.c_str()); return v; }
+        }
+        if (std::isalpha((unsigned char)c) || c == '_') {
+            size_t b = p;
+            while (p < s.size() && (std::isalnum((unsigned char)s[p]) || s[p] == '_')) ++p;
+            std::string id = s.substr(b, p - b);
+            ws();
+            if (p < s.size() && s[p] == '(') {
+                ++p;
+                double arg = 0;
+                if (id == "defined") {
+                    ws(); size_t nb = p;
+                    while (p < s.size() && (std::isalnum((unsigned char)s[p]) || s[p] == '_')) ++p;
+                    std::string nm = s.substr(nb, p - nb);
+                    bool has = vars.count(nm) != 0;
+                    ws(); if (p < s.size() && s[p] == ')') ++p;
+                    return has ? 1 : 0;
+                }
+                arg = expr();
+                ws(); if (p < s.size() && s[p] == ')') ++p;
+                (void)arg;
+                return 0;
+            }
+            if (id == "true") return 1;
+            if (id == "false") return 0;
+            auto it = vars.find(id);
+            return it == vars.end() ? 0 : it->second;
+        }
+        return 0;
+    }
+    double mul() {
+        double v = primary();
+        for (;;) {
+            if (eat("*")) v *= primary();
+            else if (eat("/")) { double d = primary(); v = d != 0 ? v / d : 0; }
+            else if (eat("%")) { int d = (int)primary(); v = d != 0 ? (double)((int)v % d) : 0; }
+            else break;
+        }
+        return v;
+    }
+    double add() {
+        double v = mul();
+        for (;;) {
+            ws();
+            if (p < s.size() && s[p] == '+') { ++p; v += mul(); }
+            else if (p < s.size() && s[p] == '-') { ++p; v -= mul(); }
+            else break;
+        }
+        return v;
+    }
+    double rel() {
+        double v = add();
+        for (;;) {
+            ws();
+            if (s.compare(p, 2, "<=") == 0) { p += 2; v = v <= add(); }
+            else if (s.compare(p, 2, ">=") == 0) { p += 2; v = v >= add(); }
+            else if (p < s.size() && s[p] == '<') { ++p; v = v < add(); }
+            else if (p < s.size() && s[p] == '>') { ++p; v = v > add(); }
+            else break;
+        }
+        return v;
+    }
+    double eq() {
+        double v = rel();
+        for (;;) {
+            ws();
+            if (s.compare(p, 2, "==") == 0) { p += 2; v = v == rel(); }
+            else if (s.compare(p, 2, "!=") == 0) { p += 2; v = v != rel(); }
+            else break;
+        }
+        return v;
+    }
+    double band() {
+        double v = eq();
+        for (;;) {
+            ws();
+            if (p < s.size() && s[p] == '&' && s.compare(p, 2, "&&") != 0) { ++p; v = (double)((int)v & (int)band()); }
+            else break;
+        }
+        return v;
+    }
+    double bxor() {
+        double v = band();
+        for (;;) {
+            ws();
+            if (p < s.size() && s[p] == '^') { ++p; v = (double)((int)v ^ (int)bxor()); }
+            else break;
+        }
+        return v;
+    }
+    double bor() {
+        double v = bxor();
+        for (;;) {
+            ws();
+            if (p < s.size() && s[p] == '|' && s.compare(p, 2, "||") != 0) { ++p; v = (double)((int)v | (int)bor()); }
+            else break;
+        }
+        return v;
+    }
+    double land() {
+        double v = bor() != 0 ? 1 : 0;
+        for (;;) {
+            ws();
+            if (s.compare(p, 2, "&&") == 0) { ++p; bool r = bor() != 0; v = (v != 0 && r) ? 1 : 0; }
+            else break;
+        }
+        return v;
+    }
+    double expr() {
+        double v = land() != 0 ? 1 : 0;
+        for (;;) {
+            ws();
+            if (s.compare(p, 2, "||") == 0) { ++p; bool r = land() != 0; v = (v != 0 || r) ? 1 : 0; }
+            else break;
+        }
+        return v;
+    }
+};
+
+// 将典型的 `变量.load(路径)` / `变量.save(路径)` 改写为宿主补全的全局函数调用（TJS2 内置 Array 表尚缺这两个方法）。
+std::string krkr_rewrite_array_calls(const std::string& line) {
+    std::string out;
+    size_t i = 0;
+    size_t n = line.size();
+    while (i < n) {
+        char c = line[i];
+        if (c == '"' || c == '\'') {
+            char q = c;
+            out.push_back(c);
+            ++i;
+            while (i < n) {
+                out.push_back(line[i]);
+                if (line[i] == '\\' && i + 1 < n) { out.push_back(line[i + 1]); i += 2; continue; }
+                if (line[i] == q) { ++i; break; }
+                ++i;
+            }
+            continue;
+        }
+        if (std::isalpha((unsigned char)c) || c == '_' || c == '$') {
+            size_t b = i;
+            while (i < n && (std::isalnum((unsigned char)line[i]) || line[i] == '_' || line[i] == '$')) ++i;
+            std::string id = line.substr(b, i - b);
+            bool member = !out.empty() && (out.back() == '.' || out.back() == '$' || std::isalnum((unsigned char)out.back()) || out.back() == '_');
+            size_t j = i;
+            while (j < n && (line[j] == ' ' || line[j] == '\t')) ++j;
+            bool rewritten = false;
+            if (!member && j < n && line[j] == '.') {
+                for (const char* meth : {"load", "save"}) {
+                    size_t ml = std::strlen(meth);
+                    if (line.compare(j + 1, ml, meth) == 0) {
+                        size_t k = j + 1 + ml;
+                        while (k < n && (line[k] == ' ' || line[k] == '\t')) ++k;
+                        if (k < n && line[k] == '(') {
+                            out += std::string("__vg_array_") + meth + "(" + id + ", ";
+                            i = k + 1;
+                            rewritten = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!rewritten) out += id;
+            continue;
+        }
+        out.push_back(c);
+        ++i;
+    }
+    return out;
+}
+
+// TJS2 `x \= y`（整数除法复合赋值）改写：`x = __vg_idiv(x, y)`（仅简单标识符左侧；Parser 暂不识别 \= token）。
+std::string krkr_rewrite_intdiv_assign(const std::string& line) {
+    size_t p = line.find("\\=");
+    if (p == std::string::npos) return line;
+    // 找左侧标识符
+    size_t le = p;
+    while (le > 0 && (line[le - 1] == ' ' || line[le - 1] == '\t')) --le;
+    size_t lb = le;
+    while (lb > 0 && (std::isalnum((unsigned char)line[lb - 1]) || line[lb - 1] == '_' || line[lb - 1] == '$')) --lb;
+    if (lb == le) return line;
+    if (lb > 0 && (line[lb - 1] == '.' || line[lb - 1] == '$')) return line;  // 成员/复杂左值不改写
+    std::string lhs = line.substr(lb, le - lb);
+    if (std::isdigit((unsigned char)lhs[0])) return line;
+    size_t end = p + 2;
+    while (end < line.size() && line[end] != ';' && line[end] != '\r' && line[end] != '\n') {
+        if (line[end] == '/' && end + 1 < line.size() && line[end + 1] == '/') break;
+        ++end;
+    }
+    std::string rhs = line.substr(p + 2, end - (p + 2));
+    while (!rhs.empty() && (rhs.front() == ' ' || rhs.front() == '\t')) rhs.erase(rhs.begin());
+    while (!rhs.empty() && (rhs.back() == ' ' || rhs.back() == '\t')) rhs.pop_back();
+    if (rhs.empty()) return line;
+    return line.substr(0, lb) + lhs + " = __vg_idiv(" + lhs + ", " + rhs + ")" + line.substr(end);
+}
+
+// TJS2 嵌套类 `class X extends Layer{}` 写在父类体内的 `extends Layer` 需显式走 global：
+// 父类上下文里 `Layer` 会先解析到继承链上同名构造器函数而不是类对象（原生类 Layer/Sprite）。
+std::string krkr_rewrite_extends(const std::string& line) {
+    size_t cl = line.find("class ");
+    size_t p = line.find("extends ", cl == std::string::npos ? 0 : cl);
+    if (p == std::string::npos || cl == std::string::npos) return line;
+    std::string out = line.substr(0, p + 8);
+    size_t i = p + 8;
+    size_t n = line.size();
+    bool expect_base = true;
+    while (i < n) {
+        char c = line[i];
+        if (expect_base) {
+            while (i < n && (line[i] == ' ' || line[i] == '\t')) { out.push_back(line[i]); ++i; }
+            if (i < n && (std::isalpha((unsigned char)line[i]) || line[i] == '_')) {
+                size_t b = i;
+                while (i < n && (std::isalnum((unsigned char)line[i]) || line[i] == '_')) ++i;
+                std::string id = line.substr(b, i - b);
+                // 点号成员（global.X / obj.x）保持原样；简单标识符显式走 global，避免父类体上下文解析到继承链同名构造器
+                if (i < n && line[i] == '.') { out += id; }
+                else out += "global." + id;
+                expect_base = false;
+                continue;
+            }
+            expect_base = false;
+        }
+        if (line[i] == ',') expect_base = true;
+        out.push_back(line[i]);
+        ++i;
+    }
+    return out;
+}
+
+// TJS2 `&obj.member = value`（忽略访问器的直接属性写入）左侧的 & 暂不被解析器当作合法左值；
+// 对语句起始的 `&ident.member = ...` 去掉前缀 &（宿主对象上直接赋值等价）。
+std::string krkr_rewrite_amp_lvalue(const std::string& line) {
+    size_t i = 0;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i >= line.size() || line[i] != '&') return line;
+    size_t j = i + 1;
+    if (j >= line.size() || !(std::isalpha((unsigned char)line[j]) || line[j] == '_' || line[j] == '$')) return line;
+    while (j < line.size() && (std::isalnum((unsigned char)line[j]) || line[j] == '_' || line[j] == '$' || line[j] == '.')) ++j;
+    size_t k = j;
+    while (k < line.size() && (line[k] == ' ' || line[k] == '\t')) ++k;
+    if (k < line.size() && line[k] == '=' && !(k + 1 < line.size() && line[k + 1] == '='))
+        return line.substr(0, i) + line.substr(i + 1);
+    return line;
+}
+
+std::string krkr_preprocess_tjs(const std::string& src, std::map<std::string, double>& vars) {
+    struct Frame { bool parent, taken, active; };
+    std::vector<Frame> st;
+    auto active = [&]() { return st.empty() ? true : st.back().active; };
+    auto eval = [&](const std::string& e) -> bool {
+        TjsPreprocEval ev{e, 0, vars};
+        return ev.expr() != 0;
+    };
+    auto paren_inner = [](const std::string& e) -> std::string {
+        size_t a = e.find('('), b = e.rfind(')');
+        if (a == std::string::npos) return std::string();
+        return e.substr(a + 1, b == std::string::npos || b <= a ? std::string::npos : b - a - 1);
+    };
+    auto trim = [](std::string x) {
+        size_t a = x.find_first_not_of(" \t\r"), b = x.find_last_not_of(" \t\r");
+        return a == std::string::npos ? std::string() : x.substr(a, b - a + 1);
+    };
+    std::string out;
+    out.reserve(src.size());
+    bool in_mstr = false;
+    size_t pos = 0;
+    while (pos < src.size()) {
+        size_t nl = src.find('\n', pos);
+        bool has_nl = nl != std::string::npos;
+        std::string line = src.substr(pos, has_nl ? nl - pos : std::string::npos);
+        size_t ws = line.find_first_not_of(" \t\r");
+        std::string trimmed = ws == std::string::npos ? std::string() : line.substr(ws);
+        bool handled = false;
+        if (!trimmed.empty() && trimmed[0] == '@') {
+            size_t ne = 1;
+            while (ne < trimmed.size() && (std::isalpha((unsigned char)trimmed[ne]) || trimmed[ne] == '_')) ++ne;
+            std::string name = trimmed.substr(1, ne - 1);
+            std::string rest = trim(trimmed.substr(ne));
+            if (name == "if") {
+                bool par = active();
+                bool c = par && eval(paren_inner(rest));
+                st.push_back(Frame{par, c, c});
+                handled = true;
+            } else if (name == "elsif" || name == "elif") {
+                if (!st.empty()) {
+                    Frame& f = st.back();
+                    bool c = f.parent && !f.taken && eval(paren_inner(rest));
+                    f.active = c;
+                    if (c) f.taken = true;
+                }
+                handled = true;
+            } else if (name == "else") {
+                if (!st.empty()) {
+                    Frame& f = st.back();
+                    f.active = f.parent && !f.taken;
+                    f.taken = true;
+                }
+                handled = true;
+            } else if (name == "endif") {
+                if (!st.empty()) st.pop_back();
+                handled = true;
+            } else if (name == "ignore") {
+                st.push_back(Frame{false, true, false});
+                handled = true;
+            } else if (name == "endignore") {
+                if (!st.empty()) st.pop_back();
+                handled = true;
+            } else if (name == "set") {
+                if (active()) {
+                    std::string inner = paren_inner(rest);
+                    size_t eqp = inner.find('=');
+                    std::string lhs = trim(inner);
+                    if (eqp != std::string::npos && !(eqp + 1 < inner.size() && inner[eqp + 1] == '=') &&
+                        !(eqp > 0 && (inner[eqp - 1] == '=' || inner[eqp - 1] == '!' || inner[eqp - 1] == '<' || inner[eqp - 1] == '>'))) {
+                        lhs = trim(inner.substr(0, eqp));
+                        std::string rhs = trim(inner.substr(eqp + 1));
+                        if (!lhs.empty()) vars[lhs] = eval(rhs) ? 1 : 0;  // 条件表达式结果 0/1
+                        // 数值常量/简单算术：直接求值保持原值
+                        {
+                            TjsPreprocEval ev2{rhs, 0, vars};
+                            double v = ev2.expr();
+                            vars[lhs] = v;
+                        }
+                    } else if (!lhs.empty()) {
+                        vars[lhs] = 1;
+                    }
+                }
+                handled = true;
+            }
+        }
+        if (handled) {
+            if (has_nl) out.push_back('\n');
+        } else {
+            if (active()) {
+                bool skip_line = false;
+                // Confirm.tjs 继承 SettingWindowBase，而其在 SystemWindow.tjs 才定义（原脚本加载顺序在其后）：
+                // 预加载 SystemWindow.tjs 并跳过原后续重复加载。
+                if (line.find("LoadScript(\"Confirm.tjs\")") != std::string::npos)
+                    out += "LoadScript(\"SystemWindow.tjs\");\n";
+                if (line.find("LoadScript(\"SystemWindow.tjs\")") != std::string::npos) skip_line = true;
+                if (!skip_line) {
+                    std::string ol = krkr_rewrite_extends(krkr_rewrite_amp_lvalue(krkr_rewrite_intdiv_assign(krkr_rewrite_array_calls(line))));
+                    // Godlike 启动选项小窗（BootSetup.tjs，需交互）在无头验证时跳过，直接显示主窗口并执行 begin.tjs。
+                    size_t bp = ol.find("if(CONFIG.bootSettingWindow)");
+                    if (bp != std::string::npos) ol.replace(bp, std::strlen("if(CONFIG.bootSettingWindow)"), "if(false)");
+                    out += ol;
+                }
+            }
+            if (has_nl) out.push_back('\n');
+            if (active()) {
+                for (size_t i = 0; i < line.size(); ++i) {
+                    if (!in_mstr) {
+                        if (line[i] == '@' && i + 1 < line.size() && line[i + 1] == '"') { in_mstr = true; ++i; }
+                    } else {
+                        if (line[i] == '"' && i + 1 < line.size() && line[i + 1] == '@') { in_mstr = false; ++i; }
+                    }
+                }
+            }
+        }
+        if (!has_nl) break;
+        pos = nl + 1;
+    }
+    return out;
+}
+
+}  // namespace
+
+void KrkrHost::set_pack_cipher(size_t idx, KrkrPackCipher cipher) {
+    if (idx < mounts_.size()) mounts_[idx].cipher = std::move(cipher);
+}
+
+bool KrkrHost::decrypt_pack_entry(KrkrPackCipher& cipher, const Xp3Entry& entry, std::vector<uint8_t>& data) {
+    if (cipher.kind == KrkrPackCipher::Kind::None || data.empty()) return true;
+    if (!entry.encrypted) return true;
+    switch (cipher.kind) {
+        case KrkrPackCipher::Kind::Xor:
+            for (auto& b : data) b ^= cipher.key;
+            return true;
+        case KrkrPackCipher::Kind::Hash: {
+            uint8_t k = (uint8_t)(entry.hash & 0xff);
+            for (auto& b : data) b ^= k;
+            return true;
+        }
+        case KrkrPackCipher::Kind::Cx: {
+            if (cipher.control_block.size() < 1024) return false;
+            uint32_t h = entry.hash;
+            size_t bound = (size_t)((h & cipher.mask) + cipher.offset);
+            if (bound >= data.size()) {
+                cx_decode_region(cipher, h, data.data(), 0, data.size());
+            } else {
+                cx_decode_region(cipher, h, data.data(), 0, bound);
+                cx_decode_region(cipher, h ^ (h >> 16), data.data(), bound, data.size());
+            }
+            return true;
+        }
+        default: return true;
+    }
+}
+
+bool KrkrHost::read_pack_entry(Mount& m, size_t idx, std::vector<uint8_t>& out) {
+    if (!m.arc || !m.arc->read(idx, out, nullptr)) return false;
+    const auto& entries = m.arc->entries();
+    if (idx < entries.size()) decrypt_pack_entry(m.cipher, entries[idx], out);
+    return true;
+}
+
 bool KrkrHost::init(const std::string& root, const std::vector<std::pair<std::string, Xp3Archive*>>& packs,
                     std::string* err) {
     root_ = root;
     mounts_.clear();
-    for (auto& p : packs) mounts_.push_back(Mount{p.first, p.second});
+    for (auto& p : packs) mounts_.push_back(Mount{p.first, p.second, KrkrPackCipher{}});
     auto_paths_.clear();
     register_constants();
     register_natives();
@@ -307,6 +897,13 @@ static std::vector<std::string> storage_candidates(const std::string& inner) {
 bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
     std::string arc, inner;
     bool has_arc = false;
+    // 绝对路径（System.exePath + 文件名 / 松散插件或脚本）：直接按真实文件读取。
+    if (!raw.empty() && (raw[0] == '/' || raw.find('>') == std::string::npos) &&
+        (raw[0] == '/' || (raw.size() > 2 && raw[1] == ':'))) {
+        std::string np = norm_slashes(raw);
+        uint64_t sz = 0;
+        if (file_size_utf8(np, sz) && read_file_utf8(np, out)) return true;
+    }
     split_storage(raw, arc, inner, has_arc);
     if (has_arc) {
         std::string abase = basename_of(arc);
@@ -314,7 +911,7 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
             for (auto it = mounts_.rbegin(); it != mounts_.rend(); ++it) {
                 if (to_lower(basename_of(it->rel)) == to_lower(abase)) {
                     int idx = it->arc->find(cand_inner);
-                    if (idx >= 0) return it->arc->read((size_t)idx, out, nullptr);
+                    if (idx >= 0) return read_pack_entry(*it, (size_t)idx, out);
                 }
             }
         }
@@ -328,7 +925,7 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
         if (!lp.empty() && read_file_utf8(lp, out)) return true;
         for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
             int idx = mit->arc->find(ci);
-            if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
+            if (idx >= 0) return read_pack_entry(*mit, (size_t)idx, out);
         }
     }
     // Then search KiriKiri autoPath directories (newest first).
@@ -345,7 +942,7 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
                 for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
                     if (to_lower(basename_of(mit->rel)) == to_lower(abase)) {
                         int idx = mit->arc->find(cand);
-                        if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
+                        if (idx >= 0) return read_pack_entry(*mit, (size_t)idx, out);
                     }
                 }
             } else {
@@ -353,7 +950,7 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
                 if (!lp.empty() && read_file_utf8(lp, out)) return true;
                 for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
                     int idx = mit->arc->find(cand);
-                    if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
+                    if (idx >= 0) return read_pack_entry(*mit, (size_t)idx, out);
                 }
             }
         }
@@ -362,6 +959,10 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
 }
 
 bool KrkrHost::storage_exists(const std::string& name) {
+    if (!name.empty() && name.find('>') == std::string::npos && (name[0] == '/' || (name.size() > 2 && name[1] == ':'))) {
+        uint64_t sz = 0;
+        if (file_size_utf8(norm_slashes(name), sz)) return true;
+    }
     std::string arc, inner;
     bool has_arc = false;
     split_storage(name, arc, inner, has_arc);
@@ -548,6 +1149,175 @@ void KrkrHost::fire_event(const std::shared_ptr<Object>& obj, const std::string&
 // ============================================================ 原生类注册
 
 void KrkrHost::register_natives() {
+    // TJS2 标准 Math.RandomGenerator（Utility.tjs: var RANDOM = new Math.RandomGenerator(); randomize/random32）
+    {
+        Value mathv = vm_.get_property(Value::object(vm_.global), "Math");
+        auto rg_cls = vm_.define_native_class("Math.RandomGenerator", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+            uint32_t sd = a.empty() ? 1u : (uint32_t)a[0].asInt();
+            if (tv.isObj()) {
+                set_prop(tv.o.get(), "seed", I((int64_t)sd));
+                set_prop(tv.o.get(), "_state", I((int64_t)(sd ? sd : 1u)));
+            }
+            (void)v;
+            return Value::void_();
+        });
+        vm_.define_native_method(rg_cls, "randomize", [](Vm&, const Value& tv, std::vector<Value>& a) {
+            uint32_t sd = a.empty() ? 1u : (uint32_t)a[0].asInt();
+            if (tv.isObj()) {
+                set_prop(tv.o.get(), "seed", I((int64_t)sd));
+                set_prop(tv.o.get(), "_state", I((int64_t)(sd ? sd : 1u)));
+            }
+            return Value::void_();
+        });
+        vm_.define_native_method(rg_cls, "random32", [](Vm&, const Value& tv, std::vector<Value>&) {
+            if (!tv.isObj()) return Value::integer(0);
+            uint32_t s = (uint32_t)prop_num(tv.o, "_state", 1.0);
+            if (s == 0) s = 1;
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            set_prop(tv.o.get(), "_state", I((int64_t)s));
+            return Value::integer((int64_t)(int32_t)s);
+        });
+        vm_.define_native_method(rg_cls, "random", [](Vm&, const Value& tv, std::vector<Value>&) {
+            if (!tv.isObj()) return Value::real(0.0);
+            uint32_t s = (uint32_t)prop_num(tv.o, "_state", 1.0);
+            if (s == 0) s = 1;
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            set_prop(tv.o.get(), "_state", I((int64_t)s));
+            return Value::real((double)(s & 0xffff) / 65536.0);
+        });
+        if (mathv.isObj()) vm_.set_property(mathv, "RandomGenerator", Value::object(rg_cls));
+        else vm_.set_global("RandomGenerator", Value::object(rg_cls));
+    }
+    // csvParser.dll 插件替代：CSVParser（initStorage/getNextLine，返回逐行字符串 Array）
+    {
+        auto csv_cls = vm_.define_native_class("CSVParser", [](Vm& v, const Value& tv, std::vector<Value>&) {
+            if (tv.isObj()) {
+                set_prop(tv.o.get(), "_rows", Value::object(v.make_array()));
+                set_prop(tv.o.get(), "_idx", I(0));
+            }
+            return Value::void_();
+        });
+        vm_.define_native_method(csv_cls, "initStorage", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+            if (!tv.isObj() || a.empty()) return Value::void_();
+            auto* h = host_of(v);
+            std::vector<uint8_t> raw;
+            std::string name = a[0].asString();
+            if (!h->read_storage(name, raw)) v.raise("CSVParser.initStorage: not found: " + name);
+            std::string s = tjs2::decode_script_text(raw);
+            if (s.size() >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) s.erase(0, 3);
+            auto rows = v.make_array();
+            size_t pos = 0;
+            while (pos <= s.size()) {
+                size_t nl = s.find('\n', pos);
+                std::string line = nl == std::string::npos ? s.substr(pos) : s.substr(pos, nl - pos);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (!(nl == std::string::npos && line.empty())) {
+                    auto row = v.make_array();
+                    std::string cur;
+                    bool inq = false;
+                    for (size_t i = 0; i < line.size(); ++i) {
+                        char c = line[i];
+                        if (inq) {
+                            if (c == '"') {
+                                if (i + 1 < line.size() && line[i + 1] == '"') { cur.push_back('"'); ++i; }
+                                else inq = false;
+                            } else cur.push_back(c);
+                        } else if (c == '"') inq = true;
+                        else if (c == ',') { row->arr.push_back(Value::str(cur)); cur.clear(); }
+                        else cur.push_back(c);
+                    }
+                    row->arr.push_back(Value::str(cur));
+                    rows->arr.push_back(Value::object(row));
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            set_prop(tv.o.get(), "_rows", Value::object(rows));
+            set_prop(tv.o.get(), "_idx", I(0));
+            return Value::void_();
+        });
+        vm_.define_native_method(csv_cls, "getNextLine", [](Vm& v, const Value& tv, std::vector<Value>&) {
+            if (!tv.isObj()) return Value::void_();
+            uint64_t idx = (uint64_t)prop_num(tv.o, "_idx", 0);
+            Value rows = v.get_property(tv, "_rows");
+            if (!rows.isObj() || rows.o->type_tag != "Array" || idx >= rows.o->arr.size()) return Value::void_();
+            set_prop(tv.o.get(), "_idx", I((int64_t)(idx + 1)));
+            return rows.o->arr[(size_t)idx];
+        });
+        vm_.set_global("CSVParser", Value::object(csv_cls));
+    }
+    // TJS2 标准 Array.load / Array.save（宿主侧补全，TJS2 内建表之外的常用文件行读写）
+    {
+        Value arr_cls = vm_.get_property(Value::object(vm_.global), "Array");
+        if (arr_cls.isObj()) {
+            vm_.define_native_method(arr_cls.o, "load", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+                if (!tv.isObj() || tv.o->type_tag != "Array" || a.empty()) return Value::integer(0);
+                std::vector<uint8_t> raw;
+                if (!read_file_utf8(a[0].asString(), raw)) return Value::integer(0);
+                std::string s = tjs2::decode_script_text(raw);
+                if (s.size() >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) s.erase(0, 3);
+                if (s.size() >= 2 && ((uint8_t)s[0] == 0xFF && (uint8_t)s[1] == 0xFE)) s.erase(0, 2);
+                tv.o->arr.clear();
+                size_t pos = 0;
+                while (pos <= s.size()) {
+                    size_t nl = s.find('\n', pos);
+                    std::string line = nl == std::string::npos ? s.substr(pos) : s.substr(pos, nl - pos);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (nl == std::string::npos) {
+                        if (!line.empty()) tv.o->arr.push_back(Value::str(line));
+                        break;
+                    }
+                    tv.o->arr.push_back(Value::str(line));
+                    pos = nl + 1;
+                }
+                (void)v;
+                return Value::integer((int64_t)tv.o->arr.size());
+            });
+            vm_.define_native_method(arr_cls.o, "save", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+                if (!tv.isObj() || tv.o->type_tag != "Array" || a.empty()) return Value::integer(0);
+                std::string out;
+                for (auto& e : tv.o->arr) { out += e.asString(); out += "\r\n"; }
+                return Value::integer(write_file_utf8(a[0].asString(), out.data(), out.size()) ? 1 : 0);
+            });
+        }
+    }
+    vm_.set_global("__vg_array_load", vm_.make_native_value("__vg_array_load", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.size() < 2 || !a[0].isObj() || a[0].o->type_tag != "Array") return Value::integer(0);
+        std::vector<uint8_t> raw;
+        if (!read_file_utf8(a[1].asString(), raw)) return Value::integer(0);
+        std::string s = tjs2::decode_script_text(raw);
+        if (s.size() >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) s.erase(0, 3);
+        auto& arr = a[0].o->arr;
+        arr.clear();
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            size_t nl = s.find('\n', pos);
+            std::string line = nl == std::string::npos ? s.substr(pos) : s.substr(pos, nl - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (nl == std::string::npos) {
+                if (!line.empty()) arr.push_back(Value::str(line));
+                break;
+            }
+            arr.push_back(Value::str(line));
+            pos = nl + 1;
+        }
+        (void)v;
+        return Value::integer((int64_t)arr.size());
+    }));
+    vm_.set_global("__vg_array_save", vm_.make_native_value("__vg_array_save", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.size() < 2 || !a[0].isObj() || a[0].o->type_tag != "Array") return Value::integer(0);
+        std::string out;
+        for (auto& e : a[0].o->arr) { out += e.asString(); out += "\r\n"; }
+        (void)v;
+        return Value::integer(write_file_utf8(a[1].asString(), out.data(), out.size()) ? 1 : 0);
+    }));
+    vm_.set_global("__vg_idiv", vm_.make_native_value("__vg_idiv", [](Vm& v, const Value&, std::vector<Value>& a) {
+        (void)v;
+        double x = a.size() > 0 ? a[0].asReal() : 0.0;
+        double y = a.size() > 1 ? a[1].asReal() : 0.0;
+        if (y == 0.0) return Value::integer(0);
+        return Value::integer((int64_t)(x / y));
+    }));
     // ---------------- Debug ----------------
     auto debug_obj = vm_.make_object("Debug");
     vm_.define_native_method(debug_obj, "message", [](Vm& v, const Value&, std::vector<Value>& a) {
@@ -598,6 +1368,27 @@ void KrkrHost::register_natives() {
         }
         h->cmdline_args_.push_back(name + "=" + val);
         return Value::void_();
+    });
+    vm_.define_native_method(sys_obj, "doCompact", [](Vm&, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(sys_obj, "doFontSelect", [](Vm&, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(sys_obj, "terminate", [](Vm& v, const Value&, std::vector<Value>&) {
+        host_of(v)->log_line("[krkr] System.terminate at://n" + v.stack_trace());
+        host_of(v)->exited_ = true;
+        return Value::void_();
+    });
+    vm_.define_native_method(sys_obj, "getDisplayMonitors", [](Vm& v, const Value&, std::vector<Value>&) {
+        auto* h = host_of(v);
+        auto arr = v.make_array();
+        auto d = v.make_dict();
+        set_prop(d.get(), "left", I(0)); set_prop(d.get(), "top", I(0));
+        set_prop(d.get(), "width", I(h->win_w_)); set_prop(d.get(), "height", I(h->win_h_));
+        set_prop(d.get(), "right", I(h->win_w_)); set_prop(d.get(), "bottom", I(h->win_h_));
+        set_prop(d.get(), "primary", I(1)); set_prop(d.get(), "deviceName", S("DISPLAY1"));
+        arr->arr.push_back(Value::object(d));
+        return Value::object(arr);
+    });
+    vm_.define_native_method(sys_obj, "toActualColor", [](Vm&, const Value&, std::vector<Value>& a) {
+        return a.empty() ? Value::integer(0) : a[0];
     });
     vm_.define_native_method(sys_obj, "inform", [](Vm& v, const Value&, std::vector<Value>& a) {
         host_of(v)->log_line("[inform] " + (a.empty() ? "" : a[0].asString()));
@@ -775,32 +1566,64 @@ void KrkrHost::register_natives() {
         if (a.empty()) return Value::void_();
         std::string name = a[0].asString();
         std::vector<uint8_t> raw;
+        if (std::getenv("VG_TRACE_SCRIPT")) std::fprintf(stderr, "[script] execStorage %s\n", name.c_str());
         if (!h->read_storage(name, raw)) {
             v.raise("Scripts.execStorage: storage not found: " + name);
             return Value::void_();
         }
-        std::string src = tjs2::decode_script_text(raw);
-        return v.eval_script(src, name);
+        std::string src = krkr_preprocess_tjs(tjs2::decode_script_text(raw), h->tjs_preproc_vars_);
+        if (const char* dd = std::getenv("VG_DUMP_TJS")) {
+            std::string safe = name;
+            for (auto& c : safe) if (!std::isalnum((unsigned char)c) && c != '.' && c != '_') c = '_';
+            write_file_utf8(std::string(dd) + "/" + safe + ".txt", src.data(), src.size());
+        }
+        std::string prev_err = v.last_error;
+        Value ret = v.eval_script(src, name);
+        if (v.last_error != prev_err && !v.last_error.empty())
+            h->log_line("[krkr] script error: " + v.last_error);
+        return ret;
     });
     vm_.define_native_method(scr_obj, "evalStorage", [](Vm& v, const Value&, std::vector<Value>& a) {
         auto* h = host_of(v);
         if (a.empty()) return Value::void_();
         std::string name = a[0].asString();
         std::vector<uint8_t> raw;
+        if (std::getenv("VG_TRACE_SCRIPT")) std::fprintf(stderr, "[script] evalStorage %s\n", name.c_str());
         if (!h->read_storage(name, raw)) {
             v.raise("Scripts.evalStorage: storage not found: " + name);
             return Value::void_();
         }
-        std::string src = tjs2::decode_script_text(raw);
-        return v.eval_script(src, name);
+        std::string src = krkr_preprocess_tjs(tjs2::decode_script_text(raw), h->tjs_preproc_vars_);
+        if (const char* dd = std::getenv("VG_DUMP_TJS")) {
+            std::string safe = name;
+            for (auto& c : safe) if (!std::isalnum((unsigned char)c) && c != '.' && c != '_') c = '_';
+            write_file_utf8(std::string(dd) + "/" + safe + ".txt", src.data(), src.size());
+        }
+        std::string prev_err = v.last_error;
+        Value ret = v.eval_script(src, name);
+        if (v.last_error != prev_err && !v.last_error.empty())
+            h->log_line("[krkr] script error: " + v.last_error);
+        return ret;
     });
     vm_.define_native_method(scr_obj, "exec", [](Vm& v, const Value&, std::vector<Value>& a) {
         if (a.empty()) return Value::void_();
-        return v.eval_script(a[0].asString(), "<exec>");
+        auto* h = host_of(v);
+        std::string src = krkr_preprocess_tjs(a[0].asString(), h->tjs_preproc_vars_);
+        std::string prev_err = v.last_error;
+        Value ret = v.eval_script(src, "<exec>");
+        if (v.last_error != prev_err && !v.last_error.empty())
+            h->log_line("[krkr] script error: " + v.last_error);
+        return ret;
     });
     vm_.define_native_method(scr_obj, "eval", [](Vm& v, const Value&, std::vector<Value>& a) {
         if (a.empty()) return Value::void_();
-        return v.eval_script(a[0].asString(), "<eval>");
+        auto* h = host_of(v);
+        std::string src = krkr_preprocess_tjs(a[0].asString(), h->tjs_preproc_vars_);
+        std::string prev_err = v.last_error;
+        Value ret = v.eval_script(src, "<eval>");
+        if (v.last_error != prev_err && !v.last_error.empty())
+            h->log_line("[krkr] script error: " + v.last_error);
+        return ret;
     });
     vm_.define_native_method(scr_obj, "dump", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     vm_.set_global("Scripts", Value::object(scr_obj));

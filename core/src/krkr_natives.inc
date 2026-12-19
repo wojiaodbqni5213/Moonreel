@@ -1398,8 +1398,17 @@ bool KrkrHost::run_startup(std::string* err) {
         return false;
     }
     std::string src = tjs2::decode_script_text(raw);
+    src = krkr_preprocess_tjs(src, tjs_preproc_vars_);
+    if (const char* dd = std::getenv("VG_DUMP_TJS")) write_file_utf8(std::string(dd) + "/startup.tjs.txt", src.data(), src.size());
+    if (std::getenv("VG_TRACE_SCRIPT"))
+        std::fprintf(stderr, "[script] run_startup raw=%zu src=%zu head=%.80s\n", raw.size(), src.size(), src.c_str());
     try {
-        vm_.eval_script(src, "startup.tjs");
+        Value sr = vm_.eval_script(src, "startup.tjs");
+        if (sr.isObj() && sr.o && sr.o->cls_name == "Exception") {
+            err_ = "startup.tjs parse error: " + vm_.last_error;
+            if (err) *err = err_;
+            return false;
+        }
     } catch (tjs2::ThrowSignal& ts) {
         std::string msg = ts.v.asString();
         if (ts.v.isObj()) {
@@ -1407,9 +1416,11 @@ bool KrkrHost::run_startup(std::string* err) {
             if (!m.isVoid()) msg = m.asString();
         }
         err_ = "startup.tjs error: " + msg;
+        if (std::getenv("VG_TRACE_SCRIPT")) err_ += " | stack:" + vm_.stack_trace();
         if (err) *err = err_;
         return false;
     }
+    if (std::getenv("VG_TRACE_SCRIPT")) std::fprintf(stderr, "[script] startup done\n");
     return true;
 }
 

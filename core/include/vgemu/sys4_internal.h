@@ -310,6 +310,7 @@ struct SpriteState {
     std::shared_ptr<Image> img;
     std::string text;  // utf8
     int font_size = 24, font_color = 0xffffff, font_edge = 0, font_edge_w = 0, font_weight = 0, font_type = 0;
+    int font_space = 0;
     int32_t blend_rate = 255;
     int32_t rate = 255;
 };
@@ -492,6 +493,7 @@ public:
     std::mutex wait_mu;
     std::condition_variable wait_cv;
     int64_t tick_counter = 0;
+    std::atomic<int64_t> idle_tick{-1};  // tick the VM has consumed and is now waiting after (-1 = busy)
     int64_t wait_until_tick(int64_t target);
     void wait_frames(int n);
     void wait_ms(int ms);
@@ -529,6 +531,8 @@ public:
         int32_t msg_font_size = 24;
         // GUI / parts simple store
         std::map<int32_t, std::string> part_texts;
+        // StoatSpriteEngine CharSprite manager handles
+        int32_t next_char_handle = 0;
         // CG manager / AFA helpers
         std::map<std::string, int> afa_counts;
         // flag for one-time logs

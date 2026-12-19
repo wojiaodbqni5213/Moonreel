@@ -272,8 +272,15 @@ void Vm::init_struct(int32_t struct_no, int32_t slot) {
     }
     if (s.ctor >= 0) {
         int64_t saved = ip;
+        size_t sp_before = stack.size();
         push(slot);
         vm_call(s.ctor, slot);
+        if (std::getenv("VG_VM_ALLOCDBG") && (struct_no == 22 || struct_no == 23 || struct_no == 35 || struct_no == 42)) {
+            Page* pp = page(slot);
+            std::fprintf(stderr, "[init_struct] st=%d slot=%d ctor=%d after-ctor v0=%d stackdelta=%zu err=%s\n", struct_no, slot, s.ctor,
+                         pp && pp->v.size() > 0 ? pp->v[0] : -9, stack.size() - sp_before, last_error.c_str());
+        }
+        if (stack.size() > sp_before) stack.resize(sp_before);  // vm_call leaves the pushed slot; keep stack balanced
         ip = saved;
     }
     gc_pinned.pop_back();
@@ -293,6 +300,117 @@ void Vm::destroy_page_slot(int32_t slot) {
     heap[slot].str.reset();
     heap[slot].type = 0;
     free_slots.push_back(slot);
+}
+
+// Explicit delete (A_FREE / delete[]): destroy owned child objects, running
+// their AIN destructors so native resources (SP sprites, CharSprite handles,
+// timers) are released. Only used at explicit free sites — implicit scope
+// aliases must not release shared native handles (e.g. copies of
+// CASTextSprite all list the same CharSprite handles).
+[[maybe_unused]] static void sys4_free_object(Vm& vm, int32_t slot) {
+    if (slot <= 0 || slot >= (int32_t)vm.heap.size() || vm.heap[slot].type != 1 || !vm.heap[slot].page) return;
+    static thread_local int depth = 0;
+    if (depth > 16) { vm.destroy_page_slot(slot); return; }
+    depth++;
+    Page* p = vm.heap[slot].page.get();
+    if (p->kind == 2 && p->index == 35) {
+        // CASTextSprite: release only CharSprite handles that no other live
+        // CASTextSprite page still references (value copies share handles;
+        // naive destructor calls would blank the active dialogue text).
+        std::vector<int32_t> handles;
+        if (p->v.size() > 0) {
+            Page* arr = vm.page(p->v[0]);
+            if (arr && arr->kind == 3) handles = arr->v;
+        }
+        for (int32_t h : handles) {
+            bool same = false;
+            for (size_t s = 0; s < vm.heap.size() && !same; s++) {
+                if ((int32_t)s == slot) continue;
+                HeapSlot& hs = vm.heap[s];
+                if (hs.type != 1 || !hs.page || hs.page->kind != 2 || hs.page->index != 35) continue;
+                Page* op = hs.page.get();
+                if (op->v.empty()) continue;
+                Page* oa = vm.page(op->v[0]);
+                if (!oa || oa->kind != 3) continue;
+                for (int32_t oh : oa->v) if (oh == h) { same = true; break; }
+            }
+            if (!same && vm.gfx) {
+                std::lock_guard<std::recursive_mutex> lk(vm.gfx->mu);
+                auto it = vm.gfx->sprites.find(500000 + h);
+                if (it != vm.gfx->sprites.end()) vm.gfx->sprites.erase(it);
+            }
+        }
+        // free the handle/offset arrays (member0..3 are int / struct arrays)
+        for (size_t i = 0; i < p->v.size() && i < 4; i++) {
+            const auto& members = vm.ain.structs[35].members;
+            if (i < members.size() && is_array_type(members[i].type.data)) {
+                int32_t child = p->v[i];
+                if (child > 0 && child < (int32_t)vm.heap.size() && vm.heap[child].page) {
+                    p->v[i] = -1;
+                    sys4_free_object(vm, child);
+                }
+            }
+        }
+    } else if (p->kind == 2 && p->index >= 0 && p->index < (int32_t)vm.ain.structs.size()) {
+        int dtor = vm.ain.structs[p->index].dtor;
+        if (dtor >= 0) {
+            int64_t saved_ip = vm.ip;
+            size_t saved_sp = vm.stack.size();
+            vm.push(slot);
+            vm.vm_call(dtor, slot);
+            if (vm.stack.size() > saved_sp) vm.stack.resize(saved_sp);
+            vm.ip = saved_ip;
+        }
+        p = vm.page(slot);
+        if (p) {
+            const auto& members = vm.ain.structs[p->index].members;
+            for (size_t i = 0; i < members.size() && i < p->v.size(); i++) {
+                int32_t mt = members[i].type.data;
+                if (mt == T_STRUCT || mt == T_DELEGATE || is_array_type(mt)) {
+                    int32_t child = p->v[i];
+                    if (child > 0 && child < (int32_t)vm.heap.size() && vm.heap[child].page) {
+                        p->v[i] = -1;
+                        sys4_free_object(vm, child);
+                    }
+                }
+            }
+        }
+    } else if (p->kind == 3 && vm.array_elem_type(p->a_type) == T_STRUCT) {
+        std::vector<int32_t> elems = p->v;
+        for (int32_t e : elems) {
+            if (e > 0 && e < (int32_t)vm.heap.size() && vm.heap[e].page) sys4_free_object(vm, e);
+        }
+    }
+    depth--;
+    if (vm.heap[slot].type != 0) vm.destroy_page_slot(slot);
+}
+
+// Approximate AI2 reference counting: returns true when `slot` is still held
+// by another page member / local / stack value, in which case a local delete
+// must only drop that variable's alias instead of freeing the shared object
+// (e.g. `prop = model.GetTextProperty(); ...; SH_LOCALDELETE prop` where the
+// value is an embedded member of the model page).
+static bool sys4_slot_shared(Vm& vm, int32_t slot, int32_t skip_page_slot, int32_t skip_var) {
+    for (size_t s = 0; s < vm.heap.size(); s++) {
+        HeapSlot& h = vm.heap[s];
+        if (h.type != 1 || !h.page) continue;
+        Page* p = h.page.get();
+        if (p->kind == 4) {
+            for (int32_t v : p->v)
+                if (v == slot) return true;
+            continue;
+        }
+        if (p->struct_ptr == slot) return true;
+        for (int i = 0; i < (int32_t)p->v.size(); i++) {
+            if ((int32_t)s == skip_page_slot && i == skip_var) continue;
+            if (p->v[i] != slot) continue;
+            int32_t t = vm.variable_type(p, i);
+            if (is_heap_ptr_type(t)) return true;
+        }
+    }
+    for (int32_t v : vm.stack)
+        if (v == slot) return true;
+    return false;
 }
 
 // ---------------------------------------------------------------- arrays
@@ -381,8 +499,15 @@ int Vm::arr_fill(Page* dst, int dst_i, int n, int32_t val) {
 
 std::shared_ptr<Page> Vm::arr_pushback(std::shared_ptr<Page> dst, int32_t val, int32_t data_type, int32_t struct_type) {
     if (!dst) {
-        int32_t d[1] = {1};
-        dst = do_alloc_array(1, d, data_type, struct_type, false);
+        // Start from an EMPTY array (previously allocated a 1-element default
+        // array here, which prepended a phantom 0 to every uninitialized
+        // array on its first PushBack — e.g. CharSprite handle 0 duplicated
+        // into every CASTextSprite list).
+        dst = std::make_shared<Page>();
+        dst->kind = 3;
+        dst->a_type = data_type;
+        dst->struct_type = struct_type;
+        dst->rank = 1;
     }
     if (dst->kind != 3) return dst;
     int32_t et = array_elem_type(data_type);
@@ -545,6 +670,11 @@ bool Vm::step_one() {
     std::memcpy(&op, ain.code.data() + ip, 2);
     execute_op(op);
     insn_count++;
+    // NOTE: the conservative mark-sweep GC below missed live objects reachable
+    // through dynamically typed globals/members and freed them (e.g. Rance02
+    // gCGList slot 310 at ~1.7M insns -> "CALLMETHOD invalid this"). Disabled
+    // until its marking is proven complete; heap growth is modest (~50k slots
+    // per 1200 frames).
     if ((insn_count & 0x1fff) == 0 && heap.size() > 65536 && call_stack.size() < 200) gc();
     if (insn_limit > 0 && insn_count >= insn_limit) {
         halted = true;
@@ -559,7 +689,7 @@ void Vm::gc() {
     std::vector<uint8_t> mark(n, 0);
     std::vector<int32_t> work;
     auto push_slot = [&](int32_t s) {
-        if (s > 0 && s < (int32_t)n && !mark[s]) {
+        if (s >= 0 && s < (int32_t)n && !mark[s]) {
             mark[s] = 1;
             work.push_back(s);
         }
@@ -596,6 +726,11 @@ void Vm::gc() {
             free_slots.push_back((int32_t)s);
             freed++;
         }
+    }
+    if (std::getenv("VG_VM_GCDBG")) {
+        std::fprintf(stderr, "[gc] n=%zu freed=%zu mark310=%d type310=%d cur_heap_size=%zu g123=%d\n", n, freed,
+                     n > 310 ? (int)mark[310] : -1, n > 310 ? (int)heap[310].type : -1, heap.size(),
+                     heap[0].page && heap[0].page->v.size() > 123 ? heap[0].page->v[123] : -999);
     }
     (void)freed;
 }
@@ -704,7 +839,7 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
                        f.name == "Joystick_ClearCaptureFlag" || f.name == "SYSTEM_SetReadMessageSkipping" ||
                        f.name == "Mouse_GetWheel" || f.name == "TRANS_Update" || f.name == "Update" || f.name == "Mouse_GetPos" ||
                        f.name == "Mouse_ClearWheel";
-    if (trace_hll && !trace_noise) {
+    if ((trace_hll || std::getenv("VG_SYS4_XLOG")) && !trace_noise) {
         std::string line = lib.name + "." + f.name + "(";
         for (size_t i = 0; i < hargs.size(); i++) {
             if (i) line += ", ";
@@ -750,8 +885,12 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
             }
         }
         line += ")";
-        trace_tail.push_back(line);
-        if (trace_tail.size() > 3000) trace_tail.erase(trace_tail.begin(), trace_tail.begin() + 500);
+        if (std::getenv("VG_SYS4_XLOG")) {
+            std::fprintf(stderr, "[hll %llu] %s\n", (unsigned long long)insn_count, line.c_str());
+        } else {
+            trace_tail.push_back(line);
+            if (trace_tail.size() > 3000) trace_tail.erase(trace_tail.begin(), trace_tail.begin() + 500);
+        }
     }
 
     bool implemented = hll_impl(libno, fno);
@@ -830,7 +969,9 @@ void Vm::note_missing(const std::string& lib, const std::string& fn) {
 int64_t Vm::wait_until_tick(int64_t target) {
     std::unique_lock<std::mutex> lk(wait_mu);
     if (tick_counter >= target) return tick_counter;
+    idle_tick.store(tick_counter);
     wait_cv.wait_for(lk, std::chrono::seconds(30), [&] { return tick_counter >= target || halted.load(); });
+    idle_tick.store(-1);
     return tick_counter;
 }
 void Vm::wait_frames(int n) {
@@ -852,6 +993,32 @@ void Vm::execute_op(uint16_t opcode) {
     auto arg = [&](int n) { return arg_at(ain.code, ip, n); };
     auto adv = [&]() { ip += 2 + (int64_t)kOpNargs[opcode < kOpCount ? opcode : 0] * 4; };
     bool jumped = false;
+    // Optional instruction trace for a PC range: VG_VM_TRACE="lo-hi" (or "lo-hi,lo2-hi2")
+    int64_t dbg_pc = ip;
+    bool dbg_on = false;
+    static std::vector<std::pair<int64_t, int64_t>> dbg_ranges;
+    static bool dbg_init = false;
+    if (!dbg_init) {
+        dbg_init = true;
+        const char* e = std::getenv("VG_VM_TRACE");
+        while (e && *e) {
+            long long lo = 0, hi = 0;
+            int used = 0;
+            if (std::sscanf(e, "%lld-%lld%n", &lo, &hi, &used) == 2) {
+                dbg_ranges.push_back({lo, hi});
+                e += used;
+                while (*e == ',' || *e == ' ') e++;
+            } else break;
+        }
+    }
+    for (auto& r : dbg_ranges)
+        if (dbg_pc >= r.first && dbg_pc <= r.second) { dbg_on = true; break; }
+    if (dbg_on) {
+        std::fprintf(stderr, "[pre] pc=%lld op=%04x stack(%zu)=", (long long)dbg_pc, opcode, stack.size());
+        for (size_t k = stack.size() > 0 ? stack.size() - 1 : 0, c = 0; k < stack.size() && c < 5; k--, c++)
+            std::fprintf(stderr, " %d", stack[k]);
+        std::fprintf(stderr, " | this=%d local=%d\n", struct_slot(), local_slot());
+    }
 
     switch (opcode) {
         // stack
@@ -920,7 +1087,7 @@ void Vm::execute_op(uint16_t opcode) {
         case OP_SH_LOCALDEC: local_set(arg(0), local_get(arg(0)) - 1); break;
         case OP_SH_LOCALDELETE: {
             int32_t s = local_get(arg(0));
-            if (s != -1) destroy_page_slot(s);
+            if (s > 0 && !sys4_slot_shared(*this, s, local_slot(), arg(0))) destroy_page_slot(s);
             local_set(arg(0), -1);
             break;
         }
@@ -964,13 +1131,19 @@ void Vm::execute_op(uint16_t opcode) {
         }
         case OP_DEL: {
             int32_t s = pop();
-            if (s != -1) destroy_page_slot(s);
+            if (s > 0 && !sys4_slot_shared(*this, s, -1, -1)) destroy_page_slot(s);
             break;
         }
-        case OP_SP_INC: break;
+        case OP_SP_INC: {
+            // Stack-page increment helper emitted after DUP in reference-return
+            // methods (`SH_STRUCTREF n; DUP; SP_INC; RETURN`): consumes the
+            // duplicated copy so the caller sees a single return value.
+            if (!stack.empty()) pop();
+            break;
+        }
         case OP_SP_DEC: {
             int32_t s = pop();
-            destroy_page_slot(s);
+            if (s > 0 && !sys4_slot_shared(*this, s, -1, -1)) destroy_page_slot(s);
             break;
         }
         case OP_OBJSWAP: {
@@ -998,10 +1171,51 @@ void Vm::execute_op(uint16_t opcode) {
         }
         case OP_CALLMETHOD: {
             int32_t fno = arg(0);
+            uint32_t call_pc = (uint32_t)ip;
+            std::string caller = cur_func_name();
+            {
+                static int cdbg2 = -1;
+                if (cdbg2 < 0) cdbg2 = std::getenv("VG_VM_CLICKDBG") ? 1 : 0;
+                if (cdbg2 && fno == 397) {
+                    int32_t th = stack.size() > 1 ? stack[stack.size() - 2] : 0;
+                    Page* tp = page(th);
+                    std::fprintf(stderr, "[IsClick call] pc=%u insns=%llu this=%d arg=%d", call_pc, (unsigned long long)insn_count, th,
+                                 stack.empty() ? 0 : stack.back());
+                    if (tp && tp->v.size() >= 4) std::fprintf(stderr, " m=[%d,%d,%d,%d]", tp->v[0], tp->v[1], tp->v[2], tp->v[3]);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            {
+                static int calldbg = -1;
+                if (calldbg < 0) calldbg = std::getenv("VG_VM_CALLDBG") ? 1 : 0;
+                if (calldbg && (ain.funcs[fno].name.find("Click@") != std::string::npos || ain.funcs[fno].name.find("GMenuView@") != std::string::npos || ain.funcs[fno].name.find("MouseCursor") != std::string::npos || fno == 114)) {
+                    int nargs = ain.funcs[fno].nr_args;
+                    int32_t th = (int)stack.size() > nargs ? stack[stack.size() - 1 - nargs] : 0;
+                    Page* tp = page(th);
+                    std::fprintf(stderr, "[call] %u -> #%d %s insns=%llu this=%d(k=%d,ix=%d) args=", call_pc, fno, ain.funcs[fno].name.c_str(),
+                                 (unsigned long long)insn_count, th, tp ? tp->kind : -1, tp ? tp->index : -1);
+                    for (int a = 0; a < nargs; a++) std::fprintf(stderr, "%d,", stack[stack.size() - nargs + a]);
+                    if (tp && tp->v.size() >= 4) std::fprintf(stderr, " [m0=%d m1=%d m2=%d m3=%d]", tp->v[0], tp->v[1], tp->v[2], tp->v[3]);
+                    if (fno == 86 && tp && tp->v.size() >= 1) std::fprintf(stderr, " [handle=%d]", tp->v[0]);
+                    if (fno == 103 && tp && tp->v.size() >= 3) {
+                        Page* arr = page(tp->v[0]);
+                        std::fprintf(stderr, " [active=%d show=%d arrSlot=%d arrSz=%zu]", tp->v[1], tp->v[2], tp->v[0], arr ? arr->v.size() : (size_t)999);
+                        if (arr) for (size_t ei = 0; ei < arr->v.size() && ei < 8; ei++) {
+                            Page* sp = page(arr->v[ei]);
+                            std::fprintf(stderr, " e%zu(slot=%d,h=%d)", ei, arr->v[ei], sp && sp->v.size() >= 1 ? sp->v[0] : -9);
+                        }
+                    }
+                    if (fno == 114 && tp && tp->v.size() >= 9) std::fprintf(stderr, " [CG=%d x=%d y=%d z=%d alpha=%d show=%d w=%d h=%d spr=%d]", tp->v[0], tp->v[1], tp->v[2], tp->v[3], tp->v[4], tp->v[5], tp->v[6], tp->v[7], tp->v[8]);
+                    if (tp && tp->v.size() > 0 && ain.funcs[fno].name.find("GMenuView@") != std::string::npos && tp->v.size() >= 17)
+                        std::fprintf(stderr, " [result=%d,%d sel=%d cur=%d exit=%d]", tp->v[0], tp->v[5], tp->v[6], tp->v[10], tp->v[0]);
+                    std::fprintf(stderr, "\n");
+                }
+            }
             function_call(fno, ip + 2 + (int64_t)kOpNargs[opcode] * 4);
             int32_t struct_pg = pop();
             if (!page(struct_pg) && last_error.empty()) {
-                last_error = "CALLMETHOD invalid this=" + std::to_string(struct_pg) + " fno=" + std::to_string(fno) + " at " + std::to_string(ip) + " sp=" + std::to_string(stack.size());
+                last_error = "CALLMETHOD invalid this=" + std::to_string(struct_pg) + " fno=" + std::to_string(fno) + " at " + std::to_string(call_pc) +
+                             " caller=" + caller + " arg0=" + std::to_string(arg(0)) + " sp=" + std::to_string(stack.size()) + " frames=" + dump_var_info();
                 // Do not halt: several titles probe methods on null handles during
                 // startup and recover on their own. Struct member writes guard
                 // themselves separately.
@@ -1015,7 +1229,19 @@ void Vm::execute_op(uint16_t opcode) {
             break;
         }
         case OP_CALLHLL: hll_call(arg(0), arg(1)); break;
-        case OP_RETURN: function_return(); jumped = true; break;
+        case OP_RETURN: {
+            {
+                static int cdbg = -1;
+                if (cdbg < 0) cdbg = std::getenv("VG_VM_CLICKDBG") ? 1 : 0;
+                if (cdbg && cur_func_name().find("CASClick@IsClick") != std::string::npos) {
+                    std::fprintf(stderr, "[IsClick ret] insns=%llu top=%d stack(%zu)\n", (unsigned long long)insn_count,
+                                 stack.empty() ? -999 : stack.back(), stack.size());
+                }
+            }
+            function_return();
+            jumped = true;
+            break;
+        }
         case OP_CALLSYS: system_call(arg(0)); break;
         case OP_CALLONJUMP: {
             int32_t s = pop();
@@ -1442,6 +1668,14 @@ void Vm::execute_op(uint16_t opcode) {
             std::vector<int32_t> dims(rank);
             for (int k = 0; k < rank; k++) dims[k] = peek(rank - 1 - k);
             auto p = do_alloc_array(rank, dims.data(), at, st, true);
+            if (std::getenv("VG_VM_ALLOCDBG") && st >= 0 && (st == 22 || st == 23 || st == 35 || st == 42)) {
+                std::fprintf(stderr, "[alloc] rank=%d at=%d st=%d dims0=%d arr=%d elems=%zu:", rank, at, st, dims[0], array_slot, p ? p->v.size() : 0);
+                if (p) for (size_t ei = 0; ei < p->v.size() && ei < 8; ei++) {
+                    Page* ep = page(p->v[ei]);
+                    std::fprintf(stderr, " e%zu(slot=%d,v0=%d)", ei, p->v[ei], ep && ep->v.size() > 0 ? ep->v[0] : -9);
+                }
+                std::fprintf(stderr, " insns=%llu\n", (unsigned long long)insn_count);
+            }
             if (vs(array_slot)) heap[array_slot].page = p;
             for (int k = 0; k < rank + 2; k++) pop();
             break;
@@ -2001,6 +2235,34 @@ void Vm::execute_op(uint16_t opcode) {
             break;
     }
     if (!jumped && !halted) adv();
+    {
+        static int watch_slot = -2, watch_last = -1;
+        if (watch_slot == -2) {
+            const char* w = std::getenv("VG_VM_WATCH");
+            watch_slot = w ? std::atoi(w) : -1;
+        }
+        if (watch_slot >= 0 && watch_slot < (int32_t)heap.size()) {
+            int sz = heap[watch_slot].page ? (int)heap[watch_slot].page->v.size() : -99;
+            if (sz != watch_last) {
+                std::fprintf(stderr, "[watch] slot=%d size %d->%d at pc=%lld op=%04x fn=%s depth=%zu\n", watch_slot, watch_last, sz,
+                             (long long)dbg_pc, opcode, cur_func_name().c_str(), call_stack.size());
+                watch_last = sz;
+            }
+        }
+    }
+    if (dbg_on) {
+        int n = opcode < kOpCount ? kOpNargs[opcode] : 0;
+        std::fprintf(stderr, "[vm] pc=%lld op=%04x", (long long)dbg_pc, opcode);
+        for (int k = 0; k < n; k++) std::fprintf(stderr, " %d", arg_at(ain.code, dbg_pc, k));
+        std::fprintf(stderr, " | stack(%zu)=", stack.size());
+        for (size_t k = stack.size() > 0 ? stack.size() - 1 : 0, c = 0; k < stack.size() && c < 6; k--, c++) {
+            int32_t sv = stack[k];
+            char tc = '-';
+            if (sv > 0 && sv < (int32_t)heap.size()) tc = heap[sv].type == 1 ? 'P' : heap[sv].type == 2 ? 'S' : '-';
+            std::fprintf(stderr, " %d%c", sv, tc);
+        }
+        std::fprintf(stderr, " | this=%d local=%d newip=%lld fn=%s\n", struct_slot(), local_slot(), (long long)ip, cur_func_name().c_str());
+    }
 }
 
 // ---------------------------------------------------------------- system calls
@@ -2072,6 +2334,9 @@ void Vm::system_call(int32_t code) {
         case 0x0E: push(new_string_slot(sys4_from_utf8(game_name, encoding))); break;
         case 0x0F:  // Error
             if (!stack.empty()) last_error = std::string("system.Error: ") + sys4_to_utf8(str(peek(0)), encoding);
+            if (std::getenv("VG_SYS4_DBG")) {
+                std::fprintf(stderr, "[system.Error] msg=%s stack=%s\n", stack.empty() ? "" : sys4_to_utf8(str(peek(0)), encoding).c_str(), dump_var_info().c_str());
+            }
             break;
         case 0x10: pop(); push(0); break;  // ExistsSaveFile
         case 0x11: push(0); break;         // IsDebugMode

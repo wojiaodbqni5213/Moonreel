@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "GlyphRaster.h"
+#include "vgemu/artemis_engine.h"
 #include "vgemu/cmvs_engine.h"
 #include "vgemu/cs2_engine.h"
 #include "vgemu/engine.h"
@@ -35,6 +36,7 @@ using namespace vgemu;
     Sys35Engine *_sys35;
     Sys4Engine *_sys4;
     KrkrzEngine *_krkrz;
+    ArtemisEngine *_artemis;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -80,6 +82,7 @@ using namespace vgemu;
     _sys35 = dynamic_cast<Sys35Engine *>(_holder.get());
     _sys4 = dynamic_cast<Sys4Engine *>(_holder.get());
     _krkrz = dynamic_cast<KrkrzEngine *>(_holder.get());
+    _artemis = dynamic_cast<ArtemisEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
@@ -93,6 +96,8 @@ using namespace vgemu;
     if (_siglus) _siglus->set_font_raster(make_ios_siglus_font_raster());
     if (_sys35) _sys35->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_sys4) _sys4->set_glyph_raster(make_ios_soft_glyph_raster());
+    // Artemis：artemis_engine.h 签名为 SoftGlyphRaster（Unicode 码点 + 字号 → SoftGlyph）
+    if (_artemis) _artemis->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_krkrz) {
         SoftGlyphRaster base = make_ios_soft_glyph_raster();
         _krkrz->set_glyph_raster([base](uint32_t cp, int size, KrkrzEngine::Glyph &g) -> bool {
@@ -111,14 +116,14 @@ using namespace vgemu;
 
 - (BOOL)startGame:(NSString * _Nullable * _Nullable)errorOut {
     if (!_holder) {
-        if (errorOut) *errorOut = @"engine not created";
+        if (errorOut) *errorOut = @"游戏引擎未创建";
         return NO;
     }
     try {
         GameSource src = make_dir_source(_root);
         std::string err;
         if (!_holder->start(src, &err)) {
-            _lastError = [NSString stringWithUTF8String:err.c_str()] ?: @"start failed";
+            _lastError = [NSString stringWithUTF8String:err.c_str()] ?: @"游戏启动失败";
             if (errorOut) *errorOut = _lastError;
             return NO;
         }
@@ -131,14 +136,18 @@ using namespace vgemu;
         if (_siglus) _siglus->set_auto_click(false);
         if (_sys35) _sys35->set_auto_click(false);
         if (_sys4) _sys4->set_auto_click(false);
+        if (_artemis) {
+            _artemis->set_auto_click(false);
+            _artemis->set_wait_skippable(true);  // 交互式触屏：点击可跳过计时等待（与桌面默认一致）
+        }
         _lastError = @"";
         return YES;
     } catch (const std::exception &e) {
-        _lastError = [NSString stringWithFormat:@"start exception: %s", e.what()];
+        _lastError = [NSString stringWithFormat:@"游戏启动异常：%s", e.what()];
         if (errorOut) *errorOut = _lastError;
         return NO;
     } catch (...) {
-        _lastError = @"start unknown exception";
+        _lastError = @"游戏启动发生未知异常";
         if (errorOut) *errorOut = _lastError;
         return NO;
     }
@@ -151,14 +160,14 @@ using namespace vgemu;
         _audio = AudioChunk{};
         if (!_holder->step(_frame, _audio)) {
             std::string e = _holder->last_error();
-            _lastError = [NSString stringWithUTF8String:e.c_str()] ?: @"step failed";
+            _lastError = [NSString stringWithUTF8String:e.c_str()] ?: @"游戏运行失败";
             return NO;
         }
     } catch (const std::exception &e) {
-        _lastError = [NSString stringWithFormat:@"step exception: %s", e.what()];
+        _lastError = [NSString stringWithFormat:@"游戏运行异常：%s", e.what()];
         return NO;
     } catch (...) {
-        _lastError = @"step unknown exception";
+        _lastError = @"游戏运行发生未知异常";
         return NO;
     }
     if (rateOut) *rateOut = _audio.sample_rate > 0 ? _audio.sample_rate : 44100;
@@ -175,7 +184,7 @@ using namespace vgemu;
     return (_cmvs && _cmvs->exited()) || (_krkr && _krkr->exited()) || (_ons && _ons->exited()) ||
            (_tyrano && _tyrano->exited()) || (_generic && _generic->exited()) || (_cs2 && _cs2->exited()) ||
            (_siglus && _siglus->exited()) || (_sys35 && _sys35->exited()) || (_sys4 && _sys4->exited()) ||
-           (_krkrz && _krkrz->exited());
+           (_krkrz && _krkrz->exited()) || (_artemis && _artemis->exited());
 }
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
@@ -192,6 +201,8 @@ using namespace vgemu;
     else if (_siglus) _siglus->set_pointer(x, y);
     else if (_sys35) _sys35->set_pointer(x, y);
     else if (_sys4) _sys4->set_pointer(x, y);
+    else if (_krkrz) _krkrz->set_pointer(x, y);
+    else if (_artemis) _artemis->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
@@ -204,6 +215,7 @@ using namespace vgemu;
     else if (_sys35) _sys35->input(action, down);
     else if (_sys4) _sys4->input(action, down);
     else if (_krkrz) _krkrz->input(action, down);
+    else if (_artemis) _artemis->input(action, down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);
@@ -211,10 +223,20 @@ using namespace vgemu;
         _krkr->input(0x6f + key, true);
         _krkr->input(0x6f + key, false);
     }
+    // KrkrZ：input(0) 推进；功能键映射与 krkr 相同的 0x6f+N（引擎忽略未支持键）
+    else if (_krkrz && key >= 1 && key <= 12) {
+        _krkrz->input(0x6f + key, true);
+        _krkrz->input(0x6f + key, false);
+    }
     // Siglus：功能键 9 = 循环字体（与桌面 F9 对应）
     else if (_siglus && key == 9) {
         _siglus->input(9, true);
         _siglus->input(9, false);
+    }
+    // Artemis：artemis_engine.h 只有 input(action, down)，没有 press_function_key；
+    // 自动/跳过由 UI 按钮（adv_auto / adv_skip）点击切换，功能键不做映射，避免误推进对白。
+    else if (_artemis) {
+        (void)key;
     }
 }
 
@@ -244,7 +266,7 @@ BOOL VGImportArchive(NSString *archivePath, NSString *libraryRoot, NSString * _N
 VGImportStatus VGImportArchiveEx(NSString *archivePath, NSString *libraryRoot, NSString * _Nullable password,
                                  NSString * _Nullable * _Nullable errorOut) {
     if (!archivePath || !libraryRoot) {
-        if (errorOut) *errorOut = @"invalid arguments";
+        if (errorOut) *errorOut = @"导入参数无效";
         return VGImportStatusFailed;
     }
     try {
@@ -254,7 +276,7 @@ VGImportStatus VGImportArchiveEx(NSString *archivePath, NSString *libraryRoot, N
         ImportStatus st = import_archive(std::string(archivePath.UTF8String), std::string(libraryRoot.UTF8String), &out,
                                          &err, pwd);
         if (st != ImportStatus::Ok) {
-            if (errorOut) *errorOut = [NSString stringWithUTF8String:err.c_str()] ?: @"import failed";
+            if (errorOut) *errorOut = [NSString stringWithUTF8String:err.c_str()] ?: @"导入失败";
         }
         switch (st) {
             case ImportStatus::Ok: return VGImportStatusOk;
@@ -264,10 +286,10 @@ VGImportStatus VGImportArchiveEx(NSString *archivePath, NSString *libraryRoot, N
             default: return VGImportStatusFailed;
         }
     } catch (const std::exception &e) {
-        if (errorOut) *errorOut = [NSString stringWithFormat:@"import exception: %s", e.what()];
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"导入异常：%s", e.what()];
         return VGImportStatusFailed;
     } catch (...) {
-        if (errorOut) *errorOut = @"import unknown exception";
+        if (errorOut) *errorOut = @"导入发生未知异常";
         return VGImportStatusFailed;
     }
 }
@@ -277,7 +299,7 @@ BOOL VGRunCatchingExceptions(void (^block)(void), NSString * _Nullable * _Nullab
         block();
         return YES;
     } @catch (NSException *e) {
-        if (errorOut) *errorOut = [NSString stringWithFormat:@"%@: %@", e.name, e.reason ?: @""];
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"内部异常：%@：%@", e.name, e.reason ?: @""];
         return NO;
     }
 }

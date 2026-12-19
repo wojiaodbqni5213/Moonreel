@@ -110,6 +110,8 @@ struct Object {
     std::string regex_src, regex_flags;
     // Date
     double date_ms = 0;
+    // Math.RandomGenerator 状态（xorshift64*）
+    uint64_t rng_state = 0;
     // 宿主对象句柄（KrkrEngine 的 Layer/Window 等）
     intptr_t host_id = 0;
     std::shared_ptr<Object> ref1, ref2;  // 通用辅助引用（super 代理：ref1=当前类对象，ref2=this）
@@ -127,6 +129,7 @@ struct ClassDef {
     std::map<std::string, ExprPtr> var_inits;    // 实例变量初始化表达式
     std::map<std::string, Property> accessors;   // 实例属性访问器
     std::map<std::string, bool> statics;         // 静态成员名集合
+    std::vector<ExprPtr> pending_bases;          // 类定义时基类尚未定义（延迟到首次需要继承链时再解析）
 };
 
 // 执行控制流信号（内部用 C++ 异常实现）
@@ -235,6 +238,8 @@ private:
     bool is_instance_of(const Value& v, const Value& cls);
     bool value_equal(const Value& a, const Value& b, bool strict);
     std::vector<std::shared_ptr<Object>> class_chain(const std::shared_ptr<Object>& cls);
+    bool resolve_pending_bases(const std::shared_ptr<Object>& cls_obj);
+    bool resolving_bases_ = false;
     bool find_class_prop(const std::shared_ptr<Object>& cls, const std::string& name, Property** out,
                          std::shared_ptr<Object>* owner, bool include_self);
     Value make_function_value(const std::shared_ptr<Function>& fn);
@@ -244,6 +249,8 @@ private:
     Value eval_with_this(const ExprPtr& e, const std::shared_ptr<Object>& this_obj);
     Value eval_script_body(const std::vector<StmtPtr>& body);
     Value call_value(const Value& callee, const std::vector<ExprPtr>& arg_exprs, size_t first_arg);
+    // 求值调用实参列表（e->items[first..]）：支持 ... 省略实参、Spread（expr*）数组展开、空槽
+    void eval_arg_list(const ExprPtr& e, size_t first, std::vector<Value>& args);
     Value make_super_member(const std::shared_ptr<Object>& proxy, const std::string& name, bool* missing);
 
     // 内建对象表
@@ -255,6 +262,7 @@ private:
     void register_string_methods();
     void register_dict_methods();
     void register_math();
+    void register_random_generator();
     void register_regexp();
     void register_date();
     void register_exception();

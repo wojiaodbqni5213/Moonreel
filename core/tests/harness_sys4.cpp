@@ -202,6 +202,147 @@ static bool load_ain_from_dir(const std::string& dir, Ain& a, std::string& name,
     return false;
 }
 
+static int32_t hin_arg(const std::vector<uint8_t>& code, uint32_t pc, int n) {
+    int32_t v = 0;
+    size_t off = (size_t)pc + 2 + (size_t)n * 4;
+    if (off + 4 <= code.size()) std::memcpy(&v, code.data() + off, 4);
+    return v;
+}
+
+static int cmd_disasm(const std::string& dir, const std::string& sub, int max_funcs) {
+    Ain a;
+    std::string name, enc, err;
+    if (!load_ain_from_dir(dir, a, name, enc, &err)) {
+        std::printf("disasm: %s (%s)\n", err.c_str(), dir.c_str());
+        return 1;
+    }
+    int shown = 0;
+    for (size_t fi = 0; fi < a.funcs.size() && shown < max_funcs; fi++) {
+        const Function& f = a.funcs[fi];
+        if (f.is_label) continue;
+        if (f.name.find(sub) == std::string::npos) continue;
+        shown++;
+        std::printf("=== func #%zu %s addr=%u args=%d vars=%d ret.type=%d\n", fi, f.name.c_str(), f.address, f.nr_args, f.nr_vars, f.ret.data);
+        for (int v = 0; v < (int)f.vars.size(); v++) {
+            const Var& vr = f.vars[v];
+            std::printf("  var[%d] %s type=%d(dt=%d) init=%d/%d/%s\n", v, vr.name.c_str(), vr.type.data, vr.type.struc, vr.has_init, vr.init_i, vr.init_s.c_str());
+        }
+        // find end address: next function/label address greater than this
+        uint32_t end = (uint32_t)a.code.size();
+        for (const auto& g : a.funcs) {
+            if (g.address > f.address && g.address < end) end = g.address;
+        }
+        for (uint32_t pc = f.address; pc + 2 <= end && pc + 2 <= a.code.size();) {
+            uint16_t op = 0;
+            std::memcpy(&op, a.code.data() + pc, 2);
+            int n = op < kOpCount ? kOpNargs[op] : 0;
+            std::printf("  %6u: op=%04x n=%d", pc, op, n);
+            for (int k = 0; k < n && k < 4; k++) {
+                int32_t x = hin_arg(a.code, pc, k);
+                std::printf(" %d", x);
+                if (op == OP_CALLHLL && k == 0 && x >= 0 && x < (int)a.libs.size()) std::printf("[%s]", a.libs[x].name.c_str());
+                if (op == OP_CALLHLL && k == 1 && n >= 2) {
+                    int32_t lb = hin_arg(a.code, pc, 0);
+                    if (lb >= 0 && lb < (int)a.libs.size() && x >= 0 && x < (int)a.libs[lb].funcs.size())
+                        std::printf("[%s]", a.libs[lb].funcs[x].name.c_str());
+                }
+                if ((op == OP_CALLFUNC || op == OP_CALLMETHOD || op == OP_SWITCH || op == OP_STRSWITCH) && k == 0 && x >= 0 && x < (int)a.funcs.size())
+                    std::printf("[%s]", a.funcs[x].name.c_str());
+                if ((op == OP_JUMP || op == OP_IFZ || op == OP_IFNZ) && k == 0) {
+                    // jump target is usually a separate PUSH argument; ignore
+                }
+                if (op == OP_S_PUSH && k == 0 && x >= 0 && x < (int)a.strings.size()) {
+                    std::string u = sys4_to_utf8(a.strings[x], enc);
+                    if (u.size() > 60) u = u.substr(0, 60) + "...";
+                    std::printf("[\"%s\"]", u.c_str());
+                }
+                if (op == OP_MSG && k == 0 && x >= 0 && x < (int)a.messages.size()) {
+                    std::string u = sys4_to_utf8(a.messages[x], enc);
+                    if (u.size() > 60) u = u.substr(0, 60) + "...";
+                    std::printf("[\"%s\"]", u.c_str());
+                }
+            }
+            std::printf("\n");
+            pc += 2 + (uint32_t)n * 4;
+            if (op == OP_ENDFUNC) break;
+        }
+    }
+    return 0;
+}
+
+static int cmd_hllfuncs(const std::string& dir, const std::string& libsub) {
+    Ain a;
+    std::string name, enc, err;
+    if (!load_ain_from_dir(dir, a, name, enc, &err)) {
+        std::printf("hllfuncs: %s (%s)\n", err.c_str(), dir.c_str());
+        return 1;
+    }
+    for (const auto& lib : a.libs) {
+        if (lib.name.find(libsub) == std::string::npos) continue;
+        std::printf("=== lib %s (%zu funcs)\n", lib.name.c_str(), lib.funcs.size());
+        for (size_t i = 0; i < lib.funcs.size(); i++) {
+            const HllFunc& f = lib.funcs[i];
+            std::printf("  [%zu] %s ret=%d(", i, f.name.c_str(), f.ret.data);
+            for (size_t k = 0; k < f.args.size(); k++) {
+                if (k) std::printf(", ");
+                std::printf("%s:%d", f.args[k].name.c_str(), f.args[k].type.data);
+            }
+            std::printf(")\n");
+        }
+    }
+    return 0;
+}
+
+static int cmd_structs(const std::string& dir, const std::string& sub) {
+    Ain a;
+    std::string name, enc, err;
+    if (!load_ain_from_dir(dir, a, name, enc, err.empty() ? &err : nullptr)) {
+        std::printf("structs: %s\n", err.c_str());
+        return 1;
+    }
+    for (size_t si = 0; si < a.structs.size(); si++) {
+        const StructDef& sd = a.structs[si];
+        if (!sub.empty() && sd.name.find(sub) == std::string::npos) continue;
+        std::printf("=== struct #%zu %s ctor=%d dtor=%d members=%zu\n", si, sd.name.c_str(), sd.ctor, sd.dtor, sd.members.size());
+        for (size_t m = 0; m < sd.members.size(); m++) {
+            const Var& vr = sd.members[m];
+            std::printf("  [%zu] %s type=%d struc=%d\n", m, vr.name.c_str(), vr.type.data, vr.type.struc);
+        }
+    }
+    return 0;
+}
+
+static int cmd_funcs(const std::string& dir, const std::string& sub) {
+    Ain a;
+    std::string name, enc, err;
+    if (!load_ain_from_dir(dir, a, name, enc, &err)) {
+        std::printf("funcs: %s\n", err.c_str());
+        return 1;
+    }
+    for (size_t fi = 0; fi < a.funcs.size(); fi++) {
+        const Function& f = a.funcs[fi];
+        if (f.is_label) continue;
+        if (f.name.find(sub) == std::string::npos) continue;
+        std::printf("[%zu] %s addr=%u args=%d vars=%d ret=%d\n", fi, f.name.c_str(), f.address, f.nr_args, f.nr_vars, f.ret.data);
+    }
+    return 0;
+}
+
+static int cmd_globals(const std::string& dir, const std::string& sub) {
+    Ain a;
+    std::string name, enc, err;
+    if (!load_ain_from_dir(dir, a, name, enc, &err)) {
+        std::printf("globals: %s\n", err.c_str());
+        return 1;
+    }
+    for (size_t i = 0; i < a.globals.size(); i++) {
+        const Var& v = a.globals[i];
+        if (!sub.empty() && v.name.find(sub) == std::string::npos) continue;
+        std::printf("[%zu] %s type=%d struc=%d rank=%d init=%d/%d\n", i, v.name.c_str(), v.type.data, v.type.struc, v.type.rank, v.has_init, v.init_i);
+    }
+    return 0;
+}
+
 static int cmd_info(const std::string& dir) {
     Ain a;
     std::string name, enc, err;
@@ -280,7 +421,7 @@ struct KeyEv { int frame; int action; };
 
 static int cmd_run(const std::string& dir, int argc, char** argv) {
     int max_frames = 600;
-    bool auto_click = false, trace = false, quiet = false;
+    bool auto_click = false, trace = false, quiet = false, pace = false;
     int64_t insn_limit = 0;
     int maxhll = 25, maxmissing = 40;
     std::vector<Shot> shots;
@@ -292,6 +433,7 @@ static int cmd_run(const std::string& dir, int argc, char** argv) {
         else if (a == "--auto") auto_click = true;
         else if (a == "--trace") trace = true;
         else if (a == "--quiet") quiet = true;
+        else if (a == "--pace") pace = true;
         else if (a.rfind("--insn-limit=", 0) == 0) insn_limit = std::atoll(a.c_str() + 13);
         else if (a.rfind("--maxhll=", 0) == 0) maxhll = std::atoi(a.c_str() + 9);
         else if (a.rfind("--missing=", 0) == 0) maxmissing = std::atoi(a.c_str() + 10);
@@ -330,14 +472,19 @@ static int cmd_run(const std::string& dir, int argc, char** argv) {
     for (int f = 1; f <= max_frames; f++) {
         // input schedule
         for (const auto& c : clicks) {
-            if (c.frame == f) { eng.set_pointer(c.x, c.y); eng.input(0, true); }
-            if (c.frame == f - 3) { eng.input(0, false); }
+            // Move the pointer a few frames before pressing so the game's
+            // hover/selection state (computed before its UpdateView wait) is
+            // up to date when the button goes down.
+            if (c.frame - 12 <= f || f == 1) eng.set_pointer(c.x, c.y);
+            if (c.frame == f) eng.input(0, true);
+            if (c.frame == f - 3) eng.input(0, false);
         }
         for (const auto& k : keys) {
             if (k.frame == f) eng.input(k.action, true);
             if (k.frame == f - 3) eng.input(k.action, false);
         }
         bool got = eng.step(frame, audio);
+        if (pace && !eng.exited()) eng.wait_vm_idle(5000);
         ran = f;
         if (got) {
             for (const auto& sh : shots)
@@ -358,6 +505,19 @@ static int cmd_run(const std::string& dir, int argc, char** argv) {
     }
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     std::printf("RESULT frames=%d exited=%d elapsed_ms=%lld %s\n", ran, (int)eng.exited(), (long long)ms, eng.stats().c_str());
+    if (std::getenv("VG_SYS4_DUMP_SPRITES") && eng.vm() && eng.vm()->gfx) {
+        GfxState* g = eng.vm()->gfx;
+        std::lock_guard<std::recursive_mutex> lk(g->mu);
+        std::printf("--- SPRITES (%zu) ---\n", g->sprites.size());
+        for (auto& kv : g->sprites) {
+            const SpriteState& sp = kv.second;
+            std::string tx = sp.text;
+            for (char& ch : tx) if ((unsigned char)ch < 0x20) ch = '?';
+            if (tx.size() > 28) tx = tx.substr(0, 28) + "...";
+            std::printf("sp id=%d exists=%d show=%d z=%d pos=%d,%d %dx%d cg=%d img=%d txt=\"%s\"\n", sp.id, (int)sp.exists, (int)sp.show, sp.z,
+                        sp.x, sp.y, sp.w, sp.h, sp.cg_no, sp.img ? (int)sp.img->width : 0, tx.c_str());
+        }
+    }
     std::printf("--- HLL calls (top %d) ---\n%s", maxhll, eng.trace_summary(maxhll).c_str());
     std::printf("--- MISSING HLL (%d shown) ---\n%s", maxmissing, eng.missing_summary(maxmissing).c_str());
     if (trace) {
@@ -393,6 +553,11 @@ int main(int argc, char** argv) {
     std::string cmd = argv[1], dir = argv[2];
     if (cmd == "probe") return cmd_probe(dir);
     if (cmd == "info") return cmd_info(dir);
+    if (cmd == "disasm") return cmd_disasm(dir, argc > 3 ? argv[3] : "", argc > 4 ? std::atoi(argv[4]) : 3);
+    if (cmd == "hllfuncs") return cmd_hllfuncs(dir, argc > 3 ? argv[3] : "");
+    if (cmd == "structs") return cmd_structs(dir, argc > 3 ? argv[3] : "");
+    if (cmd == "globals") return cmd_globals(dir, argc > 3 ? argv[3] : "");
+    if (cmd == "funcs") return cmd_funcs(dir, argc > 3 ? argv[3] : "");
     if (cmd == "list") return cmd_list(dir, argc > 3 ? argv[3] : "");
     if (cmd == "extract") {
         if (argc < 5) return 1;

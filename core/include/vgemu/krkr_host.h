@@ -57,6 +57,21 @@ struct KrkrLayer {
 
 class KagParser;
 
+// 旧式 XP3 归档内容加密（在 zlib 解压之后按 entry.Hash 处理）：
+// None 不处理；Xor 全包单字节异或；Hash 逐条以 adlr 低字节异或（GARbro HashCrypt）；
+// Cx 为带控制块/Tpm 的虚拟字节码过滤（GARbro CxEncryption 兼容）。
+struct KrkrPackCipher {
+    enum class Kind { None, Xor, Hash, Cx } kind = Kind::None;
+    uint8_t key = 0;
+    uint32_t mask = 0, offset = 0;
+    int prolog[3] = {0, 1, 2};
+    int odd[6] = {0, 1, 2, 3, 4, 5};
+    int even[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    std::vector<uint32_t> control_block;
+    // seed (hash & 0x7f) -> 生成的 Cx 字节码
+    std::unordered_map<uint32_t, std::vector<uint32_t>> program_cache;
+};
+
 class KrkrHost {
 public:
     KrkrHost();
@@ -89,6 +104,12 @@ public:
     bool read_storage(const std::string& name, std::vector<uint8_t>& out);
     bool storage_exists(const std::string& name);
     std::string resolve_loose(const std::string& rel) const;
+    // 为第 idx 个挂载包设置内容解密器（与 init 的 packs 顺序一致）；索引越界忽略。
+    void set_pack_cipher(size_t idx, KrkrPackCipher cipher);
+    // 追加 KiriKiri 自动搜索路径（如 "chs.xp3>amakoi_cn/"）。
+    void add_auto_path(const std::string& path) { auto_paths_.push_back(path); }
+    // 对已解压的归档条目应用内容解密（供存储读取内部使用）
+    bool decrypt_pack_entry(KrkrPackCipher& cipher, const Xp3Entry& entry, std::vector<uint8_t>& data);
 
     // 图像解码（PNG/JPEG/WebP 自动识别）
     static bool decode_image(const uint8_t* data, size_t size, Image& out, std::string* err = nullptr);
@@ -109,7 +130,9 @@ private:
     struct Mount {
         std::string rel;
         Xp3Archive* arc;
+        KrkrPackCipher cipher;
     };
+    bool read_pack_entry(Mount& m, size_t idx, std::vector<uint8_t>& out);
     std::string root_;
     std::vector<Mount> mounts_;       // 挂载顺序（后者优先）
     std::vector<std::string> auto_paths_;
@@ -165,6 +188,8 @@ private:
     void wave_status(const std::shared_ptr<tjs2::Object>& owner, const char* status);
 
 public:
+    // TJS2 预处理器（@set/@if/@endif）宏变量，跨脚本保持（Status.tjs 的 @set 供后续脚本使用）。
+    std::map<std::string, double> tjs_preproc_vars_;
     // Native sound-buffer class registration and audio mixing share this state.
     bool debug_window_ = false;
     KrkrGlyphRaster glyph_raster_;

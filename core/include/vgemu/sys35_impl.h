@@ -76,10 +76,22 @@ struct Counter {
 
 }  // namespace s35
 
+struct SactState;
+struct Sys35S3;
+
 struct Sys35Engine::Impl {
     Sys35Engine* o = nullptr;
     std::string root;
     bool log_enabled = false;
+    std::shared_ptr<SactState> sact;  // SACT sprite/CG/message module (Rance5D etc.)
+    std::shared_ptr<Sys35S3> s3;      // System 3.0 .DAT VM + graphics (Rance 4.1/4.2)
+    std::thread s3_thread;
+
+    long long now_ms() const {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+    bool sact_glyph(uint32_t cp, int size, SoftGlyph& g) const;
+    void sact_on_input(int key, bool down);
 
     // ---------------- archives ----------------
     Sys35Ald ald[s35::DR_MAX];
@@ -227,7 +239,7 @@ struct Sys35Engine::Impl {
     long long scroll_abort = 0;
     std::string last_text, last_cmd;
     struct HistEnt { int page; int idx; int c; };
-    HistEnt hist[2048];
+    HistEnt hist[16384];
     int hist_n = 0;
     int last_cg_w = 0, last_cg_h = 0;
     std::string errmsg;

@@ -39,6 +39,7 @@
 #include "vgemu/tyrano_engine.h"
 
 using namespace vgemu;
+namespace vgemu { void ps2a_dump_ring(FILE* f); }
 
 // ---------------- 字形光栅（Windows GDI，与 test_core.cpp 同实现） ----------------
 static GlyphRaster make_glyph_raster() {
@@ -457,6 +458,8 @@ static int run_artemis(const std::string& dir, int frames, const std::string& ou
     int distinct = 0, ran = 0;
     std::string last_text;
     int text_changes = 0;
+    long long pcm_total = 0, pcm_nonzero = 0, pcm_chunks = 0;
+    int pcm_maxabs = 0;
     for (ran = 0; ran < frames; ++ran) {
         for (const auto& c : clicks)
             if (c.frame == ran) {
@@ -467,6 +470,14 @@ static int run_artemis(const std::string& dir, int frames, const std::string& ou
         for (const auto& k : keys)
             if (k.frame == ran) engine->input(k.action, k.down);
         bool ok = engine->step(f, audio);
+        if (!audio.pcm.empty()) {
+            ++pcm_chunks;
+            pcm_total += (long long)audio.pcm.size();
+            for (int16_t smp : audio.pcm) {
+                int a = smp < 0 ? -smp : smp;
+                if (a) { ++pcm_nonzero; if (a > pcm_maxabs) pcm_maxabs = a; }
+            }
+        }
         for (const auto& s : shots)
             if (s.frame == ran && ok) { Frame sf = scale_frame_maxw(f, maxw); if (!write_png(s.path, sf)) std::printf("[warn] shot write failed f=%d %s\n", ran, s.path.c_str()); }
         if (!ok) {
@@ -498,6 +509,7 @@ static int run_artemis(const std::string& dir, int frames, const std::string& ou
                 st.commands, st.texts, st.images_loaded, st.images_failed, st.unsupported,
                 st.faces, st.mw_faces, st.waits, st.audios, st.scripts, st.selects, st.events,
                 st.title.c_str(), st.script.c_str());
+    std::printf("audio: chunks=%lld samples=%lld nonzero=%lld max_abs=%d\n", pcm_chunks, pcm_total, pcm_nonzero, pcm_maxabs);
     if (!out.empty() && ran > 0) {
         Frame sf = scale_frame_maxw(f, maxw);
         if (!write_png(out, sf)) { std::printf("write png failed: %s\n", out.c_str()); return 1; }
@@ -507,10 +519,12 @@ static int run_artemis(const std::string& dir, int frames, const std::string& ou
 }
 
 // ---------------- CMVS ----------------
+struct HoldEv { int frame, x, y, hold; };
 static int run_cmvs(const std::string& dir, int frames, const std::string& out,
                     const std::vector<ClickEv>& clicks, const std::vector<KeyEv>& keys,
                     const std::vector<ShotEv>& shots, bool auto_click, int maxw,
-                    const std::string& story, bool seed, int text_tail) {
+                    const std::string& story, bool seed, int text_tail,
+                    const std::vector<HoldEv>& holds) {
     GameSource src = make_dir_source(dir);
     auto eng = EngineRegistry::instance().create("cmvs");
     if (!eng) { std::printf("no cmvs engine registered\n"); return 1; }
@@ -547,6 +561,10 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
             }
         for (const auto& k : keys)
             if (k.frame == ran) eng->input(k.action, k.down);
+        for (const auto& h : holds) {
+            if (h.frame == ran) { eng->set_pointer(h.x, h.y); eng->input(0, true); }
+            if (ran == h.frame + std::max(1, h.hold)) eng->input(0, false);
+        }
         bool ok = eng->step(f, audio);
         for (const auto& s : shots)
             if (s.frame == ran && ok) { Frame sf = scale_frame_maxw(f, maxw); if (!write_png(s.path, sf)) std::printf("[warn] shot write failed f=%d %s\n", ran, s.path.c_str()); }
@@ -575,6 +593,7 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
                 std::chrono::duration<double, std::milli>(t2 - t1).count());
     std::printf("vm: pc=%#x slot=%d waiting=%d img=%s\n", vm->pc, vm->slot, (int)vm->waiting,
                 vm->img() ? vm->img()->name.c_str() : "-");
+    if (std::getenv("VG_DUMP_RING")) ps2a_dump_ring(stderr);
     if (text_tail > 0) {
         std::printf("---- text_log tail (last %d of %zu) ----\n", text_tail, vm->text_log.size());
         size_t start = vm->text_log.size() > (size_t)text_tail ? vm->text_log.size() - (size_t)text_tail : 0;
@@ -602,6 +621,7 @@ static int run_cli(int argc, char** argv) {
     std::vector<ClickEv> clicks;
     std::vector<KeyEv> keys;
     std::vector<ShotEv> shots;
+    std::vector<HoldEv> holds;
     bool auto_click = false, seed = false;
     int maxw = 0, trace = 0, text_tail = 0;
     std::string story;
@@ -612,6 +632,10 @@ static int run_cli(int argc, char** argv) {
         else if (a.rfind("--click=", 0) == 0) {
             int fr = 0, x = 0, y = 0;
             if (std::sscanf(a.c_str() + 8, "%d:%d:%d", &fr, &x, &y) == 3) clicks.push_back({fr, x, y});
+        } else if (a.rfind("--hold=", 0) == 0) {
+            int fr = 0, x = 0, y = 0, hd = 2;
+            int nn = std::sscanf(a.c_str() + 7, "%d:%d:%d:%d", &fr, &x, &y, &hd);
+            if (nn >= 3) holds.push_back({fr, x, y, hd});
         } else if (a.rfind("--key=", 0) == 0) {
             int fr = 0, act = 0;
             if (std::sscanf(a.c_str() + 6, "%d:%d", &fr, &act) == 2) { keys.push_back({fr, act, true}); keys.push_back({fr, act, false}); }
@@ -629,7 +653,7 @@ static int run_cli(int argc, char** argv) {
     if (cmd == "ons-run") return run_shell("ons", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
     if (cmd == "tyrano-run") return run_shell("tyrano", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
     if (cmd == "artemis-run") return run_artemis(dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
-    if (cmd == "cmvs-run") return run_cmvs(dir, frames, out, clicks, keys, shots, auto_click, maxw, story, seed, text_tail);
+    if (cmd == "cmvs-run") return run_cmvs(dir, frames, out, clicks, keys, shots, auto_click, maxw, story, seed, text_tail, holds);
     std::cerr << "unknown command " << cmd << "\n";
     return 2;
 }

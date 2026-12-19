@@ -13,6 +13,8 @@ final class AudioOutput {
     private var started = false
     private(set) var underruns = 0
     private var format: AVAudioFormat?
+    // 外置总输出增益（0...1，只衰减 / 静音，不放大）：在音频渲染回调内实时应用
+    private var gainValue: Float = 1.0
 
     init() {
         capacity = 44100 * 2 * 2  // 2 秒立体声（交错 float 样本）
@@ -59,6 +61,19 @@ final class AudioOutput {
         }
     }
 
+    /// 外置总输出增益：0...1（由设置界面的主音量 / 静音计算，只能衰减不放大），修改后下一次渲染立即生效
+    func setGain(_ g: Float) {
+        lock.lock()
+        gainValue = max(0.0, min(1.0, g))
+        lock.unlock()
+    }
+
+    var gain: Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return gainValue
+    }
+
     func stop() {
         engine.stop()
         lock.lock()
@@ -80,11 +95,12 @@ final class AudioOutput {
             let l = list[0].mData?.assumingMemoryBound(to: Float.self)
             let r = list[1].mData?.assumingMemoryBound(to: Float.self)
             lock.lock()
+            let g = gainValue
             for i in 0..<frameCount {
                 if available >= 2 {
-                    if i < n0 { l?[i] = ring[readIndex] }
+                    if i < n0 { l?[i] = ring[readIndex] * g }
                     readIndex = (readIndex + 1) % capacity
-                    if i < n1 { r?[i] = ring[readIndex] }
+                    if i < n1 { r?[i] = ring[readIndex] * g }
                     readIndex = (readIndex + 1) % capacity
                     available -= 2
                 } else {
@@ -101,9 +117,10 @@ final class AudioOutput {
             let total = min(frameCount * ch, Int(list[0].mDataByteSize) / MemoryLayout<Float>.size)
             guard let p = list[0].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
             lock.lock()
+            let g = gainValue
             for i in 0..<total {
                 if available > 0 {
-                    p[i] = ring[readIndex]
+                    p[i] = ring[readIndex] * g
                     readIndex = (readIndex + 1) % capacity
                     available -= 1
                 } else {

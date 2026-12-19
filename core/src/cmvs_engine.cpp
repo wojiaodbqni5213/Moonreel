@@ -182,7 +182,15 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
             }
         }
         vm_->load_text_mode = 0;
-        return read_entry(name, out);
+        bool okd = read_entry(name, out);
+        const char* dd = std::getenv("VG_DUMP_SCRIPT");
+        if (okd && dd) {
+            // 调试：把实际加载到的脚本原始字节落到临时目录（VG_DUMP_SCRIPT=dir），便于离线分析
+            std::string path = std::string(dd) + "/" + name;
+            for (auto& c : path) if (c == '/' || c == '\\') c = '_';
+            if (FILE* fp = std::fopen(path.c_str(), "wb")) { std::fwrite(out.data(), 1, out.size(), fp); std::fclose(fp); }
+        }
+        return okd;
     };
     vm_->script_redirect_cb = [this](const std::string& name) {
         if (!story_override_.empty()) {

@@ -41,6 +41,9 @@ public:
     std::string missing_summary(int max_lines = 80) const;
     void set_trace_hll(bool on);
     void set_insn_limit(int64_t n);
+    // Wait until the VM thread has consumed the latest tick and is blocked
+    // waiting for the next one. Makes harness frame/input timing deterministic.
+    bool wait_vm_idle(int timeout_ms = 2000);
 
 private:
     bool start_impl(const GameSource& src, std::string* err);

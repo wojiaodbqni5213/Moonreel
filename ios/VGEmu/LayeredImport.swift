@@ -136,7 +136,7 @@ enum LayeredImport {
             }
             try fm.createDirectory(at: root, withIntermediateDirectories: true)
             let raw = base.deletingPathExtension().lastPathComponent
-            let stem = raw.isEmpty || raw.hasPrefix(".") ? "Game" : raw
+            let stem = raw.isEmpty || raw.hasPrefix(".") ? "未命名游戏" : raw
             var target = root.appendingPathComponent(stem)
             var i = 2
             while fm.fileExists(atPath: target.path) {

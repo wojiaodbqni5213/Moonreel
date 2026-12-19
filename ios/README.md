@@ -1,6 +1,6 @@
 # VGEmu iOS 外壳
 
-iPad 专用（`TARGETED_DEVICE_FAMILY=2`，无 iPhone），未签名 IPA 由 GitHub Actions `macos-15` 云端构建，
+支持 iPad / iPhone（`TARGETED_DEVICE_FAMILY=1,2`），未签名 IPA 由 GitHub Actions `macos-15` / Codemagic 云端构建，
 再用 iLoader / AltStore / Sideloadly 免费 Apple ID 自签安装。
 
 ## 结构
@@ -10,16 +10,21 @@ ios/
   project.yml            XcodeGen 工程描述（直接编译 ../core 的 C++17 core）
   VGEmu/
     VGEmuApp.swift       App 入口
-    LibraryView.swift    游戏库：扫描 / 导入 ZIP（fileImporter + onOpenURL）/ 启动
-    GameScreen.swift     CADisplayLink 驱动 core 步进、Metal 画面、触摸输入
-    MetalRenderer.swift  RGBA8 帧 → MTLTexture → 等比 letterbox 全屏四边形
-    Shaders.metal        顶点/片元着色器
-    AudioOutput.swift    AVAudioEngine + AVAudioSourceNode + 环形缓冲（2s）
+    LibraryView.swift    游戏库：扫描 / 导入 ZIP（fileImporter + onOpenURL）/ 启动 / 工具栏「设置」齿轮
+    SettingsView.swift   中文设置界面（外置辅助：主音量总增益 / 文字速度辅助 / 默认启动模式 / 画质 / 触屏手势）
+    AppSettings.swift    外置设置键、枚举与读取（@AppStorage + UserDefaults；外置仅作辅助，游戏内设置优先）
+    ChineseError.swift   core / 系统英文错误 → 中文映射
+    GameScreen.swift     CADisplayLink 驱动 core 步进、Metal 画面、互斥触屏手势 + 安全区浮层
+    VirtualMouse.swift   虚拟鼠标面板（触控板 / 左键 / 右键 / 滚轮 / 功能键，按钮 ≥44pt，横竖屏自适应）
+    MetalRenderer.swift  RGBA8 帧 → MTLTexture → 等比 letterbox 全屏四边形（viewportRect 与触摸映射共用）
+    AudioOutput.swift    AVAudioEngine + AVAudioSourceNode + 环形缓冲（2s）+ 外置总输出增益（只衰减）
     CoreBridge.h/.mm     Swift ↔ core 的 ObjC++ 桥接（VGGameSession / VGScanLibrary / VGImportArchive）
     GlyphRaster.h/.mm    CoreText 字形光栅（CP932 → Hiragino Sans → alpha 位图）
     VGEmu-Bridging-Header.h
 .github/workflows/ios-ipa.yml   macOS runner 构建 unsigned IPA 并上传 artifact
 ```
+
+> XcodeGen 的 `sources: - path: VGEmu` 自动包含目录下新增的 `.swift` 文件，无需修改 `project.yml`。
 
 ## 构建
 
@@ -32,11 +37,21 @@ ios/
 
 1. 在「文件」App 里把游戏压缩包（zip，例如 ハピメア 的打包）分享到 VGEmu，或在 App 内点「+」选择 zip。
 2. App 调用 core 的 `import_archive` 解压到 `Documents/Library/<包名>` 并识别引擎（CMVS 指纹）。
-3. 点游戏条目进入画面：
-   - 单指点击/拖动 = 鼠标移动 + 左键（action 0）；点顶部工具栏按钮可直接操作工具栏；
-   - 双指触摸 = 右键（action 1 + 6，取消/返回/菜单）；
-   - 右下角「⋯」按钮 = 右键（返回/菜单）。
-4. 存档/配置写在 `Documents/Library/<游戏>/save/`（system.dat + saveNNN.dat）。
+3. 点游戏条目进入画面（触屏手势互斥）：
+   - 点按 = 左键（action 0，12pt 位移容错、抬手处再校正指针防漏触）；
+   - 长按约 0.5 秒不动 = 右键 / 取消菜单（action 1 + 6）；
+   - 拖动 = 只移动指针（可在设置中可选开启「拖动时按住左键」，默认关闭）；
+   - 垂直滑动（快速） = 滚轮（action 2/3，翻页 / 推进）；水平滑动 = 菜单 / 取消；
+   - 双指按住 = 保持右键（全部抬起后释放）；
+   - 右上角：设置齿轮 + 虚拟鼠标开关；右下角「⋯」= 右键；左上角「×」= 关闭并返回游戏库；
+     所有浮层按钮点击区 ≥ 44×44pt 并按 `safeAreaInsets` 避让安全区。
+4. 工具栏「设置」齿轮（游戏画面右上角也有齿轮，可在游戏内即时调整）：
+   - 主音量（外置总增益 0–100% + 静音，只衰减/静音不放大，实时作用于 `AudioOutput`）；
+   - 文字速度 / 自动推进（外置辅助，默认关闭，跟随游戏内设置）；
+   - 默认启动模式（汉化优先 / 原版日文，仅作默认值，可被单游戏卡片菜单覆盖）；
+   - 画质（高 / 标准 / 低，映射到 MTKView drawable 分辨率缩放与 CADisplayLink 帧率上限，默认标准）；
+   - **外置设置仅作辅助，游戏内设置优先。**
+5. 存档/配置写在 `Documents/Library/<游戏>/save/`（system.dat + saveNNN.dat）。
 
 ## 与桌面 core 的差异
 

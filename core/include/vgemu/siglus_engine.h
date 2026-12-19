@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 #include "vgemu/engine.h"
 #include "vgemu/soft_surface.h"
 
@@ -32,12 +33,23 @@ public:
     // 诊断/验收用只读状态（不参与播放器主流程）
     bool showing_title() const;
     std::string current_scene_name() const;
-    std::string current_text() const;
+    std::string current_text() const;      // 当前已显示出来的文字（逐字效果下为已显示部分）
+    std::string current_full_text() const; // 当前整页文本
     std::string current_speaker() const;
     std::string current_font_face() const;
     std::string current_bgm() const;
     std::string current_background() const;
     std::string current_sprite() const;
+    std::string current_cg() const;
+    int canvas_width() const;
+    int canvas_height() const;
+    bool text_waiting() const;    // 当前停留在等待确认（显示对白）
+    bool text_typing() const;     // 逐字显示尚未完成
+    bool in_choices() const;      // 当前显示选择支等待选择
+    int choice_count() const;
+    std::vector<std::string> choices() const;
+    void set_typewriter(bool enabled);
+    bool typewriter_enabled() const;
 
 private:
     struct Impl;

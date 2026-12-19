@@ -22,6 +22,7 @@ struct LibraryItem: Identifiable, Hashable {
         case "krkrz": return "KiriKiri Z"
         case "sys4": return "System4"
         case "sys35": return "System35"
+        case "artemis": return "Artemis Engine"
         case "": return "未识别引擎"
         default: return engine.uppercased()
         }
@@ -39,6 +40,7 @@ struct LibraryItem: Identifiable, Hashable {
         case "krkrz": return Color(red: 0.25, green: 0.45, blue: 0.80)
         case "sys4": return Color(red: 0.85, green: 0.55, blue: 0.20)
         case "sys35": return Color(red: 0.55, green: 0.62, blue: 0.25)
+        case "artemis": return Color(red: 0.80, green: 0.38, blue: 0.66)
         default: return Color(red: 0.55, green: 0.55, blue: 0.60)
         }
     }
@@ -52,13 +54,30 @@ struct ActiveGame: Identifiable {
 
 enum GameLaunchMode {
     // 每个游戏单独记住启动方式：true = 汉化版（mai/sc + mai/pic），false = 原版日文
+    // 未单独设置过的游戏使用「设置 → 默认启动模式」（仅默认值，可被单游戏菜单覆盖）
     static func useCn(for root: String) -> Bool {
         let key = "vgemu.useCn." + root
-        if UserDefaults.standard.object(forKey: key) == nil { return true }
+        if UserDefaults.standard.object(forKey: key) == nil { return VGSettings.defaultUseCn }
         return UserDefaults.standard.bool(forKey: key)
     }
     static func setUseCn(_ v: Bool, for root: String) {
         UserDefaults.standard.set(v, forKey: "vgemu.useCn." + root)
+    }
+    /// 该游戏是否已有单独覆盖（true = 菜单切换过，不再跟随全局默认启动模式）
+    static func hasOverride(for root: String) -> Bool {
+        UserDefaults.standard.object(forKey: "vgemu.useCn." + root) != nil
+    }
+    /// 清除单游戏覆盖，恢复跟随「设置 → 默认启动模式」
+    static func clearOverride(for root: String) {
+        UserDefaults.standard.removeObject(forKey: "vgemu.useCn." + root)
+    }
+    /// 全局默认启动模式（设置界面读写，仅作默认值）
+    static var defaultUseCn: Bool {
+        get { VGSettings.defaultUseCn }
+        set {
+            UserDefaults.standard.set(newValue, forKey: VGSettingsKey.defaultUseCn)
+            VGSettings.notifyChange()
+        }
     }
 }
 
@@ -260,7 +279,7 @@ final class LibraryModel: ObservableObject {
                 DispatchQueue.main.async {
                     self.importing = false
                     self.cancelPassword()
-                    self.status = "导入失败：\(error.localizedDescription)"
+                    self.status = "导入失败：\(ChineseError.map(error))"
                 }
                 return
             }
@@ -320,8 +339,9 @@ final class LibraryModel: ObservableObject {
                     self.needPassword = urls.first?.path ?? archivePath
                     self.passwordError = (st == .badPassword) ? "密码不正确，请重试" : nil
                 default:
-                    var msg = (err as String?) ?? "未知错误"
-                    if msg.contains("分卷") || msg.contains("EOPEN") {
+                    let raw = (err as String?) ?? ""
+                    var msg = ChineseError.map(raw)
+                    if raw.contains("分卷") || raw.contains("EOPEN") || raw.contains("part") || raw.contains("volume") {
                         msg += "（分卷压缩包请把所有 part 一起选中导入）"
                     }
                     self.status = "导入失败：\(msg)"
@@ -345,11 +365,14 @@ struct GameCardView: View {
     let game: LibraryItem
     let cover: UIImage?
     let useCn: Bool
+    let hasCnOverride: Bool
+    let defaultUseCn: Bool
     let onLaunch: () -> Void
     let onPickPhoto: () -> Void
     let onPickFile: () -> Void
     let onRemoveCover: () -> Void
     let onToggleCn: (Bool) -> Void
+    let onResetCn: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -418,8 +441,10 @@ struct GameCardView: View {
                     Image(systemName: "ellipsis.circle.fill")
                         .font(.title3)
                         .foregroundStyle(.white.opacity(0.92), .black.opacity(0.45))
-                        .padding(8)
+                        .frame(width: 44, height: 44)   // 点击区 ≥ 44×44pt
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("游戏菜单")
             }
             .contextMenu { menuItems }
             .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 6)
@@ -431,6 +456,9 @@ struct GameCardView: View {
             Divider()
             Button { onToggleCn(true) } label: { Label("运行汉化版（汉化补丁）", systemImage: useCn ? "checkmark.circle.fill" : "circle") }
             Button { onToggleCn(false) } label: { Label("运行原版（日文）", systemImage: useCn ? "circle" : "checkmark.circle.fill") }
+            if hasCnOverride {
+                Button { onResetCn() } label: { Label("跟随默认启动模式（当前：\(defaultUseCn ? "汉化优先" : "原版日文")）", systemImage: "arrow.uturn.backward") }
+            }
         }
         Divider()
         Button { onPickPhoto() } label: { Label("从相册选择封面", systemImage: "photo.on.rectangle") }
@@ -455,6 +483,7 @@ struct LibraryView: View {
     @State private var deleteTarget: LibraryItem?
     @State private var passwordInput = ""
     @State private var showPasswordAlert = false
+    @State private var showSettings = false
 
     private static let importTypes: [UTType] = {
         var t: [UTType] = [.data, .zip] // 数字分卷与改后缀的归档
@@ -494,6 +523,8 @@ struct LibraryView: View {
                                     game: g,
                                     cover: model.covers[g.root],
                                     useCn: GameLaunchMode.useCn(for: g.root),
+                                    hasCnOverride: GameLaunchMode.hasOverride(for: g.root),
+                                    defaultUseCn: GameLaunchMode.defaultUseCn,
                                     onLaunch: {
                                         activeGame = ActiveGame(game: g, useCn: GameLaunchMode.useCn(for: g.root))
                                     },
@@ -508,6 +539,10 @@ struct LibraryView: View {
                                     onRemoveCover: { model.removeCover(for: g) },
                                     onToggleCn: { v in
                                         GameLaunchMode.setUseCn(v, for: g.root)
+                                        model.objectWillChange.send()
+                                    },
+                                    onResetCn: {
+                                        GameLaunchMode.clearOverride(for: g.root)
                                         model.objectWillChange.send()
                                     },
                                     onDelete: { deleteTarget = g }
@@ -526,10 +561,20 @@ struct LibraryView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
+                        showSettings = true
+                    } label: {
+                        Label("设置", systemImage: "gearshape").labelStyle(.iconOnly)
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("设置")
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
                         showImporter = true
                     } label: {
                         Label("导入压缩包", systemImage: "plus").labelStyle(.titleAndIcon)
                     }
+                    .accessibilityLabel("导入压缩包")
                 }
             }
             .overlay {
@@ -556,6 +601,13 @@ struct LibraryView: View {
         }
         .fullScreenCover(item: $activeGame) { a in
             GameScreen(game: a.game, useCn: a.useCn)
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView()
+        }
+        .onChange(of: showSettings) { showing in
+            // 关闭设置后刷新卡片：默认启动模式（仅默认值）可能已变化
+            if !showing { model.objectWillChange.send() }
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.importTypes, allowsMultipleSelection: true) { result in
             if case .success(let urls) = result, !urls.isEmpty {

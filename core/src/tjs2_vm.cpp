@@ -448,10 +448,52 @@ std::shared_ptr<Object> Vm::resolve_context() {
 
 // ============================================================ 类/实例成员
 
+// TJS2 允许 `class A extends global.B` 先于 B 的定义出现（例如 Confirm.tjs 在 SystemWindow.tjs 之前加载）。
+// 基类表达式定义时若还不是 class，则记录在 pending_bases，首次需要继承链时再求值解析。
+bool Vm::resolve_pending_bases(const std::shared_ptr<Object>& cls_obj) {
+    if (!cls_obj || !cls_obj->cls || cls_obj->cls->pending_bases.empty() || resolving_bases_) return false;
+    resolving_bases_ = true;
+    bool changed = false;
+    auto& pend = cls_obj->cls->pending_bases;
+    std::vector<ExprPtr> left;
+    for (size_t i = 0; i < pend.size(); ++i) {
+        ExprPtr be = pend[i];
+        Value bv;
+        bool ok = false;
+        try {
+            Frame tf;
+            tf.scope = std::make_shared<Scope>();
+            tf.this_obj = global;
+            frames_.push_back(std::move(tf));
+            try {
+                bv = eval(be);
+            } catch (...) {
+                frames_.pop_back();
+                throw;
+            }
+            frames_.pop_back();
+            ok = true;
+        } catch (...) {
+            ok = false;
+        }
+        if (ok && bv.isObj() && bv.o->is_class) {
+            if (std::find(cls_obj->cls->bases.begin(), cls_obj->cls->bases.end(), bv.o) == cls_obj->cls->bases.end())
+                cls_obj->cls->bases.push_back(bv.o);
+            changed = true;
+        } else {
+            left.push_back(be);
+        }
+    }
+    pend.swap(left);
+    resolving_bases_ = false;
+    return changed;
+}
+
 std::vector<std::shared_ptr<Object>> Vm::class_chain(const std::shared_ptr<Object>& cls) {
     std::vector<std::shared_ptr<Object>> out;
     std::function<void(const std::shared_ptr<Object>&)> walk = [&](const std::shared_ptr<Object>& c) {
         if (!c) return;
+        resolve_pending_bases(c);
         if (std::find(out.begin(), out.end(), c) != out.end()) return;
         out.push_back(c);
         if (c->cls) {
@@ -844,6 +886,16 @@ Value Vm::call(const std::shared_ptr<Function>& fn, const Value& thisval, std::v
     try {
         Frame& cf = frames_.back();
         for (size_t i = 0; i < fn->params.size(); ++i) {
+            // TJS2 可变参数 `name*`：把从该位置起的全部剩余实参收集为 Array 绑定到 name
+            if (!fn->params[i].empty() && fn->params[i].back() == '*') {
+                std::string pname = fn->params[i].substr(0, fn->params[i].size() - 1);
+                if (!pname.empty()) {
+                    auto arr = make_array();
+                    for (size_t j = i; j < args.size(); ++j) arr->arr.push_back(args[j]);
+                    cf.scope->vars[pname] = Value::object(arr);
+                }
+                break;
+            }
             Value v = i < args.size() ? args[i] : Value::void_();
             if (v.isVoid() && i < fn->defaults.size() && fn->defaults[i]) {
                 try {
@@ -1107,6 +1159,7 @@ Value Vm::eval(const ExprPtr& e) {
             return Value::void_();
         }
         case Expr::Kind::Eval: return eval(e->items[0]);
+        case Expr::Kind::Spread: return eval(e->items[0]);
         case Expr::Kind::Cast: {
             Value v = eval(e->items[0]);
             if (e->text == "int") return Value::integer(v.asInt());
@@ -1390,6 +1443,39 @@ Value Vm::eval_unary(const ExprPtr& e) {
     return v;
 }
 
+// 求值调用实参：支持 `...`（当前函数全部实参）、`Spread`（expr* 数组展开）、普通表达式与空槽
+void Vm::eval_arg_list(const ExprPtr& e, size_t first, std::vector<Value>& args) {
+    for (size_t i = first; i < e->items.size(); ++i) {
+        const ExprPtr& a = e->items[i];
+        if (!a) continue;
+        if (a->kind == Expr::Kind::Omit) {
+            if (!frames_.empty())
+                for (auto& v : fr().args) args.push_back(v);
+        } else if (a->kind == Expr::Kind::Spread) {
+            if (a->items.empty()) {
+                // 裸 `*` 实参：展开当前函数的全部实参
+                if (!frames_.empty())
+                    for (auto& v : fr().args) args.push_back(v);
+                continue;
+            }
+            Value v = eval(a->items[0]);
+            if (v.isObj() && v.o->type_tag == "Array") {
+                for (auto& el : v.o->arr) args.push_back(el);
+            } else if (v.isObj() && v.o->type_tag == "Dictionary") {
+                for (auto& k : v.o->dict_order) {
+                    auto it = v.o->dict.find(k);
+                    args.push_back(Value::str(k));
+                    args.push_back(it != v.o->dict.end() ? it->second : Value::void_());
+                }
+            } else if (!v.isVoid()) {
+                args.push_back(v);
+            }
+        } else {
+            args.push_back(eval(a));
+        }
+    }
+}
+
 Value Vm::eval_call(const ExprPtr& e) {
     if (!frames_.empty()) fr().cur_line = e->line;
     const ExprPtr& callee = e->items[0];
@@ -1407,11 +1493,7 @@ Value Vm::eval_call(const ExprPtr& e) {
             if (!fn && mv.isObj() && mv.o->native) {
                 // 原生函数
                 std::vector<Value> args;
-                for (size_t i = 1; i < e->items.size(); ++i) {
-                    if (e->items[i]->kind == Expr::Kind::Omit) {
-                        for (auto& a : fr().args) args.push_back(a);
-                    } else args.push_back(eval(e->items[i]));
-                }
+                eval_arg_list(e, 1, args);
                 return mv.o->native(*this, thisval, args);
             }
         } else {
@@ -1431,11 +1513,7 @@ Value Vm::eval_call(const ExprPtr& e) {
                     thisval = Value::object(fr().this_obj);
             } else if (mv.isObj() && mv.o->native) {
                 std::vector<Value> args;
-                for (size_t i = 1; i < e->items.size(); ++i) {
-                    if (e->items[i]->kind == Expr::Kind::Omit) {
-                        for (auto& a : fr().args) args.push_back(a);
-                    } else args.push_back(eval(e->items[i]));
-                }
+                eval_arg_list(e, 1, args);
                 return mv.o->native(*this, thisval, args);
             } else {
                 // 宿主对象原生方法回调：obj->native(vm, this, args)，args[0] 特殊？不采用。
@@ -1449,11 +1527,7 @@ Value Vm::eval_call(const ExprPtr& e) {
         if (cv.isObj() && cv.o->func) fn = cv.o->func;
         else if (cv.isObj() && cv.o->native) {
             std::vector<Value> args;
-            for (size_t i = 1; i < e->items.size(); ++i) {
-                if (e->items[i]->kind == Expr::Kind::Omit) {
-                    for (auto& a : fr().args) args.push_back(a);
-                } else args.push_back(eval(e->items[i]));
-            }
+            eval_arg_list(e, 1, args);
             Value tv = (!frames_.empty() && fr().this_obj) ? Value::object(fr().this_obj) : Value::object(global);
             return cv.o->native(*this, tv, args);
         } else {
@@ -1466,28 +1540,14 @@ Value Vm::eval_call(const ExprPtr& e) {
         else thisval = Value::object(global);
     }
     std::vector<Value> args;
-    for (size_t i = 1; i < e->items.size(); ++i) {
-        if (e->items[i]->kind == Expr::Kind::Omit) {
-            if (!frames_.empty())
-                for (auto& a : fr().args) args.push_back(a);
-        } else {
-            args.push_back(eval(e->items[i]));
-        }
-    }
+    eval_arg_list(e, 1, args);
     return call(fn, thisval, std::move(args));
 }
 
 Value Vm::eval_new(const ExprPtr& e) {
     Value cv = eval(e->items[0]);
     std::vector<Value> args;
-    for (size_t i = 1; i < e->items.size(); ++i) {
-        if (e->items[i]->kind == Expr::Kind::Omit) {
-            if (!frames_.empty())
-                for (auto& a : fr().args) args.push_back(a);
-        } else {
-            args.push_back(eval(e->items[i]));
-        }
-    }
+    eval_arg_list(e, 1, args);
     if (cv.isObj() && cv.o->is_class) return Value::object(make_instance(cv.o, std::move(args)));
     if (cv.isObj() && cv.o->type_tag == "Function" && cv.o->func) {
         auto obj = make_object();
@@ -1598,7 +1658,7 @@ void Vm::exec_class(const StmtPtr& s) {
     for (auto& be : s->bases) {
         Value bv = eval(be);
         if (bv.isObj() && bv.o->is_class) cd->bases.push_back(bv.o);
-        else throw_error("class base is not a class: " + s->name);
+        else cd->pending_bases.push_back(be);  // 基类此时未定义：延迟解析（见 resolve_pending_bases）
     }
     // class 体在类对象上下文中执行
     std::shared_ptr<Object> saved_this;

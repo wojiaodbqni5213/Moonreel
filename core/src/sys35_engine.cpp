@@ -12,10 +12,50 @@
 
 #include "vgemu/fsutil.h"
 #include "vgemu/sys35_impl.h"
+#include "vgemu/sys35_sact.h"
+#include "vgemu/sys35_s3.h"
 
 namespace vgemu {
 
 using namespace s35;
+
+bool Sys35Engine::Impl::sact_glyph(uint32_t cp, int size, SoftGlyph& g) const {
+    if (!o->glyph_raster_) return false;
+    return o->glyph_raster_(cp, size, g) && g.width > 0 && g.height > 0;
+}
+
+void Sys35Engine::Impl::sact_on_input(int key, bool down) {
+    if (!sact || !sact->active) return;
+    int mx = 0, my = 0;
+    {
+        std::lock_guard<std::mutex> lk(in_mu);
+        mx = mouse_x; my = mouse_y;
+    }
+    SactEvent e;
+    if (key == 0) {
+        if (down) {
+            SactEvent mv; mv.type = SactEvent::MOTION; mv.x = mx; mv.y = my;
+            sact->push_event(mv);
+            e.type = SactEvent::PRESS;
+        } else {
+            e.type = SactEvent::RELEASE;
+        }
+        e.x = mx; e.y = my;
+        sact->push_event(e);
+    } else {
+        e.type = down ? SactEvent::KEYDOWN : SactEvent::KEYUP;
+        switch (key) {
+        case 1: e.code = SYS35KEY_ESC; break;
+        case 2: e.code = SYS35KEY_UP; break;
+        case 3: e.code = SYS35KEY_DOWN; break;
+        case 4: e.code = SYS35KEY_LEFT; break;
+        case 5: e.code = SYS35KEY_RIGHT; break;
+        default: e.code = SYS35KEY_RET; break;
+        }
+        sact->push_event(e);
+    }
+    in_cv.notify_all();
+}
 
 // ===========================================================================
 // Logging / diagnostics
@@ -43,7 +83,7 @@ void Sys35Engine::Impl::fatal(const std::string& m) {
         int n = std::min(hist_n, 80);
         for (int i = hist_n - n; i < hist_n; i++) {
             if (i < 0) continue;
-            snprintf(b, sizeof(b), " %d:%x:%02x", hist[i & 2047].page, hist[i & 2047].idx, hist[i & 2047].c);
+            snprintf(b, sizeof(b), " %d:%x:%02x", hist[i & 16383].page, hist[i & 16383].idx, hist[i & 16383].c);
             h += b;
         }
         h += "\n";
@@ -79,8 +119,22 @@ void Sys35Engine::Impl::sync_stats() {
     st.ain_msgs = (int)ain.msgs.size();
     st.ain_dlls = (int)ain.dlls.size();
     st.ain_fnc = (int)ain.fnc.size();
-    o->sl_page_ = sl_page;
-    o->sl_index_ = sl_index;
+    if (s3) {
+        st.page = s3->page;
+        st.index = s3->addr;
+        st.cmds = s3->cmds;
+        st.texts = s3->texts;
+        st.cg_loads = s3->cg_loads;
+        st.cg_fail = s3->cg_fail;
+        st.unknown = s3->unknown;
+        st.width = s3->screen_w;
+        st.height = s3->screen_h;
+        st.last_text = s3->last_text;
+        st.last_cg_w = s3->last_cg_w;
+        st.last_cg_h = s3->last_cg_h;
+    }
+    o->sl_page_ = s3 ? s3->page : sl_page;
+    o->sl_index_ = s3 ? s3->addr : sl_index;
     
     o->quit_ = quit.load();
     o->restart_ = restart.load();
@@ -631,8 +685,11 @@ void Sys35Engine::Impl::pop_state(uint8_t tag) {
         int value = stack_pop_w();
         int page = stack_pop_w();
         int index = stack_pop_w();
-        if (page >= 0 && page < PAGE_MAX && varPage[page].value && index >= 0 && index < varPage[page].size)
+        if (page == 0) {
+            if (index >= 0 && index < SYSVAR_MAX) sysVar[index] = (uint16_t)value;
+        } else if (page > 0 && page < PAGE_MAX && varPage[page].value && index >= 0 && index < varPage[page].size) {
             varPage[page].value[index] = (uint16_t)value;
+        }
         break;
     }
     case STACK_TEXTCOLOR: {
@@ -1365,6 +1422,10 @@ void Sys35Engine::Impl::sys_add_msg(const std::string& s) {
         if (!sel.elm.empty()) sel.elm.back() += s;
         return;
     }
+    if (sact && sact->active) {
+        sact->msgbuf_add(s);
+        return;
+    }
     if (!is_msg_out) { logf("[sys35] msg(suppressed) %s\n", s.c_str()); return; }
     msg_put_message(s);
 }
@@ -1733,6 +1794,13 @@ bool Sys35Engine::start(const GameSource& src, std::string* err) {
     I.quit = false;
     I.restart = false;
     I.started = false;
+    if (I.s3_thread.joinable()) {
+        I.quit = true;
+        I.s3_thread.join();
+        I.quit = false;
+    }
+    I.s3.reset();
+    I.sact.reset();
     I.sl_page = -1;
     I.sl_index = 0;
     I.sco.clear();
@@ -1790,14 +1858,39 @@ bool Sys35Engine::start(const GameSource& src, std::string* err) {
         }
         I.logf("[sys35] dat-flavor (System3.0 .DAT): ACG=%s entries=%d BCG=%d(%d) CCG=%d(%d) ADISK=%d(%d bytes)\n",
              acgname.c_str(), acg_entries, bcg ? 1 : 0, bcg_entries, ccg ? 1 : 0, ccg_entries, !adiskname.empty(), adisk_entries);
-        // These titles use the pre-S380 System 3.0 command set stored in ADISK.DAT; not interpreted by this build.
+        // System 3.0 VM + graphics (Rance 4.1 / 4.2)
+        std::string ininame = df.find_ci("system3.ini");
+        if (!ininame.empty()) {
+            std::vector<uint8_t> raw;
+            if (read_file_utf8(root_ + "/" + ininame, raw)) {
+                std::string s((const char*)raw.data(), raw.size());
+                size_t tp = s.find("title");
+                if (tp != std::string::npos) {
+                    size_t eq = s.find('=', tp);
+                    if (eq != std::string::npos) {
+                        size_t e = s.find_first_of("\r\n", eq);
+                        std::string t = s.substr(eq + 1, e == std::string::npos ? std::string::npos : e - eq - 1);
+                        size_t a = t.find_first_not_of(" \t");
+                        if (a != std::string::npos) t.erase(0, a);
+                        while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.pop_back();
+                        I.game_title_utf8 = t;
+                    }
+                }
+            }
+        }
         st_.sco_pages = adisk_entries;
         st_.cg_entries = acg_entries + bcg_entries + ccg_entries;
+        I.s3 = std::make_shared<Sys35S3>(&I, root_);
+        if (!I.s3->init()) {
+            error_ = "sys35: System 3.0 ADISK.DAT initialization failed";
+            if (err) *err = error_;
+            I.s3.reset();
+            return false;
+        }
         I.sync_stats();
-        error_ = "sys35: System 3.0 .DAT flavor detected (Rance 4.1/4.2): archives parsed, but the pre-S380 ADISK script VM is not implemented in this build";
         started_ = true;
-        // keep started_ true so probe/start acceptance sees start OK; no VM thread -> step returns false.
         if (err) err->clear();
+        I.s3_thread = std::thread([&I]() { I.s3->vm_main(); });
         return true;
     }
 
@@ -1907,7 +2000,29 @@ void Sys35Engine::set_auto_click(bool v) {
 bool Sys35Engine::step(Frame& frame, AudioChunk& audio) {
     Impl& I = *impl_;
     if (!started_) return false;
-    if (I.variant == "dat") return false;
+    if (I.variant == "dat") {
+        if (I.s3 && I.s3->capture(frame.rgba, &frame.width, &frame.height, nullptr, nullptr)) {
+            audio.sample_rate = 0;
+            audio.channels = 2;
+            audio.pcm.clear();
+            I.sync_stats();
+            return true;
+        }
+        return false;
+    }
+    if (I.sact && I.sact->active) {
+        int vw = I.view_w > 0 ? I.view_w : I.world_w;
+        int vh = I.view_h > 0 ? I.view_h : I.world_h;
+        if (vw > 0 && vh > 0 && I.sact->capture(I.view_x, I.view_y, vw, vh, frame.rgba)) {
+            frame.width = vw;
+            frame.height = vh;
+            audio.sample_rate = 0;
+            audio.channels = 2;
+            audio.pcm.clear();
+            I.sync_stats();
+            return true;
+        }
+    }
     std::lock_guard<std::mutex> lk(I.gfx_mu);
     int vw = I.view_w > 0 ? I.view_w : I.world_w;
     int vh = I.view_h > 0 ? I.view_h : I.world_h;
@@ -1940,6 +2055,23 @@ bool Sys35Engine::step(Frame& frame, AudioChunk& audio) {
 bool Sys35Engine::snapshot_rgba(std::vector<uint8_t>& rgba, int* w, int* h) const {
     Impl& I = *impl_;
     if (!started_) return false;
+    if (I.variant == "dat" && I.s3) {
+        int vw = 0, vh = 0;
+        if (I.s3->capture(rgba, &vw, &vh, nullptr, nullptr)) {
+            if (w) *w = vw;
+            if (h) *h = vh;
+            return true;
+        }
+    }
+    if (I.sact && I.sact->active) {
+        int vw = I.view_w > 0 ? I.view_w : I.world_w;
+        int vh = I.view_h > 0 ? I.view_h : I.world_h;
+        if (vw > 0 && vh > 0 && I.sact->capture(I.view_x, I.view_y, vw, vh, rgba)) {
+            if (w) *w = vw;
+            if (h) *h = vh;
+            return true;
+        }
+    }
     std::lock_guard<std::mutex> lk(const_cast<Impl&>(I).gfx_mu);
     int vw = I.view_w > 0 ? I.view_w : I.world_w;
     int vh = I.view_h > 0 ? I.view_h : I.world_h;
@@ -1966,6 +2098,8 @@ bool Sys35Engine::snapshot_rgba(std::vector<uint8_t>& rgba, int* w, int* h) cons
 
 void Sys35Engine::input(int key, bool down) {
     Impl& I = *impl_;
+    I.sact_on_input(key, down);
+    if (I.s3) I.s3->on_input(key, down);
     if (!down) {
         int bit = 0;
         switch (key) {
@@ -1997,9 +2131,19 @@ void Sys35Engine::input(int key, bool down) {
 
 void Sys35Engine::set_pointer(int x, int y) {
     Impl& I = *impl_;
-    std::lock_guard<std::mutex> lk(I.in_mu);
-    I.mouse_x = x;
-    I.mouse_y = y;
+    {
+        std::lock_guard<std::mutex> lk(I.in_mu);
+        I.mouse_x = x;
+        I.mouse_y = y;
+    }
+    if (I.s3) { I.s3->mouse_x = x; I.s3->mouse_y = y; }
+    if (I.sact && I.sact->active) {
+        SactEvent e;
+        e.type = SactEvent::MOTION;
+        e.x = x; e.y = y;
+        I.sact->push_event(e);
+        I.in_cv.notify_all();
+    }
 }
 
 void Sys35Engine::run_slice(int max_cmds) {
@@ -2010,11 +2154,11 @@ std::string Sys35Engine::debug_history(int n) const {
     const Impl& I = *impl_;
     std::string h;
     char b[48];
-    if (n > 150) n = 150;
+    if (n > 16384) n = 16384;
     int cnt = std::min(I.hist_n, n);
     for (int i = I.hist_n - cnt; i < I.hist_n; i++) {
         if (i < 0) continue;
-        snprintf(b, sizeof(b), "%d:%x:%02x ", I.hist[i & 2047].page, I.hist[i & 2047].idx, I.hist[i & 2047].c);
+        snprintf(b, sizeof(b), "%d:%x:%02x ", I.hist[i & 16383].page, I.hist[i & 16383].idx, I.hist[i & 16383].c);
         h += b;
     }
     return h;
@@ -2032,6 +2176,7 @@ Sys35Engine::~Sys35Engine() {
     if (impl_) {
         impl_->quit = true;
         impl_->in_cv.notify_all();
+        if (impl_->s3_thread.joinable()) impl_->s3_thread.join();
         if (impl_->vm_thread.joinable()) impl_->vm_thread.join();
     }
 }

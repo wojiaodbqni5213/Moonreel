@@ -92,6 +92,24 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         delegateView = view
     }
 
+    /// 等比 letterbox 区域（与 Metal 渲染视口完全一致，Touch 坐标映射共用同一公式）：
+    /// 在 size 中按 frameAspect 居中放最大内接矩形；size 可以是 drawable 像素（渲染）
+    /// 或视图 point（触摸），两者纵横比一致，归一化坐标相同。
+    static func viewportRect(in size: CGSize, frameAspect: Double) -> CGRect {
+        let dw = Double(size.width)
+        let dh = Double(size.height)
+        guard dw > 0, dh > 0, frameAspect > 0, frameAspect.isFinite else {
+            return CGRect(origin: .zero, size: size)
+        }
+        var vw = dw
+        var vh = dw / frameAspect
+        if vh > dh {
+            vh = dh
+            vw = dh * frameAspect
+        }
+        return CGRect(x: (dw - vw) / 2.0, y: (dh - vh) / 2.0, width: vw, height: vh)
+    }
+
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
@@ -119,20 +137,13 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
               let rpd = view.currentRenderPassDescriptor,
               let cmd = queue.makeCommandBuffer(),
               let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
-        // 等比适配：16:9 帧在 4:3 iPad 上上下留黑
-        let dw = Double(view.drawableSize.width)
-        let dh = Double(view.drawableSize.height)
-        if dw > 0 && dh > 0 {
-            let frameAspect = Double(w) / Double(h)
-            var vw = dw
-            var vh = dw / frameAspect
-            if vh > dh {
-                vh = dh
-                vw = dh * frameAspect
-            }
-            let vx = (dw - vw) / 2.0
-            let vy = (dh - vh) / 2.0
-            enc.setViewport(MTLViewport(originX: vx, originY: vy, width: vw, height: vh, znear: 0, zfar: 1))
+        // 等比适配：按当前帧尺寸（session.frameWidth/frameHeight）在 drawable 内居中 letterbox；
+        // 触摸坐标映射用同一公式（MetalRenderer.viewportRect），保证不同屏幕 / 安全区下无偏移
+        let rect = MetalRenderer.viewportRect(in: view.drawableSize, frameAspect: Double(w) / Double(h))
+        if rect.width > 0 && rect.height > 0 {
+            enc.setViewport(MTLViewport(originX: Double(rect.minX), originY: Double(rect.minY),
+                                        width: Double(rect.width), height: Double(rect.height),
+                                        znear: 0, zfar: 1))
         }
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentTexture(tex, index: 0)

@@ -2588,3 +2588,71 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - **Codemagic**：POST `/builds` → buildId `6b25e70e177463e09c07bfa8`（appId `6b21cf8e8cb3e895e2c9b5dd`、workflow `ios-unsigned`、branch `main`、commit `bdad51e284`）；所有 action success（Preparing / Fetching / Install XcodeGen / Generate Xcode project / **Build unsigned app** / Package unsigned IPA / Publishing / Cleaning up）。产物 `VGEmu-unsigned.ipa` 2,017,989 字节（`Payload/VGEmu.app/VGEmu` 5,918,512 B；zip 完整性校验通过；状态缓存 `G:/VGEmuTmp/lead/cm_status.json`）。
 - **桌面 IPA 替换**：旧版（1,155,670 B，Dec 17 22:47，来自 `b444988`）已备份到 `G:/VGEmuTmp/lead/backup/VGEmu-unsigned.old-20261219-101225.ipa`；桌面 `C:\Users\我叫对不起你\Desktop\VGEmu-unsigned.ipa` 已替换为 `bdad51e` 的新构建（2,017,989 B，md5 `54c14c27a57e2cd24d232ddc517114ab`，与 `G:/VGEmuTmp/lead/VGEmu-unsigned.new.ipa` 一致）。
 - 本节为 build 后的文档补记（docs-only 提交，不影响 `bdad51e` 的二进制/构建产物）。
+
+## 78. 第三轮 Agent Team（vgemu-squad3）：D 盘游戏覆盖（Siglus 三作 / Artemis 新版 / Rance 5D+4.1+4.2 / System4）、iOS 设置与触屏、TJS2 语法扩展（2026-12-19）
+
+> 用户要求：继续完善项目并按清单验证——汉化（界面/按钮/提示/报错全中文）、过场 CG、动画、人物对话、对话 UI、其他未完成项（设置/音量/画质/语言切换等可生效并保存）、iOS 触屏适配（点按/长按/拖动/滑动、点击区、坐标、安全区）、运行可用性（D 盘里的所有游戏可启动并通关）。追加约束：**iOS 外置设置不能与游戏内设置冲突，一切以游戏为主、外置为辅**。本轮新建团队 `vgemu-squad3`（8 成员：siglus-dev、krkr-dev、krkrz-dev、sys4-dev、sys35-dev、existing-dev、ios-dev、verifier）。模型分配按各模型优势：siglus-dev/krkr-dev/ios-dev=`galgame/gpt-6.2-sol[1m]` high；krkrz-dev/verifier=`galgame/grok-4.7[1m]`（high/medium）；sys4-dev/sys35-dev=`galgame/deepseek-v4.1-flash-1214[1m]` high；existing-dev 同模型 medium。lead 负责共享文件（player_win32.cpp、tjs2*、HANDOFF、集成/构建/验收/发布）。
+
+### 1. D 盘基线与全部目录覆盖现状
+
+- 用 `G:/VGEmuTmp/lead/probe_round3.py`（指向集成构建）对 D 盘所有顶层/二级目录 `vgtest probe`：完整基线存 `G:/VGEmuTmp/scan_d.json`（首轮扫描）、`G:/VGEmuTmp/lead/probe_round3.log`（集成后）。
+- 有引擎命中的目录：Siglus 3 个（`終のステラ`、`在月之彼岸邂逅`、`SiglusEngine`）；KiriKiri 4+1（`【PC】献给神明般的你EX/献给神明般的你`、`エロ本/扔掉H书以后兄长情况有异`、`星相町观光科`、`甘神様の恋祭`，另 `ATRI` 为 KrkrZ PSB 类 XP3 未启动）；System4 8 个（`D:/ls/兰斯全集/Rance01/02/03/06/07/08/09/10`）；System35 4 个（Rance4、Rance5D、兰斯 4.1、4.2）；Artemis 2 个（`xilie1/虜ノ旋律The Motion`、`虜ノ鎖`）；CMVS 2 个（`幸福噩梦/ハピメア`、`ハピメア Fragmentation Dream`）。
+- **仍未支持（D 盘其余目录）**：`dgg`（BGI/Ethornell .arc+.gdb）、`献祭/Nightmare×Sisters`（AdvHD）、`白刃闪耀的恋之旋律`/`红月摇曳的恋之星火`/`牵绊闪耀的恋之伊吕波`/`RE：D Cherish!`（.pac 私有引擎）、`狂之血`、`Fuyukara Kururu`（data.arc）、`SPIRAL！！`（.u.txt）、`白色相簿`（Leaf）、`废村`/`废村少女`/`廃村少女弐`（haison*.exe .bin）、`那一天，去往何方`（.pak）、`樱花电玩咖`（Ren'Py）、`czbf/苍之彼方`与`シロ.クロ`（Unity）、`changxiang`、`少女波子汽水`、`VenusBlood`（空目录）等 —— 这些为尚无引擎的格式，probe=0/generic，本轮未实现，如实列为已知限制。
+
+### 2. 各成员交付（如实）
+
+**Siglus（siglus-dev；`siglus_engine.cpp/.h`、`siglus_format.cpp/.h`、`harness_siglus.cpp`）**
+- 动态画布：按 Gameexe `SCREEN_SIZE` 设 W/H（含 1920x1080），消息窗/姓名框/换行/逐字/标题按钮全适配；`Frame` 尺寸随 W/H。
+- probe 放宽：`Scene.chs|Scene.pck >=1MB` 且 `Gameexe.chs|Gameexe.dat >=1KB`；内置 4 组密钥（Rewrite/終のステラ/在月/月彼SSR，`key.toml` 优先 + `probe_key` 校验）；解析 .pck/.dat、inc_cmd/用户命令表。
+- 新 ABI 场景 VM 子集（stage/back/front/对象链、链变量、用户命令按名拦截 BG/CG/立绘、CG 清理、`.owp` XOR 0x39 Ogg BGM、立绘名映射缩放、CG BASE 回退）。
+- 实测（harness_siglus，均 exit 0）：`D:/終のステラ`（中文，1920x1080）逐字 1800 帧 `texts=36 bg=2 sprite=1 cg=2 bgm=2 distinct=337 typing_frames=329`，快速 800 帧 `texts=52` 场景自然结束；`D:/在月之彼岸邂逅`（日文原版，1920x1080）快速 1800 帧 `texts=935 bg=5 sprite=22 cg=6 bgm=27 distinct=922`；`D:/SiglusEngine`（月彼 SSR 数据，日文）快速 1800 帧 `texts=654 bg=3 sprite=30 cg=2 bgm=12 distinct=653`；回归 `E:/【PC】罚抄_PLUS`：`probe=98 start=OK`、`lines_shown=72 bg_changes=8 chr_changes=9`、换字体像素差 16048/11124/11495 与二轮一致。证据 `G:/VGEmuTmp/siglus3/SUMMARY.md`。
+- 限制：在月/SSR 未应用目录内汉化补丁，对白为日文；选择支（SELBTN/GLOBAL_SEL）未实现（choices=0）；wipe 转场/OMV-MOV 视频/标题动画/菜单/存读档/语音未实现；CG 仅 BASE 图、立绘用 BASE01 近似定位；场景结束不自动跳下一场景。
+
+**System4（sys4-dev；`sys4_vm.cpp`、`sys4_hll.cpp`、`sys4_engine.cpp`、`sys4.h`、`sys4_internal.h`、`harness_sys4.cpp`）**
+- 根因修复：`OP_SP_INC` 弹 DUP 副本；GC 根标记纳入 slot 0 全局页（曾误回收 63k 槽）；`arr_pushback` 空数组不再预填 0；`init_struct` 后恢复栈；共享内嵌 struct 删除保护；`CharSprite_*` 文本精灵（字形光栅多行/描边/颜色/字距）、`MultiSprite_SetText` 等、`SP_IsPtIn` 像素命中；harness `--pace`/预悬停/调试命令。
+- 实测：`Rance02_Chs` 标题 6 项简体中文完整渲染，`--pace --click` 点击「开始游戏」进入正文：360 帧 exit=0、insns=4,540,915 无 err，截图见 Sill 立绘/兰斯头像/姓名框（希露·普莱茵/兰斯）/HP 条/简体中文对白；1300 帧 18 点击 `ADVLogList_AddText x29`。`Rance03_Chs` 300 帧 exit=0 未再复现 SIGSEGV（未长跑穷尽）。8 目录回归表：`G:/VGEmuTmp/sys4_3/reg/summary.md`。
+- 限制：Rance02 旧对白 sprite 未释放导致多行叠框、标题菜单 sprite 残留；Rance01/07/08/09 仍缺 GUI 框架（黑屏/部分日志 err）；Rance06 仍只有开篇窗口/背景/图标（文字 sprite 未出行）；Rance10 `START FAIL: std::bad_alloc`（AIN v14/ENUM 未修）；选择支/存读档/音频（Music_/Sound_ 为桩）未完成。
+
+**System35（sys35-dev；新增 `include/vgemu/sys35_sact.h`、`sys35_s3.h`；改 `sys35.h`、`sys35_impl.h`、`sys35_engine.cpp`、`sys35_vm.cpp`、`sys35_vm3.cpp`、`harness_sys35.cpp`）**
+- Rance5D：SACT 1.1 真实实现（渲染/文本/菜单/等待/定时器/字符串）——1200 帧自动 `texts=146 cg=106 fail=0 unknown=0 distinct=892 nonblack_frames=1197`（1500 帧 texts=189），标题/主界面/对白推进/CG/选择支/菜单可用，手动点击可从标题进入游戏。
+- Rance4.1：新增 System 3.0 `.DAT` VM + 8bpp AGS 子集（ADISK/ACG、VSP/PMS、文本/窗口/菜单/存档）——300 帧 `texts=848 cg=146 fail=0 unknown=0 distinct=266`，自动标题菜单选「从头开始」→ 中文正文；Rance4.2：300 帧 `texts=487 cg=83 fail=0 unknown=0 distinct=297`。
+- Rance4 回归：400 帧 `texts=273 cg=186 fail=0 unknown=0 waits=264 page=11 idx=0x588 size=1920x1920` 与上轮一致（另修 `pop_state` page0 系统变量恢复、GBK/UTF-8 消息解析）。harness 新增 `--list/--game=/--stats-out=`。证据 `G:/VGEmuTmp/sys35_3/SUMMARY.md`。
+- 限制：无音频（SACT/S3 音频命令仅消费参数/静音）；S3 淡入淡出/光标/Y27 输入框/verb-obj 菜单/逐字打字机未实现；S3 存档写 `%TEMP%/VGEmu_sys3_saves/` 未逐项实测；SACT 为 Rance5D 子集。
+
+**Artemis/CMVS/ONS（existing-dev；`artemis_engine.h/.cpp` +1165 行、`cmvs_engine.cpp` +10 行调试钩子、`harness_existing.cpp`）**
+- 新版 iMel Artemis 路径：`list_android.tbl`/`list_android_ja.tbl`，`pa/ja` UI，`brandlogo.ast→标题→gamestart.ast→excall`，分层 bg/CG（x/y/ax/ay/zoom/x2/y2、cgdel 淡出），PNG `tEXt comment pos,x,y` 定位 fg+face/ex01 差分，`movie=1/:ani/` Ogg Theora 动画，新版 select 选择支，stb_vorbis 解码 BGM/vo/lvo/se 混音，`wait/quake2/scenestart/gotitle/brandlogo` 等。
+- `D:/xilie1/虜ノ旋律The Motion`：1050 帧 auto `texts=1083 images=927 failed=0 unsupported=0 faces=382 audios=110 scripts=12`，`audio nonzero=1464910`，ogv 动画解码 6 次；标题/对白/立绘/背景/动画/音频正常。`D:/xilie1/虜ノ鎖`：2000 帧 auto `texts=311（累计 1975 条中文对白）images=2717 failed=0 unsupported=0 faces=1064 audios=333 scripts=20 selects=1`，frame1784 选择支 2 项中文（「去医院。」「去学生会室。」）选 [0] → `sab0010.ast`(97 文本) → …，ogv 解码 15 次、`audio nonzero=2810189`。截图 `title_mei.png/mei_500.png/flm_900.png/title_lock.png/shots/flk_1790.png/glk_2000.png`。
+- `D:/幸福噩梦/ハピメア`（CMVS）：周期点击 3000 帧 `frames=3000 distinct=1998 texts=55 pcm nonzero=3504493`，VM 播放 `mv03.cmv/mv01.cmv`，中文对白、标题/序章/正文正常；`ハピメア Fragmentation Dream`：1500 帧到 `s01p02.ps3`，中文独白/对白画面可见（text_log 计数 0 属 VM 未汇入，画面正常）。
+- E 盘回归：旧版 Artemis 世界末日陨落之星（PC/Ty）400 帧 `texts=460 images=385 failed=0`；ONS 突然之间发现我已恋上你 900 帧与 §77 一致；CMVS 天津罪/青鸟/色恋華 start OK；ONS 罚抄目录仅剩 `CrySirror.Data` 无法复跑（如实）。
+- 限制：新版 Artemis 标题菜单仅「开始游戏」生效（其余仅记日志）；无存档/履历/设置界面；hadaka 差分未做；虜ノ鎖仅自动验证选项 0；补丁自带少量乱码条目属数据缺陷；CMVS 两作未到选择支/存档；旧版【Ty】世界末日陨落之星 movie/*.mp4 报 no moov 为既有行为。证据 `G:/VGEmuTmp/existing3/SUMMARY.md`。
+
+**iOS（ios-dev；`ios/VGEmu/{AppSettings,SettingsView,ChineseError}.swift` 新增；改 `LibraryView.swift`、`GameScreen.swift`、`MetalRenderer.swift`、`VirtualMouse.swift`、`AudioOutput.swift`、`CoreBridge.mm`、`LayeredImport.swift`、`ios/project.yml`、`ios/README.md`）**
+- 中文设置界面（游戏库工具栏齿轮 + 游戏内右上角齿轮；`@AppStorage` 持久化；顶部注明「外置设置仅作辅助，游戏内设置优先。」）：主音量 0–100%+静音（`AudioOutput.render` 回调内实时乘增益，只衰减不放大）；文字速度/自动推进（外置辅助，默认关，仅显式开启且无触摸/虚拟鼠标/设置打开时按节奏点按推进，不改游戏内文字速度/自动播放）；默认启动模式（仅默认值，单游戏菜单可覆盖/恢复跟随默认）；画质（高/标准/低 → `drawableSize` 缩放 1.0/1.0/0.65 + `CADisplayLink.preferredFrameRateRange` 120/60/30，默认标准）；拖动时按住左键（默认关）。
+- 触屏：坐标映射改用 `session.frameWidth/frameHeight` 与 `MetalRenderer.viewportRect` 共享 letterbox 公式（不再写死 1280x720）；互斥手势状态机：点按（12pt 容差、抬手再同步指针、黑边不触发、防漏触）、长按 0.5s 不动=右键（action 1+6，带震动）、拖动=移动指针（默认不按键，可选按住左键）、垂直滑动=滚轮 2/3、水平滑动=右键、双指=保持右键、拖动后不误点按；浮层按钮 44×44pt + `GeometryReader.safeAreaInsets` 避让（iPad/iPhone 横竖屏）；虚拟鼠标按钮 ≥44pt、`ViewThatFits` 横竖屏自适应、指针按当前 frame 尺寸 clamp。
+- CoreBridge：新增 `ArtemisEngine` 分支（include/成员/dynamic_cast/`make_ios_soft_glyph_raster`/`set_auto_click(false)`+`set_wait_skippable(true)`/setPointer/pressAction/exited/pressFunctionKey 说明分支），补 krkrz `set_pointer` 与 `pressFunctionKey`；桥接错误字符串中文化；`LibraryView` engineName/engineTint 增 `artemis`；`LayeredImport` 回退名「未命名游戏」；`project.yml` TARGETED_DEVICE_FAMILY `1,2`（iPhone 横竖屏）+ `CFBundleDevelopmentRegion/Localizations zh-Hans`。
+- 限制：本机 Windows 无法编译 iOS；已做词法配对/API 复核（`G:/VGEmuTmp/ios3/CHANGES.md` 列出手测清单）；需 Codemagic 构建与真机手测。
+
+**krkr（krkr-dev + lead tjs2）** — 见下方第 3 节。
+
+**lead 集成改动**
+- `core/tools/player_win32.cpp`：窗口标题「VGEmu 播放器」；外置音量辅助：`--volume=0..100`/`--mute`，F10 静音切换、F11/+(VK_OEM_PLUS/VK_ADD) 增大、F12/-(VK_OEM_MINUS/VK_SUBTRACT) 减小，仅衰减/静音且不改游戏内音量平衡（标题栏提示「游戏内设置优先」）；F9 字体循环对非 CMVS 引擎生效。
+- TJS2 语法/内建扩展（`core/include/vgemu/tjs2.h`、`tjs2_vm.h`、`core/src/tjs2.cpp`、`tjs2_vm.cpp`、`tjs2_builtins.inc`）：函数参数 `name*` 与匿名 `*`（剩余实参收集为 Array / 忽略）；调用实参 `expr*` 与裸 `*`（数组逐元素展开、字典展开为 key,value；裸 `*` = 当前函数全部实参；`parse_binary` 在 prec10 遇到后随 `,`/`)` 的 `*` 不作乘法）；`catch (...) {}`/`catch {}`；`Math.RandomGenerator` 原生类（`randomize(seed)`/`random32()`/`random()`，xorshift64*）；类定义时基类未定义的延迟解析（`ClassDef::pending_bases` + `Vm::resolve_pending_bases`，在 `class_chain` 首次需要继承链时求值）。lead 自测 `G:/VGEmuTmp/lead/tjs2_test*.cpp`。
+- 新增文件：`core/include/vgemu/sys35_sact.h`、`sys35_s3.h`、`ios/VGEmu/{AppSettings,SettingsView,ChineseError}.swift`（XcodeGen 目录自动包含；core 新头文件均已纳入 `HDR` 依赖）。
+
+### 3. KiriKiri(krkr) 与 TJS2（krkr-dev + lead）：解密/脚本加载大幅推进，但 4 作未达可玩（如实）
+
+- krkr-dev 最终状态（`core/include/vgemu/krkr_host.h`、`core/src/krkr_engine.cpp`、`krkr_host.cpp`、`krkr_natives.inc`；隔离全量 `make BUILD=/g/VGEmuTmp/build_krkr all` rc=0；证据 `G:/VGEmuTmp/krk3/`）：
+  - 旧式 XP3 内容加密：`Xor(0x4e)`、`HashCrypt(adler32 低字节)`、`CxEncryption`（从 `anioka.tpm` 取控制块、穷举分支置换得 pro/odd/even，mask=526 offset=1609，主字节 XOR + key1/key2 单字节扰动；抽检 30 个脚本/PNG/TLG/Ogg/MPEG 全部恢复）。
+  - 根目录所有 `*.xp3` 动态挂载（data < 基础 < patch < chs 优先级），`chs.xp3` → `amakoi_cn/` autoPath。
+  - TJS 预处理器：`@set/@if/@elsif/@else/@endif/@ignore`（跨脚本宏）、`\=`→`__vg_idiv`、`x.load/save`→`__vg_array_load/save`、嵌套 `extends Layer`→`global.Layer`、`&obj.member=` 去 `&`、`LoadScript("Confirm.tjs")` 前预加载 `SystemWindow.tjs`。宿主原生：`Math.RandomGenerator`（会被 lead 内建覆盖，功能一致）、`CSVParser(initStorage/getNextLine)`、`System.doCompact/doFontSelect/terminate/getDisplayMonitors/toActualColor`、绝对路径 exePath storage、脚本解析/运行错误日志。
+  - 逐游戏最终状态（共享 `core/build/vgtest.exe probe`，`G:/VGEmuTmp/lead/probe_round3.log`）：
+    | 游戏 | 阶段（如实） |
+    |---|---|
+    | `D:/【PC】献给神明般的你EX/献给神明般的你` | STARTUP OK、35 个脚本、1920x1080、exited=0；700 帧全黑 distinct=1（`Timer callback exception: member not callable: substring on void line=40`；中文补丁 `kamikimi_ex.chs` 为 Enigma Virtual Box `EVB\0` 容器未解析，跑的日文原版 data.xp3；无标题/正文画面） |
+    | `D:/甘神様の恋祭` | 中文 `chs.xp3/chs1.xp3` 已挂载并加载 22 个脚本（含 SystemWindow/Confirm/ConfigWindow）；STARTUP FAIL `member not callable: check on void line=732`（`ChkGlobalFlagOn`）；未出画面 |
+    | `D:/エロ本/扔掉H书以后兄长情况有异` | Cx 解密+50 个脚本加载；STARTUP FAIL `member not callable: unshift on void line=68`；另有若干 TJS 解析缺口（`function lockMotion {}`、`TextRender.tjs:63` 字典、`FlipAffineSourceLayer.tjs:133`、`GFX_Movie.tjs:37`、`GFX_Particle.tjs:45`）；未出画面 |
+    | `D:/星相町观光科` | STARTUP OK 后 `exited=1 frames=0`：35 个 TJS 加载，进入 KAG `startup.soc`→`logo.ks`，`[fadework]`→`[layer] beginTransition` 后错误处理器 `System.exit`（仅 `[inform] 正常に起動できませんでした`）；未出非黑帧 |
+  - 回归：`E:/新建文件夹 (16)/【PC】冥契的牧神节` 3200 帧点击 `f1499` 标题 mean=180.4 nonblack=0.99、`f2699/f3000` 正文 mean=17.2 nonblack=0.51、distinct=95、exited=0（与改前一致；音频 0 仍为已知 Opus 限制）。
+- ATRI（`D:/ATRI/ATRI -My Dear Moments-/ATRI -My Dear Moments-`）：lead 实测 `data.xp3` 含 `startup.tjs` 316B 头 `TJS2100\0`（TJS2 字节码），`vol1.xp3` 含 34 个 `*.ks.scn`（如 `b101.ks.scn` 802091B）；`KrkrzPsb::parse` 对 `.ks.scn` 报 `not a PSB file`（头部为混淆数据）。**未启动**；记录 `G:/VGEmuTmp/lead/atri_facts.md`。
+- lead 对 TJS2 的扩展（见第 2 节 lead 集成改动）：`name*`/匿名 `*` 参数、`expr*`/裸 `*` 实参展开、`catch(...)`、`Math.RandomGenerator`、基类延迟解析。krkrz 引擎回归（最终 `core/build` 重编 harness_krkrz）：`E:/…/何度目かのはじめまして` 240 帧 `START OK texts_shown=41 bg_changes=4` 未退化（`G:/VGEmuTmp/lead/krkrz_reg_final.log`）。
+- 限制：4 个 D 盘 krkr 游戏**均未达可玩**（无标题/正文/中文对白画面）；这是下一轮首要缺口。

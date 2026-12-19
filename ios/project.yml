@@ -17,7 +17,8 @@ settings:
     GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) MINIZ_NO_ZLIB_COMPATIBLE_NAMES=1 Z7_ST=1 RARDLL=1"
     HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../core/include $(SRCROOT)/VGEmu $(SRCROOT)/../core/third_party/libwebp $(SRCROOT)/../core/third_party/libwebp/src $(SRCROOT)/../core/third_party/edge264 $(SRCROOT)/../core/third_party/edge264/src $(SRCROOT)/../core/third_party/ogg/include $(SRCROOT)/../core/third_party/theora/include $(SRCROOT)/../core/third_party/theora/lib"
     SWIFT_VERSION: "5.0"
-    TARGETED_DEVICE_FAMILY: "2"
+    # 2 = iPad，1 = iPhone：同时支持 iPad / iPhone（横竖屏均通过 safeAreaInsets 避让）
+    TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     CODE_SIGN_STYLE: Manual
     CODE_SIGNING_ALLOWED: NO
@@ -107,7 +108,15 @@ targets:
         CFBundleDisplayName: VGEmu
         CFBundleShortVersionString: "0.1.0"
         CFBundleVersion: "1"
+        # 应用与系统 UI（文件选择器 / 分享面板 / 系统按钮）默认简体中文
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations:
+          - zh-Hans
         UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight

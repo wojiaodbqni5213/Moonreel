@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/soft_surface.h"
 #include "vgemu/sys4_internal.h"
 
 namespace vgemu {
@@ -200,6 +201,102 @@ bool Sys4Engine::start_impl(const GameSource& src, std::string* err) {
     return true;
 }
 
+static void text_put_px(Image& im, int x, int y, int r, int g, int b, int cov, int alpha) {
+    if (x < 0 || y < 0 || x >= im.width || y >= im.height) return;
+    int sa = cov * alpha / 255;
+    if (sa <= 0) return;
+    uint8_t* p = &im.bgra[((size_t)y * im.width + x) * 4];
+    int da = p[3];
+    int ia = 255 - sa;
+    int outa = sa + da * ia / 255;
+    if (outa <= 0) return;
+    p[0] = (uint8_t)((b * sa + p[0] * da * ia / 255) / outa);
+    p[1] = (uint8_t)((g * sa + p[1] * da * ia / 255) / outa);
+    p[2] = (uint8_t)((r * sa + p[2] * da * ia / 255) / outa);
+    p[3] = (uint8_t)outa;
+}
+
+// Rasterize a text sprite (CharSprite / MultiSprite text) into sp.img using the
+// injected glyph raster. One glyph per character, horizontal advance; optional
+// outline drawn in font_edge color. Glyph bitmaps carry a 2px padding, mirrored
+// by origin_x/origin_y = 2 so that sp.x/sp.y address the glyph's top-left.
+static void render_text_sprite(SpriteState& sp, const SoftGlyphRaster& raster) {
+    if (!raster || sp.text.empty()) return;
+    int size = sp.font_size > 0 ? sp.font_size : 24;
+    auto cps = utf8_codepoints(sp.text);
+    struct GPlace { SoftGlyph g; uint32_t cp; int x, y; };
+    std::vector<GPlace> gs;
+    int pen_x = 0, line = 0, maxw = 0, maxh = 0;
+    int line_h = size + 4;
+    bool first_in_line = true;
+    for (uint32_t cp : cps) {
+        if (cp == '\n') {
+            if (pen_x > maxw) maxw = pen_x;
+            pen_x = 0;
+            line++;
+            first_in_line = true;
+            continue;
+        }
+        if (cp == '\r') continue;
+        int adv = (cp < 0x80 ? size / 2 : size);
+        if (cp == ' ' || cp == 0x3000) { pen_x += adv + sp.font_space; first_in_line = false; continue; }
+        if (cp == '\t') { pen_x += adv * 2 + sp.font_space; continue; }
+        SoftGlyph g;
+        bool ok = raster(cp, size, g) && g.width > 0 && g.height > 0;
+        if (ok) {
+            int gy_off = line * line_h;
+            gs.push_back({g, cp, pen_x, gy_off});
+            if (g.height + gy_off > maxh) maxh = g.height + gy_off;
+            if (first_in_line && cp >= 0x80) {
+                // full-width glyph: advance by the cell width (size)
+                adv = size;
+            }
+        }
+        pen_x += adv + sp.font_space;
+        first_in_line = false;
+    }
+    if (pen_x > maxw) maxw = pen_x;
+    if (gs.empty() && maxw <= 0) return;
+    int pad = 4;
+    int w = maxw + pad, h = maxh + pad;
+    if (w < 4) w = 4;
+    if (h < 4) h = 4;
+    auto im = std::make_shared<Image>();
+    im->width = w;
+    im->height = h;
+    im->has_alpha = true;
+    im->bgra.assign((size_t)w * h * 4, 0);
+    int cr = (sp.font_color >> 16) & 0xff, cg = (sp.font_color >> 8) & 0xff, cb = sp.font_color & 0xff;
+    int er = (sp.font_edge >> 16) & 0xff, eg = (sp.font_edge >> 8) & 0xff, eb = sp.font_edge & 0xff;
+    int ew = sp.font_edge_w;
+    int alpha = std::clamp(sp.blend_rate != 255 ? sp.blend_rate : sp.alpha, 0, 255);
+    if (alpha <= 0) alpha = sp.alpha;
+    for (const auto& pl : gs) {
+        const SoftGlyph& g = pl.g;
+        if (ew > 0) {
+            for (int oy = -ew; oy <= ew; oy++)
+                for (int ox = -ew; ox <= ew; ox++) {
+                    if (!ox && !oy) continue;
+                    if (ox * ox + oy * oy > ew * ew + 1) continue;
+                    for (int gy = 0; gy < g.height; gy++)
+                        for (int gx = 0; gx < g.width; gx++) {
+                            uint8_t cov = g.alpha[(size_t)gy * g.width + gx];
+                            if (cov) text_put_px(*im, pl.x + gx + ox, pl.y + gy + oy, er, eg, eb, cov, alpha);
+                        }
+                }
+        }
+        for (int gy = 0; gy < g.height; gy++)
+            for (int gx = 0; gx < g.width; gx++) {
+                uint8_t cov = g.alpha[(size_t)gy * g.width + gx];
+                if (cov) text_put_px(*im, pl.x + gx, pl.y + gy, cr, cg, cb, cov, alpha);
+            }
+    }
+    sp.img = im;
+    if (sp.origin_x == 0 && sp.origin_y == 0) { sp.origin_x = 2; sp.origin_y = 2; }
+    sp.w = w;
+    sp.h = h;
+}
+
 static void blit_sprite_rgba(uint8_t* dst, int dw, int dh, int dx, int dy, const Image& img, int opacity, int bright) {
     if (opacity <= 0) return;
     const bool has_a = img.has_alpha;
@@ -280,15 +377,17 @@ bool Sys4Engine::step(Frame& frame, AudioChunk& audio) {
         }
         if (dbg) std::fprintf(stderr, "[step] screen copied\n");
         // sprites sorted by z
-        std::vector<const SpriteState*> order;
+        std::vector<SpriteState*> order;
         for (auto& kv : im.gfx.sprites)
-            if (kv.second.exists && kv.second.show && kv.second.img) order.push_back(&kv.second);
+            if (kv.second.exists && kv.second.show && (kv.second.img || !kv.second.text.empty())) order.push_back(&kv.second);
         std::stable_sort(order.begin(), order.end(), [](const SpriteState* a, const SpriteState* b) {
             if (a->z != b->z) return a->z < b->z;
             return a->id < b->id;
         });
         if (dbg) std::fprintf(stderr, "[step] sprites=%zu\n", order.size());
-        for (const SpriteState* sp : order) {
+        for (SpriteState* sp : order) {
+            if ((!sp->img || sp->img->width <= 0 || sp->img->height <= 0) && !sp->text.empty()) render_text_sprite(*sp, im.glyph);
+            if (!sp->img) continue;
             if (dbg) std::fprintf(stderr, "[step] sprite id=%d z=%d pos=%d,%d img=%dx%d img_has_a=%d\n", sp->id, sp->z, sp->x, sp->y, sp->img->width, sp->img->height, (int)sp->img->has_alpha);
             int dx = sp->origin_x ? sp->x - sp->origin_x : sp->x;
             int dy = sp->origin_y ? sp->y - sp->origin_y : sp->y;
@@ -351,7 +450,22 @@ void Sys4Engine::set_pointer(int x, int y) {
     im.vm->mouse_y = y;
 }
 
-void Sys4Engine::set_glyph_raster(SoftGlyphRaster raster) { impl_->glyph = std::move(raster); }
+void Sys4Engine::set_glyph_raster(SoftGlyphRaster raster) { impl_->glyph = std::move(raster); }  // used lazily by step()
+bool Sys4Engine::wait_vm_idle(int timeout_ms) {
+    if (!impl_->vm) return false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        if (impl_->exited.load()) return true;
+        int64_t cur;
+        {
+            std::lock_guard<std::mutex> lk(impl_->vm->wait_mu);
+            cur = impl_->vm->tick_counter;
+        }
+        if (impl_->vm->idle_tick.load() == cur) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(150));
+    }
+}
 void Sys4Engine::set_auto_click(bool on) { impl_->auto_click = on; }
 bool Sys4Engine::exited() const { return impl_->exited.load(); }
 sys4::Vm* Sys4Engine::vm() { return impl_->vm.get(); }

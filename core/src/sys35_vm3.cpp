@@ -1,5 +1,6 @@
 // VGEmu core — sys35 S380 command dispatch (part 3: unit map, W/Y/Z, slash + 2F subsystems).
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -8,6 +9,7 @@
 
 #include "vgemu/sys35.h"
 #include "vgemu/sys35_impl.h"
+#include "vgemu/sys35_sact.h"
 
 namespace vgemu {
 using namespace s35;
@@ -696,6 +698,19 @@ void Sys35Engine::Impl::cmd_2f60() {
     }
     const auto& dll = ain.dlls[type];
     const auto& fn = dll.fns[fnum];
+    {
+        bool isSact = false;
+        if (dll.name.size() == 4) {
+            isSact = true;
+            const char* b = "SACT";
+            for (int i = 0; i < 4; i++)
+                if (tolower((unsigned char)dll.name[i]) != tolower((unsigned char)b[i])) { isSact = false; break; }
+        }
+        if (isSact) {
+            if (sact_call(*this, fnum, fn.name)) return;
+            logf("[sys35] 2F60: SACT unknown function %s (%d)\n", fn.name.c_str(), fnum);
+        }
+    }
     // DLL modules (SACT / ShArray / ...) are not implemented in this build. To keep the
     // scenario stream in sync we still consume the call's arguments using the signature
     // recorded in System39.ain (0 = variable reference / result, 1|3|17 = cali value),

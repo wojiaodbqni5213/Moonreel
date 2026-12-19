@@ -25,6 +25,11 @@ struct ArtemisEngine::Impl {};  // 预留（保持 ABI 稳定）
 // ============================================================================
 namespace {
 
+std::string art_sval(const LuaVal* v);
+int art_ival(const LuaVal* v, int def);
+uint32_t art_hex(const std::string& s, uint32_t def);
+bool art_png_pos(const uint8_t* d, size_t n, int& x, int& y);
+
 struct LuaParser {
     const std::string& s;
     size_t p = 0;
@@ -309,6 +314,33 @@ bool artemis_parse_lua(const std::string& text, LuaVal& out, std::string* err) {
     return ok;
 }
 
+// 解析整个顶层为赋值集合的文件（新版 system/table/list_android.tbl: init={...} csv={...} ...）
+bool ArtemisEngine::parse_lua_root(const std::string& text, LuaVal& out, std::string* err) {
+    out = LuaVal{};
+    out.type = LuaVal::Table;
+    LuaParser lp(text);
+    for (;;) {
+        lp.skip();
+        if (lp.p >= lp.s.size()) break;
+        if (lp.s[lp.p] == ',' || lp.s[lp.p] == ';') { ++lp.p; continue; }
+        if (!std::isalpha((unsigned char)lp.s[lp.p]) && lp.s[lp.p] != '_') {
+            if (err) *err = "lua root: unexpected char at " + std::to_string(lp.p);
+            return false;
+        }
+        size_t q = lp.p;
+        while (q < lp.s.size() && LuaParser::idchar(lp.s[q])) ++q;
+        std::string name = lp.s.substr(lp.p, q - lp.p);
+        lp.p = q;
+        lp.skip();
+        if (lp.p >= lp.s.size() || lp.s[lp.p] != '=') continue;
+        ++lp.p;
+        LuaVal v;
+        if (!lp.value(v)) { if (err) *err = lp.err.empty() ? "lua root: value failed" : lp.err; return false; }
+        out.kv[name] = std::move(v);
+    }
+    return true;
+}
+
 // ============================================================================
 // 引擎
 // ============================================================================
@@ -342,6 +374,20 @@ void ArtemisEngine::reset_state() {
     ipt_frames_.clear(); ipt_index_ = 0; ipt_ms_ = 0; ipt_frame_ms_ = 100; ipt_loop_ = 0;
     has_bg_ = false;
     waiting_ = false; wait_ms_ = 0; finished_ = false; running_ = false; frame_no_ = 0;
+    // 新版状态
+    new_style_ = false;
+    design_w_ = 1920.0; design_h_ = 1080.0;
+    logical_w_ = 0; logical_h_ = 0;
+    ui_prefix_ = "pc/ui/";
+    init_black_ = ":bg/black"; init_white_ = ":bg/white";
+    title_bgm_name_.clear(); init_fg_fade_ = 250;
+    bg_layers_.clear(); fg_list_.clear(); title_parts_.clear();
+    title_active_ = false; title_frames_ = title_auto_frames_ = 0;
+    title_hover_.clear(); title_press_.clear();
+    brand_img_ = Image{}; brand_active_ = false;
+    bgm_playing_ = false; bgm_loop_ = true; bgm_pcm_ = OggPcm{}; bgm_pos_ = 0; bgm_name_.clear();
+    voice_playing_ = false; voice_pcm_ = OggPcm{}; voice_pos_ = 0; voice_name_.clear();
+    glyph_frames_ = 10; glyph_frame_ms_ = 250;
     err_.clear(); status_.clear(); log_.clear();
     stats_ = ArtemisStats{};
     title_.clear(); cur_script_.clear();
@@ -378,7 +424,16 @@ bool ArtemisEngine::pfs_read(const std::string& name, std::vector<uint8_t>& out,
 
 void ArtemisEngine::load_config() {
     std::vector<uint8_t> raw;
-    if (!pfs_read("system/table/list_windows.tbl", raw)) return;
+    if (!pfs_read("system/table/list_windows.tbl", raw)) {
+        // 新版 iMel Artemis（Android/PC 移植）：system/table/list_android.tbl + list_android_ja.tbl + pa/ja UI
+        std::vector<uint8_t> rawt, rawja;
+        if (pfs_read("system/table/list_android.tbl", rawt) &&
+            pfs_read("system/table/list_android_ja.tbl", rawja)) {
+            load_config_new(std::string((const char*)rawt.data(), rawt.size()),
+                            std::string((const char*)rawja.data(), rawja.size()));
+        }
+        return;
+    }
     std::string t((const char*)raw.data(), raw.size());
     auto grab = [&](const std::string& key) -> std::string {
         size_t i = t.find(key + "=");
@@ -681,7 +736,7 @@ bool ArtemisEngine::draw_ui_part_clip(const UiPart& p, const ClipRect& clip) {
     if (it == ui_images_.end()) return false;
     const Image& img = it->second;
     if (img.width <= 0 || img.height <= 0) return false;
-    double sx = (double)width_ / 1920.0, sy = (double)height_ / 1080.0;
+    double sx = (double)width_ / design_w_, sy = (double)height_ / design_h_;
     int dx = (int)(p.x * sx), dy = (int)(p.y * sy);
     if (!clip.valid || clip.w <= 0 || clip.h <= 0) {
         surf_.blit_bgra(img, dx, dy);
@@ -718,7 +773,7 @@ bool ArtemisEngine::draw_ui_part(const UiPart& p) {
 
 void ArtemisEngine::draw_outlined_text(const std::string& text, const UiFont& f, int max_lines) {
     if (!glyph_ || text.empty()) return;
-    double sx = (double)width_ / 1920.0, sy = (double)height_ / 1080.0;
+    double sx = (double)width_ / design_w_, sy = (double)height_ / design_h_;
     SoftTextStyle st;
     st.size = std::max(10, (int)(f.size * sy));
     st.r = (uint8_t)((f.color >> 16) & 0xff);
@@ -734,6 +789,7 @@ void ArtemisEngine::draw_outlined_text(const std::string& text, const UiFont& f,
     // 行高：平台字形位图常比 size 高（GDI 光栅含 ascent/descent），取 1.6×字号避免多行压叠；
     // 同时不小于"实际字形高度+15%"与 Artemis 的紧凑行距
     st.line_height = std::max((int)(st.size * 1.6), std::max(gh + (int)(st.size * 0.15), lh));
+    if (new_style_) st.line_height = std::max(st.size + 2, (int)std::lround(st.size * 1.08));
     st.shadow = f.shadow_on;
     int x = (int)(f.left * sx), y = (int)(f.top * sy);
     int maxw = std::max(32, (int)(f.width * sx));
@@ -783,8 +839,23 @@ void ArtemisEngine::layout_select_options() {
     auto it = fonts_.find("select");
     if (it != fonts_.end()) f = it->second;
     else { f.left = 0; f.top = 28; f.size = 50; f.width = 1920; f.align = "center"; f.outline_on = true; f.outline = 0x373F7B; }
-    double sx = (double)width_ / 1920.0, sy = (double)height_ / 1080.0;
+    double sx = (double)width_ / design_w_, sy = (double)height_ / design_h_;
     (void)sx;
+    if (new_style_ && sel) {
+        // 新版：选项条带以 csv.mw.select 为模板：left=sel->x，竖直位置 = sel->y + (i - (n-1)/2)*sel->h
+        int row_h = sel->h > 0 ? sel->h : 64;
+        int n = (int)select_options_.size();
+        int bar_w = sel->cw > 0 ? sel->cw : (sel->w > 0 ? sel->w : 800);
+        for (int i = 0; i < n; ++i) {
+            SelectOption& o = select_options_[(size_t)i];
+            double off = i - (n - 1) / 2.0;
+            o.x = (int)(sel->x * sx);
+            o.w = (int)(bar_w * sx);
+            o.h = std::max(8, (int)(row_h * sy));
+            o.y = (int)((sel->y + off * row_h) * sy);
+        }
+        return;
+    }
     int row_h = sel && sel->h > 0 ? sel->h : (f.size + 12);
     int base_y = sel ? sel->y : 360;
     for (size_t i = 0; i < select_options_.size(); ++i) {
@@ -821,6 +892,30 @@ void ArtemisEngine::choose_select(int index) {
     select_auto_frames_ = 0;
     waiting_ = false;
     wait_ms_ = 0;
+    if (new_style_) {
+        // 新版 select：选项 label 字段存目标脚本名（file="sab0010"），选中即切换到该脚本
+        if (!op.label.empty()) {
+            std::string target = "script/" + op.label + ".ast";
+            std::string serr;
+            if (load_script(target, &serr)) {
+                ++stats_.scripts;
+                pc_ = 0;
+                text_index_ = 0;
+                waiting_ = false;
+                wait_ms_ = 0;
+                msg_visible_ = true;
+                log_line("select chosen: group@" + std::to_string(gpc) + " option[" + std::to_string(index) + "] '" +
+                         op.text + "' -> script " + target + " cmds=" + std::to_string(cmds_.size()) +
+                         " texts=" + std::to_string(texts_.size()) + " pc=0 frame " + std::to_string(frame_no_));
+            } else {
+                log_line("select chosen: missing script " + target + " (" + serr + ") frame " + std::to_string(frame_no_));
+            }
+        } else {
+            log_line("select chosen: group@" + std::to_string(gpc) + " option[" + std::to_string(index) + "] '" +
+                     op.text + "' -> continue after group frame " + std::to_string(frame_no_));
+        }
+        return;
+    }
     auto it = labels_.find(op.label);
     if (it != labels_.end() && it->second.cmd >= 0 && (size_t)it->second.cmd < cmds_.size()) {
         const LabelTarget& t = it->second;
@@ -936,6 +1031,42 @@ void ArtemisEngine::draw_select_ui() {
     auto it = fonts_.find("select");
     if (it != fonts_.end()) f = it->second;
     else { f.left = 0; f.top = 28; f.size = 50; f.width = 1920; f.align = "center"; f.outline_on = true; f.outline = 0x373F7B; }
+    if (new_style_ && sel) {
+        // 新版（iMel）：select.png 为等高三条带图集（第 1 条普通态 / 第 2 条高亮 / 第 3 条禁用）；
+        // 条带位置与命中矩形共用 layout_select_options()。表内 clip 高度与图集不符时按图高/3 修正。
+        layout_select_options();
+        int n = (int)select_options_.size();
+        int row_h = sel->h > 0 ? sel->h : 64;
+        int img_h = 0;
+        auto iit = ui_images_.find(sel->file);
+        if (iit != ui_images_.end()) img_h = iit->second.height;
+        int strip_h = (img_h > 0 && img_h % 3 == 0) ? img_h / 3 : (sel->ch > 0 ? sel->ch : 64);
+        int bar_w = sel->cw > 0 ? sel->cw : 800;
+        for (int i = 0; i < n; ++i) {
+            const SelectOption& o = select_options_[(size_t)i];
+            double off = i - (n - 1) / 2.0;
+            UiPart bar = *sel;
+            bar.w = bar_w;
+            bar.h = strip_h;
+            bar.has_clip = false;
+            bar.y = sel->y + (int)(off * row_h);
+            ClipRect cr;
+            cr.x = sel->cx; cr.y = (i == select_highlight_) ? strip_h : 0;
+            cr.w = bar_w; cr.h = strip_h; cr.valid = true;
+            draw_ui_part_clip(bar, cr);
+            UiFont lf = f;
+            lf.top = bar.y + f.top;
+            if (i == select_highlight_) {
+                // 高亮条带（黄绿/亮黄）上改用深色字 + 白描边
+                lf.color = 0x373F7B;
+                lf.outline = 0xffffff;
+                lf.outline_on = true;
+                lf.shadow_on = false;
+            }
+            draw_outlined_text(o.text, lf, 1);
+        }
+        return;
+    }
     double sy = (double)height_ / 1080.0;
     int row_h = sel && sel->h > 0 ? sel->h : (f.size + 12);
     int base_y = sel ? sel->y : 360;
@@ -1048,10 +1179,11 @@ void ArtemisEngine::advance_effects(int ms) {
         if (sp.act_frames > 0) --sp.act_frames;
     }
     glyph_ms_ += ms;
-    if (glyph_ms_ >= 250) {  // glyph01 time=250
-        glyph_ms_ -= 250;
-        glyph_frame_ = (glyph_frame_ + 1) % 10;
+    if (glyph_ms_ >= glyph_frame_ms_) {  // glyph 循环：旧版 10 帧/250ms；新版 loop=16/12 帧 time=100ms
+        glyph_ms_ -= glyph_frame_ms_;
+        glyph_frame_ = (glyph_frame_ + 1) % std::max(1, glyph_frames_);
     }
+    if (new_style_) update_bg_layers(ms);
     if (!ipt_frames_.empty() && ipt_index_ < ipt_frames_.size()) {  // .ipt 帧序列
         ipt_ms_ += ms;
         while (ipt_ms_ >= ipt_frame_ms_) {
@@ -1117,6 +1249,16 @@ void ArtemisEngine::advance_effects(int ms) {
 void ArtemisEngine::set_pointer(int x, int y) {
     pointer_x_ = x;
     pointer_y_ = y;
+    if (new_style_ && title_active_) {
+        const UiPart* hp = title_hit(x, y);
+        std::string hn = hp ? hp->name : std::string();
+        if (hn != title_hover_) {
+            if (!title_hover_.empty()) log_line("title hover out: " + title_hover_ + " frame " + std::to_string(frame_no_));
+            if (!hn.empty()) log_line("title hover: " + hn + " frame " + std::to_string(frame_no_));
+            title_hover_ = hn;
+        }
+        return;
+    }
     if (select_active_) {  // 鼠标移到选项上：高亮跟随
         int hit = select_hit(x, y);
         if (hit >= 0 && hit != select_highlight_) {
@@ -1147,7 +1289,7 @@ bool ArtemisEngine::hit_ui_button(int x, int y, std::string* exec) const {
 
 const ArtemisEngine::UiPart* ArtemisEngine::hit_ui_part(int x, int y) const {
     if (!ui_loaded_) return nullptr;
-    double sx = (double)width_ / 1920.0, sy = (double)height_ / 1080.0;
+    double sx = (double)width_ / design_w_, sy = (double)height_ / design_h_;
     for (const auto& kv : adv_parts_) {
         const UiPart& p = kv.second;
         if (p.exec.empty() || p.w <= 0 || p.h <= 0) continue;
@@ -1334,7 +1476,7 @@ bool ArtemisEngine::append_script(const std::string& name, std::string* err) {
             for (const auto& e : tv->kv) {
                 char* end = nullptr;
                 long k = std::strtol(e.first.c_str(), &end, 10);
-                if (end && *end == '\0' && k > 0) keyed.push_back({k, &e.second});
+                if (end && *end == '\0' && k >= 0) keyed.push_back({k, &e.second});
             }
             std::sort(keyed.begin(), keyed.end(), [](const std::pair<long, const LuaVal*>& a, const std::pair<long, const LuaVal*>& b) { return a.first < b.first; });
             for (const auto& kvp : keyed) items.push_back(kvp.second);
@@ -1354,6 +1496,25 @@ bool ArtemisEngine::append_script(const std::string& name, std::string* err) {
                 if (disp) tl.name = disp->str();
                 else if (jp) tl.name = jp->str();  // 原版只有 name（日文名）：直接作为显示名
                 if (jp) tl.name_jp = jp->str();    // 日文原名：对应 fg 命令的 ch，用来查对话框头像
+            }
+            // 新版：txnc=true 的选择支提问文本；select={ ja={ "选项1", "选项2" } } 选择支选项文案
+            const LuaVal* vov = line.get("vo");
+            if (vov && vov->type == LuaVal::Table && !vov->arr.empty() && vov->arr[0].type == LuaVal::Table) {
+                const LuaVal& vc = vov->arr[0];
+                if (const LuaVal* vf = vc.get("file")) tl.vo_file = vf->str();
+                if (const LuaVal* vch = vc.get("ch")) tl.vo_ch = vch->str();
+            }
+            const LuaVal* txv = line.get("txnc");
+            if (txv && ((txv->type == LuaVal::Bool && txv->b) || (txv->type == LuaVal::Num && txv->num != 0))) tl.txnc = true;
+            const LuaVal* selv = line.get("select");
+            if (selv && selv->type == LuaVal::Table) {
+                const LuaVal* sja = selv->get("ja");
+                if (sja && sja->type == LuaVal::Table) {
+                    for (const auto& sx : sja->arr) {
+                        if (sx.type == LuaVal::Str) tl.sel_texts.push_back(sx.s);
+                        else if (sx.type == LuaVal::Table) tl.sel_texts.push_back(flatten_text(sx));
+                    }
+                }
             }
             texts_.push_back(std::move(tl));
         }
@@ -1421,6 +1582,7 @@ std::string ArtemisEngine::image_path(const Cmd& c) const {
 }
 
 bool ArtemisEngine::load_bg(const Cmd& c) {
+    if (new_style_) return load_bg_new(c);
     std::string stem = image_path(c);
     if (stem.empty()) return false;
     // bg path=":ani/"：动画资源。可能是 Ogg Theora 视频（ct_00xx.ogv）或 .ipt 帧序列（line1/kira01）。
@@ -1502,6 +1664,7 @@ bool ArtemisEngine::load_bg(const Cmd& c) {
 }
 
 bool ArtemisEngine::load_fg(const Cmd& c) {
+    if (new_style_) return load_fg_new(c);
     // mode 语义（按 .ast 实际数据归纳）：
     //   -2（无 ch/id）  = 清除全部立绘
     //   -1（带 ch/id）  = 删除该立绘（fade out）
@@ -1801,8 +1964,11 @@ bool ArtemisEngine::start(const GameSource& src, std::string* err) {
     stats_.encoding = "utf-8";
     surf_.reset(width_, height_);
 
-    // 启动脚本：优先 0001.ast（first.iet 指定的启动流程最终进入 script/）
-    std::vector<std::string> cands = {"script/0001.ast", "script/0001.ast"};
+    // 启动脚本：新版先 brandlogo.ast（init.brand_script）→ 品牌 LOGO → 标题界面 → gamestart.ast → excall saXXXX；
+    // 旧版优先 0001.ast（first.iet 指定的启动流程最终进入 script/）
+    std::vector<std::string> cands = new_style_
+        ? std::vector<std::string>{"script/brandlogo.ast", "script/gamestart.ast"}
+        : std::vector<std::string>{"script/0001.ast", "script/0001.ast"};
     bool loaded = false;
     for (const auto& c : cands) {
         if (load_script(c, &perr)) { loaded = true; break; }
@@ -1835,6 +2001,18 @@ bool ArtemisEngine::start(const GameSource& src, std::string* err) {
 }
 
 void ArtemisEngine::input(int action, bool down) {
+    if (new_style_ && title_active_) {
+        if (down && action == 0) {
+            const UiPart* hp = title_hit(pointer_x_, pointer_y_);
+            if (hp) {
+                title_press_ = hp->name;
+                log_line("title press: " + hp->name + " exec=" + hp->exec + " frame " + std::to_string(frame_no_));
+                if (hp->name == "bt_start") start_game_from_title();
+                else log_line("title: '" + hp->name + "' menu panel not implemented in skeleton (title only)");
+            }
+        }
+        return;
+    }
     if (!down) {
         if (action == 0 && press_hold_) {
             press_hold_ = false;
@@ -1890,10 +2068,22 @@ void ArtemisEngine::input(int action, bool down) {
 }
 
 bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
-    (void)audio;
     if (!running_ || finished_) { err_ = "artemis: not running"; return false; }
     ++frame_no_;
     advance_effects(16);
+    if (new_style_ && title_active_) {
+        if (auto_click_ || skip_mode_) {
+            if (++title_auto_frames_ >= 12) {
+                log_line("title: auto-start frame " + std::to_string(frame_no_));
+                start_game_from_title();
+            }
+        }
+        if (title_active_) {
+            render_title_new(frame);
+            pump_audio(audio);
+            return true;
+        }
+    }
     if (movie_playing_) {
         if (auto_click_) {  // 测试/自动模式下直接跳过过场动画
             movie_playing_ = false;
@@ -1963,6 +2153,8 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
                     // 本句无头像：淡出旧头像（期间继续绘制），到透明后再清空
                     fade_out_mw_face();
                 }
+                if (new_style_ && !texts_[text_index_].vo_file.empty())
+                    play_voice_file(texts_[text_index_].vo_file, false, texts_[text_index_].vo_ch, false);
             }
             ++text_index_;
             msg_visible_ = true;
@@ -2033,6 +2225,8 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
                 std::vector<uint8_t> raw;
                 bool got = pfs_read("movie/" + movie_name_ + ".dat", raw) ||
                            pfs_read("movie/" + movie_name_, raw);
+                if (!got && new_style_)
+                    got = pfs_read("movie/" + movie_name_ + ".mp4", raw);
                 // PC 版过场视频不在 PFS 里，而是游戏目录下散文件 movie/<name>.dat
                 if (!got && src_.read_file) {
                     got = src_.read_file("movie/" + movie_name_ + ".dat", raw) ||
@@ -2063,14 +2257,35 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
                 waiting_ = true;
             }
         } else if (c.name == "cgdel" || c.name == "ntclear") {
+            if (new_style_) {
+                // 新版分层 CG：按 id 删除（time>0 时淡出）；无 id 则清全部层
+                const LuaVal* idv = c.params.get("id");
+                int id = idv ? idv->integer() : -1;
+                int tm = art_ival(c.params.get("time"), 0);
+                if (id < 0) {
+                    bg_layers_.clear();
+                } else {
+                    auto it = bg_layers_.find(id);
+                    if (it != bg_layers_.end()) {
+                        if (tm > 0) {
+                            it->second.fading_out = true;
+                            it->second.fade_ms = tm;
+                            it->second.fade_acc = 0;
+                        } else {
+                            bg_layers_.erase(it);
+                        }
+                    }
+                }
+            } else {
             const LuaVal* idv = c.params.get("id");
             if (!idv || idv->integer() < 0) { sprites_.clear(); faces_.clear(); }
             else { sprites_.erase(idv->integer()); faces_.erase(idv->integer()); }
+            }
         } else if (c.name == "savetitle") {
             const LuaVal* v = c.params.get("text");
             if (v) chapter_ = v->str();
-        } else if (c.name == "ex") {
-            // ex func="wait" / time=ms：真实等待（期间动画过场/转场/淡入继续推进；点击可跳过）
+        } else if (c.name == "ex" || (new_style_ && c.name == "wait")) {
+            // ex func="wait" / 新版 wait time=ms：真实等待（期间动画过场/转场/淡入继续推进；点击可跳过）
             ++stats_.waits;
             const LuaVal* tv = c.params.get("time");
             int ms = tv ? tv->integer() : 0;
@@ -2078,7 +2293,7 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
                 wait_ms_ = ms;
                 waiting_ = true;
             }
-        } else if (c.name == "quake" || c.name == "cgact") {
+        } else if (c.name == "quake" || c.name == "quake2" || c.name == "cgact") {
             quake_frames_ = 2;
         } else if (c.name == "flash") {
             const LuaVal* lv = c.params.get("loop");
@@ -2091,6 +2306,65 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
         } else if (c.name == "evset") {
             // 事件 CG：{ "evset", file=..., path=":ev/..." } 与 bg 同构，直接当背景加载
             if (load_bg(c)) ++stats_.events;
+        } else if (c.name == "select" && new_style_) {
+            // 新版（iMel）选择支：连续 select 命令里带 file="<目标脚本名>" 的是选项，末尾 {"select"} 为结束标记；
+            // 选项文案在 text[] 当前条目的 select={ja={...}} 里（易错：不是命令参数）。
+            size_t first = pc_ - 1;
+            std::vector<std::string> files;
+            {
+                const LuaVal* cf = c.params.get("file");
+                if (cf && cf->type == LuaVal::Str && !cf->s.empty()) files.push_back(cf->s);
+            }
+            while (pc_ < cmds_.size() && cmds_[pc_].name == "select") {
+                const LuaVal* pf = cmds_[pc_].params.get("file");
+                if (pf && pf->type == LuaVal::Str && !pf->s.empty()) files.push_back(pf->s);
+                ++pc_;
+            }
+            int gt = first < cmd_text_idx_.size() ? cmd_text_idx_[first] : (int)texts_.size();
+            const std::vector<std::string>* sel_texts = nullptr;
+            if (gt >= 0 && (size_t)gt < texts_.size() && !texts_[(size_t)gt].sel_texts.empty()) {
+                sel_texts = &texts_[(size_t)gt].sel_texts;
+            } else if (gt >= 0 && (size_t)gt + 1 < texts_.size() && !texts_[(size_t)gt + 1].sel_texts.empty()) {
+                ++gt;
+                sel_texts = &texts_[(size_t)gt].sel_texts;
+            }
+            text_index_ = (size_t)std::max(0, gt + 1);
+            std::vector<SelectOption> opts;
+            for (size_t i = 0; i < files.size(); ++i) {
+                SelectOption o;
+                o.label = files[i];
+                o.text = (sel_texts && i < sel_texts->size()) ? (*sel_texts)[i] : files[i];
+                opts.push_back(std::move(o));
+            }
+            if (opts.empty()) {
+                log_line("select group@" + std::to_string(first) + " has no options (new-style) frame " + std::to_string(frame_no_));
+            } else {
+                int visits = ++select_group_visits_[first];
+                if (visits > 16) {
+                    log_line("select loop guard: group@" + std::to_string(first) + " presented " + std::to_string(visits) + " times; skipped frame " + std::to_string(frame_no_));
+                } else {
+                    ++stats_.selects;
+                    select_group_pc_ = first;
+                    select_options_ = std::move(opts);
+                    select_active_ = true;
+                    select_highlight_ = 0;
+                    select_auto_frames_ = 0;
+                    msg_visible_ = true;
+                    layout_select_options();
+                    std::string lg = "select group " + std::to_string(stats_.selects) + " at pc=" + std::to_string(first) +
+                                     " script=" + cur_script_ + " name=new options=" + std::to_string(select_options_.size()) +
+                                     " frame " + std::to_string(frame_no_);
+                    for (size_t oi = 0; oi < select_options_.size(); ++oi) {
+                        const SelectOption& o = select_options_[oi];
+                        lg += " | [" + std::to_string(oi) + "] '" + o.text + "' ->" + o.label +
+                              " rect=(" + std::to_string(o.x) + "," + std::to_string(o.y) + "," +
+                              std::to_string(o.w) + "," + std::to_string(o.h) + ") center=(" +
+                              std::to_string(o.x + o.w / 2) + "," + std::to_string(o.y + o.h / 2) + ")";
+                    }
+                    log_line(lg);
+                    waiting_ = true;
+                }
+            }
         } else if (c.name == "select") {
             // 选择支组：连续 select 命令 { "select", label="sel_0101", text="..." } ... 末项
             // { "select", name="script_0004" } 仅标记组结束（脚本/组 id，非选项）。
@@ -2150,22 +2424,89 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
                     waiting_ = true;
                 }
             }
-        } else if (c.name == "bgm" || c.name == "se" || c.name == "vo" || c.name == "sysvo") {
-            ++stats_.audios;  // 音频解码/播放未实现，命令本身已识别
+        } else if (c.name == "bgm" || c.name == "se" || c.name == "vo" || c.name == "sysvo" || c.name == "lvo") {
+            ++stats_.audios;
+            if (new_style_) {
+                // 新版音频：BGM 用 stb_vorbis 解码 sound/bgm/<file>.ogg 循环播放；vo/lvo/se 单次混音
+                const LuaVal* fv = c.params.get("file");
+                const LuaVal* stopv = c.params.get("stop");
+                const LuaVal* chv = c.params.get("ch");
+                const LuaVal* loopv = c.params.get("loop");
+                std::string file = fv ? fv->str() : std::string();
+                std::string ch = chv ? chv->str() : std::string();
+                bool stop = stopv && (stopv->integer() != 0 || stopv->b);
+                bool loop = loopv && (loopv->integer() != 0 || loopv->b);
+                if (c.name == "bgm") {
+                    if (stop) stop_bgm();
+                    else if (!file.empty()) start_bgm(file);
+                } else if (c.name == "vo") {
+                    if (!file.empty()) play_voice_file(file, false, ch, false);
+                } else if (c.name == "lvo") {
+                    if (stop) { voice_playing_ = false; voice_pcm_ = OggPcm{}; voice_pos_ = 0; }
+                    else if (!file.empty()) play_voice_file(file, true, ch, loop);
+                } else if (c.name == "se") {
+                    if (!file.empty()) play_voice_file(file, true, ch, loop);
+                } else if (c.name == "sysvo") {
+                    if (!file.empty()) play_voice_file(file, false, ch, false);
+                }
+            }
         } else if (c.name == "msg") {
             msg_visible_ = true;  // no=1/2 窗口样式差异骨架不还原
         } else if (c.name == "eval") {
             // eval exp="f.fav_akina=f.fav_akina+1"：选项加/减好感等变量（excall cond 用）
             const LuaVal* ev = c.params.get("exp");
             if (ev && ev->type == LuaVal::Str) exec_eval(ev->s);
-        } else if (c.name == "rt2" ||
+        } else if (c.name == "brandlogo") {
+            if (new_style_) {
+                const LuaVal* fv = c.params.get("file");
+                const LuaVal* wv = c.params.get("wait");
+                const LuaVal* tv = c.params.get("time");
+                bool has_mode = c.params.get("mode") || wv || tv;
+                if (fv && !fv->s.empty()) {
+                    std::string nm = fv->s;
+                    Image img;
+                    std::string base = ui_prefix_ + nm;
+                    if (!try_image(base + ".jpg", img) && !try_image(base + ".png", img) &&
+                        !try_image("image/bg/" + nm + ".png", img))
+                        img = Image{};
+                    brand_img_ = std::move(img);
+                    brand_active_ = brand_img_.width > 0;
+                    int wms = wv ? wv->integer() : (tv ? tv->integer() : 1500);
+                    if (!(auto_click_ || skip_mode_)) {
+                        wait_ms_ = std::max(300, wms);
+                        waiting_ = true;
+                    }
+                    log_line(std::string("brandlogo: ") + nm + (brand_active_ ? " img" : " (no image)") +
+                             (waiting_ ? " wait=" + std::to_string(wait_ms_) : std::string(" (skipped)")) +
+                             " frame " + std::to_string(frame_no_));
+                } else if (has_mode) {
+                    brand_active_ = false; brand_img_ = Image{};
+                    if (!(auto_click_ || skip_mode_)) {
+                        wait_ms_ = tv ? tv->integer() : 1000;
+                        waiting_ = true;
+                    }
+                } else {
+                    // 末尾 {"brandlogo"}：品牌 LOGO 序列结束 → 进入标题画面
+                    brand_active_ = false; brand_img_ = Image{};
+                    log_line("brandlogo: end -> title frame " + std::to_string(frame_no_));
+                    enter_title();
+                    break;
+                }
+            }
+        } else if (c.name == "scenestart" || c.name == "rt2" ||
                    c.name == "cacheclear" || c.name == "systemflag" || c.name == "vostop" ||
                    c.name == "ruby" || c.name == "fgf" ||
                    c.name == "sceneend" || c.name == "staffroll" || c.name == "selback" ||
-                   c.name == "brandlogo" || c.name == "menuoff" || c.name == "autoplay" ||
+                   c.name == "menuoff" || c.name == "autoplay" ||
                    c.name == "skipstop" || c.name == "keyskip") {
             // 已识别（39 种 ast 命令全覆盖）：过渡/立绘动作/注音/表达式/场景结束/
             // 片尾/选择背景/品牌 LOGO/菜单/自动播放/跳过控制等，骨架按已处理跳过
+        } else if (c.name == "gotitle") {
+            if (new_style_) {
+                log_line("gotitle -> title frame " + std::to_string(frame_no_));
+                enter_title();
+                break;
+            }
         } else if (c.name == "excall") {
             // excall 三种形态（实机 ast 归纳）：
             //   file=N       章末跳到 script/%04d.ast（字符串名走 script/<name>.ast），追加命令流并继续
@@ -2193,7 +2534,23 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
                     }
                 }
                 std::string serr;
-                if (!target.empty() && append_script(target, &serr)) {
+                bool appended = false;
+                if (!target.empty()) {
+                    appended = append_script(target, &serr);
+                    if (!appended && target.size() > 4 && target.compare(target.size() - 4, 4, ".ast") == 0) {
+                        // 实机脚本里 excall file 可能带注释后缀（如 "sab0010自宅ルートへ"）：逐字符回退到存在的脚本名
+                        std::string stem = target.substr(0, target.size() - 4);
+                        while (!stem.empty() && !(std::isalnum((unsigned char)stem.back()) || stem.back() == '_')) {
+                            stem.pop_back();
+                            if (stem.size() > 7 && append_script(stem + ".ast", &serr)) {
+                                target = stem + ".ast";
+                                appended = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (appended) {
                     ++stats_.scripts;
                     stats_.commands = (int)cmds_.size();
                     stats_.texts = (int)texts_.size();
@@ -2208,13 +2565,21 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
             stats_.unsupported = (int)unsupported_.size();
         }
     }
-    if (pc_ >= cmds_.size() && !waiting_) finished_ = true;
+    if (pc_ >= cmds_.size() && !waiting_) {
+        if (new_style_ && cur_script_.find("brandlogo") != std::string::npos && !title_active_) {
+            enter_title();
+        } else if (!title_active_) {
+            finished_ = true;
+        }
+    }
     render(frame);
+    if (new_style_) pump_audio(audio);
     if (finished_) { err_ = "artemis: script ended"; return false; }
     return true;
 }
 
 void ArtemisEngine::render(Frame& frame) {
+    if (new_style_) { render_new(frame); return; }
     if (movie_playing_) {
         draw_movie();
         stats_.width = width_;
@@ -2362,6 +2727,764 @@ void ArtemisEngine::render(Frame& frame) {
     if (!colortone_.empty())
         surf_.fill_rect(0, 0, width_, height_, 240, 200, 140, 55);  // sepia/monocro 色调近似
     stats_.width = width_; stats_.height = height_;
+    surf_.to_frame(frame);
+}
+
+
+// ============================================================================
+// 新版 iMel Artemis（list_android.tbl + pa/ja UI + PNG comment 定位 + Ogg Vorbis 音频）
+// ============================================================================
+namespace {
+std::string art_sval(const LuaVal* v) {
+    if (!v) return std::string();
+    if (v->type == LuaVal::Str) return v->s;
+    if (v->type == LuaVal::Num) {
+        char b[48];
+        if (v->num == (double)(long long)v->num) std::snprintf(b, sizeof(b), "%lld", (long long)v->num);
+        else std::snprintf(b, sizeof(b), "%g", v->num);
+        return b;
+    }
+    if (v->type == LuaVal::Bool) return v->b ? "1" : "0";
+    return std::string();
+}
+int art_ival(const LuaVal* v, int def) {
+    if (!v) return def;
+    if (v->type == LuaVal::Num) return (int)v->num;
+    if (v->type == LuaVal::Bool) return v->b ? 1 : 0;
+    if (v->type == LuaVal::Str) return std::atoi(v->s.c_str());
+    return def;
+}
+uint32_t art_hex(const std::string& s, uint32_t def) {
+    if (s.empty()) return def;
+    std::string t = s;
+    if (t.size() > 2 && t.compare(0, 2, "0x") == 0) t = t.substr(2);
+    else if (!t.empty() && (t[0] == 'x' || t[0] == 'X')) t = t.substr(1);
+    return (uint32_t)std::strtoul(t.c_str(), nullptr, 16);
+}
+// PNG tEXt "comment\0pos,x,y,w,h"：新版立绘/差分 PNG 用 comment 记录画面绝对坐标
+bool art_png_pos(const uint8_t* d, size_t n, int& x, int& y) {
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    if (n < 33 || std::memcmp(d, sig, 8) != 0) return false;
+    size_t p = 8;
+    while (p + 12 <= n) {
+        uint32_t len = art_be32(d + p);
+        if (p + 12 + (size_t)len > n) break;
+        const uint8_t* type = d + p + 4;
+        if (std::memcmp(type, "tEXt", 4) == 0) {
+            std::string body((const char*)d + p + 8, len);
+            size_t q = body.find("comment");
+            if (q != std::string::npos) {
+                q = body.find('\0', q);
+                if (q != std::string::npos) {
+                    int a = 0, b = 0;
+                    if (std::sscanf(body.c_str() + q + 1, "pos,%d,%d", &a, &b) == 2) { x = a; y = b; return true; }
+                }
+            }
+        } else if (std::memcmp(type, "IEND", 4) == 0) {
+            break;
+        }
+        p += 12 + (size_t)len;
+    }
+    return false;
+}
+}  // namespace
+
+void ArtemisEngine::build_parts_new(const LuaVal& t, std::map<std::string, UiPart>& dst) {
+    if (t.type != LuaVal::Table) return;
+    for (const auto& e : t.kv) {
+        if (e.second.type != LuaVal::Table) continue;
+        const LuaVal& kv = e.second;
+        UiPart p;
+        p.name = e.first;
+        p.file = art_sval(kv.get("file"));
+        if (p.file.empty()) continue;
+        p.id = art_sval(kv.get("id"));
+        p.exec = art_sval(kv.get("exec"));
+        p.x = art_ival(kv.get("x"), 0);
+        p.y = art_ival(kv.get("y"), 0);
+        p.w = art_ival(kv.get("w"), 0);
+        p.h = art_ival(kv.get("h"), 0);
+        auto rect = [&](const char* key, ClipRect& c) {
+            std::string v = art_sval(kv.get(key));
+            int a = 0, b = 0, w = 0, h = 0;
+            if (!v.empty() && std::sscanf(v.c_str(), "%d,%d,%d,%d", &a, &b, &w, &h) == 4 && w > 0 && h > 0) {
+                c = ClipRect{a, b, w, h, true};
+                return true;
+            }
+            return false;
+        };
+        ClipRect n;
+        if (rect("clip", n)) {
+            p.cx = n.x; p.cy = n.y; p.cw = n.w; p.ch = n.h; p.has_clip = true;
+        }
+        rect("clip_a", p.state_a);
+        rect("clip_c", p.state_c);
+        rect("clip_d", p.state_d);
+        if (p.w <= 0 && p.has_clip) p.w = p.cw;
+        if (p.h <= 0 && p.has_clip) p.h = p.ch;
+        dst[p.name] = p;
+    }
+}
+
+void ArtemisEngine::load_ui_new(const LuaVal& init, const LuaVal& csv, const LuaVal& lang) {
+    (void)init;
+    // 字体：lang.font.name01 / adv01 / select ...（设计坐标 1280x720）
+    const LuaVal* fnt = lang.get("font");
+    if (fnt && fnt->type == LuaVal::Table) {
+        for (const auto& e : fnt->kv) {
+            if (e.second.type != LuaVal::Table) continue;
+            const LuaVal& kv = e.second;
+            UiFont f;
+            f.left = art_ival(kv.get("left"), 0);
+            f.top = art_ival(kv.get("top"), 0);
+            f.size = art_ival(kv.get("size"), 42);
+            f.width = art_ival(kv.get("width"), 800);
+            f.height = art_ival(kv.get("height"), 500);
+            std::string al = art_sval(kv.get("align"));
+            if (!al.empty()) f.align = al;
+            f.color = art_hex(art_sval(kv.get("color")), 0xffffff);
+            std::string st = art_sval(kv.get("style"));
+            f.outline_on = st.find("outline") != std::string::npos;
+            f.shadow_on = st.find("shadow") != std::string::npos;
+            f.outline = art_hex(art_sval(kv.get("outlinecolor")), 0x000000);
+            f.shadow = art_hex(art_sval(kv.get("shadowcolor")), 0x000000);
+            f.spacemiddle = art_ival(kv.get("spacemiddle"), 0);
+            f.spacebottom = art_ival(kv.get("spacebottom"), 0);
+            fonts_[e.first] = f;
+        }
+    }
+    build_parts_new(*csv.get("mw"), mw_parts_);
+    build_parts_new(*csv.get("ui_adv01"), adv_parts_);
+    build_parts_new(*csv.get("ui_title01"), title_parts_);
+    if (const LuaVal* mwf = csv.get("mw")) {
+        if (const LuaVal* fc = mwf->get("face")) {
+            mw_face_x_ = art_ival(fc->get("x"), 0);
+            mw_face_y_ = art_ival(fc->get("y"), 668);
+        }
+        if (const LuaVal* gp = mwf->get("glyph01")) {
+            glyph_frames_ = std::max(1, art_ival(gp->get("loop"), 16));
+            glyph_frame_ms_ = std::max(10, art_ival(gp->get("time"), 100));
+        }
+    }
+    // glyph 图集按帧宽高裁剪（每帧 w x h，横向排列）
+    for (auto& kv : mw_parts_) {
+        if (kv.first.compare(0, 5, "glyph") == 0 && kv.second.w > 0 && kv.second.h > 0) {
+            kv.second.cx = 0; kv.second.cy = 0;
+            kv.second.cw = kv.second.w; kv.second.ch = kv.second.h;
+            kv.second.has_clip = true;
+        }
+    }
+    auto need = [&](const std::string& file) {
+        if (file.empty() || ui_images_.count(file)) return;
+        Image img;
+        if (try_image(ui_prefix_ + file + ".png", img) || try_image(ui_prefix_ + file, img))
+            ui_images_[file] = std::move(img);
+        else
+            log_line("ui image missing: " + ui_prefix_ + file);
+    };
+    for (const auto& kv : mw_parts_) need(kv.second.file);
+    for (const auto& kv : adv_parts_) need(kv.second.file);
+    for (const auto& kv : title_parts_) need(kv.second.file);
+    ui_loaded_ = !ui_images_.empty() && !mw_parts_.empty();
+    if (ui_loaded_)
+        log_line("ui loaded (new): mw_parts=" + std::to_string(mw_parts_.size()) + " adv_parts=" +
+                 std::to_string(adv_parts_.size()) + " title_parts=" + std::to_string(title_parts_.size()) +
+                 " fonts=" + std::to_string(fonts_.size()) + " images=" + std::to_string(ui_images_.size()) +
+                 " prefix=" + ui_prefix_ + " out=" + std::to_string(width_) + "x" + std::to_string(height_) +
+                 " logical=" + std::to_string(logical_w_) + "x" + std::to_string(logical_h_));
+}
+
+bool ArtemisEngine::load_config_new(const std::string& tbl, const std::string& tbl_ja) {
+    LuaVal root, lang_ja;
+    std::string perr;
+    if (!parse_lua_root(tbl, root, &perr)) {
+        log_line("new config parse fail: " + perr);
+        return false;
+    }
+    parse_lua_root(tbl_ja, lang_ja, nullptr);
+    const LuaVal* init = root.get("init");
+    const LuaVal* csv = root.get("csv");
+    const LuaVal* lang = lang_ja.get("lang");
+    if (!init || init->type != LuaVal::Table || !csv || !lang) return false;
+    new_style_ = true;
+    width_ = 1280; height_ = 720; design_w_ = 1280; design_h_ = 720;
+    if (const LuaVal* sys = init->get("system")) {
+        int w = art_ival(sys->get("game_width"), 0), h = art_ival(sys->get("game_height"), 0);
+        if (w >= 320 && h >= 200 && w <= 4096 && h <= 4096) { width_ = w; height_ = h; }
+        design_w_ = width_; design_h_ = height_;
+        std::string uip = art_sval(sys->get("ui_path"));
+        if (uip.empty()) uip = "pa/";
+        std::string ln = "ja/";
+        if (const LuaVal* lng = init->get("lang")) {
+            std::string j = art_sval(lng->get("ja"));
+            if (!j.empty()) ln = j;
+        }
+        ui_prefix_ = uip + ln;
+    }
+    logical_w_ = width_; logical_h_ = height_;
+    if (const LuaVal* gs = init->get("game_scale")) {
+        if (gs->type == LuaVal::Table && gs->arr.size() >= 2) {
+            int w = (int)gs->arr[0].num, h = (int)gs->arr[1].num;
+            if (w >= 320 && h >= 200 && w <= 4096 && h <= 4096) { logical_w_ = w; logical_h_ = h; }
+        }
+    }
+    init_black_ = art_sval(init->get("black")); if (init_black_.empty()) init_black_ = ":bg/black";
+    init_white_ = art_sval(init->get("white")); if (init_white_.empty()) init_white_ = ":bg/white";
+    mw_face_fade_ms_ = std::max(0, art_ival(init->get("face_fade"), 150));
+    {
+        std::string cv = art_sval(init->get("config_mw_face"));
+        if (!cv.empty()) config_mw_face_ = std::atoi(cv.c_str()) != 0;
+    }
+    init_fg_fade_ = std::max(0, art_ival(init->get("fg_fade"), 250));
+    if (const LuaVal* tb = init->get("titlebgm_title01")) {
+        if (tb->type == LuaVal::Table && !tb->arr.empty()) title_bgm_name_ = art_sval(&tb->arr[0]);
+    }
+    // 标题：lang.uihelp.system.gametitle
+    if (const LuaVal* uh = lang->get("uihelp")) {
+        if (const LuaVal* sys = uh->get("system")) {
+            title_ = art_sval(sys->get("gametitle"));
+            if (title_.empty()) title_ = art_sval(sys->get("gametitle_trial"));
+        }
+    }
+    if (title_.empty()) title_ = art_sval(init->get("game_titlebar"));
+    {   // 汉化补丁把免责声明塞进了 gametitle（"虜ノ鎖 The Motion【ChatGpt...】..."），标题只取前半
+        size_t cut = title_.find("【");
+        if (cut != std::string::npos && cut > 0) {
+            title_ = title_.substr(0, cut);
+            while (!title_.empty() && std::isspace((unsigned char)title_.back())) title_.pop_back();
+        }
+    }
+    load_ui_new(*init, *csv, *lang);
+    return true;
+}
+
+const ArtemisEngine::UiPart* ArtemisEngine::title_hit(int x, int y) const {
+    if (!title_active_) return nullptr;
+    double sx = (double)width_ / design_w_, sy = (double)height_ / design_h_;
+    for (const auto& kv : title_parts_) {
+        const UiPart& p = kv.second;
+        if (p.name.compare(0, 3, "bt_") != 0 || p.w <= 0 || p.h <= 0) continue;
+        int px = (int)(p.x * sx), py = (int)(p.y * sy), pw = (int)(p.w * sx), ph = (int)(p.h * sy);
+        if (x >= px && x < px + pw && y >= py && y < py + ph) return &p;
+    }
+    return nullptr;
+}
+
+void ArtemisEngine::enter_title() {
+    title_active_ = true;
+    title_frames_ = 0;
+    title_auto_frames_ = 0;
+    title_hover_.clear();
+    title_press_.clear();
+    brand_active_ = false;
+    brand_img_ = Image{};
+    msg_visible_ = false;
+    cur_text_.clear();
+    cur_name_.clear();
+    cur_name_.clear();
+    pending_name_.clear();
+    bg_layers_.clear();
+    fg_list_.clear();
+    select_active_ = false;
+    select_options_.clear();
+    waiting_ = false;
+    wait_ms_ = 0;
+    finished_ = false;
+    has_bg_ = true;
+    if (!title_bgm_name_.empty()) start_bgm(title_bgm_name_);
+    log_line("title: enter screen '" + title_ + "' frame " + std::to_string(frame_no_));
+}
+
+void ArtemisEngine::start_game_from_title() {
+    title_active_ = false;
+    title_hover_.clear();
+    stop_bgm();
+    bg_layers_.clear();
+    fg_list_.clear();
+    msg_visible_ = true;
+    std::string serr;
+    if (!load_script("script/gamestart.ast", &serr)) {
+        log_line("title: start failed -> script/gamestart.ast (" + serr + ")");
+        return;
+    }
+    pc_ = 0;
+    waiting_ = false;
+    wait_ms_ = 0;
+    finished_ = false;
+    text_index_ = 0;
+    stats_.title = title_;
+    stats_.script = cur_script_;
+    log_line("title: start -> script/gamestart.ast frame " + std::to_string(frame_no_));
+}
+
+void ArtemisEngine::start_bgm(const std::string& name) {
+    if (name.empty()) return;
+    std::string stem = name;
+    for (const char* suf : {".ogg", ".OGG"}) {
+        size_t sl = std::strlen(suf);
+        if (stem.size() > sl && stem.compare(stem.size() - sl, sl, suf) == 0) stem.resize(stem.size() - sl);
+    }
+    if (stem == bgm_name_ && bgm_playing_) return;
+    std::vector<uint8_t> raw;
+    if (!pfs_read("sound/bgm/" + stem + ".ogg", raw) && !pfs_read("sound/bgm/" + stem, raw)) {
+        log_line("bgm missing: " + name);
+        return;
+    }
+    OggPcm pcm;
+    if (!decode_ogg(raw.data(), raw.size(), pcm) || pcm.frames() == 0) {
+        log_line("bgm decode fail: " + name);
+        return;
+    }
+    bgm_pcm_ = std::move(pcm);
+    bgm_pos_ = 0;
+    bgm_playing_ = true;
+    bgm_loop_ = true;
+    bgm_name_ = stem;
+    log_line("bgm: " + stem + " (" + std::to_string(raw.size()) + " bytes, " + std::to_string(bgm_pcm_.sample_rate) +
+             "Hz " + std::to_string(bgm_pcm_.channels) + "ch " + std::to_string(bgm_pcm_.frames()) + " frames)");
+}
+
+void ArtemisEngine::stop_bgm() {
+    if (bgm_playing_) log_line("bgm stop: " + bgm_name_ + " frame " + std::to_string(frame_no_));
+    bgm_playing_ = false;
+    bgm_name_.clear();
+    bgm_pcm_ = OggPcm{};
+    bgm_pos_ = 0;
+}
+
+void ArtemisEngine::play_voice_file(const std::string& file, bool is_se, const std::string& ch, bool loop) {
+    if (file.empty()) return;
+    std::string stem = file;
+    for (const char* suf : {".ogg", ".OGG"}) {
+        size_t sl = std::strlen(suf);
+        if (stem.size() > sl && stem.compare(stem.size() - sl, sl, suf) == 0) stem.resize(stem.size() - sl);
+    }
+    std::vector<std::string> cands;
+    if (is_se) {
+        cands.push_back("sound/se/" + stem + ".ogg");
+        if (!ch.empty()) cands.push_back("sound/vo/" + ch + "/" + stem + ".ogg");
+    } else {
+        if (!ch.empty()) cands.push_back("sound/vo/" + ch + "/" + stem + ".ogg");
+        cands.push_back("sound/vo/" + stem + ".ogg");
+        cands.push_back("sound/se/" + stem + ".ogg");
+    }
+    for (const auto& path : cands) {
+        std::vector<uint8_t> raw;
+        if (!pfs_read(path, raw)) continue;
+        OggPcm pcm;
+        if (!decode_ogg(raw.data(), raw.size(), pcm) || pcm.frames() == 0) {
+            log_line("vo decode fail: " + path);
+            return;
+        }
+        voice_pcm_ = std::move(pcm);
+        voice_pos_ = 0;
+        voice_playing_ = true;
+        voice_loop_ = loop;
+        voice_name_ = path;
+        log_line(std::string(is_se ? "se: " : "vo: ") + path + " (" + std::to_string(raw.size()) + " bytes, " +
+                 std::to_string(voice_pcm_.sample_rate) + "Hz, " + std::to_string(voice_pcm_.frames()) + " frames)" +
+                 (loop ? " loop" : ""));
+        return;
+    }
+    log_line("vo missing: " + file + " ch=" + ch + " se=" + (is_se ? "1" : "0"));
+}
+
+void ArtemisEngine::pump_audio(AudioChunk& audio) {
+    audio = AudioChunk{};
+    bool use_bgm = bgm_playing_ && bgm_pcm_.frames() > 0;
+    bool use_v = voice_playing_ && voice_pcm_.frames() > 0;
+    if (!use_bgm && !use_v) return;
+    int rate = use_bgm ? (bgm_pcm_.sample_rate > 0 ? bgm_pcm_.sample_rate : 44100)
+                       : (voice_pcm_.sample_rate > 0 ? voice_pcm_.sample_rate : 44100);
+    size_t nframes = (size_t)rate * 16 / 1000;
+    audio.sample_rate = rate;
+    audio.channels = 2;
+    audio.pcm.assign(nframes * 2, 0);
+    if (use_bgm) {
+        size_t total = bgm_pcm_.frames();
+        int ch = bgm_pcm_.channels > 0 ? bgm_pcm_.channels : 1;
+        double step = (double)(bgm_pcm_.sample_rate > 0 ? bgm_pcm_.sample_rate : rate) / (double)rate;
+        double dp = (double)bgm_pos_;
+        for (size_t i = 0; i < nframes; ++i) {
+            size_t idx = (size_t)dp;
+            if (idx >= total) { idx %= total; dp = (double)idx; }
+            const int16_t* s = &bgm_pcm_.pcm[idx * (size_t)ch];
+            int l = s[0], r = ch > 1 ? s[1] : l;
+            int a = audio.pcm[i * 2] + l, b = audio.pcm[i * 2 + 1] + r;
+            audio.pcm[i * 2] = (int16_t)std::clamp(a, -32768, 32767);
+            audio.pcm[i * 2 + 1] = (int16_t)std::clamp(b, -32768, 32767);
+            dp += step;
+        }
+        bgm_pos_ = total ? ((size_t)dp % total) : 0;
+    }
+    if (use_v) {
+        size_t total = voice_pcm_.frames();
+        int ch = voice_pcm_.channels > 0 ? voice_pcm_.channels : 1;
+        double step = (double)(voice_pcm_.sample_rate > 0 ? voice_pcm_.sample_rate : rate) / (double)rate;
+        double dp = (double)voice_pos_;
+        for (size_t i = 0; i < nframes; ++i) {
+            size_t idx = (size_t)dp;
+            if (idx >= total) {
+                if (voice_loop_) { idx %= total; dp = (double)idx; }
+                else { voice_playing_ = false; voice_pos_ = total; break; }
+            }
+            const int16_t* s = &voice_pcm_.pcm[idx * (size_t)ch];
+            int l = s[0], r = ch > 1 ? s[1] : l;
+            int a = audio.pcm[i * 2] + l, b = audio.pcm[i * 2 + 1] + r;
+            audio.pcm[i * 2] = (int16_t)std::clamp(a, -32768, 32767);
+            audio.pcm[i * 2 + 1] = (int16_t)std::clamp(b, -32768, 32767);
+            dp += step;
+        }
+        if (voice_playing_ && total) voice_pos_ = ((size_t)dp % total);
+    }
+}
+
+bool ArtemisEngine::image_with_pos(const std::string& stem, Image& img, int& px, int& py) {
+    static const char* exts[] = {"", ".png", ".jpg", ".jpeg", ".webp"};
+    for (const char* ext : exts) {
+        std::vector<uint8_t> b;
+        if (!pfs_read(stem + ext, b)) continue;
+        Image out;
+        std::string e;
+        if (!decode_image_auto(b.data(), b.size(), out, &e) || out.width <= 0) {
+            out = Image{};
+            if (!art_png16_decode(b.data(), b.size(), out) || out.width <= 0) continue;
+        }
+        px = 0; py = 0;
+        art_png_pos(b.data(), b.size(), px, py);
+        img = std::move(out);
+        return true;
+    }
+    return false;
+}
+
+void ArtemisEngine::update_bg_layers(int ms) {
+    for (auto it = bg_layers_.begin(); it != bg_layers_.end();) {
+        BgLayer& L = it->second;
+        if (L.moving) {
+            L.move_acc += ms;
+            double p = L.move_ms > 0 ? std::clamp((double)L.move_acc / (double)L.move_ms, 0.0, 1.0) : 1.0;
+            L.cx = (int)std::lround(L.ox + (L.tx - L.ox) * p);
+            L.cy = (int)std::lround(L.oy + (L.ty - L.oy) * p);
+            if (p >= 1.0) L.moving = false;
+        }
+        if (L.fading_out) {
+            L.fade_acc += ms;
+            double p = L.fade_ms > 0 ? std::clamp((double)L.fade_acc / (double)L.fade_ms, 0.0, 1.0) : 1.0;
+            L.alpha = (int)std::lround(255.0 * (1.0 - p));
+            if (p >= 1.0) { it = bg_layers_.erase(it); continue; }
+        }
+        ++it;
+    }
+    for (auto& sp : fg_list_) {
+        if (sp.fade_ms > 0 && sp.alpha < 255) {
+            sp.fade_acc += ms;
+            sp.alpha = (int)std::min(255, sp.fade_acc * 255 / sp.fade_ms);
+        }
+    }
+}
+
+bool ArtemisEngine::load_bg_new(const Cmd& c) {
+    const LuaVal* fv = c.params.get("file");
+    if (!fv || fv->type != LuaVal::Str || fv->s.empty()) return false;
+    std::string file = fv->s;
+    std::string stem;
+    if (file == "black") stem = init_black_;
+    else if (file == "white") stem = init_white_;
+    else {
+        std::string base = ":bg/";
+        if (const LuaVal* pv = c.params.get("path")) if (pv->type == LuaVal::Str && !pv->s.empty()) base = pv->s;
+        if (!base.empty() && base.front() == ':') base.erase(base.begin());
+        if (base.compare(0, 6, "image/") != 0) base = "image/" + base;
+        if (!base.empty() && base.back() != '/') base.push_back('/');
+        stem = base + file;
+    }
+    if (!stem.empty() && stem.front() == ':') {
+        stem.erase(stem.begin());
+        if (stem.compare(0, 3, "bg/") == 0 || stem.compare(0, 3, "ev/") == 0 || stem.compare(0, 3, "cg/") == 0)
+            stem = "image/" + stem;
+    }
+    int idv = art_ival(c.params.get("id"), 0);
+    int lv = art_ival(c.params.get("lv"), 0);
+    // 动画背景（movie=1 / path :ani/ 或 :anime/）：Ogg Theora
+    const LuaVal* mv = c.params.get("movie");
+    if (art_ival(mv, 0) != 0) {
+        log_line("bg movie: " + file + " (path=" + stem + ") frame " + std::to_string(frame_no_));
+        // 尝试用 ogv 解码首帧作为当前层图像
+        std::string ogv = stem;
+        {
+            size_t ap = ogv.find("image/ani/");
+            if (ap != std::string::npos) ogv.replace(ap, 10, "image/anime/");
+        }
+        if (ogv.find(".ogv") == std::string::npos) ogv += ".ogv";
+        std::vector<uint8_t> raw;
+        if (pfs_read(ogv, raw)) {
+            std::unique_ptr<OgvVideoFile> dec(new OgvVideoFile());
+            std::string verr;
+            if (dec->open(raw, &verr)) {
+                anime_dec_ = std::move(dec);
+                anime_ms_ = 0; anime_ended_ = false; anime_active_ = true;
+                ipt_frames_.clear(); ipt_index_ = 0;
+                const LuaVal* lv2 = c.params.get("loop");
+                anime_loop_ = !lv2 || lv2->integer() != 0;
+                anime_name_ = file;
+                double fps = anime_dec_->fps();
+                anime_frame_ms_ = std::max(1, (int)(1000.0 / (fps > 1.0 ? fps : 30.0) + 0.5));
+                if (anime_dec_->decode_next()) grab_anime_frame();
+                log_line("anime: " + file + ".ogv (" + std::to_string(raw.size()) + " bytes, " + std::to_string(anime_dec_->width()) + "x" + std::to_string(anime_dec_->height()) + " " + std::to_string((int)(fps + 0.5)) + "fps, frame " + std::to_string(frame_no_) + ")");
+                ++stats_.images_loaded;
+                has_bg_ = true;
+                return true;
+            }
+        }
+        log_line("anime missing/decode fail: " + ogv);
+        return false;
+    }
+    // 静态背景替换正在播放的动画过场
+    if (anime_active_) { anime_active_ = false; anime_ended_ = false; anime_dec_.reset(); anime_img_ = Image{}; }
+    Image img;
+    int posx = 0, posy = 0;
+    if (!image_with_pos(stem, img, posx, posy)) {
+        ++stats_.images_failed;
+        log_line("bg missing: " + stem);
+        return false;
+    }
+    BgLayer L;
+    L.id = idv;
+    L.lv = lv;
+    L.img = std::move(img);
+    L.ax = art_ival(c.params.get("ax"), logical_w_ / 2);
+    L.ay = art_ival(c.params.get("ay"), logical_h_ / 2);
+    L.zoom = art_ival(c.params.get("zoom"), 100);
+    L.cx = art_ival(c.params.get("x"), 0);
+    L.cy = art_ival(c.params.get("y"), 0);
+    L.ox = L.cx; L.oy = L.cy;
+    L.tx = L.cx; L.ty = L.cy;
+    const LuaVal* x2 = c.params.get("x2");
+    const LuaVal* y2 = c.params.get("y2");
+    if (x2 || y2) {
+        L.has_target = true;
+        if (x2) L.tx = art_ival(x2, L.cx);
+        if (y2) L.ty = art_ival(y2, L.cy);
+        int ms = art_ival(c.params.get("speed"), art_ival(c.params.get("time"), 1000));
+        L.move_ms = std::max(1, ms);
+        L.move_acc = 0;
+        L.moving = ms > 0;
+    }
+    if (const LuaVal* av = c.params.get("alpha")) L.alpha = std::clamp(art_ival(av, 255), 0, 255);
+    else if (const LuaVal* av2 = c.params.get("a")) L.alpha = std::clamp(art_ival(av2, 255), 0, 255);
+    bg_layers_[idv] = std::move(L);
+    has_bg_ = true;
+    ++stats_.images_loaded;
+    if (c.params.get("set")) ++stats_.events;
+    return true;
+}
+
+bool ArtemisEngine::load_fg_new(const Cmd& c) {
+    int mode = art_ival(c.params.get("mode"), 3);
+    std::string ch = art_sval(c.params.get("ch"));
+    const LuaVal* fv = c.params.get("file");
+    auto erase_ch = [&](const std::string& k) {
+        for (auto it = fg_list_.begin(); it != fg_list_.end();) {
+            if (it->ch == k) it = fg_list_.erase(it);
+            else ++it;
+        }
+    };
+    if (mode == -2) { fg_list_.clear(); return true; }
+    if (mode == -1) {
+        if (!ch.empty()) erase_ch(ch);
+        else fg_list_.clear();
+        return true;
+    }
+    if (!fv || fv->type != LuaVal::Str || fv->s.empty()) return false;
+    std::string stem = image_path(c);
+    if (stem.empty()) return false;
+    Image body;
+    int px = 0, py = 0;
+    if (!image_with_pos(stem, body, px, py)) {
+        ++stats_.images_failed;
+        log_line("fg missing: " + stem);
+        return false;
+    }
+    FgSprite sp;
+    sp.ch = ch;
+    sp.body = std::move(body);
+    sp.bx = px; sp.by = py;
+    sp.has_body = true;
+    const LuaVal* facev = c.params.get("face");
+    if (facev && facev->type == LuaVal::Str && !facev->s.empty()) {
+        size_t slash = stem.find_last_of("/\\");
+        std::string fstem = (slash == std::string::npos ? std::string() : stem.substr(0, slash + 1)) + facev->s;
+        Image fi;
+        int fx = 0, fy = 0;
+        if (image_with_pos(fstem, fi, fx, fy)) {
+            sp.face = std::move(fi);
+            sp.fx = fx; sp.fy = fy;
+            sp.has_face = true;
+            ++stats_.faces;
+            ++stats_.images_loaded;
+        }
+    }
+    const LuaVal* exv = c.params.get("ex01");
+    if (exv && exv->type == LuaVal::Str && !exv->s.empty()) {
+        size_t slash = stem.find_last_of("/\\");
+        std::string estem = (slash == std::string::npos ? std::string() : stem.substr(0, slash + 1)) + exv->s;
+        Image ei;
+        int ex = 0, ey = 0;
+        if (image_with_pos(estem, ei, ex, ey)) {
+            sp.ex01 = std::move(ei);
+            sp.ex_x = ex; sp.ex_y = ey;
+            sp.has_ex01 = true;
+            ++stats_.images_loaded;
+        }
+    }
+    int ms = art_ival(c.params.get("time"), 0);
+    if (ms > 0) { sp.alpha = 0; sp.fade_ms = ms; sp.fade_acc = 0; }
+    if (!ch.empty()) erase_ch(ch);
+    fg_list_.push_back(std::move(sp));
+    ++stats_.images_loaded;
+    return true;
+}
+
+void ArtemisEngine::render_title_new(Frame& frame) {
+    surf_.clear(0, 0, 0, 255);
+    if (const UiPart* bg = ui_part(title_parts_, "bg")) draw_ui_part(*bg);
+    // 可选标题 LOGO 图：title_logo / logo（若表中有且已加载）
+    static const char* kOrder[] = {"bt_start", "bt_load", "bt_config", "bt_extra", "bt_exit"};
+    for (const char* k : kOrder) {
+        const UiPart* p = ui_part(title_parts_, k);
+        if (!p) continue;
+        std::string nm = k;
+        if (!title_press_.empty() && title_press_ == nm && p->state_c.valid) draw_ui_part_clip(*p, p->state_c);
+        else if (!title_hover_.empty() && title_hover_ == nm && p->state_a.valid) draw_ui_part_clip(*p, p->state_a);
+        else draw_ui_part(*p);
+    }
+    if (!glyph_ && title_frames_ == 0) { /* no-op */ }
+    stats_.width = width_;
+    stats_.height = height_;
+    surf_.to_frame(frame);
+}
+
+void ArtemisEngine::render_new(Frame& frame) {
+    if (title_active_) {
+        ++title_frames_;
+        render_title_new(frame);
+        return;
+    }
+    surf_.clear(0, 0, 0, 255);
+    stats_.width = width_;
+    stats_.height = height_;
+    if (brand_active_ && brand_img_.width > 0) {
+        surf_.blit_bgra_scaled(brand_img_, 0, 0, width_, height_);
+        surf_.to_frame(frame);
+        return;
+    }
+    if (movie_playing_) {
+        draw_movie();
+        surf_.to_frame(frame);
+        return;
+    }
+    double sx = (double)width_ / (logical_w_ > 0 ? logical_w_ : width_);
+    double sy = (double)height_ / (logical_h_ > 0 ? logical_h_ : height_);
+    if (anime_active_ && anime_img_.width > 0 && anime_img_.height > 0) {
+        surf_.blit_bgra_scaled(anime_img_, 0, 0, width_, height_);
+    } else {
+        // 背景/CG 分层（lv,id 升序）
+        std::vector<const BgLayer*> order;
+        order.reserve(bg_layers_.size());
+        for (const auto& kv : bg_layers_) order.push_back(&kv.second);
+        std::sort(order.begin(), order.end(), [](const BgLayer* a, const BgLayer* b) {
+            return a->lv != b->lv ? a->lv < b->lv : a->id < b->id;
+        });
+        for (const BgLayer* L : order) {
+            if (L->img.width <= 0 || L->img.height <= 0 || L->alpha <= 0) continue;
+            double sc = L->zoom / 100.0;
+            double left = L->cx + L->ax * (1.0 - sc);
+            double top = L->cy + L->ay * (1.0 - sc);
+            int dw = std::max(1, (int)std::lround(L->img.width * sc * sx));
+            int dh = std::max(1, (int)std::lround(L->img.height * sc * sy));
+            int dx = (int)std::lround(left * sx);
+            int dy = (int)std::lround(top * sy);
+            surf_.blit_bgra_scaled(L->img, dx, dy, dw, dh, (uint8_t)std::clamp(L->alpha, 0, 255));
+        }
+    }
+    // 立绘（PNG comment 绝对坐标 + 独立脸部差分）
+    for (const auto& sp : fg_list_) {
+        uint8_t a = (uint8_t)std::clamp(sp.alpha, 0, 255);
+        if (sp.has_body) {
+            int dx = (int)std::lround(sp.bx * sx), dy = (int)std::lround(sp.by * sy);
+            int dw = std::max(1, (int)std::lround(sp.body.width * sx)), dh = std::max(1, (int)std::lround(sp.body.height * sy));
+            surf_.blit_bgra_scaled(sp.body, dx, dy, dw, dh, a);
+        }
+        if (sp.has_face) {
+            int dx = (int)std::lround(sp.fx * sx), dy = (int)std::lround(sp.fy * sy);
+            int dw = std::max(1, (int)std::lround(sp.face.width * sx)), dh = std::max(1, (int)std::lround(sp.face.height * sy));
+            surf_.blit_bgra_scaled(sp.face, dx, dy, dw, dh, a);
+        }
+        if (sp.has_ex01) {
+            int dx = (int)std::lround(sp.ex_x * sx), dy = (int)std::lround(sp.ex_y * sy);
+            int dw = std::max(1, (int)std::lround(sp.ex01.width * sx)), dh = std::max(1, (int)std::lround(sp.ex01.height * sy));
+            surf_.blit_bgra_scaled(sp.ex01, dx, dy, dw, dh, a);
+        }
+    }
+    if (!colortone_.empty()) surf_.fill_rect(0, 0, width_, height_, 240, 200, 140, 55);
+    // 消息窗（新版 csv.mw：bg01 底条 + bgbg 主窗 + auto/skip + adv 按钮 + 文字 + glyph）
+    if (msg_visible_) {
+        if (const UiPart* p = ui_part(mw_parts_, "bg01")) draw_ui_part(*p);
+        if (const UiPart* p = ui_part(mw_parts_, "bgbg")) draw_ui_part(*p);
+        {
+            const UiPart* auto_p = ui_part(mw_parts_, "auto");
+            const UiPart* skip_p = ui_part(mw_parts_, "skip");
+            if (auto_p && skip_p) {
+                if (auto_mode_) {
+                    draw_ui_part(*auto_p);
+                } else if (skip_mode_) {
+                    draw_ui_part(*skip_p);
+                } else if (auto_p->y == skip_p->y && auto_p->cx == skip_p->cx) {
+                    // 虜ノ鎖：AUTO/SKIP 共用同一按钮位（表内 auto/skip 是 ON 态图集条带），普通态显示 SKIP
+                    draw_ui_part(*skip_p);
+                } else {
+                    // 虜ノ旋律：表 clip 是 ON 态（y=512），普通态在上一行（y=432）且左右互换
+                    UiPart a = *auto_p, sk = *skip_p;
+                    a.cx = 320; a.cy = 432;
+                    sk.cx = 480; sk.cy = 432;
+                    draw_ui_part(a);
+                    draw_ui_part(sk);
+                }
+            }
+        }
+        static const char* kAdvNew[] = {"bt_save", "bt_load", "bt_qsave", "bt_qload", "bt_menu"};
+        for (const char* k : kAdvNew) {
+            const UiPart* p = ui_part(adv_parts_, k);
+            if (!p) continue;
+            std::string nm = k;
+            if (!press_part_.empty() && press_part_ == nm && p->state_c.valid) draw_ui_part_clip(*p, p->state_c);
+            else if (!hover_part_.empty() && hover_part_ == nm && p->state_a.valid) draw_ui_part_clip(*p, p->state_a);
+            else draw_ui_part(*p);
+        }
+        UiFont nf, af;
+        if (auto it = fonts_.find("name01"); it != fonts_.end()) nf = it->second;
+        if (auto it = fonts_.find("adv01"); it != fonts_.end()) af = it->second;
+        if (!cur_name_.empty()) draw_outlined_text(cur_name_, nf, 1);
+        draw_outlined_text(cur_text_, af, 3);
+        if (waiting_) {
+            const UiPart* g = ui_part(mw_parts_, "glyph01");
+            if (g && g->w > 0 && g->h > 0) {
+                UiPart gp = *g;
+                gp.cx = g->w * (glyph_frame_ % std::max(1, glyph_frames_));
+                gp.cy = 0;
+                gp.cw = g->w;
+                gp.ch = g->h;
+                gp.has_clip = true;
+                draw_ui_part(gp);
+            }
+        }
+    }
+    if (!select_options_.empty()) draw_select_ui();
+    if (flash_frames_) {
+        surf_.fill_rect(0, 0, width_, height_, 255, 255, 255, 55 * flash_frames_);
+        --flash_frames_;
+    }
     surf_.to_frame(frame);
 }
 

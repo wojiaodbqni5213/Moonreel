@@ -21,6 +21,7 @@
 #include "vgemu/ogv_video.h"
 #include "vgemu/pfs.h"
 #include "vgemu/soft_surface.h"
+#include "vgemu/audio.h"
 
 namespace vgemu {
 
@@ -113,12 +114,44 @@ private:
         std::string text;
         std::string name;
         std::string name_jp;  // 说话人日文原名（name.name），查 fg 的 ch 用
+        bool txnc = false;              // 新版：选择支前的提问文本（txnc=true）
+        std::vector<std::string> sel_texts;  // 新版：select={ja={...}} 选项文案
+        std::string vo_file, vo_ch;     // 新版：text 条目内嵌 vo={{"vo",file=...,ch=...}}
     };
     // 选择支选项（一组连续 select 命令里带 label+text 的条目）
     struct SelectOption {
-        std::string label;    // 选项 label（label 表键，如 sel_0101）
+        std::string label;    // 选项 label（label 表键，如 sel_0101；新版=目标脚本名 sab0010）
         std::string text;     // 选项文案
         int x = 0, y = 0, w = 0, h = 0;  // 命中矩形（脚本坐标，layout_select_options 计算）
+    };
+    // 新版（iMel / list_android.tbl）分层背景/CG：bg 命令带 id/lv/x/y/ax/ay/zoom/speed/y2
+    struct BgLayer {
+        int id = 0, lv = 0;
+        Image img;
+        int cx = 0, cy = 0;        // 当前 left/top（x/y 参数）
+        int ox = 0, oy = 0;        // 动画起始 left/top
+        int tx = 0, ty = 0;        // x2/y2 动画目标 left/top
+        bool has_target = false;
+        int ax = 0, ay = 0, zoom = 100;
+        bool moving = false;
+        int move_ms = 0, move_acc = 0;
+        int alpha = 255;
+        bool fading_out = false;
+        int fade_ms = 0, fade_acc = 0;
+    };
+    // 新版立绘（PNG comment "pos,x,y,w,h" 给出画面绝对坐标；脸部差分独立 PNG 同坐标）
+    struct FgSprite {
+        std::string ch;
+        Image body;
+        int bx = 0, by = 0;
+        Image face;
+        int fx = 0, fy = 0;
+        bool has_face = false;
+        Image ex01; int ex_x = 0, ex_y = 0; bool has_ex01 = false;  // fg ex01= 附加差分（脸红/泪等，同目录 PNG comment 定位）
+        bool has_body = false;
+        int alpha = 255;
+        int fade_ms = 0, fade_acc = 0;
+        Image hide1, hide2; int h1x = 0, h1y = 0, h2x = 0, h2y = 0; bool has_h1 = false, has_h2 = false; int hide_state = 0;
     };
     // ast 顶层 label 表的目标：block = 1-based 页号（top.arr 下标+1），label = 1-based 页内命令序号
     struct LabelTarget {
@@ -193,6 +226,24 @@ private:
     void set_pointer(int x, int y) override;
     bool load_bg(const Cmd& c);
     bool load_fg(const Cmd& c);
+    // 新版（iMel / list_android.tbl + pa/ja UI + PNG comment 定位）
+    bool parse_lua_root(const std::string& text, LuaVal& out, std::string* err);
+    bool load_config_new(const std::string& tbl, const std::string& tbl_ja);
+    void build_parts_new(const LuaVal& t, std::map<std::string, UiPart>& dst);
+    void load_ui_new(const LuaVal& init, const LuaVal& csv, const LuaVal& lang);
+    bool load_bg_new(const Cmd& c);
+    bool load_fg_new(const Cmd& c);
+    void update_bg_layers(int ms);
+    void render_new(Frame& frame);
+    void render_title_new(Frame& frame);
+    const UiPart* title_hit(int x, int y) const;
+    void enter_title();
+    void start_game_from_title();
+    void start_bgm(const std::string& name);
+    void stop_bgm();
+    void play_voice_file(const std::string& file, bool is_se, const std::string& ch, bool loop);
+    void pump_audio(AudioChunk& audio);
+    bool image_with_pos(const std::string& stem, Image& img, int& px, int& py);
     bool build_mw_face(const MwFaceParam& p);  // 合成对话框头像（fa 主图+表情+facemask）
     std::string image_path(const Cmd& c) const;
     bool try_image(const std::string& rel, Image& out);
@@ -289,6 +340,31 @@ private:
     std::string colortone_;
     int flash_frames_ = 0, quake_frames_ = 0;
     std::string pending_name_;
+    // ---- 新版（iMel）状态 ----
+    bool new_style_ = false;
+    double design_w_ = 1920.0, design_h_ = 1080.0;  // 旧版 UI 设计坐标 1920x1080；新版=输出尺寸（1280x720）
+    int logical_w_ = 0, logical_h_ = 0;             // 新版 bg/fg 逻辑画布（init.game_scale）
+    std::string ui_prefix_ = "pc/ui/";
+    std::string init_black_ = ":bg/black", init_white_ = ":bg/white";
+    std::string title_bgm_name_;
+    int init_fg_fade_ = 250;
+    std::map<int, BgLayer> bg_layers_;
+    std::vector<FgSprite> fg_list_;
+    std::map<std::string, UiPart> title_parts_;
+    bool title_active_ = false;
+    int title_frames_ = 0, title_auto_frames_ = 0;
+    std::string title_hover_, title_press_;
+    Image brand_img_;
+    bool brand_active_ = false;
+    bool bgm_playing_ = false, bgm_loop_ = true;
+    OggPcm bgm_pcm_;
+    size_t bgm_pos_ = 0;
+    std::string bgm_name_;
+    bool voice_playing_ = false, voice_loop_ = false;
+    OggPcm voice_pcm_;
+    size_t voice_pos_ = 0;
+    std::string voice_name_;
+    int glyph_frames_ = 10, glyph_frame_ms_ = 250;
     bool has_bg_ = false, waiting_ = false, finished_ = false, auto_click_ = false, running_ = false;
     int wait_ms_ = 0;  // ex wait 计时（真实等待，期间动画/转场继续推进）
     bool wait_skippable_ = true;  // 点击可跳过计时等待（测试可用 --no-wait-skip 关闭）

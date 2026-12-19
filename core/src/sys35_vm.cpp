@@ -24,16 +24,53 @@ void Sys35Engine::Impl::undeferr() {
 void Sys35Engine::Impl::command_message(int c0) {
     std::string buf;
     buf.reserve(256);
+    if (encoding != 1 && (c0 == 0x20 || (c0 >= 0xC2 && c0 <= 0xF4))) {
+        // Try UTF-8 first (some Chinese patches mix UTF-8 strings into the scenario).
+        // Scan a full valid UTF-8 prefix ending at a command byte.
+        int n = (int)sco.size();
+        int p = sl_index;
+        std::string u8;
+        u8.push_back((char)c0);
+        bool ok = true, nonascii = false;
+        while (ok && p < n) {
+            int b = sl_getc_at(p);
+            if (b < 0x80) {
+                if (b == 0x20) { u8.push_back(' '); p++; continue; }
+                break;
+            }
+            int need = 0;
+            if (b >= 0xC2 && b <= 0xDF) need = 1;
+            else if (b >= 0xE0 && b <= 0xEF) need = 2;
+            else if (b >= 0xF0 && b <= 0xF4) need = 3;
+            else { ok = false; break; }
+            if (p + need >= n) { ok = false; break; }
+            for (int k = 1; k <= need; k++) {
+                int t = sl_getc_at(p + k);
+                if (t < 0x80 || t > 0xBF) { ok = false; break; }
+            }
+            if (!ok) break;
+            nonascii = true;
+            for (int k = 0; k <= need; k++) u8.push_back((char)sl_getc_at(p + k));
+            p += need + 1;
+        }
+        if (ok && nonascii && is_valid_utf8(u8)) {
+            sl_index = p;
+            sys_add_msg(u8);
+            return;
+        }
+    }
     while (c0 == 0x20 || c0 >= 0x80) {
         if (encoding == 1) {
             buf.push_back((char)c0);
         } else if (c0 == 0x20) {
             buf.push_back(' ');
-        } else if (c0 >= 0xe0) {
-            buf.push_back((char)c0);
-            buf.push_back((char)sl_getc());
         } else if (c0 >= 0xa0) {
+            // Chinese patches store inline text as GBK: any byte 0xA1..0xFE is a lead byte
+            // followed by a trail (0x40..0xFE). Consume the trail as a pair; otherwise an
+            // ASCII-range trail (e.g. 0x7E/0x35/0x3F) would be mistaken for a command.
+            int nx = sl_getc_at(sl_index);
             buf.push_back((char)c0);
+            if (nx >= 0x40 && nx <= 0xfe && nx != 0x7f) buf.push_back((char)sl_getc());
         } else {
             buf.push_back((char)c0);
             buf.push_back((char)sl_getc());
@@ -117,7 +154,7 @@ void Sys35Engine::Impl::exec_command() {
     o->exec_count_++;
     int c0 = sl_getc();
     if (quit) return;
-    hist[hist_n & 2047] = HistEnt{sl_page, sl_index - 1, c0};
+    hist[hist_n & 16383] = HistEnt{sl_page, sl_index - 1, c0};
     hist_n++;
     if (o->exec_count_ > 200000000LL) { fatal("command budget exhausted"); return; }
     if ((o->exec_count_ & 0xFFFF) == 0) sync_stats();

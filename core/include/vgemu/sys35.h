@@ -152,8 +152,9 @@ public:
     // Last executed S380 commands ("page:idx:c0" separated by spaces).
     std::string debug_history(int n) const;
 
+public:
+    struct Impl;  // internal runtime state (see sys35_impl.h)
 private:
-    struct Impl;
     std::unique_ptr<Impl> impl_;
     // flattened engine-facing state
     int sl_page_ = -1;

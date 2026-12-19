@@ -59,6 +59,7 @@ void Vm::init_builtins() {
     register_string_methods();
     register_dict_methods();
     register_math();
+    register_random_generator();
     register_regexp();
     register_date();
     register_exception();
@@ -610,6 +611,50 @@ void Vm::register_math() {
     define_native_method(math_obj_, "log10", [](Vm& vm, const Value&, std::vector<Value>& a) {
         return Value::real(std::log10(a.empty() ? 1.0 : a[0].asReal()));
     });
+}
+
+// ---------------------------------------------------------------- Math.RandomGenerator（KiriKiri 原生随机数发生器）
+
+void Vm::register_random_generator() {
+    auto next32 = [](uint64_t& s) -> uint32_t {
+        if (s == 0) s = 0x9E3779B97F4A7C15ULL;
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        return (uint32_t)((s * 2685821657736338717ULL) >> 32);
+    };
+    auto cls = define_native_class("RandomGenerator", [next32](Vm&, const Value& tv, std::vector<Value>& args) {
+        if (tv.isObj()) {
+            uint64_t seed = args.empty() ? 0x243F6A8885A308D3ULL : (uint64_t)args[0].asInt();
+            if (seed == 0) seed = 0x243F6A8885A308D3ULL;
+            tv.o->rng_state = seed;
+            next32(tv.o->rng_state);  // 预热
+        }
+        return Value::void_();
+    });
+    // randomize(seed)：重设种子，返回种子值
+    define_native_method(cls, "randomize", [next32](Vm&, const Value& tv, std::vector<Value>& args) {
+        if (!tv.isObj()) return Value::integer(0);
+        uint64_t seed = args.empty() ? 0x243F6A8885A308D3ULL : (uint64_t)args[0].asInt();
+        if (seed == 0) seed = 0x243F6A8885A308D3ULL;
+        tv.o->rng_state = seed;
+        next32(tv.o->rng_state);
+        return Value::integer(args.empty() ? 0 : args[0].asInt());
+    });
+    // random32()：32 位无符号随机整数（以 64 位非负整数返回）
+    define_native_method(cls, "random32", [next32](Vm&, const Value& tv, std::vector<Value>&) {
+        if (!tv.isObj()) return Value::integer(0);
+        return Value::integer((int64_t)next32(tv.o->rng_state));
+    });
+    // random()：[0,1) 实数
+    define_native_method(cls, "random", [next32](Vm&, const Value& tv, std::vector<Value>&) {
+        if (!tv.isObj()) return Value::real(0.0);
+        return Value::real((double)next32(tv.o->rng_state) / 4294967296.0);
+    });
+    Property p;
+    p.kind = Property::Kind::Data;
+    p.value = Value::object(cls);
+    math_obj_->props["RandomGenerator"] = p;
 }
 
 // ---------------------------------------------------------------- RegExp
