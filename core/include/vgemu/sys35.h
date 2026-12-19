@@ -147,6 +147,13 @@ public:
     void run_slice(int max_cmds);
     // Dump current world as RGBA (same as step output); returns false if no world yet.
     bool snapshot_rgba(std::vector<uint8_t>& rgba, int* w, int* h) const;
+    // Supply text for the System3 Y27 input dialog (consumed by the next dialog; UTF-8).
+    void set_text_input(const std::string& s);
+    // Self-test hooks (evidence): exercise S3 fade/cursor/dialog/verb-obj/save-load round trip on the live VM.
+    std::string s3_selftest(const std::string& which);
+    // Audio diagnostics (mixer stats as "key=value" lines).
+    std::string audio_stats_text() const;
+    std::string sact_stats_text() const;
     // Debug: force-run the VM ignoring wait states for N commands.
     void debug_text_stub() {}
     // Last executed S380 commands ("page:idx:c0" separated by spaces).

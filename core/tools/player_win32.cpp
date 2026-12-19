@@ -20,6 +20,8 @@
 #include <shellapi.h>
 
 #include "vgemu/artemis_engine.h"
+#include "vgemu/bgi_engine.h"
+#include "vgemu/pac_engine.h"
 #include "vgemu/cs2_engine.h"
 #include "vgemu/generic_engine.h"
 #include "vgemu/cmvs_engine.h"
@@ -812,7 +814,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // 未指定引擎时按指纹自动挑最匹配的（CMVS 优先，其次 ONS/Artemis/Tyrano/Krkr）
     if (engine_id.empty()) {
         // generic 放最后：probe 分数 <=20，只有专用引擎都不认识时才兜底
-        static const char* order[] = {"cmvs", "artemis", "ons", "tyrano", "krkr", "krkrz", "siglus", "cs2", "sys4", "sys35", "generic"};
+        static const char* order[] = {"cmvs", "artemis", "ons", "tyrano", "krkr", "krkrz", "siglus", "cs2", "sys4", "sys35", "bgi", "pac", "generic"};
         auto best_of = [&](const GameSource& s, int* score_out) -> std::string {
             std::string best_id;
             int best = -1;
@@ -887,6 +889,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     Sys35Engine* sys35 = dynamic_cast<Sys35Engine*>(eng.get());
     Sys4Engine* sys4 = dynamic_cast<Sys4Engine*>(eng.get());
     KrkrzEngine* krkrz = dynamic_cast<KrkrzEngine*>(eng.get());
+    BgiEngine* bgi = dynamic_cast<BgiEngine*>(eng.get());
+    PacEngine* pac = dynamic_cast<PacEngine*>(eng.get());
     if (cmvs) {
         if (!story.empty()) cmvs->set_story_override(story, seed);
         // 真实交互时关闭自动点击/自动选按钮
@@ -902,6 +906,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (sys35) sys35->set_glyph_raster(make_unicode_glyph_raster());
     if (sys4) sys4->set_glyph_raster(make_unicode_glyph_raster());
     if (krkrz) krkrz->set_glyph_raster(make_krkrz_engine_glyph_raster());
+    if (bgi) bgi->set_glyph_raster(make_unicode_glyph_raster());
+    if (pac) pac->set_glyph_raster(make_unicode_glyph_raster());
     // siglus：Windows 下引擎内置按字体名的 GDI 光栅（换字体生效）；保持默认即可
     std::string err;
     if (!eng->start(src, &err)) {
@@ -1066,6 +1072,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             else if (sys35) exited = sys35->exited();
             else if (sys4) exited = sys4->exited();
             else if (krkrz) exited = krkrz->exited();
+            else if (bgi) exited = bgi->exited();
+            else if (pac) exited = pac->exited();
             if (exited) {
                 player.running = false;
                 break;

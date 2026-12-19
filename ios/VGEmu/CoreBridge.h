@@ -3,6 +3,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+#ifdef __cplusplus
+extern "C" void VGApplyFontSettings(void);
+#else
+void VGApplyFontSettings(void);
+#endif
+
 // 单个游戏会话：持有 CmvsEngine，主线程调用 step，输入事件也由主线程调用
 @interface VGGameSession : NSObject
 - (nullable instancetype)initWithRoot:(NSString *)root;

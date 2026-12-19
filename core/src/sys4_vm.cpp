@@ -670,12 +670,24 @@ bool Vm::step_one() {
     std::memcpy(&op, ain.code.data() + ip, 2);
     execute_op(op);
     insn_count++;
+    {
+        static int prog = -2;
+        if (prog == -2) prog = std::getenv("VG_VM_PROGRESS") ? 1 : 0;
+        if (prog && (insn_count & 0xfffff) == 0) {
+            std::fprintf(stderr, "[progress] insns=%llu ip=%lld fn=%s heap=%zu stack=%zu frames=%zu err=%s\n",
+                         (unsigned long long)insn_count, (long long)ip, cur_func_name().c_str(), heap.size(), stack.size(),
+                         call_stack.size(), last_error.c_str());
+            std::fflush(stderr);
+        }
+    }
     // NOTE: the conservative mark-sweep GC below missed live objects reachable
     // through dynamically typed globals/members and freed them (e.g. Rance02
     // gCGList slot 310 at ~1.7M insns -> "CALLMETHOD invalid this"). Disabled
     // until its marking is proven complete; heap growth is modest (~50k slots
     // per 1200 frames).
-    if ((insn_count & 0x1fff) == 0 && heap.size() > 65536 && call_stack.size() < 200) gc();
+    // GC is opt-in (VG_SYS4_GC=1): mark-sweep traces struct pages only conservatively and was observed to intermittently crash Rance6 (~frame 350) after freeing live values; default off for stability.
+    static const bool gc_enabled = std::getenv("VG_SYS4_GC") != nullptr;
+    if (gc_enabled && (insn_count & 0x1fff) == 0 && heap.size() > 65536 && call_stack.size() < 200) gc();
     if (insn_limit > 0 && insn_count >= insn_limit) {
         halted = true;
         last_error = "instruction limit reached";
@@ -991,7 +1003,8 @@ void Vm::request_tick_wait() {}
 // ---------------------------------------------------------------- instruction interpreter
 void Vm::execute_op(uint16_t opcode) {
     auto arg = [&](int n) { return arg_at(ain.code, ip, n); };
-    auto adv = [&]() { ip += 2 + (int64_t)kOpNargs[opcode < kOpCount ? opcode : 0] * 4; };
+    auto owidth = [&]() -> int64_t { return 2 + (int64_t)op_nargs(opcode) * 4; };
+    auto adv = [&]() { ip += owidth(); };
     bool jumped = false;
     // Optional instruction trace for a PC range: VG_VM_TRACE="lo-hi" (or "lo-hi,lo2-hi2")
     int64_t dbg_pc = ip;
@@ -1125,7 +1138,9 @@ void Vm::execute_op(uint16_t opcode) {
             break;
         }
         case OP_NEW: {
-            int32_t s = create_struct(pop());
+            // AIN v11+: NEW carries (struct type, ctor func or -1) as operands;
+            // before v11 the struct number is popped from the stack.
+            int32_t s = create_struct(ain.version >= 11 ? arg(0) : pop());
             push(s);
             break;
         }
@@ -1158,19 +1173,39 @@ void Vm::execute_op(uint16_t opcode) {
         // control flow
         case OP_CALLFUNC: {
             int32_t fno = arg(0);
-            function_call(fno, ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            function_call(fno, ip + owidth());
             jumped = true;
             break;
         }
         case OP_CALLFUNC2: {
             pop();  // function type
             int32_t fno = pop();
-            function_call(fno, ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            function_call(fno, ip + owidth());
             jumped = true;
             break;
         }
         case OP_CALLMETHOD: {
             int32_t fno = arg(0);
+            if (ain.version >= 11) {
+                // AIN v11+ convention: CALLMETHOD <nargs>, stack is
+                // [struct_page, function_index, arg0 .. argN-1].
+                int nargs = arg(0);
+                if (nargs < 0) nargs = 0;
+                if (nargs > (int)stack.size()) nargs = (int)stack.size();
+                std::vector<int32_t> a((size_t)nargs);
+                for (int i = nargs - 1; i >= 0; i--) a[(size_t)i] = pop();
+                fno = stack.empty() ? -1 : pop();
+                if (fno < 0 || fno >= (int32_t)ain.funcs.size()) {
+                    if (last_error.empty())
+                        last_error = "CALLMETHOD bad fno=" + std::to_string(fno) + " nargs=" + std::to_string(nargs) + " at " +
+                                     std::to_string(ip) + " in " + cur_func_name();
+                    for (int i = 0; i < nargs; i++) push(a[(size_t)i]);
+                    jumped = true;  // halt below via no-progress? keep PC advancing to avoid loop
+                    ip += owidth();
+                    break;
+                }
+                for (int i = 0; i < nargs; i++) push(a[(size_t)i]);
+            }
             uint32_t call_pc = (uint32_t)ip;
             std::string caller = cur_func_name();
             {
@@ -1211,7 +1246,7 @@ void Vm::execute_op(uint16_t opcode) {
                     std::fprintf(stderr, "\n");
                 }
             }
-            function_call(fno, ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            function_call(fno, ip + owidth());
             int32_t struct_pg = pop();
             if (!page(struct_pg) && last_error.empty()) {
                 last_error = "CALLMETHOD invalid this=" + std::to_string(struct_pg) + " fno=" + std::to_string(fno) + " at " + std::to_string(call_pc) +
@@ -1262,7 +1297,7 @@ void Vm::execute_op(uint16_t opcode) {
             push(idx);
             push((int32_t)ain.messages.size());
             push(new_string_slot(idx >= 0 && idx < (int32_t)ain.messages.size() ? ain.messages[idx] : std::string()));
-            function_call(ain.msgf, ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            function_call(ain.msgf, ip + owidth());
             jumped = true;
             break;
         }
@@ -1280,7 +1315,7 @@ void Vm::execute_op(uint16_t opcode) {
         case OP_SWITCH: {
             int32_t val = pop();
             int32_t no = arg(0);
-            int64_t next = ip + 2 + (int64_t)kOpNargs[opcode] * 4;
+            int64_t next = ip + owidth();
             ip = next;
             jumped = true;
             if (no >= 0 && no < (int32_t)ain.switches.size()) {
@@ -1295,7 +1330,7 @@ void Vm::execute_op(uint16_t opcode) {
             int32_t slot = pop();
             std::string v = str(slot);
             int32_t no = arg(0);
-            int64_t next = ip + 2 + (int64_t)kOpNargs[opcode] * 4;
+            int64_t next = ip + owidth();
             ip = next;
             jumped = true;
             if (no >= 0 && no < (int32_t)ain.switches.size()) {
@@ -1842,7 +1877,7 @@ void Vm::execute_op(uint16_t opcode) {
             break;
         case OP_SH_STRUCTREF_CALLMETHOD_NO_PARAM: {
             int32_t memb = member_get(arg(0));
-            function_call(arg(1), ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            function_call(arg(1), ip + owidth());
             if (!call_stack.empty()) call_stack.back().struct_page = memb;
             jumped = true;
             break;
@@ -1869,7 +1904,7 @@ void Vm::execute_op(uint16_t opcode) {
         case OP_SH_STRUCTREF2_CALLMETHOD_NO_PARAM: {
             Page* p0 = page(member_get(arg(0)));
             int32_t m2 = p0 && arg(1) < (int32_t)p0->v.size() ? p0->v[arg(1)] : 0;
-            function_call(arg(2), ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            function_call(arg(2), ip + owidth());
             if (!call_stack.empty()) call_stack.back().struct_page = m2;
             jumped = true;
             break;
@@ -1890,7 +1925,7 @@ void Vm::execute_op(uint16_t opcode) {
             break;
         case OP_THISCALLMETHOD_NOPARAM: {
             int32_t this_page = struct_slot();
-            function_call(arg(0), ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            function_call(arg(0), ip + owidth());
             if (!call_stack.empty()) call_stack.back().struct_page = this_page;
             jumped = true;
             break;
@@ -2251,7 +2286,7 @@ void Vm::execute_op(uint16_t opcode) {
         }
     }
     if (dbg_on) {
-        int n = opcode < kOpCount ? kOpNargs[opcode] : 0;
+        int n = op_nargs(opcode);
         std::fprintf(stderr, "[vm] pc=%lld op=%04x", (long long)dbg_pc, opcode);
         for (int k = 0; k < n; k++) std::fprintf(stderr, " %d", arg_at(ain.code, dbg_pc, k));
         std::fprintf(stderr, " | stack(%zu)=", stack.size());

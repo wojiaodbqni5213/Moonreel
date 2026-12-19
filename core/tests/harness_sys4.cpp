@@ -21,6 +21,7 @@
 #include "vgemu/engine.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/sys4.h"
+#include "vgemu/zip.h"
 #include "vgemu/sys4_internal.h"
 
 #ifdef _WIN32
@@ -181,19 +182,56 @@ static int cmd_probe(const std::string& dir) {
 static bool load_ain_from_dir(const std::string& dir, Ain& a, std::string& name, std::string& enc, std::string* err) {
     std::vector<DirEntry> ents;
     if (!list_dir_utf8(dir, ents)) { if (err) *err = "cannot list dir"; return false; }
+    // Collect candidates, honouring CodeName from AliceStart.ini / System40.ini first.
+    std::vector<std::string> names;
     for (const auto& e : ents) {
         if (e.is_dir) continue;
         std::string low = e.name;
         for (char& c : low) c = (char)std::tolower((unsigned char)c);
         if (low.size() < 5 || low.compare(low.size() - 4, 4, ".ain") != 0) continue;
         if (low.find("back") != std::string::npos || low.find("beifen") != std::string::npos) continue;
+        names.push_back(e.name);
+    }
+    std::string pref;
+    for (const char* want : {"system40.ini", "alicestart.ini"}) {
+        for (const auto& e : ents) {
+            if (e.is_dir) continue;
+            std::string low = e.name;
+            for (char& c : low) c = (char)std::tolower((unsigned char)c);
+            if (low != want) continue;
+            std::vector<uint8_t> raw;
+            if (!read_file_utf8(dir + "/" + e.name, raw)) continue;
+            std::string txt((const char*)raw.data(), raw.size());
+            size_t pos = 0;
+            while (pos < txt.size()) {
+                size_t nl = txt.find_first_of("\r\n", pos);
+                std::string line = txt.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                pos = nl == std::string::npos ? txt.size() : nl + 1;
+                size_t eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                std::string key = line.substr(0, eq);
+                while (!key.empty() && (key.front() == ' ' || key.front() == '\t')) key.erase(key.begin());
+                while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+                for (char& c : key) c = (char)std::tolower((unsigned char)c);
+                if (key != "codename") continue;
+                std::string val = line.substr(eq + 1);
+                while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
+                while (!val.empty() && (val.back() == ' ' || val.back() == '\t' || val.back() == '\r')) val.pop_back();
+                if (val.size() >= 2 && val.front() == '"' && val.back() == '"') val = val.substr(1, val.size() - 2);
+                if (!val.empty()) pref = is_valid_utf8(val) ? val : sys4_to_utf8(val, "cp932");
+            }
+        }
+        if (!pref.empty()) break;
+    }
+    if (!pref.empty()) names.insert(names.begin(), pref);
+    for (const auto& nm : names) {
         std::vector<uint8_t> raw, plain;
-        if (!read_file_utf8(dir + "/" + e.name, raw)) continue;
+        if (!read_file_utf8(dir + "/" + nm, raw)) continue;
         if (!ain_decode_container(raw, plain, nullptr)) continue;
         Ain tmp;
         if (ain_parse(plain, tmp, nullptr) || !tmp.code.empty()) {
             a = std::move(tmp);
-            name = e.name;
+            name = nm;
             enc = ain_detect_encoding(a);
             return true;
         }
@@ -236,6 +274,7 @@ static int cmd_disasm(const std::string& dir, const std::string& sub, int max_fu
             uint16_t op = 0;
             std::memcpy(&op, a.code.data() + pc, 2);
             int n = op < kOpCount ? kOpNargs[op] : 0;
+            if (a.version >= 11) { if (op == OP_CALLHLL) n = 3; else if (op == OP_NEW) n = 2; else if (op == OP_S_MOD || op == OP_OBJSWAP || op == OP_DG_STR_TO_METHOD) n = 1; }
             std::printf("  %6u: op=%04x n=%d", pc, op, n);
             for (int k = 0; k < n && k < 4; k++) {
                 int32_t x = hin_arg(a.code, pc, k);
@@ -514,8 +553,11 @@ static int cmd_run(const std::string& dir, int argc, char** argv) {
             std::string tx = sp.text;
             for (char& ch : tx) if ((unsigned char)ch < 0x20) ch = '?';
             if (tx.size() > 28) tx = tx.substr(0, 28) + "...";
-            std::printf("sp id=%d exists=%d show=%d z=%d pos=%d,%d %dx%d cg=%d img=%d txt=\"%s\"\n", sp.id, (int)sp.exists, (int)sp.show, sp.z,
-                        sp.x, sp.y, sp.w, sp.h, sp.cg_no, sp.img ? (int)sp.img->width : 0, tx.c_str());
+            int tnz = 0;
+            if (sp.text_img) for (size_t ti = 3; ti < sp.text_img->bgra.size(); ti += 4) if (sp.text_img->bgra[ti]) tnz++;
+            std::printf("sp id=%d exists=%d show=%d z=%d pos=%d,%d %dx%d cg=%d img=%d txt=\"%s\" timg=%dx%d tnz=%d tpos=%d,%d\n", sp.id, (int)sp.exists, (int)sp.show, sp.z,
+                        sp.x, sp.y, sp.w, sp.h, sp.cg_no, sp.img ? (int)sp.img->width : 0, tx.c_str(),
+                        sp.text_img ? sp.text_img->width : 0, sp.text_img ? sp.text_img->height : 0, tnz, sp.text_pos_x, sp.text_pos_y);
         }
     }
     std::printf("--- HLL calls (top %d) ---\n%s", maxhll, eng.trace_summary(maxhll).c_str());

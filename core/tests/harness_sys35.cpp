@@ -8,6 +8,7 @@
 // Usage:
 //   harness_sys35 <game-dir> [--frames=N] [--auto] [--shot=PATH] [--shot-at=N:PATH]
 //                  [--click=N:X:Y] [--log] [--sleep=MS]
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -225,6 +226,11 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int, std::string>> shot_at;
     struct Click { int frame, x, y; };
     std::vector<Click> clicks;
+    struct SchedTest { int frame, order; std::string which; };
+    std::vector<SchedTest> tests;
+    std::vector<std::pair<int, std::string>> text_at;
+    std::string audio_wav_path;
+    int test_order = 0;
     for (int i = 2; i < argc; i++) {
         std::string a = arg(i);
         if (a.rfind("--frames=", 0) == 0) frames = atoi(a.c_str() + 9);
@@ -243,8 +249,23 @@ int main(int argc, char** argv) {
         } else if (a.rfind("--click=", 0) == 0) {
             int f = 0, x = 0, y = 0;
             if (sscanf(a.c_str() + 8, "%d:%d:%d", &f, &x, &y) == 3) clicks.push_back({f, x, y});
+        } else if (a.rfind("--test=", 0) == 0) {
+            std::string v = a.substr(7);
+            int f = 0;
+            size_t at = v.rfind('@');
+            if (at != std::string::npos) { f = atoi(v.c_str() + at + 1); v = v.substr(0, at); }
+            tests.push_back({f, test_order++, v});
+        } else if (a.rfind("--text=", 0) == 0) {
+            text_at.emplace_back(0, a.substr(7));
+        } else if (a.rfind("--text-at=", 0) == 0) {
+            std::string v = a.substr(10);
+            size_t c = v.find(':');
+            if (c != std::string::npos) text_at.emplace_back(atoi(v.substr(0, c).c_str()), v.substr(c + 1));
+        } else if (a.rfind("--audio-wav=", 0) == 0) {
+            audio_wav_path = a.substr(12);
         }
     }
+    std::sort(tests.begin(), tests.end(), [](const SchedTest& a, const SchedTest& b) { return a.frame != b.frame ? a.frame < b.frame : a.order < b.order; });
     if (std::getenv("VG_AUTO")) autoclk = true;
     if (std::getenv("VG_FRAMES")) frames = std::atoi(std::getenv("VG_FRAMES"));
     auto to_utf8_arg = [](const std::string& s) { return s; };
@@ -309,7 +330,18 @@ int main(int argc, char** argv) {
     int distinct = 0;
     uint64_t last_hash = 0;
     int nonblack_frames = 0;
+    long long aud_chunks = 0, aud_frames = 0, aud_nonzero_frames = 0, aud_peak = 0;
+    std::vector<int16_t> aud_capture;
     for (int f = 0; f < frames && !engine.exited(); f++) {
+        for (auto& t : tests) {
+            if (t.frame == f) {
+                std::string r = engine.s3_selftest(t.which);
+                std::printf("[selftest] f=%d %s -> %s\n", f, t.which.c_str(), r.c_str());
+            }
+        }
+        for (auto& tt : text_at) {
+            if (tt.first == f) engine.set_text_input(tt.second);
+        }
         for (auto& c : clicks) {
             if (c.frame == f) {
                 engine.set_pointer(c.x, c.y);
@@ -317,6 +349,21 @@ int main(int argc, char** argv) {
             }
         }
         bool ok = engine.step(frame, audio);
+        if (audio.sample_rate > 0 && !audio.pcm.empty()) {
+            aud_chunks++;
+            aud_frames += (long long)(audio.pcm.size() / (size_t)(audio.channels > 0 ? audio.channels : 1));
+            bool nz = false;
+            for (int16_t v : audio.pcm) {
+                int a = v < 0 ? -(int)v : (int)v;
+                if (a > aud_peak) aud_peak = a;
+                if (a) nz = true;
+            }
+            if (nz) aud_nonzero_frames++;
+            if (!audio_wav_path.empty() && audio.sample_rate == 44100 && audio.channels == 2 &&
+                aud_capture.size() < (size_t)44100 * 2 * 2 * 60) {  // cap 60 s
+                aud_capture.insert(aud_capture.end(), audio.pcm.begin(), audio.pcm.end());
+            }
+        }
         if (ok) {
             have_frame = true;
             uint64_t h = 1469598103934665603ull;
@@ -344,6 +391,24 @@ int main(int argc, char** argv) {
         if (write_png_rgba(shot_path, frame)) std::printf("[sys35] shot -> %s\n", shot_path.c_str());
     }
     print_stats(engine);
+    std::printf("[sys35] audio: chunks=%lld frames=%lld nonzero_chunks=%lld peak=%d captured_samples=%d\n",
+                aud_chunks, aud_frames, aud_nonzero_frames, (int)aud_peak, (int)aud_capture.size());
+    if (!audio_wav_path.empty() && !aud_capture.empty()) {
+        // write 16-bit stereo 44100 Hz RIFF/WAVE
+        uint32_t data_bytes = (uint32_t)(aud_capture.size() * 2);
+        FILE* wf = open_file_utf8(audio_wav_path, "wb");
+        if (wf) {
+            auto w32 = [&](uint32_t v) { uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)}; fwrite(b, 1, 4, wf); };
+            auto w16 = [&](uint16_t v) { uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)}; fwrite(b, 1, 2, wf); };
+            fwrite("RIFF", 1, 4, wf); w32(36 + data_bytes); fwrite("WAVE", 1, 4, wf);
+            fwrite("fmt ", 1, 4, wf); w32(16); w16(1); w16(2); w32(44100); w32(44100 * 4); w16(4); w16(16);
+            fwrite("data", 1, 4, wf); w32(data_bytes);
+            fwrite(aud_capture.data(), 1, data_bytes, wf);
+            fclose(wf);
+            std::printf("[sys35] audio wav -> %s (%u bytes PCM, %.2f s)\n", audio_wav_path.c_str(), data_bytes,
+                        (double)(aud_capture.size() / 2) / 44100.0);
+        }
+    }
     if (const char* hist = std::getenv("VG_SYS35_HIST")) {
         int hn = 120;
         if (hist[0] >= '0' && hist[0] <= '9') hn = atoi(hist);
@@ -368,6 +433,10 @@ int main(int argc, char** argv) {
             std::fprintf(fp, "frames=%d\ndistinct=%d\nnonblack_frames=%d\nexited=%d\n", frames, distinct, nonblack_frames,
                          engine.exited() ? 1 : 0);
             std::fprintf(fp, "last_error=%s\n", engine.last_error().c_str());
+            std::fprintf(fp, "audio_chunks=%lld\naudio_frames=%lld\naudio_nonzero_chunks=%lld\naudio_peak=%lld\n",
+                         aud_chunks, aud_frames, aud_nonzero_frames, aud_peak);
+            std::string extra = engine.audio_stats_text() + engine.sact_stats_text();
+            std::fwrite(extra.data(), 1, extra.size(), fp);
             std::fclose(fp);
             std::printf("[sys35] stats written -> %s\n", stats_out.c_str());
         }

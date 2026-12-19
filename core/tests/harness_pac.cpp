@@ -1,0 +1,216 @@
+// Standalone CRYSTALiA PAC harness. It never modifies a source game directory.
+// Usage: harness_pac --root DIR [--frames N] [--auto] [--shot FRAME:PATH] [--audit]
+//        harness_pac --self-test
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include "vgemu/fsutil.h"
+#include "vgemu/pac_engine.h"
+
+using namespace vgemu;
+
+namespace {
+
+void put_be32(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back((uint8_t)(v >> 24)); b.push_back((uint8_t)(v >> 16));
+    b.push_back((uint8_t)(v >> 8)); b.push_back((uint8_t)v);
+}
+uint32_t crc_step(uint32_t crc, const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(0 - (crc & 1)));
+    }
+    return crc;
+}
+void chunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data, size_t n) {
+    put_be32(out, (uint32_t)n); size_t start = out.size();
+    out.insert(out.end(), type, type + 4); if (n) out.insert(out.end(), data, data + n);
+    put_be32(out, crc_step(0xffffffffu, out.data() + start, out.size() - start) ^ 0xffffffffu);
+}
+bool write_png(const std::string& path, const Frame& f) {
+    if (f.width <= 0 || f.height <= 0 || f.rgba.size() < (size_t)f.width * f.height * 4) return false;
+    std::vector<uint8_t> raw; raw.reserve((size_t)f.height * ((size_t)f.width * 3 + 1));
+    for (int y = 0; y < f.height; ++y) {
+        raw.push_back(0);
+        for (int x = 0; x < f.width; ++x) {
+            const uint8_t* p = f.rgba.data() + ((size_t)y * f.width + x) * 4;
+            raw.push_back(p[0]); raw.push_back(p[1]); raw.push_back(p[2]);
+        }
+    }
+    std::vector<uint8_t> z = {0x78, 0x01};
+    for (size_t pos = 0; pos < raw.size();) {
+        const size_t n = std::min<size_t>(65535, raw.size() - pos); const bool last = pos + n == raw.size();
+        z.push_back(last ? 1 : 0); z.push_back((uint8_t)n); z.push_back((uint8_t)(n >> 8));
+        z.push_back((uint8_t)~n); z.push_back((uint8_t)(~n >> 8));
+        z.insert(z.end(), raw.begin() + pos, raw.begin() + pos + n); pos += n;
+    }
+    uint32_t a = 1, b = 0; for (uint8_t c : raw) { a = (a + c) % 65521; b = (b + a) % 65521; }
+    put_be32(z, (b << 16) | a);
+    std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', 13, 10, 26, 10}, ihdr;
+    put_be32(ihdr, (uint32_t)f.width); put_be32(ihdr, (uint32_t)f.height);
+    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
+    chunk(out, "IHDR", ihdr.data(), ihdr.size()); chunk(out, "IDAT", z.data(), z.size()); chunk(out, "IEND", nullptr, 0);
+    return write_file_utf8(path, out.data(), out.size());
+}
+bool parse_shot(const std::string& s, int& frame, std::string& path) {
+    const size_t colon = s.find(':'); if (colon == std::string::npos) return false;
+    char* end = nullptr; long n = std::strtol(s.substr(0, colon).c_str(), &end, 10);
+    if (!end || *end || n < 0 || n > 1000000) return false;
+    frame = (int)n; path = s.substr(colon + 1); return !path.empty();
+}
+int self_test() {
+    const std::string base = "G:/VGEmuTmp/build_pac4/selftest/base.pac";
+    const std::string patch = "G:/VGEmuTmp/build_pac4/selftest/patch.pac";
+    const std::string dir = "G:/VGEmuTmp/build_pac4/selftest";
+    if (!ensure_dir_utf8(dir)) return 2;
+    auto make_pac = [](const std::string& path, const std::string& name, const std::string& payload) {
+        std::vector<uint8_t> b(0x804 + 40, 0); std::memcpy(b.data(), "PAC ", 4);
+        b[8] = 1; std::memcpy(b.data() + 0x804, name.c_str(), std::min<size_t>(31, name.size()));
+        const uint32_t size = (uint32_t)payload.size(), off = (uint32_t)b.size();
+        std::memcpy(b.data() + 0x824, &size, 4); std::memcpy(b.data() + 0x828, &off, 4);
+        b.insert(b.end(), payload.begin(), payload.end()); return write_file_utf8(path, b.data(), b.size());
+    };
+    if (!make_pac(base, "A.DAT", "base") || !make_pac(patch, "A.DAT", "patch")) return 3;
+    auto a = std::make_shared<PacArchive>(), p = std::make_shared<PacArchive>();
+    std::string err;
+    if (!a->open(base, &err) || !p->open(patch, &err) || a->find("a.dat") != 0) { std::cerr << err << "\n"; return 4; }
+    std::vector<uint8_t> bytes;
+    if (!p->read(0, bytes) || std::string(bytes.begin(), bytes.end()) != "patch") return 5;
+    OverlaySource overlay;
+    auto add = [&](const std::shared_ptr<PacArchive>& arc, const std::string& name, int priority) {
+        std::vector<OverlayEntry> es;
+        for (size_t i = 0; i < arc->entries().size(); ++i) {
+            OverlayEntry e; e.path = arc->entries()[i].name; e.size = arc->entries()[i].size;
+            e.read = [arc, i](std::vector<uint8_t>& out) { return arc->read(i, out); }; es.push_back(std::move(e));
+        }
+        return overlay.add_entries(name, priority, std::move(es), &err);
+    };
+    if (!add(a, "original", 10) || !add(p, "patch", 20) || !overlay.read_file("a.dat", bytes) ||
+        std::string(bytes.begin(), bytes.end()) != "patch") return 6;
+    Image image; PacImageInfo meta; const uint8_t invalid[] = {'N', 'O', 'P', 'E'};
+    if (pac_pgd_decode(invalid, sizeof(invalid), image, &meta, nullptr)) return 7;
+    // One 1x1 method-3 BGR image compressed as a single literal run.
+    std::vector<uint8_t> pgd(0x28, 0);
+    std::memcpy(pgd.data(), "GE ", 3); pgd[12] = 1; pgd[16] = 1; pgd[28] = 3;
+    const uint8_t decoded[] = {0, 0, 24, 0, 1, 0, 1, 0, 1, 0x11, 0x22, 0x33};
+    std::vector<uint8_t> packed = {0, (uint8_t)sizeof(decoded)};
+    packed.insert(packed.end(), decoded, decoded + sizeof(decoded));
+    const uint32_t unpacked_size = (uint32_t)sizeof(decoded), packed_size = (uint32_t)packed.size();
+    std::memcpy(pgd.data() + 0x20, &unpacked_size, 4); std::memcpy(pgd.data() + 0x24, &packed_size, 4);
+    pgd.insert(pgd.end(), packed.begin(), packed.end());
+    if (!pac_pgd_decode(pgd.data(), pgd.size(), image, &meta, &err) || image.width != 1 || image.height != 1 ||
+        image.bgra.size() != 4 || image.bgra[0] != 0x11 || image.bgra[1] != 0x22 || image.bgra[2] != 0x33 || image.bgra[3] != 255) {
+        std::cerr << "PGD method 3 self-test failed: " << err << "\\n"; return 8;
+    }
+    std::cout << "PAC_SELF_TEST=PASS\n" << overlay.audit_text();
+    return 0;
+}
+
+}  // namespace
+
+int run_harness(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--self-test") return self_test();
+    std::string root, out_dir, shot_path; int frames = 180, shot_frame = -1; bool auto_click = false, audit = false;
+    std::vector<std::string> reads;
+    std::vector<std::pair<std::string, std::string>> images;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--root" && i + 1 < argc) root = argv[++i];
+        else if (arg == "--frames" && i + 1 < argc) frames = std::max(1, std::atoi(argv[++i]));
+        else if (arg == "--auto") auto_click = true;
+        else if (arg == "--audit") audit = true;
+        else if (arg == "--out" && i + 1 < argc) out_dir = argv[++i];
+        else if (arg == "--read" && i + 1 < argc) reads.push_back(argv[++i]);
+        else if (arg == "--image" && i + 1 < argc) {
+            const std::string v = argv[++i]; const size_t colon = v.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= v.size()) return 2;
+            images.emplace_back(v.substr(0, colon), v.substr(colon + 1));
+        } else if (arg == "--shot" && i + 1 < argc) { if (!parse_shot(argv[++i], shot_frame, shot_path)) return 2; }
+        else { std::cerr << "Usage: harness_pac --root DIR [--frames N] [--auto] [--shot FRAME:PATH] [--out DIR] [--read NAME] [--image NAME:PATH] [--audit] | --self-test\n"; return 2; }
+    }
+    if (root.empty()) { std::cerr << "--root required\n"; return 2; }
+    PacEngine engine; std::string err; GameSource src = make_dir_source(root);
+    const int probe = engine.probe(src); std::cout << "PROBE=" << probe << "\n";
+    if (!engine.start(src, &err)) { std::cerr << "START_FAIL=" << err << "\n"; return 3; }
+    std::cout << "START_OK archives=" << engine.stats().archives << " entries=" << engine.stats().archive_entries
+              << " patches=" << engine.stats().patch_archives << ":" << engine.stats().patch_entries
+              << " loosePatchDirs=" << engine.stats().loose_patch_files << " loosePatchEntries=" << engine.stats().loose_patch_entries
+              << " initial=" << engine.stats().initial_resource << "\n";
+    if (!out_dir.empty()) ensure_dir_utf8(out_dir);
+    if (!shot_path.empty() && !out_dir.empty() && shot_path.find(':') == std::string::npos) ensure_dir_utf8(out_dir);
+    for (const auto& name : reads) {
+        std::vector<uint8_t> data; OverlayReadProvenance provenance;
+        if (engine.read_resource(name, data, &provenance))
+            std::cout << "READ_OK path=" << name << " layer=" << provenance.layer << " priority=" << provenance.priority << " bytes=" << data.size() << "\n";
+        else std::cout << "READ_FAIL path=" << name << "\n";
+    }
+    for (const auto& item : images) {
+        Image image; PacImageInfo meta; OverlayReadProvenance provenance;
+        if (!engine.preview_image(item.first, image, &meta, &provenance)) {
+            std::cout << "IMAGE_FAIL path=" << item.first << "\n";
+            continue;
+        }
+        Frame img_frame; img_frame.width = image.width; img_frame.height = image.height;
+        img_frame.rgba.resize((size_t)image.width * (size_t)image.height * 4);
+        for (size_t p = 0; p < (size_t)image.width * (size_t)image.height; ++p) {
+            img_frame.rgba[p * 4] = image.bgra[p * 4 + 2];
+            img_frame.rgba[p * 4 + 1] = image.bgra[p * 4 + 1];
+            img_frame.rgba[p * 4 + 2] = image.bgra[p * 4];
+            img_frame.rgba[p * 4 + 3] = image.bgra[p * 4 + 3];
+        }
+        const std::filesystem::path parent = std::filesystem::u8path(item.second).parent_path();
+        if (!parent.empty()) ensure_dir_utf8(parent.u8string());
+        if (!write_png(item.second, img_frame)) { std::cout << "IMAGE_FAIL path=" << item.first << " reason=write\n"; continue; }
+        std::cout << "IMAGE_OK path=" << item.first << " layer=" << provenance.layer << " dimensions=" << image.width << "x" << image.height
+                  << " origin=" << meta.x << "," << meta.y << " method=" << meta.method
+                  << " incremental=" << (meta.incremental ? "yes" : "no") << " out=" << item.second << "\n";
+    }
+    Frame frame; AudioChunk audio; int shown = 0;
+    for (int i = 0; i < frames; ++i) {
+        if (auto_click && i % 45 == 44) { engine.input(0, true); engine.input(0, false); }
+        if (!engine.step(frame, audio)) break;
+        if (i == shot_frame) { engine.input(0, true); engine.input(0, false); }
+        if (!engine.step(frame, audio)) break;
+        if (frame.width > 0 && frame.height > 0) ++shown;
+        if (i == shot_frame) {
+            const std::string path = shot_path.find(':') == std::string::npos && !out_dir.empty() ? out_dir + "/" + shot_path : shot_path;
+            const std::filesystem::path parent = std::filesystem::u8path(path).parent_path();
+            if (!parent.empty()) ensure_dir_utf8(parent.u8string());
+            if (!write_png(path, frame)) std::cerr << "SHOT_FAIL=" << path << "\n";
+            else std::cout << "SHOT=" << path << " resource=" << engine.current_resource() << "\n";
+        }
+    }
+    std::cout << "FRAMES=" << shown << " current=" << engine.current_resource() << " images_ok=" << engine.stats().image_decoded
+              << " images_failed=" << engine.stats().image_failed << " scripts=" << engine.stats().scripts << " audio=" << engine.stats().audio << "\n";
+    std::cout << "ENGINE_LOG_BEGIN\n" << engine.log_text() << "ENGINE_LOG_END\n";
+    if (audit) std::cout << "OVERLAY_AUDIT_BEGIN\n" << engine.overlay_audit_text() << "OVERLAY_AUDIT_END\n";
+    return 0;
+}
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** wargv) {
+    std::vector<std::string> args; args.reserve((size_t)argc);
+    for (int i = 0; i < argc; ++i) {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        if (n <= 0) return 2;
+        std::string s((size_t)n - 1, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr); args.push_back(std::move(s));
+    }
+    std::vector<char*> argv; for (auto& s : args) argv.push_back(s.data());
+    return run_harness(argc, argv.data());
+}
+#else
+int main(int argc, char** argv) { return run_harness(argc, argv); }
+#endif

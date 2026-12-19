@@ -120,9 +120,26 @@ void draw_rect(Vm& vm, int dst, int dx, int dy, const Image* src, int sx, int sy
     }
 }
 
+// Priority of a CG archive file for overrides (higher wins):
+//   3: *Ex.afa / *Ex.ald        (Rance9 2.0 patch extra archives, Rance9CGEx / Rance9FlatEx)
+//   2: *追加*.afa / add / patch / chs / cn, Rance6 GA/GB/GZ (Chinese patch overlays over GM)
+//   1: base archives
+static int cg_archive_priority(const std::string& base_norm) {
+    std::string b = base_norm;
+    size_t sl = b.find_last_of('/');
+    if (sl != std::string::npos) b = b.substr(sl + 1);
+    auto has = [&](const char* x) { return b.find(x) != std::string::npos; };
+    if (has("ex.afa") || has("ex.ald") || has("_ex.") || has("cgex") || has("flatex")) return 3;
+    if (has("\xe8\xbf\xbd\xe5\x8a\xa0") /* UTF-8 追加 */ || has("add") || has("patch") || has("chs") || has("_cn")) return 2;
+    if (has("rance6ga") || has("rance6gb") || has("rance6gz")) return 2;  // patch overlay ALDs (GM is the renamed original)
+    return 1;
+}
+
 bool load_cg_by_number(Vm& vm, int cg_no, Image& out) {
     std::string err;
-    // AFA CG archives first
+    struct Cand { const Archive* ar; std::string base; int prio; };
+    std::vector<Cand> cands;
+    // AFA CG archives
     for (const auto& ar : vm.ars.archives) {
         if (ar.kind != 0) continue;
         std::string p = sys4_norm_name(ar.path);
@@ -130,32 +147,28 @@ bool load_cg_by_number(Vm& vm, int cg_no, Image& out) {
         std::string base = sl == std::string::npos ? p : p.substr(sl + 1);
         if (base.find("cg") == std::string::npos) continue;
         if (base.find("cgpact") != std::string::npos) continue;
-        std::vector<uint8_t> data;
-        if (vm.ars.read_afa_number(base, cg_no, data)) {
-            if (decode_sys4_image(data, out, &err)) return true;
-        }
+        cands.push_back({&ar, base, cg_archive_priority(base)});
     }
-    // CG ALD archives (e.g. *GA.ald /*GZ.ald)
+    // CG ALD archives (e.g. Rance6 *GA.ald / *GB.ald / *GM.ald / *GZ.ald)
     for (const auto& ar : vm.ars.archives) {
         if (ar.kind != 1) continue;
         std::string p = sys4_norm_name(ar.path);
         size_t sl = p.find_last_of('/');
         std::string base = sl == std::string::npos ? p : p.substr(sl + 1);
-        // heuristic: basename has "g?" near end (GA/GB/GM/GZ)
-        bool cg_ald = false;
-        if (base.size() >= 7) {
-            std::string tail = base.substr(base.size() - 7);  // "??.ald"
-            (void)tail;
-        }
-        if (base.find("ga.ald") != std::string::npos || base.find("gm.ald") != std::string::npos ||
-            base.find("gz.ald") != std::string::npos || base.find("gb.ald") != std::string::npos ||
-            base.find("cg.ald") != std::string::npos)
-            cg_ald = true;
+        bool cg_ald = base.find("ga.ald") != std::string::npos || base.find("gm.ald") != std::string::npos ||
+                      base.find("gz.ald") != std::string::npos || base.find("gb.ald") != std::string::npos ||
+                      base.find("cg.ald") != std::string::npos;
         if (!cg_ald) continue;
+        cands.push_back({&ar, base, cg_archive_priority(base)});
+    }
+    // Stable: higher priority (patch) first; original scan order within same priority.
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.prio > b.prio; });
+    for (const auto& c : cands) {
         std::vector<uint8_t> data;
-        if (vm.ars.read_ald_number(base, cg_no, data)) {
-            if (decode_sys4_image(data, out, &err)) return true;
-        }
+        bool got = false;
+        if (c.ar->kind == 0) got = vm.ars.read_afa_number(c.base, cg_no, data);
+        else got = vm.ars.read_ald_number(c.base, cg_no, data);
+        if (got && decode_sys4_image(data, out, &err)) return true;
     }
     return false;
 }
@@ -720,6 +733,7 @@ bool Vm::hll_impl(int libno, int fno) {
         if (fn == "SP_Create" || fn == "SP_CreatePixelOnly" || fn == "SP_CreateCustom") {
             int sp = A(0), w = fn == "SP_CreateCustom" ? 0 : A(1), h = fn == "SP_CreateCustom" ? 0 : A(2);
             auto& spr = g->sprites[sp];
+            spr = SpriteState();  // fresh state (drops stale text layer / cursor when a slot is reused)
             spr.id = sp; spr.exists = true; spr.show = true; spr.blend_rate = 255; spr.alpha = 255;
             if (w > 0 && h > 0) {
                 spr.img = std::make_shared<Image>();
@@ -732,7 +746,11 @@ bool Vm::hll_impl(int libno, int fno) {
                         spr.img->bgra[i * 4 + 2] = (uint8_t)r;
                         spr.img->bgra[i * 4 + 3] = (uint8_t)(a < 0 ? 255 : a);
                     }
+                    spr.img->has_alpha = a >= 0;
+                } else {
+                    // SP_CreatePixelOnly / SP_CreateCustom: transparent pixel surface
                     spr.img->has_alpha = true;
+                    spr.img->bgra.assign((size_t)w * h * 4, 0);
                 }
                 spr.w = w; spr.h = h;
             }
@@ -831,6 +849,159 @@ bool Vm::hll_impl(int libno, int fno) {
             ret_bool(true);
             return true;
         }
+        // ---------------- SACT2 / Stoat text drawing: SP_Text* ----------------
+        // Rance6/Rance7 draw dialogue and menu text character-by-character into
+        // pixel sprites with SP_TextDraw + sact_text_metrics_t. Text goes into a
+        // per-sprite RGBA text layer (SpriteState::text_img) composited by step().
+        if (fn == "SP_SetDrawMethod") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.draw_method = A(1); ret_int(1); return true; }
+        if (fn == "SP_GetDrawMethod") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].draw_method : 0); return true; }
+        if (fn == "SP_SetTextHome") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.text_home_x = A(1); sp.text_home_y = A(2); ret_int(1); return true; }
+        if (fn == "SP_SetTextLineSpace") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.text_line_space = A(1); ret_int(1); return true; }
+        if (fn == "SP_SetTextCharSpace") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.text_char_space = A(1); ret_int(1); return true; }
+        if (fn == "SP_SetTextPos") {
+            auto& sp = g->sprites[A(0)]; sp.exists = true;
+            if (sp.text_pos_y != A(2)) sp.text_line_height = 0;
+            sp.text_pos_x = A(1); sp.text_pos_y = A(2);
+            ret_int(1); return true;
+        }
+        if (fn == "SP_GetTextHomeX") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].text_home_x : 0); return true; }
+        if (fn == "SP_GetTextHomeY") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].text_home_y : 0); return true; }
+        if (fn == "SP_GetTextPosX") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].text_pos_x : 0); return true; }
+        if (fn == "SP_GetTextPosY") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].text_pos_y : 0); return true; }
+        if (fn == "SP_GetTextCharSpace") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].text_char_space : 0); return true; }
+        if (fn == "SP_GetTextLineSpace") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].text_line_space : 0); return true; }
+        if (fn == "SP_TextClear") {
+            auto it = g ? g->sprites.find(A(0)) : std::map<int, SpriteState>::iterator();
+            if (g && it != g->sprites.end()) it->second.text_img.reset();
+            ret_int(1); return true;
+        }
+        if (fn == "SP_TextHome") {
+            auto it = g ? g->sprites.find(A(0)) : std::map<int, SpriteState>::iterator();
+            if (g && it != g->sprites.end()) {
+                SpriteState& sp = it->second;
+                sp.text_pos_x = sp.text_home_x; sp.text_pos_y = sp.text_home_y; sp.text_line_height = A(1);
+            }
+            ret_int(1); return true;
+        }
+        if (fn == "SP_TextNewLine") {
+            auto it = g ? g->sprites.find(A(0)) : std::map<int, SpriteState>::iterator();
+            if (g && it != g->sprites.end()) {
+                SpriteState& sp = it->second;
+                int sz = A(1); if (!sz) sz = sp.text_line_height;
+                sp.text_pos_x = sp.text_home_x; sp.text_pos_y += sz + sp.text_line_space; sp.text_line_height = 0;
+            }
+            ret_int(1); return true;
+        }
+        if (fn == "SP_TextDraw") {
+            int spn = A(0);
+            auto it = g ? g->sprites.find(spn) : std::map<int, SpriteState>::iterator();
+            if (g && it != g->sprites.end()) {
+                SpriteState& spr = it->second;
+                std::string u8 = hargs.size() > 1 ? hutf8(1) : std::string();
+                Page* tm = hargs.size() > 2 ? hpage(2) : nullptr;
+                if (std::getenv("VG_SYS4_TEXTDBG")) {
+                    static int n = 0;
+                    if (n++ < 80) {
+                        std::fprintf(stderr, "[SP_TextDraw] sp=%d exists=%d show=%d z=%d br=%d a=%d pos=%d,%d wh=%dx%d raw(%zu)=%s tm=%zu", spn, (int)spr.exists, (int)spr.show, spr.z, spr.blend_rate, spr.alpha, spr.text_pos_x, spr.text_pos_y, spr.w, spr.h, hraw(1).size(), u8.c_str(), tm ? tm->v.size() : (size_t)0);
+                        if (tm && tm->v.size() >= 13) std::fprintf(stderr, " col=%d,%d,%d size=%d w=%d face=%d edge=%d,%d,%d,%d shcol=%d,%d,%d", tm->v[0], tm->v[1], tm->v[2], tm->v[3], tm->v[4], tm->v[5], tm->v[6], tm->v[7], tm->v[8], tm->v[9], tm->v[10], tm->v[11], tm->v[12]);
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+                if (spr.w > 0 && spr.h > 0 && !u8.empty()) {
+                    if (!spr.text_img || spr.text_img->width != spr.w || spr.text_img->height != spr.h) {
+                        spr.text_img = std::make_shared<Image>();
+                        spr.text_img->width = spr.w; spr.text_img->height = spr.h; spr.text_img->has_alpha = true;
+                        spr.text_img->bgra.assign((size_t)spr.w * spr.h * 4, 0);
+                    }
+                    Image& layer = *spr.text_img;
+                    int cr = 255, cg = 255, cb = 255, size = 16;
+                    int el = 0, eu = 0, er = 0, ed = 0, shr_ = 0, shg_ = 0, shb_ = 0;
+                    if (tm && tm->v.size() >= 13) {
+                        cr = std::clamp(tm->v[0], 0, 255); cg = std::clamp(tm->v[1], 0, 255); cb = std::clamp(tm->v[2], 0, 255);
+                        size = tm->v[3];
+                        el = std::clamp(tm->v[6], 0, 16); eu = std::clamp(tm->v[7], 0, 16);
+                        er = std::clamp(tm->v[8], 0, 16); ed = std::clamp(tm->v[9], 0, 16);
+                        shr_ = std::clamp(tm->v[10], 0, 255); shg_ = std::clamp(tm->v[11], 0, 255); shb_ = std::clamp(tm->v[12], 0, 255);
+                    } else if (tm && tm->v.size() >= 4) {
+                        cr = std::clamp(tm->v[0], 0, 255); cg = std::clamp(tm->v[1], 0, 255); cb = std::clamp(tm->v[2], 0, 255);
+                        size = tm->v[3];
+                    }
+                    if (size <= 0) size = 16;
+                    if (size > 200) size = 200;
+                    int px = spr.text_pos_x, py = spr.text_pos_y;
+                    auto cps = utf8_codepoints(u8);
+                    for (uint32_t cp : cps) {
+                        if (cp == '\n') {
+                            int lh = spr.text_line_height > 0 ? spr.text_line_height : size;
+                            px = spr.text_home_x; py += lh + spr.text_line_space; spr.text_line_height = 0;
+                            continue;
+                        }
+                        if (cp == '\r') continue;
+                        if (cp == '\t') { px += size; continue; }
+                        int adv = (cp < 0x80) ? size / 2 : size;
+                        if (cp == ' ' || cp == 0x3000) { px += adv + spr.text_char_space; continue; }
+                        SoftGlyph gl;
+                        bool ok = glyph && glyph(cp, size, gl) && gl.width > 0 && gl.height > 0;
+                        if (ok) {
+                            int gx = px - 2, gy = py - 2;  // glyph bitmaps carry 2px padding
+                            if (el || eu || er || ed) {
+                                for (int oy = -eu; oy <= ed; oy++)
+                                    for (int ox = -el; ox <= er; ox++) {
+                                        if (!ox && !oy) continue;
+                                        for (int yy = 0; yy < gl.height; yy++)
+                                            for (int xx = 0; xx < gl.width; xx++) {
+                                                uint8_t cov = gl.alpha[(size_t)yy * gl.width + xx];
+                                                if (cov) blend_px(layer, gx + xx + ox, gy + yy + oy, (uint8_t)shb_, (uint8_t)shg_, (uint8_t)shr_, cov);
+                                            }
+                                    }
+                            }
+                            for (int yy = 0; yy < gl.height; yy++)
+                                for (int xx = 0; xx < gl.width; xx++) {
+                                    uint8_t cov = gl.alpha[(size_t)yy * gl.width + xx];
+                                    if (cov) blend_px(layer, gx + xx, gy + yy, (uint8_t)cb, (uint8_t)cg, (uint8_t)cr, cov);
+                                }
+                            // Proportional advance from the glyph ink extent (the GDI bitmap
+                            // has a 2px padding; pen origin is at bitmap x=2). Fixed half-width
+                            // advance caused ASCII glyphs like m/O/w to be overlapped by the
+                            // following character.
+                            int maxx = -1;
+                            for (int yy = 0; yy < gl.height; yy++)
+                                for (int xx = 0; xx < gl.width; xx++)
+                                    if (gl.alpha[(size_t)yy * gl.width + xx] > 16 && xx > maxx) maxx = xx;
+                            int right_pen = maxx - 2 + 1;
+                            if (cp < 0x80) adv = std::max(size / 2, right_pen + 1);
+                            else adv = std::max(size, right_pen + 2);
+                        }
+                        px += adv + spr.text_char_space;
+                    }
+                    spr.text_pos_x = px;
+                    if (spr.text_line_height < size) spr.text_line_height = size;
+                }
+            }
+            ret_int(1);
+            return true;
+        }
+        if (fn == "SP_TextCopy") {
+            int dno = A(0), sno = A(1);
+            auto sit = g->sprites.find(sno);
+            auto& dsp = g->sprites[dno];
+            dsp.exists = true; dsp.id = dno; dsp.show = true; dsp.blend_rate = 255; dsp.alpha = 255;
+            if (sit != g->sprites.end()) {
+                const SpriteState& ssp = sit->second;
+                if (dsp.w <= 0) { dsp.w = std::max(1, ssp.w); dsp.h = std::max(1, ssp.h); }
+                if (ssp.text_img) dsp.text_img = std::make_shared<Image>(*ssp.text_img);
+                else dsp.text_img.reset();
+                dsp.text_home_x = ssp.text_home_x; dsp.text_home_y = ssp.text_home_y;
+                dsp.text_pos_x = ssp.text_pos_x; dsp.text_pos_y = ssp.text_pos_y;
+                dsp.text_char_space = ssp.text_char_space; dsp.text_line_space = ssp.text_line_space;
+                dsp.text_line_height = ssp.text_line_height;
+                ret_int(1);
+            } else {
+                ret_int(0);
+            }
+            return true;
+        }
+
         // CharSprite manager (Stoat engine): per-character text sprites. Each
         // handle maps to a GfxState sprite id 500000+handle; engine step()
         // rasterizes the glyph lazily with the injected glyph raster.

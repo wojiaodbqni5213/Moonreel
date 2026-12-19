@@ -139,6 +139,7 @@ private:
         int alpha = 255;
         bool fading_out = false;
         int fade_ms = 0, fade_acc = 0;
+        std::string stem;          // 源图路径（存档快照重建用）
     };
     // 新版立绘（PNG comment "pos,x,y,w,h" 给出画面绝对坐标；脸部差分独立 PNG 同坐标）
     struct FgSprite {
@@ -153,6 +154,11 @@ private:
         int alpha = 255;
         int fade_ms = 0, fade_acc = 0;
         Image hide1, hide2; int h1x = 0, h1y = 0, h2x = 0, h2y = 0; bool has_h1 = false, has_h2 = false; int hide_state = 0;
+        // 重建用描述（存档/读档 + 设置里切换服装 hadaka 时重新加载）
+        std::string dir;                       // 脚本 path 映射后的目录（带 / 结尾）
+        std::string file;                      // 原始 base file（未替换）
+        std::map<std::string, std::string> parts;  // face/ex01..04/hide01/hide02 的原始文件名
+        Image ex[4]; int exx[4] = {}, exy[4] = {}; bool has_ex[4] = {};  // ex02..ex04（ex01 保留兼容字段）
     };
     // ast 顶层 label 表的目标：block = 1-based 页号（top.arr 下标+1），label = 1-based 页内命令序号
     struct LabelTarget {
@@ -178,6 +184,9 @@ private:
         ClipRect state_a;   // clip_a：高亮/悬停态（select 选项高亮、按钮 hover）
         ClipRect state_c;   // clip_c：按下态（按钮 pressed）
         ClipRect state_d;   // clip_d：切换/禁用态
+        // 新版 csv 部件的附加属性（toggle / xslider / single / yesno 等）
+        std::string com;    // btn/obj/toggle/xslider/yslider/key/single ...
+        std::string p1, p2, p3, p4, def, key;
     };
     // font 表的文字样式（name01/adv01/select ...）
     struct UiFont {
@@ -247,6 +256,40 @@ private:
     bool build_mw_face(const MwFaceParam& p);  // 合成对话框头像（fa 主图+表情+facemask）
     std::string image_path(const Cmd& c) const;
     bool try_image(const std::string& rel, Image& out);
+    // ---- 新版 UI 覆盖层（标题其余按钮 / 存读档 / 履历 backlog / 菜单 / 设置 config / 是/否 对话框 / Extra） ----
+    bool make_fg_sprite(const std::string& dir, const std::string& file,
+                        const std::map<std::string, std::string>& parts, int fade_ms, FgSprite& out);
+    void reload_fg_hadaka();                       // 设置里切换服装后重载当前立绘主体（hide01/hide02）
+    int cfg_get(const std::string& k) const;       // 设置值（0..100 / 枚举）
+    void cfg_set(const std::string& k, int v);
+    void cfg_reset();
+    void apply_cfg_reset_to_fg() { reload_fg_hadaka(); }
+    const UiPart* overlay_hit(int x, int y) const;
+    const UiPart* hit_page_part(const std::map<std::string, UiPart>& parts, int x, int y, bool clickable_only) const;
+    void on_overlay_click();
+    void open_overlay(int which, int param = 0);
+    void close_overlay();
+    void after_overlay_action(int yesno_action);
+    void handle_overlay_input(int action, bool down);
+    void handle_yesno_click(const UiPart* hp);
+    void draw_new_overlay(Frame& frame);
+    void draw_config_page();
+    void draw_save_page(bool load_mode);
+    void draw_backlog_page();
+    void draw_menu_overlay();
+    void draw_extra_page();
+    void draw_yesno_overlay();
+    void draw_text_at(const std::string& text, const UiFont& f, int x, int y, int w, int max_lines, const char* font_key = nullptr);
+    const UiFont& font_or(const std::string& key, int def_size, uint32_t color = 0xffffff);
+    void draw_part_state(const UiPart& p, const std::string& key, bool selected, bool toggle_sel = false);
+    // 存档/读档
+    bool save_slot_write(int slot, const Frame* thumb);
+    bool save_slot_load(int slot);
+    bool save_slot_meta(int slot, std::string& meta);
+    void capture_thumb(Frame& out);
+    std::string save_dir_path() const;
+    void record_history();
+    void draw_history_entry(int idx, const UiPart& plate, int y);
     // 多卷 PFS（PC 版 root.pfs + root.pfs.000..004 / .010 / .011）：先查较新的附加卷，再查 root.pfs
     bool pfs_read(const std::string& name, std::vector<uint8_t>& out, std::string* err = nullptr) const;
     size_t pfs_total_entries() const;
@@ -351,6 +394,33 @@ private:
     std::map<int, BgLayer> bg_layers_;
     std::vector<FgSprite> fg_list_;
     std::map<std::string, UiPart> title_parts_;
+    // ---- 新版 UI 覆盖层 / 存档 / 设置 / 履历 ----
+    struct HistoryLine { std::string name, text; };
+    std::map<std::string, std::map<std::string, UiPart>> pages_;  // csv 表名 → 部件表（ui_save/ui_load/ui_config1..5/ui_backlog/ui_menu/ui_yesno/...）
+    std::map<std::string, int> cfg_;        // 设置项（effect/asicon/dlg_all/hadaka/mspeed/mw_alpha/master/bgm/voice...）
+    int ui_overlay_ = 0;                    // 0=无 1=LOAD 2=SAVE 3=CONFIG 4=BACKLOG 5=MENU 6=YESNO 7=EXTRA
+    int ui_page_ = 1;                       // 设置页 1..5
+    int save_page_ = 1;                     // 存读档页 1..11
+    bool save_from_title_ = false;          // 存读档界面从标题进入（关闭后回标题）
+    std::string overlay_hover_, overlay_press_;
+    bool overlay_drag_ = false;             // 正在拖动 xslider
+    std::string yesno_msg_;
+    int yesno_action_ = 0;                  // 1=退出游戏 2=回到标题
+    bool title_extra_ = false;              // 标题第二页（GALLERY：GRAPHIC/SCENE/MUSIC/BACK）
+    int extra_mode_ = 0;                    // EXTRA 覆盖层：1=CG 鉴赏 2=SCENE 3=MUSIC
+    int extra_sel_ = 0;
+    int extra_page_ = 1;                    // 鉴赏页（CG 1..7 / SCENE 1..5 / MUSIC）
+    std::vector<HistoryLine> history_;      // 对白履历（backlog）
+    int hist_scroll_ = 0;
+    bool ctrl_held_ = false;                // 按住 Ctrl 快进
+    std::vector<std::string> script_chain_; // 已加载脚本链（初始 + excall 追加），存档重建用
+    int save_seq_ = 0;                      // 最近一次存/读档编号（日志）
+    std::map<int, Image> save_thumbs_;      // 当前页存档缩略图缓存（slot → Image）
+    std::map<int, std::string> save_metas_; // 当前页存档元信息缓存
+    int save_cache_key_ = -1;               // 缓存键（overlay*1000+page）
+    void load_save_page_cache();
+    Frame pending_thumb_;                 // 打开 SAVE 界面时的游戏画面快照（缩略图用）
+    bool has_pending_thumb_ = false;
     bool title_active_ = false;
     int title_frames_ = 0, title_auto_frames_ = 0;
     std::string title_hover_, title_press_;

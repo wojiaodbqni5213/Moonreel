@@ -1,0 +1,254 @@
+// Synthetic TJS2/krkr host regressions. This harness uses no game directories or assets.
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "vgemu/krkr_host.h"
+#include "vgemu/kag_parser.h"
+
+using namespace vgemu;
+using namespace vgemu::tjs2;
+
+static int run_synthetic_tests() {
+    KrkrHost host;
+    std::string err;
+    if (!host.init(".", {}, &err)) {
+        std::fprintf(stderr, "FAIL host init: %s\n", err.c_str());
+        return 1;
+    }
+
+    Vm& vm = host.vm();
+    int passed = 0;
+    auto expect_equal = [&passed](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.size() < 3 || a[1].asString() != a[2].asString()) {
+            const std::string label = a.empty() ? "unnamed" : a[0].asString();
+            const std::string got = a.size() > 1 ? a[1].asString() : "<missing>";
+            const std::string want = a.size() > 2 ? a[2].asString() : "<missing>";
+            v.raise(label + ": expected [" + want + "], got [" + got + "]");
+        }
+        ++passed;
+        return Value::void_();
+    };
+    vm.set_global("expectEq", vm.make_native_value("expectEq", expect_equal));
+
+    const char* source = R"TJS(
+function check(label, actual, expected) { expectEq(label, actual, expected); }
+
+// Core builtins and UTF-8 indexing.
+var values = [];
+values.unshift(1);
+values.unshift(2, 3);
+check("Array.unshift", values.join(","), "2,3,1");
+values.push(4, 5);
+check("Array count/push", values.count, 5);
+check("Array find", values.find(4), 3);
+check("Array pop", values.pop(), 5);
+values.reverse();
+check("Array reverse", values.join(","), "4,1,3,2");
+values.shift();
+check("Array shift", values.join(","), "1,3,2");
+var dict = %[];
+dict.alpha = 7;
+dict["beta"] = 9;
+var dictCopy = %[];
+dictCopy.assign(dict);
+check("Dictionary properties/count", dict.alpha + dict.beta + dict.count, 18);
+dictCopy.erase("beta");
+check("Dictionary assign/erase", dictCopy.count + dictCopy.alpha, 8);
+check("String substring", "A中B".substring(1, 2), "中");
+check("String index", "A中B"[1], "中");
+check("String case/trim", " AbC ".trim().toUpperCase(), "ABC");
+check("String split", "a,b,c".split(",").join("/"), "a/b/c");
+check("Math", Math.max(2, 8), 8);
+var rng1 = new Math.RandomGenerator();
+var rng2 = new Math.RandomGenerator();
+rng1.randomize(123);
+rng2.randomize(123);
+check("RandomGenerator", rng1.random32(), rng2.random32());
+check("Date epoch", (new Date(0)).getTime(), 0);
+check("Date string", (new Date(0)).toString().length > 0, 1);
+check("RegExp", (new RegExp("ab", "i")).test("AB"), 1);
+var match = (new RegExp("(b)(c)")).exec("abcd");
+check("RegExp captures/index", match[1] + match[2] + match.index, "bc1");
+
+// Closures, this binding, inheritance, and super dispatch.
+function makeCounter(start) {
+    var n = start;
+    return function(step) { n += step; return n; };
+}
+var counter = makeCounter(4);
+check("closure 1", counter(3), 7);
+check("closure 2", counter(2), 9);
+class Parent {
+    var n = 2;
+    function value() { return n; }
+}
+class Child extends Parent {
+    function value() { return super.value() + 5; }
+}
+var child = new Child();
+check("super and this", child.value(), 7);
+
+// Getter/setter, with lookup, incontextof, and argument expansion.
+class Box {
+    var stored = 0;
+    property amount {
+        getter { return stored; }
+        setter(v) { stored = v; }
+    }
+}
+var box = new Box();
+box.amount = 12;
+check("getter/setter", box.amount, 12);
+with (dict) { alpha = alpha + 1; }
+check("with assignment", dict.alpha, 8);
+var methodContext = %[];
+methodContext.base = 10;
+var contextual = (function(v) { return this.base + v; } incontextof methodContext);
+check("incontextof", contextual(5), 15);
+function joinArgs(args*) { return args.join(":"); }
+check("variadic args", joinArgs(2, 4, 6), "2:4:6");
+var spread = [3, 5];
+check("array spread", joinArgs(spread*), "3:5");
+var forwarded;
+function captureForwarded(a, b) { forwarded = a + b; }
+function forwardCurrent(*) { captureForwarded(...); }
+forwardCurrent(9, 4);
+check("ellipsis omitted args", forwarded, 13);
+
+// catch/finally, rethrow, and exceptions thrown by a finally block.
+var caught = "", finalized = 0, rethrown = "";
+try { throw new Exception("synthetic"); }
+catch (e) { caught = e.message; }
+finally { finalized = finalized + 1; }
+check("catch exception", caught, "synthetic");
+check("finally", finalized, 1);
+try { try { throw "inner"; } catch (e) { throw e; } }
+catch (e) { rethrown = e; }
+check("rethrow", rethrown, "inner");
+try { try { } finally { throw "from finally"; } }
+catch (e) { rethrown = e; }
+check("finally throw", rethrown, "from finally");
+
+// Deferred Timer and AsyncTrigger callbacks must retain their owner context.
+class CallbackOwner {
+    var count = 0;
+    function onTimer() { count += 1; }
+    function onAsync() { count += 10; }
+    function onFunction() { count += 100; }
+}
+var owner = new CallbackOwner();
+var timer = new Timer("onTimer", owner);
+timer.setInterval(16);
+timer.start();
+var trigger = new AsyncTrigger("onAsync", owner);
+trigger.trigger();
+var ownerFunctionTimer = new Timer(function() { this.onFunction(); }, owner);
+ownerFunctionTimer.setInterval(16);
+ownerFunctionTimer.start();
+var holderTimer = new Timer(function() { this.hits += 1000; });
+holderTimer.setInterval(16);
+holderTimer.start();
+var callbackContext = %[];
+callbackContext.hits = 0;
+var boundAction = (function() { this.hits += 2000; } incontextof callbackContext);
+var boundTimer = new Timer(boundAction);
+boundTimer.setInterval(16);
+boundTimer.start();
+)TJS";
+
+    try {
+        vm.eval_script(source, "<synthetic-regressions>");
+
+        // KAGParser uses only a synthetic in-memory scenario; callbacks are TJS owner methods.
+        Value kag_owner = Value::object(vm.make_object("SyntheticKagOwner"));
+        vm.set_property(kag_owner, "onScenarioLoad", vm.make_native_value("onScenarioLoad", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+            Value count = v.get_property(tv, "loadCount");
+            v.set_property(tv, "loadCount", Value::integer(count.asInt() + 1));
+            return a.empty() ? Value::str("") : Value::str("*start\r\n[if exp=1]\r\n[mark value=ok]\r\n[else]\r\n[mark value=bad]\r\n[endif]\r\n[emb exp=2+3]");
+        }));
+        vm.set_property(kag_owner, "onLabel", vm.make_native_value("onLabel", [](Vm& v, const Value& tv, std::vector<Value>&) {
+            Value count = v.get_property(tv, "labelCount");
+            v.set_property(tv, "labelCount", Value::integer(count.asInt() + 1));
+            return Value::void_();
+        }));
+        KagParser parser(vm, kag_owner);
+        parser.load_scenario("synthetic.ks");
+        if (vm.get_property(kag_owner, "loadCount").asInt() != 1) {
+            std::fprintf(stderr, "FAIL KAG onScenarioLoad owner callback\n");
+            return 1;
+        }
+        ++passed;
+        Value first = parser.get_next_tag();
+        if (vm.get_property(first, "tagname").asString() == "r") first = parser.get_next_tag();
+        if (vm.get_property(kag_owner, "labelCount").asInt() != 1) {
+            std::fprintf(stderr, "FAIL KAG onLabel owner callback\n");
+            return 1;
+        }
+        ++passed;
+        if (!first.isObj() || vm.get_property(first, "tagname").asString() != "mark" ||
+            vm.get_property(first, "value").asString() != "ok") {
+            std::fprintf(stderr, "FAIL KAG condition/tag dispatch: tag=%s value=%s line=%s\n",
+                         vm.get_property(first, "tagname").asString().c_str(),
+                         vm.get_property(first, "value").asString().c_str(), parser.cur_line_str().c_str());
+            return 1;
+        }
+        ++passed;
+        Value saved = parser.store();
+        KagParser restored(vm, kag_owner);
+        restored.restore(saved);
+        if (restored.storage_name() != "synthetic.ks") {
+            std::fprintf(stderr, "FAIL KAG store/restore storage\n");
+            return 1;
+        }
+        Value embedded = restored.get_next_tag();
+        while (embedded.isObj() && vm.get_property(embedded, "tagname").asString() == "r") embedded = restored.get_next_tag();
+        if (!embedded.isObj() || vm.get_property(embedded, "tagname").asString() != "ch" ||
+            vm.get_property(embedded, "text").asString() != "5") {
+            std::fprintf(stderr, "FAIL KAG restore cursor: tag=%s text=%s line=%s pos=%d\n",
+                         vm.get_property(embedded, "tagname").asString().c_str(),
+                         vm.get_property(embedded, "text").asString().c_str(), restored.cur_line_str().c_str(), restored.cur_pos());
+            return 1;
+        }
+        ++passed;
+
+        host.tick(16);  // AsyncTrigger fires on the next frame; timers schedule their first interval.
+        host.tick(32);
+        Value owner = vm.get_global("owner");
+        Value count = vm.get_property(owner, "count");
+        if (count.asInt() != 111) {
+            std::fprintf(stderr, "FAIL deferred callback explicit owner context: expected 111, got %s\n%s", count.asString().c_str(), host.log_text().c_str());
+            return 1;
+        }
+        ++passed;
+        Value holder_timer = vm.get_global("holderTimer");
+        if (vm.get_property(holder_timer, "hits").asInt() != 1000) {
+            std::fprintf(stderr, "FAIL deferred callback holder context\n%s", host.log_text().c_str());
+            return 1;
+        }
+        ++passed;
+        Value callback_context = vm.get_global("callbackContext");
+        if (vm.get_property(callback_context, "hits").asInt() != 2000) {
+            std::fprintf(stderr, "FAIL deferred callback bound incontextof context: got=%s\n%s",
+                         vm.get_property(callback_context, "hits").asString().c_str(), host.log_text().c_str());
+            return 1;
+        }
+        ++passed;
+    } catch (const ThrowSignal& ts) {
+        std::fprintf(stderr, "FAIL TJS: %s\n%s", vm.last_error.c_str(), vm.stack_trace().c_str());
+        (void)ts;
+        return 1;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "FAIL C++: %s\n", ex.what());
+        return 1;
+    }
+
+    std::printf("PASS synthetic TJS2/krkr host regressions: %d checks\n", passed);
+    return 0;
+}
+
+#ifdef _WIN32
+int wmain() { return run_synthetic_tests(); }
+#else
+int main() { return run_synthetic_tests(); }
+#endif

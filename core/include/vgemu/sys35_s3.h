@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -58,6 +59,41 @@ struct S3Dri {
         if (o + 4 > file.size()) return {};
         int ss = file[o] | (file[o + 1] << 8);
         int es = file[o + 2] | (file[o + 3] << 8);
+        if (es <= ss) return {};
+        size_t start = (size_t)(ss - 1) * 256, size = (size_t)(es - ss) * 256;
+        if (start >= file.size()) return {};
+        if (start + size > file.size()) size = file.size() - start;
+        return std::vector<uint8_t>(file.begin() + start, file.begin() + start + size);
+    }
+};
+
+// Single-file DRI archive (AMUS.DAT = disk A): u16 link table + sector table, as used by the
+// System3 PCM players (load_amus_pcm / load_amse_pcm / load_awav_pcm in system3-sdl2).
+struct S3DriM {
+    std::vector<uint8_t> file;
+    std::vector<uint8_t> link;
+    bool loaded = false;
+    bool open(const std::string& filepath) {
+        loaded = false;
+        if (!read_file_utf8(filepath, file) || file.size() < 1024) return false;
+        int link_sector = file[0] | (file[1] << 8);
+        int data_sector = file[2] | (file[3] << 8);
+        if (link_sector <= 0 || data_sector <= link_sector) return false;
+        size_t off = (size_t)(link_sector - 1) * 256, len = (size_t)(data_sector - link_sector) * 256;
+        if (off + len > file.size()) return false;
+        link.assign(file.begin() + off, file.begin() + off + len);
+        loaded = true;
+        return true;
+    }
+    std::vector<uint8_t> load(int page) const {
+        if (!loaded || page < 1) return {};
+        size_t i = (size_t)(page - 1) * 2;
+        if (i + 1 >= link.size()) return {};
+        int disk = link[i], li = link[i + 1];
+        if (disk == 0 || disk == 0x1a || disk != 1) return {};
+        size_t o = (size_t)li * 2;
+        if (o + 4 > file.size()) return {};
+        int ss = file[o] | (file[o + 1] << 8), es = file[o + 2] | (file[o + 3] << 8);
         if (es <= ss) return {};
         size_t start = (size_t)(ss - 1) * 256, size = (size_t)(es - ss) * 256;
         if (start >= file.size()) return {};
@@ -135,13 +171,46 @@ struct Sys35S3 {
     int pcm_index = 0, pcm[256] = {};
     bool column = true;
     int mouse_sence = 16;
-    int cur_music = 0;
+    int current_music = 0;
     bool wait_keydown = true;
     bool show_push = true;
     int cg_flags = 7;
     long long cmds = 0, texts = 0, cg_loads = 0, cg_fail = 0, unknown = 0, sel_count = 0;
     std::string last_text;
     int last_cg_page = 0, last_cg_w = 0, last_cg_h = 0;
+
+    // ---- audio: BGM via bgm playlist (MP3/OGG/WAV), PCM via Y101..105 ----
+    std::vector<std::string> playlist;
+    int cd_track[100] = {};
+    int next_loop = 0;
+    std::string game_key;
+    S3DriM awav, amse, amus;
+    long long music_plays = 0, music_fails = 0, music_stops = 0, pcm_plays = 0, pcm_fails = 0;
+    long long decode_ok = 0, decode_fail = 0;
+    std::string last_music_file;
+    bool last_music_ok = false;
+
+    // ---- fade overlay (Y40..Y43), applied on capture ----
+    int fade_level = 0, fade_color = 0;
+    long long fade_outs = 0, fade_ins = 0, fade_frames = 0;
+
+    // ---- software cursor (Y72/Y73): 10 patterns of 32x32 (0=transparent, 1=shape, 2=outline) ----
+    uint8_t cursor_pat[10][34][34] = {};
+    bool cursor_valid[10] = {};
+    int cursor_index = 0;
+    long long cursor_loads = 0, cursor_selects = 0, cursor_drawn = 0;
+
+    // ---- Y27 text dialog ----
+    std::string dialog_buf;
+    bool dialog_active = false;
+    long long dialogs = 0, type_chars = 0, type_waits = 0;
+
+    // ---- verb-obj / menu stats + command usage histogram (patch coverage evidence) ----
+    long long verb_menus = 0, obj_menus = 0, menus_shown = 0;
+    std::map<int, int> y_used, z_used, s_used, cmd_used;
+    // pause gate for deterministic self-tests (harness main thread)
+    std::atomic<bool> pause_req{false};
+    std::atomic<bool> pause_ack{false};
 
     Sys35S3(Sys35Engine::Impl* impl, const std::string& r) : I(impl), root(r) { memset(vram, 0, sizeof(vram)); }
 
@@ -181,6 +250,7 @@ struct Sys35S3 {
         init_windows();
         init_text();
         load_captions();
+        audio_init();
         if (!page_jump(0, 2)) { logf("[s3] cannot load scenario page 0\n"); return false; }
         logf("[s3] init: ADISK pages=%d ACG=%d page0=%d bytes\n", (int)(adisk.link.size() / 2), acg.loaded ? 1 : 0,
              cur ? (int)cur->size() : 0);
@@ -249,6 +319,186 @@ struct Sys35S3 {
         caption_verb.clear(); caption_obj.clear();
         for (int i = 0; i < d1 && i < 128; i++) caption_verb.push_back(getline());
         for (int i = 0; i < d2 && i < 256; i++) caption_obj.push_back(getline());
+    }
+
+    // ---------------- audio init / music / pcm ----------------
+    void audio_init() {
+        playlist.clear();
+        for (int i = 0; i < 100; i++) cd_track[i] = 0;
+        game_key.clear();
+        std::string pl_path;  // relative to root
+        std::vector<uint8_t> raw;
+        if (read_file_utf8(root + "/system3.ini", raw)) {
+            std::string s((const char*)raw.data(), raw.size());
+            auto getval = [&](const char* key) -> std::string {
+                std::string k = key;
+                size_t p = 0;
+                while ((p = s.find(k, p)) != std::string::npos) {
+                    bool at_line_start = (p == 0 || s[p - 1] == '\n' || s[p - 1] == '\r' || s[p - 1] == ' ' || s[p - 1] == '\t');
+                    if (!at_line_start) { p += k.size(); continue; }
+                    size_t eq = s.find('=', p + k.size());
+                    if (eq == std::string::npos) break;
+                    std::string v = s.substr(eq + 1, s.find_first_of("\r\n", eq) - eq - 1);
+                    size_t a = v.find_first_not_of(" \t"), b = v.find_last_not_of(" \t");
+                    return a == std::string::npos ? std::string() : v.substr(a, b - a + 1);
+                }
+                return std::string();
+            };
+            game_key = getval("game");
+            pl_path = getval("playlist");
+            for (char& c : pl_path) if (c == '\\') c = '/';
+        }
+        if (!pl_path.empty()) {
+            std::vector<uint8_t> pdata;
+            if (read_file_utf8(root + "/" + pl_path, pdata)) {
+                std::string p((const char*)pdata.data(), pdata.size());
+                size_t pos = 0;
+                while (pos <= p.size()) {
+                    size_t e = p.find('\n', pos);
+                    if (e == std::string::npos) e = p.size();
+                    std::string line = p.substr(pos, e - pos);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    for (char& c : line) if (c == '\\') c = '/';
+                    playlist.push_back(line);
+                    if (e >= p.size()) break;
+                    pos = e + 1;
+                }
+                while (!playlist.empty() && playlist.back().empty()) playlist.pop_back();
+            }
+        }
+        // Sound-device CD playlist mapping (system3-sdl2 MAKO::select_sound(BGM_CD)): the CN builds
+        // ship system3.ini with playlist=bgm\playlist.txt and the bundled system3.exe plays CD audio
+        // through it, so enable the mapping at startup whenever a playlist is present.
+        if (!playlist.empty()) select_sound_cd();
+        awav.open(root + "/AWAV.DAT");
+        amse.open(root + "/AMSE.DAT");
+        amus.open(root + "/AMUS.DAT");
+        logf("[s3] audio_init: game=%s playlist entries=%d cd_track[1..4]=%d,%d,%d,%d AMUS=%d AMSE=%d AWAV=%d\n",
+             game_key.c_str(), (int)playlist.size(), cd_track[1], cd_track[2], cd_track[3], cd_track[4],
+             (int)amus.loaded, (int)amse.loaded, (int)awav.loaded);
+    }
+
+    void select_sound_cd() {
+        static const int tracks41[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 1};
+        static const int tracks42[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 1};
+        for (int i = 0; i < 100; i++) cd_track[i] = 0;
+        if (game_key == "rance41") { for (int i = 0; i < 18; i++) cd_track[i + 1] = tracks41[i]; }
+        else if (game_key == "rance42") { for (int i = 0; i < 19; i++) cd_track[i + 1] = tracks42[i]; }
+        else { for (int i = 1; i < 100; i++) cd_track[i] = i; }
+        logf("[s3] CD playlist mapping enabled for game '%s'\n", game_key.c_str());
+    }
+
+    bool cd_available() const { return !playlist.empty(); }
+
+    void stop_music() {
+        if (I->audio) I->audio->bgm_stop_all(0);
+        current_music = 0;
+        music_stops++;
+    }
+
+    void play_music(int page) {
+        if (current_music == page) return;
+        stop_music();
+        if (page <= 0) return;
+        int track = page < 100 ? cd_track[page] : 0;
+        bool ok = false;
+        if (track > 0 && cd_available()) {
+            if (track < (int)playlist.size() && !playlist[track].empty() && playlist[track][0] != '#') {
+                const std::string& rel = playlist[track];
+                last_music_file = rel;
+                int loop = next_loop;  // 0 = infinite
+                ok = I->audio && I->audio->bgm_play_file(page, root + "/" + rel, 0, 100, loop, rel);
+            }
+        }
+        last_music_ok = ok;
+        current_music = page;
+        next_loop = 0;
+        if (ok) { music_plays++; decode_ok++; if (I->audio) I->audio->note_decode(true); }
+        else {
+            music_fails++;
+            if (I->audio) I->audio->note_decode(false, "music page " + std::to_string(page) + " track " + std::to_string(track));
+        }
+        if (music_plays <= 80 || !ok)
+            logf("[s3] S play_music page=%d -> track=%d file='%s' -> %s\n", page, track, last_music_file.c_str(), ok ? "playing" : "FAILED(FM/AMUS not rendered)");
+    }
+
+    bool check_music() {
+        return I->audio && I->audio->bgm_playing();
+    }
+
+    // Y101..105 PCM: AMUS.DAT (4-bit MML PCM, optional "MP" header), AMSE.DAT (4-bit 8 kHz), AWAV.DAT (WAV)
+    static std::shared_ptr<S35Sound> s3_pcm_from_4bit(const std::vector<uint8_t>& data, size_t pos, bool zero_terminated, int freq, bool amse_style) {
+        auto snd = std::make_shared<S35Sound>();
+        snd->rate = freq > 0 ? freq : 8000;
+        snd->channels = 1;
+        snd->kind = "s3pcm4";
+        for (size_t i = pos; i < data.size(); i++) {
+            uint8_t b = data[i];
+            if (zero_terminated && b == 0) break;
+            int hi = b & 0xf0, lo = (b & 0x0f) << 4;
+            snd->pcm.push_back((int16_t)(((int)hi - 128) << 8));
+            snd->pcm.push_back((int16_t)(((int)lo - 128) << 8));
+        }
+        (void)amse_style;
+        return snd;
+    }
+
+    std::shared_ptr<S35Sound> load_s3_pcm(int page) {
+        std::string tag;
+        if (awav.loaded) {
+            auto data = awav.load(page);
+            if (!data.empty()) {
+                auto snd = std::make_shared<S35Sound>();
+                std::string err;
+                if (s35_decode_audio(data.data(), data.size(), *snd, &err)) { snd->kind = "s3awav"; return snd; }
+            }
+        }
+        if (amse.loaded) {
+            auto data = amse.load(page);
+            if (data.size() > 12) {
+                uint32_t size = (uint32_t)data[8] | ((uint32_t)data[9] << 8) | ((uint32_t)data[10] << 16) | ((uint32_t)data[11] << 24);
+                if (size > data.size()) size = (uint32_t)data.size();
+                if (size > 12) return s3_pcm_from_4bit(data, 12, false, 8000, true);
+            }
+        }
+        if (amus.loaded) {
+            auto data = amus.load(page);
+            if (!data.empty()) {
+                size_t pos = 0;
+                int freq = 8000;
+                if (data.size() >= 16 && data[0] == 'M' && data[1] == 'P' && data[2] == 100 && data[3] == 0) {
+                    freq = (data[4] | (data[5] << 8)) * 100;
+                    pos = 16;
+                }
+                if (freq > 0) return s3_pcm_from_4bit(data, pos, true, freq, false);
+            }
+        }
+        return nullptr;
+    }
+
+    void play_pcm(int page, int loops) {
+        if (!I->audio) return;
+        const int key = 30000;
+        auto snd = load_s3_pcm(page);
+        if (!snd || snd->pcm.empty()) {
+            pcm_fails++;
+            logf("[s3] Y103 play_pcm page=%d loops=%d -> no PCM data (AMUS/AMSE/AWAV)\n", page, loops);
+            return;
+        }
+        int loop_count = loops ? loops : 0;  // mako: loops ? loops : -1 (infinite)
+        I->audio->se_play(key, snd, loop_count, 0, 100);
+        pcm_plays++;
+        decode_ok++;
+        I->audio->note_decode(true);
+        if (pcm_plays <= 40) logf("[s3] Y103 play_pcm page=%d loops=%d -> playing (%d ms, %d Hz)\n", page, loops, snd->ms(), snd->rate);
+    }
+
+    void stop_pcm() {
+        if (I->audio) I->audio->se_stop(30000, 0);
+    }
+
+    bool check_pcm() {
+        return I->audio && I->audio->se_is_playing(30000);
     }
 
     // ---------------- scenario ----------------
@@ -516,25 +766,14 @@ struct Sys35S3 {
         if (cp >= 0x2000 && cp <= 0x206F) return false;
         return true;
     }
-    void draw_text(const std::string& raw, bool wait = false) {
-        (void)wait;
-        if (raw.empty()) return;
-        std::string utf = raw;
-        if (!is_valid_utf8(utf)) utf = SactState::decode_best(raw);
-        std::vector<uint32_t> codes;
-        for (uint32_t cp : utf8_codepoints(utf)) {
-            if (cp == '\n' || cp == '\r') continue;
-            codes.push_back(draw_hankaku ? hankaku_cp(cp) : zenkaku_cp(cp));
-        }
-        if (defining_menu) {
-            for (uint32_t cp : codes) pending_menu.push_back((char16_t)cp);
-            return;
-        }
+    void draw_codes_span(const std::vector<uint32_t>& codes, size_t from, size_t to) {
         int size = text_style.font_size > 0 ? text_style.font_size : 16;
         int screen = dest_screen;
         if (text_line_height < size) text_line_height = size;
         uint8_t color = (uint8_t)text_style.font_color;
-        for (uint32_t cp : codes) {
+        if (to > codes.size()) to = codes.size();
+        for (size_t i = from; i < to; i++) {
+            uint32_t cp = codes[i];
             if (cp >= 0xE000 && cp <= 0xEFFF) { text_pos_x += cp_is_wide(cp) ? size : size / 2; continue; }
             SoftGlyph gl;
             bool have = I->sact_glyph((uint32_t)cp, size, gl);
@@ -554,6 +793,32 @@ struct Sys35S3 {
             int adv = cp_is_wide(cp) ? size : size / 2;
             text_pos_x += adv;
         }
+    }
+    void draw_text(const std::string& raw, bool wait = false) {
+        if (raw.empty()) return;
+        std::string utf = raw;
+        if (!is_valid_utf8(utf)) utf = SactState::decode_best(raw);
+        std::vector<uint32_t> codes;
+        for (uint32_t cp : utf8_codepoints(utf)) {
+            if (cp == '\n' || cp == '\r') continue;
+            codes.push_back(draw_hankaku ? hankaku_cp(cp) : zenkaku_cp(cp));
+        }
+        if (defining_menu) {
+            for (uint32_t cp : codes) pending_menu.push_back((char16_t)cp);
+            return;
+        }
+        if (wait && !auto_on()) {
+            // Typewriter effect (NACT::draw_text in system3-sdl2): draw one character, then text_wait().
+            for (size_t i = 0; i < codes.size(); i++) {
+                draw_codes_span(codes, i, i + 1);
+                type_chars++;
+                type_waits++;
+                text_wait();
+            }
+        } else {
+            draw_codes_span(codes, 0, codes.size());
+            type_chars += (long long)codes.size();
+        }
         texts++;
         last_text = utf;
         if (I && (texts <= 200 || (texts % 50) == 0))
@@ -568,6 +833,7 @@ struct Sys35S3 {
     void reset_text_pos(int x, int y) { text_pos_x = text_origin_x = x; text_pos_y = y; text_line_height = 0; }
     void text_wait() {
         if (!text_wait_enb) return;
+        if (auto_on()) return;  // fast-forward in automated runs
         long long end = now() + text_wait_time;
         while (!I->quit) {
             if (get_key(false) && wait_keydown) break;
@@ -575,6 +841,152 @@ struct Sys35S3 {
             s3sleep(16);
         }
     }
+
+    // ---------------- fade overlay (Y40..Y43) ----------------
+    void fade_out(int duration_ms, bool white) {
+        if (fade_level != 0) return;  // already faded
+        fade_color = white ? 255 : 0;
+        fade_outs++;
+        logf("[s3] fade_out dur=%dms color=%s\n", duration_ms, white ? "white" : "black");
+        if (duration_ms <= 0) { fade_level = 255; return; }
+        long long start = now();
+        int level = 0;
+        while (level < 255 && !I->quit) {
+            s3sleep(16);
+            long long t = now() - start;
+            level = t >= duration_ms ? 255 : (int)(t * 255 / duration_ms);
+            fade_level = level;
+        }
+        fade_level = 255;
+        logf("[s3] fade_out complete (level=255)\n");
+    }
+    void fade_in(int duration_ms) {
+        if (fade_level == 0) return;
+        fade_ins++;
+        logf("[s3] fade_in dur=%dms\n", duration_ms);
+        if (duration_ms <= 0) { fade_level = 0; return; }
+        long long start = now();
+        int level = 255;
+        while (level > 0 && !I->quit) {
+            s3sleep(16);
+            long long t = now() - start;
+            level = t >= duration_ms ? 0 : (int)((duration_ms - t) * 255 / duration_ms);
+            fade_level = level;
+        }
+        fade_level = 0;
+        logf("[s3] fade_in complete (level=0)\n");
+    }
+
+    // ---------------- software cursor (Y72/Y73) ----------------
+    void load_cursor(int page) {
+        if (!I) return;
+        bool sv_valid = cg_dest_valid;
+        int sv_x = cg_dest_x, sv_y = cg_dest_y, sv_dest = dest_screen;
+        cg_dest_x = 0; cg_dest_y = 0; cg_dest_valid = true;
+        dest_screen = 1;  // SCREEN_BACK
+        load_cg(page, -1);
+        cg_dest_valid = sv_valid; cg_dest_x = sv_x; cg_dest_y = sv_y; dest_screen = sv_dest;
+        for (int i = 0; i < 10; i++) {
+            uint8_t pat[34][34];
+            memset(pat, 0, sizeof(pat));
+            for (int y = 0; y < 32; y++) {
+                for (int x = 0; x < 32; x++) {
+                    int px = (x >> 1) + 16 * i;
+                    pat[y + 1][x + 1] = (vram[1][y >> 1][px] & 0x0f) ? 1 : 0;
+                }
+            }
+            for (int y = 1; y <= 32; y++) {
+                for (int x = 1; x <= 32; x++) {
+                    if (pat[y][x] == 0 && (pat[y - 1][x] == 1 || pat[y + 1][x] == 1 || pat[y][x - 1] == 1 || pat[y][x + 1] == 1))
+                        pat[y][x] = 2;
+                }
+            }
+            memcpy(cursor_pat[i], pat, sizeof(pat));
+            cursor_valid[i] = true;
+        }
+        cursor_loads++;
+        logf("[s3] Y72 load_cursor page=%d -> 10 cursor patterns built\n", page);
+    }
+    void select_cursor(int idx) {
+        cursor_index = idx;
+        cursor_selects++;
+        logf("[s3] Y73 select_cursor index=%d (%s)\n", idx, (idx >= 1 && idx <= 10 && cursor_valid[idx - 1]) ? "custom" : "default");
+    }
+
+    // ---------------- Y27 text input dialog ----------------
+    void text_dialog() {
+        dialogs++;
+        if (!I) return;
+        int idx = tvar_index - 1;
+        if (idx < 0 || idx >= MAX_STRVAR) { logf("[s3] Y27 text_dialog: bad tvar_index=%d\n", tvar_index); return; }
+        int maxlen = tvar_maxlen > 0 ? tvar_maxlen : 64;
+        std::string ext;
+        {
+            std::lock_guard<std::mutex> lk(I->in_mu);
+            if (I->text_input_ready) { ext = I->text_input; I->text_input_ready = false; I->text_input.clear(); }
+        }
+        if (auto_on()) {
+            if (!ext.empty()) tvar[idx] = ext;
+            logf("[s3] Y27 text_dialog(auto): tvar[%d] max=%d -> '%s'%s\n", idx + 1, maxlen, tvar[idx].c_str(),
+                 ext.empty() ? " (kept existing)" : " (from --text input)");
+            return;
+        }
+        dialog_active = true;
+        bool have_ext = !ext.empty();
+        std::string cur = have_ext ? ext : tvar[idx];
+        auto draw_at = [&](int x, int y, const std::string& utf, int col, int size) {
+            for (uint32_t cp : utf8_codepoints(utf)) {
+                SoftGlyph gl;
+                if (I->sact_glyph(cp, size, gl)) {
+                    for (int yy = 0; yy < gl.height; yy++) {
+                        int py = y + yy;
+                        if (py < 0 || py >= SH) continue;
+                        for (int xx = 0; xx < gl.width; xx++) {
+                            if (gl.alpha[(size_t)yy * gl.width + xx] < 72) continue;
+                            int px = x + xx;
+                            if (px >= 0 && px < SW) vram[0][py][px] = (uint8_t)col;
+                        }
+                    }
+                }
+                x += cp_is_wide(cp) ? size : size / 2;
+            }
+        };
+        auto redraw = [&]() {
+            int bx = 120, by = 150, bw = 400, bh = 110;
+            box_fill(0, bx, by, bx + bw - 1, by + bh - 1, 1);
+            box_line(0, bx, by, bx + bw - 1, by + bh - 1, 15);
+            box_line(0, bx + 2, by + 2, bx + bw - 3, by + bh - 3, 15);
+            draw_at(bx + 12, by + 10, "Y27 请输入文字（最多" + std::to_string(maxlen) + "个字符）", 15, 16);
+            draw_at(bx + 12, by + 50, cur, 15, 16);
+        };
+        redraw();
+        while (!I->quit && !have_ext) {
+            std::string s2;
+            bool got = false;
+            {
+                std::lock_guard<std::mutex> lk(I->in_mu);
+                if (I->text_input_ready) { s2 = I->text_input; I->text_input_ready = false; I->text_input.clear(); got = true; }
+            }
+            if (got) { cur = s2; redraw(); break; }
+            uint8_t k = get_key();
+            if (k & 0x10) { wait_key_release(); break; }
+            I->sleep_ms(16);
+        }
+        // truncate to maxlen codepoints
+        std::string t;
+        int n = 0;
+        for (size_t i = 0; i < cur.size() && n < maxlen;) {
+            int l = utf8_mblen((uint8_t)cur[i]);
+            if (l < 1) l = 1;
+            t.append(cur, i, (size_t)l);
+            i += (size_t)l;
+            n++;
+        }
+        tvar[idx] = t;
+        dialog_active = false;
+        logf("[s3] Y27 text_dialog: tvar[%d] max=%d -> '%s'\n", idx + 1, maxlen, tvar[idx].c_str());
+    }
+
     void clear_text_window(int index, bool erase) {
         Window& w = text_w[index - 1];
         if (erase) box_fill(0, w.sx, w.sy, w.ex, w.ey, (uint8_t)text_style.back_color);
@@ -673,6 +1085,8 @@ struct Sys35S3 {
         if (num <= 0) return -1;
         open_menu_window(menu_window);
         sel_count++;
+        menus_shown++;
+        if (menus_shown <= 60) logf("[s3] menu shown items=%d at %d:%04x (auto=%d)\n", num, page, cmd_addr, auto_on() ? 1 : 0);
         if (auto_on()) {
             s3sleep(2);
             close_menu_window(menu_window);
@@ -692,6 +1106,7 @@ struct Sys35S3 {
             uint8_t k = get_key();
             if (k & 0x10) {
                 if (sx <= mx && mx <= ex && idx >= 0 && idx < num) current_index = idx;
+                logf("[s3] menu click at (%d,%d) rect=%d,%d-%d h=%d idx=%d -> selected=%d num=%d\n", mx, my, sx, sy, ex, height, idx, current_index, num);
                 wait_key_release();
                 break;
             } else if (k & 0x01) { current_index = current_index ? current_index - 1 : num - 1; wait_key_release(); redraw_menu_window(menu_window, current_index); }
@@ -860,7 +1275,7 @@ struct Sys35S3 {
         const char* hdr = "This is save data for System3 VGEmu";
         memcpy(b.data(), hdr, strlen(hdr));
         auto putw = [&](int v) { b.push_back((uint8_t)(v & 0xff)); b.push_back((uint8_t)((v >> 8) & 0xff)); };
-        putw(page + 1); putw(0); putw(0); putw(0); putw(cur_music); putw(0); putw(addr); putw(0);
+        putw(page + 1); putw(0); putw(0); putw(0); putw(current_music); putw(0); putw(addr); putw(0);
         for (int i = 0; i < 512; i++) putw(i < MAX_VAR ? var[i] : 0);
         // minimal display state
         putw(menu_style.font_size); putw(text_style.font_size); putw(palette_bank == -1 ? 0 : palette_bank);
@@ -913,6 +1328,7 @@ struct Sys35S3 {
         if (!fp) return false;
         bool ok = fwrite(blob.data(), 1, blob.size(), fp) == blob.size();
         fclose(fp);
+        if (ok) logf("[s3] Q save slot=%d bytes=%d page=%d addr=0x%x -> %s\n", index, (int)blob.size(), page, (unsigned)addr, path.c_str());
         return ok;
     }
     bool load_slot(int index, bool meta_only, uint16_t* outval) {
@@ -934,8 +1350,9 @@ struct Sys35S3 {
         for (int i = 0; i < 10; i++) { std::string s; for (int k = 0; k < 22 && p < b.size(); k++) { char c = (char)b[p++]; if (c) s.push_back(c); } tvar[i] = s; }
         for (int i = 0; i < 30; i++) for (int j = 0; j < 10; j++) { std::string s; for (int k = 0; k < 22 && p < b.size(); k++) { char c = (char)b[p++]; if (c) s.push_back(c); } tvar_stack[i][j] = s; }
         for (int i = 0; i < 30; i++) for (int j = 0; j < 20; j++) var_stack[i][j] = (uint16_t)getw();
-        cur_music = nmusic;
         page_jump(npage, naddr);
+        play_music(nmusic);  // reference NACT::load restarts the saved BGM
+        logf("[s3] L load slot=%d page=%d addr=0x%x music=%d -> %s\n", index, page, (unsigned)addr, nmusic, path.c_str());
         if (outval) *outval = 0;
         return true;
     }
@@ -1058,7 +1475,7 @@ struct Sys35S3 {
             Window& w = menu_w[index - 1];
             w.sx = column ? p1 * 8 : p1 & ~7; w.sy = p2;
             w.ex = column ? p3 * 8 - 1 : (p3 & ~7) - 1; w.ey = p4;
-            w.frame = p5 != 0; w.save = p5 != 0;  // reference keeps frame, sets save=p5
+            w.save = p5 != 0;  // reference keeps the existing frame flag, p5 sets save
             w.screen.clear(); w.window.clear();
             break;
         }
@@ -1067,7 +1484,7 @@ struct Sys35S3 {
             Window& w = text_w[index - 1];
             w.sx = column ? p1 * 8 : p1 & ~7; w.sy = p2;
             w.ex = column ? p3 * 8 - 1 : (p3 & ~7) - 1; w.ey = p4;
-            w.frame = p5 != 0; w.save = p5 != 0;
+            w.save = p5 != 0;
             w.screen.clear(); w.window.clear();
             break;
         }
@@ -1079,6 +1496,7 @@ struct Sys35S3 {
         }
     }
     void exec_y(int cmd, int param) {
+        y_used[cmd]++;
         switch (cmd) {
         case 1: clear_text_window(text_window, param == 0); break;
         case 2:
@@ -1102,23 +1520,28 @@ struct Sys35S3 {
             }
             break;
         case 4: var[0] = param == 0 ? 0 : rnd((uint16_t)param); break;
+        case 5: case 6: break;  // reserved / no-op in system3-sdl2
         case 7: draw_box(param); break;
         case 8: tvar_index = param; break;
         case 10: ignore_palette.push_back(param); break;
+        case 15: break;
         case 13: text_wait_time = (param == 0 || param == 1) ? 0 : (param - 1) * 1000 / 60; break;
-        case 14: var[0] = 1; break;
-        case 16: break;
-        case 17: var[0] = 0; break;
-        case 18: var[1] = 0; var[2] = 0; break;
+        case 14: var[0] = (param == 2) ? (cd_available() ? 1 : 0) : 1; break;  // audio device check
+        case 16: stop_music(); break;
+        case 17: var[0] = (param == 0 && check_music()) ? 1 : 0; break;
+        case 18: var[1] = 0; var[2] = 0; break;  // get_mark: mark=0, loop=0
+        case 19: next_loop = param; break;
+        case 21: case 22: case 23: case 24: break;
         case 25: menu_style.font_size = param == 1 ? 16 : param == 2 ? 24 : param == 3 ? 32 : param == 4 ? 48 : param == 5 ? 64 : 16; break;
         case 26: text_style.font_size = param == 1 ? 16 : param == 2 ? 24 : param == 3 ? 32 : param == 4 ? 48 : param == 5 ? 64 : 16; break;
-        case 27: tvar_maxlen = param; /* text_dialog: unsupported (no-op) */ break;
+        case 27: tvar_maxlen = param; text_dialog(); break;
         case 28: text_style.line_space = param == 0 ? 2 : 0; break;
         case 30: src_screen = param ? 1 : 0; break;
         case 31: dest_screen = param ? 1 : 0; break;
         case 32: var[0] = (uint16_t)(param <= 480 ? param : 480); break;
-        case 40: case 42: break;  // fade in (no-op)
-        case 41: case 43: break;  // fade out (no-op)
+        case 33: break;
+        case 40: case 42: fade_in(param * 16 * 1000 / 60); break;
+        case 41: case 43: fade_out(param * 16 * 1000 / 60, cmd == 43); break;
         case 45: cg_flags = param ? (cg_flags | 2) : (cg_flags & ~2); break;
         case 46: cg_flags = param & 7; break;
         case 60: scroll = param - 400; break;
@@ -1140,16 +1563,22 @@ struct Sys35S3 {
             } else if (param == 3) set_cursor(var[57], var[58]);
             break;
         case 71: mouse_sence = param; break;
-        case 72: case 73: break;
+        case 72: load_cursor(param); break;
+        case 73: select_cursor(param); break;
         case 80: var[0] = (uint16_t)(param == 0 ? label_stack_size() : page_stack_size()); break;
         case 81: if (param == 0) label_stack_pop(); else page_stack_pop(); break;
         case 82: if (param == 0) label_stack_clear(); else page_stack_clear(); break;
         case 100: var[0] = (uint16_t)param; break;
         case 101: pcm_index = param; break;
         case 102: if (pcm_index >= 0 && pcm_index < 256) pcm[pcm_index] = param; break;
-        case 103: break;
-        case 104: break;
-        case 105: var[0] = 0; break;
+        case 103: {
+            int pg = (pcm_index >= 0 && pcm_index < 256) ? pcm[pcm_index] : 0;
+            play_pcm(pg, param);
+            break;
+        }
+        case 104: stop_pcm(); break;
+        case 105: var[0] = check_pcm() ? 1 : 0; break;
+        case 106: break;  // unrelated reserved PCM command (Otome Senki)
         case 221: case 222: case 223: case 224: case 225: case 226: case 227: case 228: case 229: {
             int idx = param - 1;
             if (idx >= 0 && idx < MAX_STRVAR) {
@@ -1162,8 +1591,11 @@ struct Sys35S3 {
         case 230: clear_text = param != 0; break;
         case 231: var[1] = 640; var[2] = param == 1 ? (uint16_t)screen_h : 480; var[3] = 256; break;
         case 232: screen_h = param ? 480 : 400; break;
+        case 233: break;
         case 234: menu_fix = param != 0; break;
+        case 235: break;
         case 236: var[0] = 1024; break;
+        case 237: break;
         case 238: {
             time_t t = time(nullptr);
             struct tm* lt = localtime(&t);
@@ -1172,13 +1604,17 @@ struct Sys35S3 {
         }
         case 239: var[1] = var[2] = var[3] = var[4] = var[5] = var[6] = 0; break;
         case 240: draw_hankaku = param == 1; break;
+        case 241: break;
         case 250: var[0] = 1; break;
         case 251: column = param ? false : true; break;
         case 252: var[0] = 8; break;
         case 253: show_push = param == 0; break;
         case 254: var[0] = 0; break;
         case 255: if (param == 1) I->quit = true; break;
-        default: break;
+        default:
+            unknown++;
+            if (unknown < 40) logf("[s3] Y %d,%d unimplemented at %d:%04x\n", cmd, param, page, cmd_addr);
+            break;
         }
     }
     static int s3_mbslen(const std::string& s) {
@@ -1197,18 +1633,75 @@ struct Sys35S3 {
             for (int i = 0; i < 10; i++) tvar_stack[index - 1][i] = tvar[i];
         }
     }
+    static std::string cap_get(const std::vector<std::string>& v, int i) {
+        if (i >= 0 && i < (int)v.size() && !v[i].empty()) return v[i];
+        return "?" + std::to_string(i);
+    }
+    std::string back_label() const {
+        // Config::STRING default: "戻る" / "Back" (the CN data may override via system3.ini [string] back=...)
+        if (!caption_verb.empty() && caption_verb[0].empty()) return caption_verb[0];
+        return "返回";
+    }
+    // Verb menu: the set of verbs used by the [ / : definitions since the last menu, selected via menu_select().
     void cmd_open_verb() {
         verb_obj = false;
-        // verb-obj menus are not used by Rance 4.1/4.2; fall back to default address
-        logf("[s3] verb-obj menu unsupported at %d:%04x -> default\n", page, cmd_addr);
+        verb_menus++;
+        bool chk[128] = {};
+        for (const MenuItem& item : menu_items) if (item.verb < 128) chk[item.verb] = true;
+        int id[32], index = 0;
+        clear_menu_lines();
+        for (int i = 0; i < 128 && index < 32; i++) {
+            if (chk[i]) {
+                add_menu_line(cap_get(caption_verb, i));
+                id[index++] = i;
+            }
+        }
+        logf("[s3] verb menu open items=%d at %d:%04x\n", index, page, cmd_addr);
+        int selection = menu_select();
+        if (I->quit) return;
+        if (selection == -1 || selection >= index) jump_to(default_addr());
+        else cmd_open_obj(id[selection]);
         menu_items.clear();
-        jump_to(default_addr());
+    }
+    // Object menu for the chosen verb; obj 0 means "immediate jump"; a trailing back entry returns to default.
+    void cmd_open_obj(int verb) {
+        verb_obj = false;
+        obj_menus++;
+        bool chk[256] = {};
+        int addr[256];
+        memset(addr, 0, sizeof(addr));
+        for (const MenuItem& item : menu_items) {
+            if (item.verb == verb) {
+                chk[item.obj] = true;
+                addr[item.obj] = item.addr;
+            }
+        }
+        if (chk[0]) { jump_to(addr[0]); return; }
+        chk[0] = false;
+        int32_t def = default_addr();
+        addr[0] = def;
+        int id[32], index = 0;
+        clear_menu_lines();
+        for (int i = 1; i < 256 && index < 31; i++) {
+            if (chk[i]) {
+                add_menu_line(cap_get(caption_obj, i));
+                id[index++] = i;
+            }
+        }
+        add_menu_line(back_label());
+        id[index++] = 0;
+        logf("[s3] obj menu open verb=%d items=%d at %d:%04x\n", verb, index, page, cmd_addr);
+        int selection = menu_select();
+        if (I->quit) return;
+        if (selection == -1 || selection >= index) jump_to(default_addr());
+        else jump_to(addr[id[selection]]);
     }
 
     void execute() {
         if (!cur) { I->quit = true; return; }
         uint8_t cmd = fetch_command();
         if (verb_obj && cmd != '[' && cmd != ':') { ungetd(); cmd_open_verb(); return; }
+        cmd_used[(int)cmd]++;
         switch (cmd) {
         case '!': cmd_calc(); break;
         case '{': {
@@ -1319,7 +1812,7 @@ struct Sys35S3 {
             break;
         }
         case 'R': { text_newline(); if (return_text_line(text_window)) cmd_a(); break; }
-        case 'S': { cur_music = getd(); break; }
+        case 'S': { int pg = getd(); s_used[pg]++; play_music(pg); break; }
         case 'T': { int x = cali(), y = cali(); text_pos_x = column ? x * 8 : x & ~7; text_pos_y = y; break; }
         case 'U': { int pg = cali(), transparent = cali(); if (transparent == 28) transparent = 12; load_cg(pg, transparent); break; }
         case 'V': cmd_v(); break;
@@ -1328,6 +1821,7 @@ struct Sys35S3 {
         case 'Y': { int ycmd = cali(), param = cali(); exec_y(ycmd, param); break; }
         case 'Z': {
             int zcmd = cali(), param = cali();
+            z_used[zcmd]++;
             if (zcmd == 0) palette_bank = param & 0xff;
             else if (zcmd == 1) text_style.font_color = param & 0xff;
             else if (zcmd == 2) menu_style.font_color = param & 0xff;
@@ -1335,6 +1829,10 @@ struct Sys35S3 {
             else if (zcmd == 4) menu_style.back_color = param & 0xff;
             else if (zcmd == 5) text_style.frame_color = param & 0xff;
             else if (zcmd == 6) text_style.back_color = param & 0xff;
+            else if (zcmd >= 101 && zcmd <= 199) {
+                cd_track[zcmd - 100] = param;
+                logf("[s3] Z %d,%d -> cd_track[%d]=%d\n", zcmd, param, zcmd - 100, param);
+            }
             break;
         }
         default:
@@ -1349,6 +1847,11 @@ struct Sys35S3 {
         logf("[s3] VM start page=%d addr=%x\n", page, addr);
         int sleep_cnt = 0;
         while (!I->quit) {
+            if (pause_req) {
+                pause_ack = true;
+                while (pause_req && !I->quit) I->sleep_ms(2);
+                pause_ack = false;
+            }
             execute();
             cmds++;
             if (!((sleep_cnt = (sleep_cnt + 1) & 0x1ff))) {
@@ -1362,15 +1865,42 @@ struct Sys35S3 {
     bool capture(std::vector<uint8_t>& rgba, int* w, int* h, int* out_w, int* out_h) {
         int vw = screen_w, vh = screen_h;
         rgba.assign((size_t)vw * vh * 4, 0);
+        const int fl = fade_level;
+        const int fc = fade_color;
         for (int y = 0; y < vh && y < SH; y++) {
             uint8_t* dst = rgba.data() + (size_t)y * vw * 4;
             for (int x = 0; x < vw && x < SW; x++) {
                 uint8_t c = vram[0][y][x];
-                dst[x * 4 + 0] = scr_r[c];
-                dst[x * 4 + 1] = scr_g[c];
-                dst[x * 4 + 2] = scr_b[c];
+                int r = scr_r[c], g = scr_g[c], b = scr_b[c];
+                if (fl > 0) {
+                    int inv = 255 - fl;
+                    r = (r * inv + fc * fl) / 255;
+                    g = (g * inv + fc * fl) / 255;
+                    b = (b * inv + fc * fl) / 255;
+                }
+                dst[x * 4 + 0] = (uint8_t)r;
+                dst[x * 4 + 1] = (uint8_t)g;
+                dst[x * 4 + 2] = (uint8_t)b;
                 dst[x * 4 + 3] = 255;
             }
+        }
+        if (fl > 0) fade_frames++;
+        // Software cursor overlay (Y72 loaded patterns, Y73 selected index; hotspot (2,2) as in the reference)
+        if (cursor_index >= 1 && cursor_index <= 10 && cursor_valid[cursor_index - 1]) {
+            const int idx = cursor_index - 1;
+            for (int y = 0; y < 32; y++) {
+                int py = mouse_y - 2 + y;
+                if (py < 0 || py >= vh) continue;
+                for (int x = 0; x < 32; x++) {
+                    int px = mouse_x - 2 + x;
+                    if (px < 0 || px >= vw) continue;
+                    uint8_t pat = cursor_pat[idx][y + 1][x + 1];
+                    if (!pat) continue;
+                    uint8_t* d = rgba.data() + ((size_t)py * vw + px) * 4;
+                    if (pat == 1) { d[0] = d[1] = d[2] = 255; } else if (pat == 2) { d[0] = d[1] = d[2] = 0; }
+                }
+            }
+            cursor_drawn++;
         }
         if (w) *w = vw;
         if (h) *h = vh;

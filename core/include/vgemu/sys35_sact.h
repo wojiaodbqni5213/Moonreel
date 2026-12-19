@@ -157,6 +157,76 @@ struct SactState {
 
     long long now() const { return I ? I->now_ms() : 0; }
 
+    // ---------------- SACT sound / music (WAV from *WA.ALD, BGM from *BA.ALD) ----------------
+    std::unordered_map<int, std::shared_ptr<const S35Sound>> wave_cache;  // DR_WAVE entry (1-based) -> decoded PCM
+    std::unordered_map<int, int> bgi_len;                                 // BGI table: music no -> length in 1/100 s
+    long long wave_decodes = 0, wave_fails = 0, music_plays = 0;
+    int wave_plays_logged = 0;
+
+    std::shared_ptr<const S35Sound> wave_get(int no) {
+        if (no <= 0 || !I) return nullptr;
+        auto it = wave_cache.find(no);
+        if (it != wave_cache.end()) return it->second;
+        int idx = no - 1;
+        if (!I->ald_open[s35::DR_WAVE] || !I->ald[s35::DR_WAVE].exists(idx)) return nullptr;
+        uint32_t sz = 0;
+        const uint8_t* p = I->ald[s35::DR_WAVE].data(idx, &sz);
+        if (!p || sz < 12) { wave_fails++; return nullptr; }
+        auto snd = std::make_shared<S35Sound>();
+        std::string err;
+        if (!s35_decode_audio(p, sz, *snd, &err)) {
+            wave_fails++; wave_cache[no] = nullptr;
+            if (I->audio) I->audio->note_decode(false, "wave " + std::to_string(no) + ": " + err);
+            I->logf("[sys35] SACT wave decode failed no=%d: %s\n", no, err.c_str());
+            return nullptr;
+        }
+        wave_decodes++;
+        if (I->audio) I->audio->note_decode(true);
+        wave_cache[no] = snd;
+        return snd;
+    }
+    void snd_play_no(int no) {
+        if (!I || !I->audio || no <= 0) return;
+        auto s = wave_get(no);
+        if (s) I->audio->se_play(no, s, 1, 0, 100);
+        if (wave_plays_logged < 80) {
+            wave_plays_logged++;
+            I->logf("[sys35] SACT SoundPlay no=%d %s (%d ms, %d Hz %dch)\n", no, s ? "ok" : "missing", s ? s->ms() : 0,
+                    s ? s->rate : 0, s ? s->channels : 0);
+        }
+    }
+
+    void load_bgi() {
+        bgi_len.clear();
+        if (!I) return;
+        std::vector<DirEntry> ents;
+        if (!list_dir_utf8(I->root, ents)) return;
+        for (auto& e : ents) {
+            if (e.is_dir) continue;
+            std::string l = e.name;
+            for (char& c : l) c = (char)tolower((unsigned char)c);
+            if (l.size() < 4 || l.compare(l.size() - 4, 4, ".bgi") != 0) continue;
+            std::vector<uint8_t> raw;
+            if (!read_file_utf8(I->root + "/" + e.name, raw)) continue;
+            std::string txt;
+            txt.reserve(raw.size());
+            for (uint8_t b : raw) { char c = (char)((b >> 4) | ((b & 15) << 4)); txt.push_back(c); }
+            size_t p = 0;
+            while (p < txt.size()) {
+                size_t q = txt.find('\n', p);
+                if (q == std::string::npos) q = txt.size();
+                std::string line = txt.substr(p, q - p);
+                p = q + 1;
+                if (line.find("DWORD") != std::string::npos || line.find('=') != std::string::npos) continue;
+                int no = 0, loopno = 0, looptop = 0, len = 0, term = 0;
+                if (sscanf(line.c_str(), " %d , %d , %d , %d , %d", &no, &loopno, &looptop, &len, &term) == 5 && term == -1 && no > 0) {
+                    bgi_len[no] = len / 441;
+                }
+            }
+            I->logf("[sys35] BGI metadata %s: %d music entries\n", e.name.c_str(), (int)bgi_len.size());
+        }
+    }
+
     // ---------------- CG store ----------------
     std::shared_ptr<SactCG> load_linked(int no) {
         int idx = no - 1;
@@ -803,6 +873,7 @@ struct SactState {
         if (sp->cg2) sp->cur = sp->cg2;
         sp->focused = true;
         set_expsp_show(sp, true);
+        if (sp->snd1) snd_play_no(sp->snd1);
     }
     void defocus_sp(const std::shared_ptr<SactSprite>& sp) {
         if (!sp || !sp->focused) return;
@@ -845,7 +916,7 @@ struct SactState {
                 return false;
             }
             auto hit = hit_test(e.x, e.y);
-            if (!hit) return false;
+            if (!hit) { if (numsoundob) snd_play_no(numsoundob); return false; }
             if (hit->type == SactSprite::SWITCH || hit->type == SactSprite::PUT || hit->type == SactSprite::SWPUT) {
                 if (hit->cg3) hit->cur = hit->cg3;
                 hit->pressed = true;
@@ -856,6 +927,7 @@ struct SactState {
                 draggedsp = hit;
                 dropped = false;
                 set_expsp_show(hit, false);
+                if (hit->snd2) snd_play_no(hit->snd2);
             }
             return false;
         }
@@ -881,6 +953,7 @@ struct SactState {
                     sp->show = false;
                     sp->cur = sp->cg1;
                     int free_no = sp->no;
+                    if (sp->snd3) snd_play_no(sp->snd3);
                     draggedsp.reset();
                     dropped = false;
                     // free the dragged sprite but keep its result
@@ -891,6 +964,7 @@ struct SactState {
                 if (sp->type == SactSprite::GETA) { sp->curx = sp->locx; sp->cury = sp->locy; }
                 else { sp->locx = sp->curx; sp->locy = sp->cury; }
                 if (sp->cg2) sp->cur = sp->focused ? sp->cg2 : sp->cg1;
+                if (sp->snd3) snd_play_no(sp->snd3);
                 draggedsp.reset();
                 dropped = false;
                 update_hover(e.x, e.y);
@@ -903,6 +977,7 @@ struct SactState {
                     sp_result_sw = hit->no;
                     wait_key = hit->no;
                     hit->pressed = false;
+                    if (hit->snd2) snd_play_no(hit->snd2);
                     return true;
                 }
             }
@@ -1223,6 +1298,9 @@ inline bool sact_call(Sys35Engine::Impl& I, int fnum, const std::string& name) {
         S->cg_freeall();
         S->sp_init();
         S->strreplace.clear();
+        S->wave_cache.clear();
+        S->wave_plays_logged = 0;
+        S->load_bgi();
         S->strstack.clear();
         S->msgbuf.clear();
         S->menu_clear();
@@ -1702,26 +1780,143 @@ inline bool sact_call(Sys35Engine::Impl& I, int fnum, const std::string& name) {
                 }
             }
         }
-    } else if (fn == "SoundPlay" || fn == "SoundWait" || fn == "SoundPrepare" || fn == "SoundPrepareLR" ||
-               fn == "SoundPlayLR" || fn == "SpriteSoundWait") {
-        if (fn != "SpriteSoundWait") cv();
-    } else if (fn == "SoundStop" || fn == "MusicStop" || fn == "MusicWait" || fn == "MusicWaitPos") {
-        cv(); cv();
-    } else if (fn == "SoundStopAll" || fn == "MusicStopAll") {
-        cv();
+    } else if (fn == "SoundPlay") {
+        int no = cv();
+        S->snd_play_no(no);
+    } else if (fn == "SoundWait") {
+        int no = cv();
+        if (I.audio && no > 0) {
+            if (I.auto_click_on()) I.sleep_ms(2);
+            else {
+                long long guard = S->now() + 30000;
+                while (I.audio->se_is_playing(no) && !I.quit && S->now() < guard) I.sleep_ms(10);
+            }
+        }
+    } else if (fn == "SoundPrepare") {
+        int no = cv();
+        auto s = S->wave_get(no);
+        if (s && I.audio) I.audio->se_load(no, s);
+    } else if (fn == "SoundPrepareLR" || fn == "SoundPlayLR") {
+        int no = cv();
+        auto s = S->wave_get(no);
+        if (s && I.audio) {
+            auto lr = std::make_shared<S35Sound>(*s);
+            if (lr->channels == 2) {
+                for (size_t i = 0; i + 1 < lr->pcm.size(); i += 2) std::swap(lr->pcm[i], lr->pcm[i + 1]);
+            }
+            const int lrkey = 100030;  // fixed slot 30 used by xsystem35 ssnd_playLRrev
+            if (fn == "SoundPrepareLR") I.audio->se_load(lrkey, lr);
+            else I.audio->se_play(lrkey, lr, 1, 0, 100);
+        }
+    } else if (fn == "SpriteSoundWait") {
+        // sp_sound_wait is a no-op in xsystem35 as well
+    } else if (fn == "SoundStop") {
+        int no = cv(), fade = cv();
+        if (I.audio) I.audio->se_stop(no, fade * 10);
+    } else if (fn == "SoundStopAll") {
+        int fade = cv();
+        if (I.audio) I.audio->se_stop_all(fade * 10);
     } else if (fn == "SoundWaitKey") {
-        cv(); uint16_t* v = vr(); setv(v, 0);
+        int no = cv(); uint16_t* v = vr();
+        int res = 0;
+        if (I.audio && no > 0 && I.audio->se_is_playing(no)) {
+            if (I.auto_click_on()) { I.sleep_ms(2); res = 0; }
+            else {
+                S->wait_type = 1; S->wait_key = -1;
+                while (I.audio->se_is_playing(no) && S->wait_key == -1 && !I.quit) {
+                    S->process_events_simple();
+                    S->tick(); S->present();
+                    I.sleep_ms(8);
+                }
+                if (S->wait_key != -1) res = S->wait_key;
+                S->wait_type = 0;
+            }
+        }
+        setv(v, res);
     } else if (fn == "SpriteSound") {
-        for (int i = 0; i < 5; i++) cv();
+        int a = cv(), n = cv(), w1 = cv(), w2 = cv(), w3 = cv();
+        for (int i = a; i < a + n && i < 21844; i++) {
+            auto sp = S->sp_get(i);
+            if (sp) { sp->snd1 = w1; sp->snd2 = w2; sp->snd3 = w3; }
+        }
     } else if (fn == "SpriteSoundOB") {
         int a = cv(); S->numsoundob = a;
     } else if (fn == "MusicCheck") {
         int n = cv(); uint16_t* v = vr();
         setv(v, (I.ald_open[s35::DR_BGM] && I.ald[s35::DR_BGM].exists(n - 1)) ? 1 : 0);
-    } else if (fn == "MusicGetLength" || fn == "MusicGetPos" || fn == "SoundGetLinkNum") {
+    } else if (fn == "MusicGetLength") {
+        int n = cv(); uint16_t* v = vr();
+        int len = 0;
+        auto bit = S->bgi_len.find(n);
+        if (bit != S->bgi_len.end()) len = bit->second;
+        else if (I.audio && I.audio->bgm_id_playing(n)) len = I.audio->bgm_len_cs();
+        else if (I.audio) {
+            int idx = n - 1;
+            if (I.ald_open[s35::DR_BGM] && I.ald[s35::DR_BGM].exists(idx)) {
+                uint32_t sz = 0;
+                const uint8_t* p = I.ald[s35::DR_BGM].data(idx, &sz);
+                S35Sound tmp; std::string err;
+                if (p && s35_decode_audio(p, sz, tmp, &err)) len = tmp.ms() / 10;
+            }
+        }
+        setv(v, len);
+    } else if (fn == "MusicGetPos") {
+        int n = cv(); uint16_t* v = vr();
+        setv(v, (I.audio && I.audio->bgm_id_playing(n)) ? (uint16_t)I.audio->bgm_pos_cs() : 0);
+    } else if (fn == "MusicPlay") {
+        int no = cv(), fade = cv(), vol = cv();
+        bool ok = false;
+        if (I.audio && no > 0) {
+            std::string name = "bgm#" + std::to_string(no);
+            auto cit = S->wave_cache.find(0x40000000 | no);
+            if (cit != S->wave_cache.end() && cit->second) {
+                ok = I.audio->bgm_play(no, cit->second, fade * 10, vol, 0, name);
+            } else {
+                int idx = no - 1;
+                if (I.ald_open[s35::DR_BGM] && I.ald[s35::DR_BGM].exists(idx)) {
+                    uint32_t sz = 0;
+                    const uint8_t* p = I.ald[s35::DR_BGM].data(idx, &sz);
+                    if (p && sz) {
+                        auto snd = std::make_shared<S35Sound>();
+                        std::string err;
+                        if (s35_decode_audio(p, sz, *snd, &err)) {
+                            S->wave_cache[0x40000000 | no] = snd;
+                            I.audio->note_decode(true);
+                            ok = I.audio->bgm_play(no, snd, fade * 10, vol, 0, name);
+                        } else {
+                            I.audio->note_decode(false, "bgm " + std::to_string(no) + ": " + err);
+                            I.logf("[sys35] SACT MusicPlay decode failed no=%d: %s\n", no, err.c_str());
+                        }
+                    }
+                }
+            }
+            if (ok) S->music_plays++;
+            if (S->music_plays <= 60 || !ok)
+                I.logf("[sys35] SACT MusicPlay no=%d fade=%d(1/100s) vol=%d -> %s\n", no, fade, vol, ok ? "playing" : "FAILED");
+        }
+    } else if (fn == "MusicStop") {
+        int no = cv(), fade = cv();
+        if (I.audio) I.audio->bgm_stop(no, fade * 10);
+        I.logf("[sys35] SACT MusicStop no=%d fade=%d\n", no, fade);
+    } else if (fn == "MusicStopAll") {
+        int fade = cv();
+        if (I.audio) I.audio->bgm_stop_all(fade * 10);
+    } else if (fn == "MusicFade") {
+        int no = cv(), fade = cv(), vol = cv();
+        if (I.audio) I.audio->bgm_fade(no, fade * 10, vol);
+    } else if (fn == "MusicWait") {
+        int no = cv();
+        int timeout = 0;
+        if (S->version >= 110) timeout = cv();
+        if (I.audio && I.auto_click_on()) I.sleep_ms(2);
+        else if (I.audio) {
+            long long end = S->now() + (long long)(timeout > 0 ? timeout * 10 : 60000);
+            while (I.audio->bgm_id_playing(no) && !I.quit && S->now() < end) I.sleep_ms(10);
+        }
+    } else if (fn == "MusicWaitPos") {
+        cv(); cv();
+    } else if (fn == "SoundGetLinkNum") {
         cv(); uint16_t* v = vr(); setv(v, 0);
-    } else if (fn == "MusicPlay" || fn == "MusicFade") {
-        cv(); cv(); cv();
     } else if (fn == "ChartPos") {
         uint16_t* pos = vr(); int p1 = cv(), p2 = cv(), v1 = cv(), v2 = cv(), val = cv();
         int r = (v1 == v2) ? 0 : (((p2 - p1) * (val - v1)) / (v2 - v1)) + p1;

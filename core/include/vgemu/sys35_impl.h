@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,6 +18,7 @@
 #include "vgemu/engine.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/sys35.h"
+#include "vgemu/sys35_audio.h"
 #include "vgemu/zip.h"
 
 namespace vgemu {
@@ -85,6 +87,7 @@ struct Sys35Engine::Impl {
     bool log_enabled = false;
     std::shared_ptr<SactState> sact;  // SACT sprite/CG/message module (Rance5D etc.)
     std::shared_ptr<Sys35S3> s3;      // System 3.0 .DAT VM + graphics (Rance 4.1/4.2)
+    std::shared_ptr<Sys35Audio> audio; // shared PCM/MP3 mixer (BGM + SE), output pulled by step()
     std::thread s3_thread;
 
     long long now_ms() const {
@@ -218,6 +221,8 @@ struct Sys35Engine::Impl {
     int key_down = 0;   // held key bits
     int key_latch = 0;  // pressed since last keywait consumption
     int mouse_x = 0, mouse_y = 0;
+    std::string text_input;         // pending text for the System3 Y27 input dialog (set_text_input)
+    bool text_input_ready = false;
     bool auto_click_ext = false;
     std::atomic<bool> quit{false};
     std::atomic<bool> restart{false};
@@ -249,7 +254,8 @@ struct Sys35Engine::Impl {
     void logf(const char* fmt, ...);
     void fatal(const std::string& m);
     void sync_stats();
-    bool auto_click_on() const { return auto_click_ext || o->auto_click_; }
+    bool suppress_auto = false;  // self-test override: behave like manual mode even when auto_click is on
+    bool auto_click_on() const { return !suppress_auto && (auto_click_ext || o->auto_click_); }
 
     // vars
     void init_vars();
@@ -432,7 +438,20 @@ struct Sys35Engine::Impl {
     void cmd_zz(int sub);
     void check_input_event_y3();
 
-    // sound/bgm stubs simply consume args; audio output stays silent.
+    // ---- s39 (System39/SACT) audio state: CD tracks from _inmm.ini, WAV archive DR_WAVE ----
+    std::vector<std::string> s39_cd_tracks;  // _inmm.ini lines (0-based; CD track N -> [N-1])
+    int s39_cd_cur = 0, s39_next_loop = 0;
+    std::map<int, std::shared_ptr<const S35Sound>> s39_waves;  // DR_WAVE entry number (1-based) -> decoded
+    long long s39_cd_plays = 0, s39_cd_fails = 0, s39_wav_plays = 0, s39_wav_decodes = 0, s39_wav_fails = 0;
+    void s39_audio_init();
+    void s39_cd_play(int track1, int loop);
+    void s39_cd_stop();
+    std::shared_ptr<const S35Sound> s39_wave_get(int no);
+    void s39_pcm_play(int no, int loop);
+    void s39_pcm_stop(int ms);
+    int s39_pcm_pos();
+    void s39_wav_ch_play(int ch, int loop);
+    void s39_wav_ch_stop(int ch);
 };
 
 }  // namespace vgemu

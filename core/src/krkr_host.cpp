@@ -832,6 +832,7 @@ bool KrkrHost::read_pack_entry(Mount& m, size_t idx, std::vector<uint8_t>& out) 
     if (!m.arc || !m.arc->read(idx, out, nullptr)) return false;
     const auto& entries = m.arc->entries();
     if (idx < entries.size()) decrypt_pack_entry(m.cipher, entries[idx], out);
+    if (pack_read_observer_) pack_read_observer_(m.index, idx);
     return true;
 }
 
@@ -839,7 +840,8 @@ bool KrkrHost::init(const std::string& root, const std::vector<std::pair<std::st
                     std::string* err) {
     root_ = root;
     mounts_.clear();
-    for (auto& p : packs) mounts_.push_back(Mount{p.first, p.second, KrkrPackCipher{}});
+    for (size_t i = 0; i < packs.size(); ++i)
+        mounts_.push_back(Mount{packs[i].first, packs[i].second, KrkrPackCipher{}, i});
     auto_paths_.clear();
     register_constants();
     register_natives();

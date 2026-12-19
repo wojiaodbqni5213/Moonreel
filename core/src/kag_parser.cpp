@@ -1105,6 +1105,14 @@ void KagParser::restore(const Value& dic) {
     if (!isv.isVoid()) if_level_executed_stack_ = str_to_bool_stack(isv.asString());
     Value mab = dict_get(dic, "macroArgStackBase");
     if (!mab.isVoid()) macro_arg_stack_base_ = (uint32_t)mab.asInt();
+    Value cl = dict_get(dic, "curLine");
+    Value cp = dict_get(dic, "curPos");
+    Value lb = dict_get(dic, "lineBuffer");
+    Value lbu = dict_get(dic, "lineBufferUsing");
+    if (!cl.isVoid()) cur_line_ = (int)cl.asInt();
+    if (!cp.isVoid()) cur_pos_ = (int)cp.asInt();
+    if (!lb.isVoid()) line_buffer_ = lb.asString();
+    if (!lbu.isVoid()) line_buffer_using_ = lbu.truthy();
 }
 
 void KagParser::assign_from(const KagParser& ref) {

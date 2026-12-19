@@ -423,7 +423,12 @@ void Vm::assign_var(const std::string& name, Value v) {
             return;
         }
         if (f.this_obj) {
-            instance_set(f.this_obj, name, v);
+            // Unqualified reads from Array/Dictionary contexts resolve dynamic members;
+            // keep writes in that same namespace rather than Object::props.
+            if (f.this_obj->type_tag == "Array" || f.this_obj->type_tag == "Dictionary")
+                set_member(Value::object(f.this_obj), name, v);
+            else
+                instance_set(f.this_obj, name, v);
             return;
         }
     }
@@ -652,6 +657,9 @@ Value Vm::get_member(const Value& base, const std::string& name, bool* missing) 
         }
         auto it = array_methods_->props.find(name);
         if (it != array_methods_->props.end()) return bind_member(it->second.value, base);
+        // Array instances may carry named properties (e.g. RegExp.exec().index).
+        auto pit = o->props.find(name);
+        if (pit != o->props.end()) return pit->second.value;
         if (missing) *missing = true;
         return Value::void_();
     }

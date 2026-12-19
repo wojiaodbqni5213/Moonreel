@@ -112,7 +112,8 @@ static std::string save_auto(const std::string& out, const std::string& tag, int
 
 // ---------------- 模式 B：帧驱动自动推进 ----------------
 static int run_frames(SiglusEngine& engine, const std::string& out, int frames, bool auto_on,
-                      bool tw_off, const std::vector<Shot>& shots, int max_msgs) {
+                      bool tw_off, const std::vector<Shot>& shots, int max_msgs,
+                      int select_index, int saveload_at, const std::string& saveload_path, int title_wait) {
     Frame frame, title_frame, last_frame;
     AudioChunk audio;
     bool audio_logged = false;
@@ -125,14 +126,31 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
         }
         return true;
     };
+    engine.set_auto_choice(select_index);
     if (tw_off) engine.set_typewriter(false);
-    // 1) 标题
+    // 1) 标题（首帧）
     pump();
     bool title_ok = engine.showing_title();
     std::printf("title: shown=%d canvas=%dx%d face=%s hash=%016llx png=%s\n", title_ok ? 1 : 0,
                 frame.width, frame.height, engine.current_font_face().c_str(), (unsigned long long)fnv1a(frame),
                 write_png(out + "/auto_title.png", frame) ? "auto_title.png" : "WRITE_FAIL");
     title_frame = frame;
+    // 可选标题动画观测：再推进 title_wait 帧并输出各阶段哈希（第 0 帧 / 中间 / 末尾）
+    if (title_wait > 0 && title_ok) {
+        uint64_t h0 = fnv1a(frame), hlast = h0; int changes = 0;
+        for (int i = 0; i < title_wait; ++i) {
+            pump();
+            uint64_t h = fnv1a(frame);
+            if (h != hlast) { ++changes; hlast = h; }
+            if (i == 0 || i + 1 == title_wait || i + 1 == title_wait / 2) {
+                std::string png = out + "/auto_title_wait_" + std::to_string(i + 1) + ".png";
+                write_png(png, frame);
+                std::printf("title_anim: step=%d hash=%016llx png=%s\n", i + 1, (unsigned long long)h, png.c_str());
+            }
+        }
+        std::printf("title_anim: frames=%d frame_hash_changes=%d first=%016llx last=%016llx\n", title_wait, changes,
+                    (unsigned long long)h0, (unsigned long long)hlast);
+    }
     if (!title_ok) {
         std::printf("ERROR: not at title after first step: err=%s\n", engine.last_error().c_str());
         return 3;
@@ -143,8 +161,11 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
 
     std::set<uint64_t> frame_hashes;
     frame_hashes.insert(fnv1a(frame));
-    int texts = 0, bg_sw = 0, chr_sw = 0, cg_sw = 0, bgm_sw = 0, scene_sw = 0, choice_seen = 0;
+    int texts = 0, bg_sw = 0, chr_sw = 0, cg_sw = 0, bgm_sw = 0, scene_sw = 0, choice_event_base = engine.choice_event_count();
+    int choice_seen = 0, saved_choice = 0;
     int saved_bg = 0, saved_chr = 0, saved_cg = 0, saved_text = 0;
+    bool sl_saved = false, sl_done = false, sl_equal = false; int sl_hold_frame = -1; uint64_t sl_hash = 0;
+    std::string sl_scene, sl_text;
     std::string last_full, last_bg = engine.current_background(), last_spr = engine.current_sprite(),
                 last_cg = engine.current_cg(), last_bgm = engine.current_bgm(), last_scene = engine.current_scene_name();
     bool left_title = false;
@@ -199,13 +220,12 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
             std::printf("bgm #%d -> [%s] (f=%d)\n", bgm_sw, last_bgm.c_str(), f);
         }
         if (engine.in_choices()) {
-            if (choice_seen == 0 || engine.choices().size() != 0) {
-                if (choice_seen <= 3) {
-                    ++choice_seen;
-                    std::printf("choices #%d count=%d:", choice_seen, engine.choice_count());
-                    for (const auto& c : engine.choices()) std::printf(" [%s]", flat(c).c_str());
-                    std::printf(" (f=%d png=%s)\n", f, save_auto(out, "auto_choice", choice_seen, frame).c_str());
-                }
+            int ev = engine.choice_event_count() - choice_event_base;
+            if (ev != choice_seen && saved_choice < 4) {
+                choice_seen = ev; ++saved_choice;
+                std::printf("choices #%d count=%d:", saved_choice, engine.choice_count());
+                for (const auto& c : engine.choices()) std::printf(" [%s]", flat(c).c_str());
+                std::printf(" (f=%d png=%s)\n", f, save_auto(out, "auto_choice", saved_choice, frame).c_str());
             }
         }
         frame_hashes.insert(fnv1a(frame));
@@ -216,6 +236,31 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
                 std::printf("shot: frame=%d -> %s (%s)\n", f, s.path.c_str(), ok ? "ok" : "WRITE_FAIL");
             }
         }
+        // 存读档回归：到达第 N 句完整显示时保存，继续 90 帧后读档并比对画面/场景/文本
+        if (saveload_at > 0) {
+            if (!sl_saved && texts >= saveload_at && !engine.text_typing() && !engine.in_choices() && !full.empty()) {
+                sl_hash = fnv1a(frame); sl_scene = engine.current_scene_name(); sl_text = engine.current_full_text();
+                bool ok = engine.save_state(saveload_path);
+                sl_saved = ok; sl_hold_frame = f;
+                std::printf("saveload: save f=%d ok=%d texts=%d scene=%s hash=%016llx path=%s\n", f, ok ? 1 : 0,
+                            texts, sl_scene.c_str(), (unsigned long long)sl_hash, saveload_path.c_str());
+            } else if (sl_saved && !sl_done && f >= sl_hold_frame + 90) {
+                bool ok = engine.load_state(saveload_path);
+                bool seq2 = (engine.current_scene_name() == sl_scene), teq = (engine.current_full_text() == sl_text);
+                // 不推进 VM，仅按恢复出的状态重绘一帧，与存档时帧逐像素比较
+                engine.redraw(frame);
+                last_scene = engine.current_scene_name(); last_full = engine.current_full_text();
+                last_bg = engine.current_background(); last_spr = engine.current_sprite();
+                last_cg = engine.current_cg(); last_bgm = engine.current_bgm();
+                uint64_t h = fnv1a(frame);
+                bool heq = (h == sl_hash);
+                sl_done = true; sl_equal = ok && heq && seq2 && teq;
+                std::printf("saveload: load f=%d ok=%d hash_equal=%d scene_equal=%d text_equal=%d state_equal=%d "
+                            "hash=%016llx saved_hash=%016llx scene=%s\n", f, ok ? 1 : 0, heq ? 1 : 0, seq2 ? 1 : 0, teq ? 1 : 0,
+                            sl_equal ? 1 : 0, (unsigned long long)h, (unsigned long long)sl_hash, engine.current_scene_name().c_str());
+                last_frame = frame; frame_hashes.insert(h);
+            }
+        }
         if (engine.last_error().size() && engine.exited() && full.empty()) {
             std::printf("note: engine stopped at f=%d error=[%s]\n", f, engine.last_error().c_str());
             break;
@@ -223,12 +268,16 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
     }
     if (last_frame.width > 0) write_png(out + "/auto_final.png", last_frame);
     int distinct = int(frame_hashes.size());
+    int choices_total = engine.choice_event_count() - choice_event_base;
+    int transitions = engine.transition_count();
+    int scene_hops = engine.scene_hop_count();
     bool ok = left_title && texts > 0;
     std::printf("summary: mode=frames frames=%d canvas=%dx%d scene=%s texts=%d bg_switches=%d sprite_switches=%d "
-                "cg_switches=%d bgm_switches=%d scene_switches=%d choices=%d distinct=%d typing_frames=%d "
-                "tw=%d exited=%d error=[%s] result=%s\n",
+                "cg_switches=%d bgm_switches=%d scene_switches=%d scene_hops=%d choices=%d transitions=%d distinct=%d typing_frames=%d "
+                "saveload_state_equal=%d tw=%d exited=%d error=[%s] result=%s\n",
                 frames, frame.width, frame.height, engine.current_scene_name().c_str(), texts, bg_sw, chr_sw, cg_sw,
-                bgm_sw, scene_sw, choice_seen, distinct, typing_seen, engine.typewriter_enabled() ? 1 : 0,
+                bgm_sw, scene_sw, scene_hops, choices_total, transitions, distinct, typing_seen,
+                sl_equal ? 1 : (saveload_at > 0 ? 0 : -1), engine.typewriter_enabled() ? 1 : 0,
                 engine.exited() ? 1 : 0, engine.last_error().c_str(), ok ? "OK" : "FAIL");
     return ok ? 0 : 6;
 }
@@ -356,6 +405,8 @@ int main(int argc, char** argv) {
     int frames = -1;
     bool auto_on = true, tw_off = false;
     int max_msgs = 40;
+    int select_index = 0, saveload_at = -1, title_wait = 0;
+    std::string saveload_path;
     std::vector<Shot> shots;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -366,6 +417,14 @@ int main(int argc, char** argv) {
         else if (a == "--max-confirms" && i + 1 < argc) max_confirms = std::atoi(argv[++i]);
         else if (a == "--frames" && i + 1 < argc) frames = std::atoi(argv[++i]);
         else if (a == "--max-messages" && i + 1 < argc) max_msgs = std::atoi(argv[++i]);
+        else if (a.rfind("--select=", 0) == 0) select_index = std::atoi(a.substr(9).c_str());
+        else if (a.rfind("--title-wait=", 0) == 0) title_wait = std::atoi(a.substr(13).c_str());
+        else if (a.rfind("--saveload-test=", 0) == 0) {
+            std::string v = a.substr(16);
+            size_t c = v.find(':');
+            if (c != std::string::npos) { saveload_at = std::atoi(v.substr(0, c).c_str()); saveload_path = v.substr(c + 1); }
+            else { saveload_at = std::atoi(v.c_str()); saveload_path = out + "/state.sav"; }
+        }
         else if (a == "--no-auto") auto_on = false;
         else if (a == "--no-tw") tw_off = true;
         else if (a.rfind("--shot=", 0) == 0) {
@@ -384,6 +443,15 @@ int main(int argc, char** argv) {
     std::printf("start=OK id=%s display=%s canvas=%dx%d\n", engine.id(), engine.display_name(),
                 engine.canvas_width(), engine.canvas_height());
     if (!font.empty()) engine.set_font_face(font);
-    if (frames >= 0) return run_frames(engine, out, frames, auto_on, tw_off, shots, max_msgs);
-    return run_legacy(engine, out, max_confirms, shots);
+    int rc = 6;
+    if (frames >= 0) rc = run_frames(engine, out, frames, auto_on, tw_off, shots, max_msgs, select_index, saveload_at, saveload_path, title_wait);
+    else rc = run_legacy(engine, out, max_confirms, shots);
+    {
+        auto ov = engine.patch_overlay_files();
+        auto ff = engine.patch_font_files();
+        std::printf("patch: overlay_hits=%zu font_files=%zu face=%s\n", ov.size(), ff.size(), engine.current_font_face().c_str());
+        for (const auto& s : ov) std::printf("patch_overlay: %s\n", s.c_str());
+        for (const auto& s : ff) std::printf("patch_font: %s\n", s.c_str());
+    }
+    return rc;
 }

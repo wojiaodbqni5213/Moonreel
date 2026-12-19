@@ -50,6 +50,18 @@ public:
     std::vector<std::string> choices() const;
     void set_typewriter(bool enabled);
     bool typewriter_enabled() const;
+    // 运行时存读档（默认写入游戏目录 savedata/vgemu_slot0.sav）；
+    // 播放器未要求时不自动调用，harness 可用于回归验证。
+    bool save_state(const std::string& path = {});
+    bool load_state(const std::string& path = {});
+    void set_auto_choice(int index);     // 自动推进遇到选择支时选的分支序号（默认 0）
+    int transition_count() const;        // wipe/转场触发次数
+    int choice_event_count() const;      // 累计出现的选择支次数
+    int scene_hop_count() const;         // 连续场景自动切换/返回次数
+    void redraw(Frame& frame);           // 仅重绘当前状态（不推进 VM），供读档后像素一致性校验
+    // 补丁覆盖审计：本实例启动以来实际命中的 .chs 覆盖资源（去重，按首次读取顺序）与字体补丁文件
+    std::vector<std::string> patch_overlay_files() const;
+    std::vector<std::string> patch_font_files() const;
 
 private:
     struct Impl;

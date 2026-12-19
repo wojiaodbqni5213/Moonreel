@@ -12,6 +12,51 @@
 namespace vgemu {
 namespace {
 
+struct IOSFontOptions {
+    int preset = 0; // 0 跟随游戏，1 MS Gothic，2 MS Mincho，3 中文字体
+    std::string chinese = "苹方-简";
+    int smoothing = 0; // 0 跟随游戏，1 开，2 关
+};
+
+IOSFontOptions& font_options() {
+    static IOSFontOptions options;
+    return options;
+}
+
+void apply_smoothing(CGContextRef ctx, bool default_value = true) {
+    bool enabled = default_value;
+    if (font_options().smoothing == 1) enabled = true;
+    if (font_options().smoothing == 2) enabled = false;
+    CGContextSetAllowsAntialiasing(ctx, enabled);
+    CGContextSetShouldAntialias(ctx, enabled);
+}
+
+CTFontRef create_external_fallback_font(CGFloat size) {
+    const IOSFontOptions& options = font_options();
+    if (options.preset == 0) return nullptr;
+    auto create = [&](const char* name) -> CTFontRef {
+        if (!name || !*name) return nullptr;
+        CFStringRef s = CFStringCreateWithCString(kCFAllocatorDefault, name, kCFStringEncodingUTF8);
+        if (!s) return nullptr;
+        CTFontRef font = CTFontCreateWithName(s, size, nullptr);
+        CFRelease(s);
+        return font;
+    };
+    if (options.preset == 1) {
+        if (CTFontRef f = create("HiraginoSans-W3")) return f;
+        return CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, CFSTR("ja"));
+    }
+    if (options.preset == 2) {
+        if (CTFontRef f = create("HiraginoMinchoProN-W3")) return f;
+        return CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, CFSTR("ja"));
+    }
+    if (!options.chinese.empty()) {
+        if (CTFontRef f = create(options.chinese.c_str())) return f;
+    }
+    if (CTFontRef f = create("PingFangSC-Regular")) return f;
+    return CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, CFSTR("zh-Hans"));
+}
+
 // 字形码 → CFString：由 core 统一解码（原版按 CP932；汉化脚本按汉化映射表）
 CFStringRef glyph_string(uint32_t code) {
     std::string u8 = vgemu::glyph_code_to_utf8(code);
@@ -28,12 +73,12 @@ GlyphRaster make_ios_glyph_raster() {
         if (size <= 0 || size > 256) return false;
         CFStringRef str = glyph_string(code);
         if (!str) return false;
-        CTFontRef font = nullptr;
-        if (vgemu::glyph_mode() != 0) {
+        CTFontRef font = create_external_fallback_font((CGFloat)size);
+        if (!font && vgemu::glyph_mode() != 0) {
             // 简体中文必须用中文字体（系统 UI 字体 zh-Hans = PingFang SC）；用日文字体会出现 寛/広/結/実 等日文字形
             font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("zh-Hans"));
             if (!font) font = CTFontCreateWithName(CFSTR("PingFangSC-Regular"), (CGFloat)size, nullptr);
-        } else {
+        } else if (!font) {
             font = CTFontCreateWithName(CFSTR("HiraginoSans-W3"), (CGFloat)size, nullptr);
             if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("ja"));
         }
@@ -73,6 +118,13 @@ GlyphRaster make_ios_glyph_raster() {
         CGContextSetGrayFillColor(ctx, 0.0, 1.0);
         CGContextFillRect(ctx, CGRectMake(0, 0, dim, dim));
         CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        if (font_options().smoothing == 2) {
+            CGContextSetAllowsAntialiasing(ctx, false);
+            CGContextSetShouldAntialias(ctx, false);
+        } else if (font_options().smoothing == 1) {
+            CGContextSetAllowsAntialiasing(ctx, true);
+            CGContextSetShouldAntialias(ctx, true);
+        }
         // CGBitmapContext 内存第 0 行是图像顶部；把基线放到 dim-2-ascent 处让字形落在顶部 2..2+size 行，
         // 与 Windows GDI 版（顶向下位图）一致，不再翻转行
         CGFloat ascent = CTFontGetAscent(font);
@@ -94,6 +146,7 @@ namespace {
 // Font.face → CoreText 字体：KAG 的 face 可能是逗号分隔候选列表，支持日文/中文字体名映射
 CTFontRef create_krkr_font(const std::string& face, int height, bool bold, bool italic) {
     CTFontRef font = nullptr;
+    if (face.empty()) font = create_external_fallback_font((CGFloat)height);
     auto try_name = [&](const std::string& raw) -> CTFontRef {
         std::string n = raw;
         // 去首尾空白、去掉竖排前缀 '@'
@@ -117,14 +170,16 @@ CTFontRef create_krkr_font(const std::string& face, int height, bool bold, bool 
         CFRelease(nm);
         return f;
     };
-    size_t start = 0;
-    while (start <= face.size()) {
-        size_t comma = face.find(',', start);
-        std::string part = face.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-        font = try_name(part);
-        if (font) break;
-        if (comma == std::string::npos) break;
-        start = comma + 1;
+    if (!font) {
+        size_t start = 0;
+        while (start <= face.size()) {
+            size_t comma = face.find(',', start);
+            std::string part = face.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            font = try_name(part);
+            if (font) break;
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
     }
     if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)height, CFSTR("ja"));
     if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)height, nullptr);
@@ -218,8 +273,7 @@ KrkrGlyphRaster make_ios_krkr_glyph_raster() {
         CGContextSetGrayFillColor(ctx, 0.0, 1.0);
         CGContextFillRect(ctx, CGRectMake(0, 0, bw, bh));
         CGContextSetGrayFillColor(ctx, 1.0, 1.0);
-        CGContextSetAllowsAntialiasing(ctx, antialias);
-        CGContextSetShouldAntialias(ctx, antialias);
+        apply_smoothing(ctx, antialias);
         // CGBitmapContext 内存第 0 行是图像顶部：把字形包围盒左上角对齐到位图 (0,0)
         CGPoint pos = CGPointMake((CGFloat)(-bx), (CGFloat)(-by));
         CTFontDrawGlyphs(font, &glyph, &pos, 1, ctx);
@@ -254,7 +308,8 @@ SoftGlyphRaster make_ios_soft_glyph_raster() {
         CFStringRef str = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8*)u8, n,
                                                   kCFStringEncodingUTF8, false);
         if (!str) return false;
-        CTFontRef font = CTFontCreateWithName(CFSTR("HiraginoSans-W3"), (CGFloat)size, nullptr);
+        CTFontRef font = create_external_fallback_font((CGFloat)size);
+        if (!font) font = CTFontCreateWithName(CFSTR("HiraginoSans-W3"), (CGFloat)size, nullptr);
         if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("ja"));
         if (!font) font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)size, CFSTR("zh-Hans"));
         if (!font) {
@@ -293,6 +348,7 @@ SoftGlyphRaster make_ios_soft_glyph_raster() {
         CGContextSetGrayFillColor(ctx, 0.0, 1.0);
         CGContextFillRect(ctx, CGRectMake(0, 0, dim, dim));
         CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        apply_smoothing(ctx);
         CGFloat ascent = CTFontGetAscent(font);
         CGContextSetTextPosition(ctx, 2.0, (CGFloat)dim - 2.0 - ascent);
         CTLineDraw(line, ctx);
@@ -305,6 +361,13 @@ SoftGlyphRaster make_ios_soft_glyph_raster() {
         out.alpha = std::move(buf);
         return true;
     };
+}
+
+void set_ios_font_options(int preset, const std::string& chinese_font, int smoothing) {
+    IOSFontOptions& options = font_options();
+    options.preset = preset;
+    options.chinese = chinese_font;
+    options.smoothing = smoothing;
 }
 
 SiglusFontRaster make_ios_siglus_font_raster() {
@@ -399,6 +462,7 @@ SiglusFontRaster make_ios_siglus_font_raster() {
         CGContextSetGrayFillColor(ctx, 0.0, 1.0);
         CGContextFillRect(ctx, CGRectMake(0, 0, dim, dim));
         CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        apply_smoothing(ctx);
         CGFloat ascent = CTFontGetAscent(font);
         CGContextSetTextPosition(ctx, 2.0, (CGFloat)dim - 2.0 - ascent);
         CTLineDraw(line, ctx);

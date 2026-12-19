@@ -1432,6 +1432,46 @@ void KrkrHost::tick(uint64_t now_ms) {
         const char* from = std::getenv("VG_TRACE_KAG_FROM");
         return !from || (uint64_t)std::strtoull(from, nullptr, 10) <= frame_no_;
     };
+    // Timer/AsyncTrigger accept either a callable or a method name plus actionOwner.
+    // Resolve named actions at dispatch time so they see the owner as `this`.
+    auto invoke_deferred_action = [this](const Value& holder) {
+        Value action = vm_.get_property(holder, "action");
+        Value owner = vm_.get_property(holder, "actionOwner");
+        const bool has_explicit_owner = owner.isObj();
+        if (!has_explicit_owner) owner = Value::object(vm_.global);
+        if (action.t == tjs2::VT::String) {
+            Value method = vm_.get_property(owner, action.asString());
+            if (method.isObj() && method.o->func) {
+                vm_.call(method.o->func, owner, {});
+                return true;
+            }
+            if (method.isObj() && method.o->native) {
+                std::vector<Value> noargs;
+                method.o->native(vm_, owner, noargs);
+                return true;
+            }
+            vm_.raise("deferred action method not callable: " + action.asString());
+        }
+        if (action.isObj() && action.o->func) {
+            if (has_explicit_owner) {
+                // Timer(action, actionOwner) uses actionOwner as the explicit callback context,
+                // overriding any incidental binding added when reading the action property.
+                auto callback = std::make_shared<tjs2::Function>(*action.o->func);
+                callback->bound_this.reset();
+                vm_.call(callback, owner, {});
+            } else {
+                // Preserve an intentional `incontextof`/member binding; otherwise `this` is the holder.
+                vm_.call(action.o->func, Value::object(holder.o), {});
+            }
+            return true;
+        }
+        if (action.isObj() && action.o->native) {
+            std::vector<Value> noargs;
+            action.o->native(vm_, owner, noargs);
+            return true;
+        }
+        return false;
+    };
     // AsyncTrigger：派发上一帧 trigger() 排队的回调
     if (!pending_async_.empty()) {
         std::vector<Value> q;
@@ -1443,10 +1483,8 @@ void KrkrHost::tick(uint64_t now_ms) {
             Value act = vm_.get_property(tv, "action");
             if (trace_on())
                 std::fprintf(stderr, "[async] fire act=%d at %llu\n", (int)(act.isObj() && act.o->func), (unsigned long long)now_ms);
-            if (!(act.isObj() && (act.o->func || act.o->native))) continue;
             try {
-                if (act.o->func) vm_.call(act.o->func, Value::object(vm_.global), {});
-                else { std::vector<Value> noargs; act.o->native(vm_, Value::object(vm_.global), noargs); }
+                if (!invoke_deferred_action(tv)) continue;
             } catch (tjs2::ThrowSignal& ts) {
                 std::string msg = ts.v.asString();
                 if (ts.v.isObj()) {
@@ -1483,10 +1521,8 @@ void KrkrHost::tick(uint64_t now_ms) {
             Value act = vm_.get_property(tv, "action");
             if (trace_on())
                 std::fprintf(stderr, "[async] fire act=%d at %llu\n", (int)(act.isObj() && act.o->func), (unsigned long long)now_ms);
-            if (!(act.isObj() && (act.o->func || act.o->native))) continue;
             try {
-                if (act.o->func) vm_.call(act.o->func, Value::object(vm_.global), {});
-                else { std::vector<Value> noargs; act.o->native(vm_, Value::object(vm_.global), noargs); }
+                if (!invoke_deferred_action(tv)) continue;
             } catch (tjs2::ThrowSignal& ts) {
                 std::string msg = ts.v.asString();
                 if (ts.v.isObj()) {

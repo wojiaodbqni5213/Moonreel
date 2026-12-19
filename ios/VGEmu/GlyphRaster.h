@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 #include "vgemu/cmvs_render.h"
 #include "vgemu/krkr_host.h"
 #include "vgemu/soft_surface.h"
@@ -18,5 +20,8 @@ SoftGlyphRaster make_ios_soft_glyph_raster();
 
 // iOS Siglus 字形光栅器：CoreText 按 face_utf8 选真实中文字体（字体切换在画面上有可见差异）
 SiglusFontRaster make_ios_siglus_font_raster();
+
+// 外置辅助字体选项：只作为没有明确游戏字体时的映射 / 回退，游戏内字体优先。
+void set_ios_font_options(int preset, const std::string& chinese_font, int smoothing);
 
 }  // namespace vgemu

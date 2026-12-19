@@ -7,6 +7,8 @@
 
 #include "GlyphRaster.h"
 #include "vgemu/artemis_engine.h"
+#include "vgemu/bgi_engine.h"
+#include "vgemu/pac_engine.h"
 #include "vgemu/cmvs_engine.h"
 #include "vgemu/cs2_engine.h"
 #include "vgemu/engine.h"
@@ -24,6 +26,17 @@
 
 using namespace vgemu;
 
+extern "C" void VGApplyFontSettings(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *font = [defaults stringForKey:@"vgemu.setting.chineseFont"];
+    if (!font || font.length == 0) font = @"苹方-简";
+    NSInteger preset = [defaults objectForKey:@"vgemu.setting.fontPreset"]
+        ? [defaults integerForKey:@"vgemu.setting.fontPreset"] : 0;
+    NSInteger smoothing = [defaults objectForKey:@"vgemu.setting.glyphSmoothing"]
+        ? [defaults integerForKey:@"vgemu.setting.glyphSmoothing"] : 0;
+    set_ios_font_options((int)preset, std::string(font.UTF8String ?: "苹方-简"), (int)smoothing);
+}
+
 @implementation VGGameSession {
     std::unique_ptr<IEngine> _holder;
     CmvsEngine *_cmvs;
@@ -37,6 +50,8 @@ using namespace vgemu;
     Sys4Engine *_sys4;
     KrkrzEngine *_krkrz;
     ArtemisEngine *_artemis;
+    BgiEngine *_bgi;
+    PacEngine *_pac;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -83,6 +98,8 @@ using namespace vgemu;
     _sys4 = dynamic_cast<Sys4Engine *>(_holder.get());
     _krkrz = dynamic_cast<KrkrzEngine *>(_holder.get());
     _artemis = dynamic_cast<ArtemisEngine *>(_holder.get());
+    _bgi = dynamic_cast<BgiEngine *>(_holder.get());
+    _pac = dynamic_cast<PacEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
@@ -98,6 +115,8 @@ using namespace vgemu;
     if (_sys4) _sys4->set_glyph_raster(make_ios_soft_glyph_raster());
     // Artemis：artemis_engine.h 签名为 SoftGlyphRaster（Unicode 码点 + 字号 → SoftGlyph）
     if (_artemis) _artemis->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_bgi) _bgi->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_pac) _pac->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_krkrz) {
         SoftGlyphRaster base = make_ios_soft_glyph_raster();
         _krkrz->set_glyph_raster([base](uint32_t cp, int size, KrkrzEngine::Glyph &g) -> bool {
@@ -110,6 +129,7 @@ using namespace vgemu;
             return true;
         });
     }
+    VGApplyFontSettings();
     _serial = 0;
     return self;
 }
@@ -184,7 +204,8 @@ using namespace vgemu;
     return (_cmvs && _cmvs->exited()) || (_krkr && _krkr->exited()) || (_ons && _ons->exited()) ||
            (_tyrano && _tyrano->exited()) || (_generic && _generic->exited()) || (_cs2 && _cs2->exited()) ||
            (_siglus && _siglus->exited()) || (_sys35 && _sys35->exited()) || (_sys4 && _sys4->exited()) ||
-           (_krkrz && _krkrz->exited()) || (_artemis && _artemis->exited());
+           (_krkrz && _krkrz->exited()) || (_artemis && _artemis->exited()) ||
+           (_bgi && _bgi->exited()) || (_pac && _pac->exited());
 }
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
@@ -203,6 +224,8 @@ using namespace vgemu;
     else if (_sys4) _sys4->set_pointer(x, y);
     else if (_krkrz) _krkrz->set_pointer(x, y);
     else if (_artemis) _artemis->set_pointer(x, y);
+    else if (_bgi) _bgi->set_pointer(x, y);
+    else if (_pac) _pac->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
@@ -216,6 +239,8 @@ using namespace vgemu;
     else if (_sys4) _sys4->input(action, down);
     else if (_krkrz) _krkrz->input(action, down);
     else if (_artemis) _artemis->input(action, down);
+    else if (_bgi) _bgi->input(action, down);
+    else if (_pac) _pac->input(action, down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);
@@ -236,6 +261,9 @@ using namespace vgemu;
     // Artemis：artemis_engine.h 只有 input(action, down)，没有 press_function_key；
     // 自动/跳过由 UI 按钮（adv_auto / adv_skip）点击切换，功能键不做映射，避免误推进对白。
     else if (_artemis) {
+        (void)key;
+    }
+    else if (_bgi || _pac) {
         (void)key;
     }
 }

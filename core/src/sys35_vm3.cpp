@@ -734,14 +734,24 @@ void Sys35Engine::Impl::cmd_2f60() {
 void Sys35Engine::Impl::cmd_2f(int sub) {
     auto cv = [&]() { return get_cali_value(); };
     switch (sub) {
-    case 0x0a: cv(); cv(); break;                                   // wavLoad
-    case 0x0b: cv(); cv(); break;                                   // wavPlay
-    case 0x0c: cv(); break;                                         // wavStop
-    case 0x0d: cv(); break;                                         // wavUnload
-    case 0x0e: { cv(); uint16_t* v = cali_var(); if (v) *v = 0; break; }
-    case 0x0f: cv(); cv(); cv(); cv(); break;
+    case 0x0a: {                                                    // wavLoad(ch, linknum): DR_WAVE linknum -> channel ch
+        int ch = cv(), no = cv();
+        auto snd = s39_wave_get(no);
+        if (snd && audio && ch >= 0 && ch <= 128) audio->se_load(20000 + ch, snd);
+        logf("[sys35] wavLoad ch=%d wave=%d -> %s\n", ch, no, snd ? "ok" : "missing");
+        break;
+    }
+    case 0x0b: { int ch = cv(), loop = cv(); s39_wav_ch_play(ch, loop); break; }   // wavPlay
+    case 0x0c: { int ch = cv(); s39_wav_ch_stop(ch); break; }                      // wavStop
+    case 0x0d: { int ch = cv(); if (audio && ch >= 0 && ch <= 128) audio->se_unload(20000 + ch); break; }  // wavUnload
+    case 0x0e: { int ch = cv(); uint16_t* v = cali_var(); if (v) *v = (audio && audio->se_is_playing(20000 + ch)) ? 1 : 0; break; }
+    case 0x0f: {                                                    // wavFade(ch,time,vol,stop)
+        int ch = cv(), time = cv(), vol = cv(), stop = cv();
+        if (audio && vol == 0 && stop) audio->se_stop(20000 + ch, time);
+        break;
+    }
     case 0x10: { cv(); uint16_t* v = cali_var(); if (v) *v = 0; break; }
-    case 0x11: cv(); break;
+    case 0x11: { int ch = cv(); (void)ch; break; }
     case 0x12: { std::string s = sl_getstring(0); logf("[sys35] trace %s\n", s.c_str()); break; }
     case 0x13: cv(); cv(); cv(); cv(); break;
     case 0x14: break;
@@ -756,14 +766,21 @@ void Sys35Engine::Impl::cmd_2f(int sub) {
     case 0x1b: cv(); cv(); cv(); cv(); break;
     case 0x1c: { uint16_t* v = cali_var(); if (v) *v = 0; break; }
     case 0x1d: break;
-    case 0x1e: cv(); cv(); break;                                   // sndPlay
-    case 0x1f: break;                                               // sndStop
-    case 0x20: { uint16_t* v = cali_var(); if (v) *v = 0; break; }
+    case 0x1e: { int link = cv(), loop = cv(); if (link > 0) s39_pcm_play(link, loop); break; }  // sndPlay
+    case 0x1f: s39_pcm_stop(0); break;                                                            // sndStop
+    case 0x20: { uint16_t* v = cali_var(); if (v) *v = (uint16_t)s39_pcm_pos(); break; }          // sndIsPlay (position ms)
     case 0x21: { std::string s = sl_getstring(0); sys_add_msg(s); break; }
-    case 0x2d: cv(); cv(); break;
-    case 0x2e: { cv(); uint16_t* v = cali_var(); if (v) *v = 0; break; }
-    case 0x2f: cv(); break;
-    case 0x30: { cv(); uint16_t* v = cali_var(); if (v) *v = 0; break; }
+    case 0x2d: cv(); cv(); break;                                   // wavWaitTime
+    case 0x2e: { int ch = cv(); uint16_t* v = cali_var(); if (v) *v = (uint16_t)(audio ? audio->se_pos_ms(20000 + ch) : 0); break; }  // wavGetPlayPos
+    case 0x2f: {                                                    // wavWaitEnd
+        int ch = cv();
+        if (audio && !auto_click_on()) {
+            long long guard = now_ms() + 5000;
+            while (audio->se_is_playing(20000 + ch) && !quit && now_ms() < guard) sleep_ms(4);
+        }
+        break;
+    }
+    case 0x30: { int ch = cv(); uint16_t* v = cali_var(); if (v) *v = (uint16_t)(audio ? audio->se_len_ms(20000 + ch) : 0); break; }  // wavGetWavTime
     case 0x31: { int page = sl_getw(); int addr = sl_getaddr(); sel_set_callback(1, page, addr); break; }
     case 0x32: { int page = sl_getw(); int addr = sl_getaddr(); sel_set_callback(2, page, addr); break; }
     case 0x33: sel_set_callback(1, 0, 0); break;

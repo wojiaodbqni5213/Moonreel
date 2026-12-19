@@ -157,15 +157,25 @@ Type read_type(Reader& r, int ver) {
     t.data = r.i32();
     t.struc = r.i32();
     t.rank = r.i32();
-    if (ver >= 11 && t.rank > 0) {
-        // nested array element type follows (recursive)
-        Type elem = read_type(r, ver);
-        (void)elem;
+    if (ver >= 11) {
+        // AIN v11+: `rank` is a boolean indicating that an additional element
+        // sub-type follows (recursively). Arrays are nested, not numeric ranks.
+        if (t.rank == 1) {
+            Type elem = read_type(r, ver);
+            (void)elem;
+        } else if (t.rank != 0) {
+            // Corrupt/non-boolean rank: never recurse on malformed data
+            // (previously caused unbounded recursion / bad_alloc).
+            r.ok = false;
+        }
+    } else if (t.rank > 8) {
+        r.ok = false;
     }
     return t;
 }
 
-Var read_var(Reader& r, int ver) {
+Var read_var(Reader& r, int ver, bool is_global) {
+    (void)is_global;
     Var v;
     v.name = r.cstr();
     if (ver >= 12) v.name2 = r.cstr();
@@ -173,27 +183,33 @@ Var read_var(Reader& r, int ver) {
     if (ver >= 8) {
         v.has_init = r.i32();
         if (v.has_init) {
-            if (v.type.data == T_STRING) {
+            int32_t dt = v.type.data;
+            bool ref_like = (dt >= 18 && dt <= 25) || dt == 31 || dt == 32 || (dt >= 51 && dt <= 52) ||
+                            (dt >= 59 && dt <= 60) || dt == 67 || dt == 69 || dt == 80;
+            bool no_value;
+            if (ver >= 11) {
+                // libsys4 v11+ semantics: only struct / delegate / reference /
+                // array have implicit init values. Enums, options, interfaces and
+                // function types store a plain int32 (enum symbol index).
+                no_value = dt == T_STRUCT || dt == T_DELEGATE || dt == T_ARRAY || ref_like;
+            } else {
+                no_value = dt == T_STRUCT || dt == T_DELEGATE || dt == T_FUNC_TYPE || is_array_type(dt) || ref_like ||
+                           dt == T_ARRAY_INT || dt == T_ARRAY_FLOAT || dt == T_ARRAY_STRING || dt == T_ARRAY_STRUCT ||
+                           dt == T_ARRAY_FUNC_TYPE || dt == T_ARRAY_BOOL || dt == T_ARRAY_LONG_INT || dt == T_ARRAY_DELEGATE ||
+                           dt == T_OPTION || dt == T_IFACE || dt == T_ENUM || dt == 91 || dt == 93 || dt == T_WRAP ||
+                           dt == 71 || dt == 74 || dt == 75 || dt == 87 || dt == 95 || dt == 100;
+            }
+            if (dt == T_STRING) {
                 v.init_s = r.cstr();
-            } else if (v.type.data == T_FLOAT) {
+            } else if (dt == T_FLOAT) {
                 int32_t bits = r.i32();
                 v.init_i = bits;
-            } else if (v.type.data == T_STRUCT || v.type.data == T_DELEGATE || v.type.data == T_FUNC_TYPE ||
-                       is_array_type(v.type.data) || v.type.data == T_REF_STRING || v.type.data == T_REF_STRUCT ||
-                       v.type.data == T_REF_ARRAY || v.type.data == T_REF_FUNC_TYPE || v.type.data == T_REF_ARRAY_INT ||
-                       v.type.data == T_REF_ARRAY_FLOAT || v.type.data == T_REF_ARRAY_STRING ||
-                       v.type.data == T_REF_ARRAY_STRUCT || v.type.data == T_REF_INT || v.type.data == T_REF_FLOAT ||
-                       v.type.data == T_REF_BOOL || v.type.data == T_REF_LONG_INT || v.type.data == T_REF_ARRAY_BOOL ||
-                       v.type.data == T_REF_ARRAY_LONG_INT || v.type.data == T_REF_ARRAY_DELEGATE ||
-                       v.type.data == T_REF_DELEGATE || v.type.data == T_OPTION || v.type.data == T_IFACE ||
-                       v.type.data == T_REF_FUNC_TYPE) {
-                // init value stored elsewhere / void: nothing follows
-            } else {
+            } else if (!no_value) {
                 v.init_i = r.i32();
             }
         }
     }
-    if (ver >= 12) v.group = r.i32();
+    // v12+: local and member variables have no group index (only GLOB has one).
     return v;
 }
 }  // namespace
@@ -236,7 +252,7 @@ bool ain_parse(const std::vector<uint8_t>& b, Ain& a, std::string* err) {
                 if (ver >= 11) f.is_lambda = r.i32();
                 if (ver > 1) f.crc = r.i32();
                 f.vars.resize(f.nr_vars);
-                for (int j = 0; j < f.nr_vars && r.ok; j++) f.vars[j] = read_var(r, ver);
+                for (int j = 0; j < f.nr_vars && r.ok; j++) f.vars[j] = read_var(r, ver, false);
             }
         } else if (std::memcmp(tag, "GLOB", 4) == 0) {
             int32_t n = r.i32();
@@ -276,7 +292,7 @@ bool ain_parse(const std::vector<uint8_t>& b, Ain& a, std::string* err) {
                 int32_t nm = r.i32();
                 if (nm < 0 || nm > 100000) { r.ok = false; break; }
                 s.members.resize(nm);
-                for (int j = 0; j < nm && r.ok; j++) s.members[j] = read_var(r, ver);
+                for (int j = 0; j < nm && r.ok; j++) s.members[j] = read_var(r, ver, false);
             }
         } else if (std::memcmp(tag, "MSG0", 4) == 0) {
             int32_t n = r.i32();
@@ -378,6 +394,13 @@ bool ain_parse(const std::vector<uint8_t>& b, Ain& a, std::string* err) {
         } else if (std::memcmp(tag, "OBJG", 4) == 0) {
             int32_t n = r.i32();
             for (int k = 0; k < n && r.ok; k++) r.cstr();
+        } else if (std::memcmp(tag, "ENUM", 4) == 0) {
+            // System4.2 (AIN v12+): enum type names; each enum's symbols are the
+            // string literals pushed by its generated `<Enum>@String` function.
+            int32_t n = r.i32();
+            if (n < 0 || n > 100000) { r.ok = false; break; }
+            a.enums.resize(n);
+            for (int k = 0; k < n && r.ok; k++) a.enums[k] = r.cstr();
         } else if (std::memcmp(tag, "FNCT", 4) == 0) {
             r.i32();
             int32_t n = r.i32();
@@ -391,7 +414,7 @@ bool ain_parse(const std::vector<uint8_t>& b, Ain& a, std::string* err) {
                 }
                 r.i32();
                 int32_t nv = r.i32();
-                for (int j = 0; j < nv && r.ok; j++) read_var(r, ver);
+                for (int j = 0; j < nv && r.ok; j++) read_var(r, ver, false);
             }
         } else if (std::memcmp(tag, "DELG", 4) == 0) {
             r.i32();
@@ -406,7 +429,7 @@ bool ain_parse(const std::vector<uint8_t>& b, Ain& a, std::string* err) {
                 }
                 r.i32();
                 int32_t nv = r.i32();
-                for (int j = 0; j < nv && r.ok; j++) read_var(r, ver);
+                for (int j = 0; j < nv && r.ok; j++) read_var(r, ver, false);
             }
         } else {
             // Unknown trailing section (e.g. ENUM in System4.2 AINs): stop cleanly, keep what we have.

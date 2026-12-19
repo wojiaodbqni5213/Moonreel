@@ -106,6 +106,10 @@ public:
     std::string resolve_loose(const std::string& rel) const;
     // 为第 idx 个挂载包设置内容解密器（与 init 的 packs 顺序一致）；索引越界忽略。
     void set_pack_cipher(size_t idx, KrkrPackCipher cipher);
+    // Audit-only callback; called only after a successful archive-entry read.
+    void set_pack_read_observer(std::function<void(size_t, size_t)> observer) {
+        pack_read_observer_ = std::move(observer);
+    }
     // 追加 KiriKiri 自动搜索路径（如 "chs.xp3>amakoi_cn/"）。
     void add_auto_path(const std::string& path) { auto_paths_.push_back(path); }
     // 对已解压的归档条目应用内容解密（供存储读取内部使用）
@@ -131,11 +135,13 @@ private:
         std::string rel;
         Xp3Archive* arc;
         KrkrPackCipher cipher;
+        size_t index = 0;
     };
     bool read_pack_entry(Mount& m, size_t idx, std::vector<uint8_t>& out);
     std::string root_;
     std::vector<Mount> mounts_;       // 挂载顺序（后者优先）
     std::vector<std::string> auto_paths_;
+    std::function<void(size_t, size_t)> pack_read_observer_;
 
     tjs2::Vm vm_;
     bool started_ = false;

@@ -5,6 +5,7 @@
 // 覆盖范围与限制见 core/tests/harness_siglus.cpp 末尾注释及交付汇报。
 #include "vgemu/siglus_engine.h"
 #include "vgemu/audio.h"
+#include "vgemu/fsutil.h"
 #include "vgemu/siglus_format.h"
 
 #include <algorithm>
@@ -126,6 +127,7 @@ std::string utf8_prefix(const std::string& s, size_t n, bool* complete = nullptr
     return s.substr(0, i);
 }
 
+std::vector<std::string>& chs_hit_list();
 // 资源读取：GameSource 抽象（桌面=本地目录，iOS=沙盒/解包回调）。
 // 尝试原样、全小写、全大写三种大小写，兼容脚本里小写引用与 Windows 混排文件名（iOS 大小写敏感卷）。
 bool read_resource(const GameSource& src, const std::string& raw, Bytes& out) {
@@ -137,11 +139,35 @@ bool read_resource(const GameSource& src, const std::string& raw, Bytes& out) {
     std::string dir = slash == std::string::npos ? "" : name.substr(0, slash + 1);
     std::string file = slash == std::string::npos ? name : name.substr(slash + 1);
     std::vector<std::string> bases;
-    auto add = [&](const std::string& b) {
+    auto add_raw = [&](const std::string& b) {
         if (b.empty()) return;
         for (const auto& x : bases)
             if (x == b) return;
         bases.push_back(b);
+    };
+    // 补丁优先：汉化/字体/修正补丁以同名 .chs 覆盖 g00 资源（如 ef_title_logo.g00 → ef_title_logo.chs）。
+    // 每次查资源时先尝试 .chs 覆盖文件，再回退原版资源；不修改游戏目录。
+    auto add = [&](const std::string& b) {
+        if (b.empty()) return;
+        std::string lo = siglus::lower_ascii(b);
+        size_t slash = lo.rfind('/');
+        size_t dot = lo.rfind('.');
+        if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+            std::string ext = lo.substr(dot);
+            if (ext == ".g00") {
+                std::string stem = b.substr(0, dot);
+                add_raw(stem + ".chs");
+                add_raw(siglus::lower_ascii(stem) + ".chs");
+            } else if (ext == ".chs") {
+                add_raw(b);
+                return;
+            }
+        } else if (lo.size() < 4 || lo.compare(lo.size() - 4, 4, ".chs") != 0) {
+            // 无扩展名引用（常见于 g00 逻辑名）：先试 <.chs> 覆盖
+            if (lo.rfind("g00/", 0) == 0 || lo.rfind("dat/", 0) == 0 || lo.rfind("mov/", 0) == 0 || lo.rfind("bgm/", 0) == 0 || lo.rfind("wav/", 0) == 0 || lo.rfind("koe/", 0) == 0 || lo.rfind("gan/", 0) == 0)
+                add_raw(b + ".chs");
+        }
+        add_raw(b);
     };
     if (!dir.empty()) {
         add(name);
@@ -165,8 +191,19 @@ bool read_resource(const GameSource& src, const std::string& raw, Bytes& out) {
         }
     }
     for (const auto& p : bases)
-        if (src.read_file(p, out)) return true;
+        if (src.read_file(p, out)) {
+            std::string lo = siglus::lower_ascii(p);
+            if (lo.size() >= 4 && lo.compare(lo.size() - 4, 4, ".chs") == 0) {
+                auto& hits = chs_hit_list();
+                if (std::find(hits.begin(), hits.end(), p) == hits.end()) hits.push_back(p);
+            }
+            return true;
+        }
     return false;
+}
+std::vector<std::string>& chs_hit_list() {
+    static std::vector<std::string> v;
+    return v;
 }
 }  // namespace
 
@@ -192,13 +229,21 @@ struct SiglusEngine::Impl {
         std::shared_ptr<const G00Cut> cut;
         int x = 0, y = 0;
         int dw = 0, dh = 0;  // 非 0 时最近邻缩放贴图
+        uint8_t opacity = 255;
+        std::string name;    // 资源名（存读档恢复用）
+        uint32_t cut_index = 0;
     };
+    // 立绘/背景/CG 的差分部件合成（SSR/在月：BASE + FACE + FACE2）
+    std::map<std::string, std::shared_ptr<const G00Cut>> composite_cache;
+    int cg_parts_used = 0;
+    int sprite_parts_used = 0;
     std::map<int, Layer> title_layers;
     std::map<int, Layer> story_layers;
     std::map<std::string, std::weak_ptr<const G00Cut>> image_cache;
 
     // 字体：真实 GDI 字形光栅（Windows 内置）或 iOS 注入的 face-aware CoreText 回调
     std::vector<std::string> faces = {"Microsoft YaHei", "SimHei", "SimSun", "KaiTi"};
+    std::vector<std::string> loaded_priv_fonts;  // 补丁随附字体（dat/FONT_FILE.*，FR_PRIVATE 加载）
     size_t face_index = 0;
     std::string face = faces[0];
     bool used_raster_logged = false;
@@ -218,6 +263,7 @@ struct SiglusEngine::Impl {
     int pointer_x = -1, pointer_y = -1;
     int budget = 50000;
     std::string scene_name, error;
+    int scene_index = -1;
     std::string log;
     std::string text, name, pending_text, date_title;
     int page_index = 0;
@@ -255,6 +301,37 @@ struct SiglusEngine::Impl {
     std::vector<std::string> choices;
     int sel_result = -1;
     bool waiting_sel = false;
+    // 选择支状态：COMMAND 76（SELBTN）返回所选序号；空指针/键盘确认选当前高亮项
+    int sel_hover = 0;
+    int sel_return_form = 10;
+    int sel_auto_choice = 0;      // 自动模式下选择的分支（harness --select）
+    int sel_auto_delay = 3;       // 自动模式停留帧数（让截图/状态可观测）
+    int sel_wait_frames = 0;      // 自动模式停留帧数（让截图/状态可观测）
+    int sel_events = 0;           // 累计出现的选择支次数
+    bool sel_auto_seen = false;
+    std::vector<std::pair<int, int>> sel_rect_xy;  // 每个选项左上角
+    int sel_rect_w = 0, sel_rect_h = 0, sel_gap = 0;
+    // 连续场景：场景调用栈（FARCALL 剧情场景）与顺序自动续接
+    struct CallFrame {
+        Scene scene;
+        std::string name;
+        size_t pc = 0;
+        uint32_t line = 0;
+    };
+    std::vector<CallFrame> scene_stack;
+    int scene_hops = 0;
+    int scene_calls = 0;
+    static constexpr int kMaxSceneHops = 2000;
+    // 标题动画（仅新 ABI；Rewrite 旧路径保持静态画面）
+    int title_frames = 0;
+    int title_anim_total = 36;
+    int title_anim_done_frames = 0;
+    // wipe/转场覆盖层
+    int wipe_frames = 0, wipe_total = 0;
+    int wipe_white = 0;           // 0=黑 1=白
+    std::string wipe_kind;
+    int transition_events = 0;
+    bool legacy_draw_only = false;
     bool new_abi = false;
     int new_warned = 0;
     // 新 ABI 下 argv/局部变量：当前只保留全局简单 int/str 变量（vars_int/vars_str 已有）
@@ -329,7 +406,7 @@ struct SiglusEngine::Impl {
     bool set_layer(std::map<int, Layer>& layers, int id, const std::string& n, int x, int y, uint32_t cut = 0) {
         auto p = image(n, cut);
         if (!p) return false;
-        layers[id] = {std::move(p), x, y};
+        layers[id] = {std::move(p), x, y, 0, 0, 255, n, cut};
         dirty = true;
         return true;
     }
@@ -607,13 +684,55 @@ struct SiglusEngine::Impl {
         new_abi = title_variant != 0;
         profile = new_abi ? 1 : 0;
         tw_enabled = new_abi;
+        // 字体补丁：Gameexe.chs 的 FONT_FILE.* 指定随附字体（終のステラ汉化：dat/SourceHanSansCN-Medium.otf，
+        // CONFIG.FONT.NAME="思源黑体 CN Medium"）。私有加载进本进程，不安装到系统；默认字体族采用补丁配置。
+        if (new_abi) {
+            for (int i = 0; i < 16; ++i) {
+                std::string num = (i < 10 ? "00" : "0") + std::to_string(i);
+                std::string fn = cfg_get(cfg, "FONT_FILE." + num + ".NAME", "");
+                if (fn.empty()) continue;
+                Bytes fb;
+                if (!read_resource(source, "dat/" + fn, fb)) { note("font patch: dat/%s missing", fn.c_str()); continue; }
+#ifdef _WIN32
+                if (!source.root.empty()) {
+                    std::string path = source.root + "/dat/" + fn;
+                    uint64_t sz = 0;
+                    if (file_size_utf8(path, sz)) {
+                        int added = int(AddFontResourceExW(widen(path).c_str(), FR_PRIVATE, nullptr));
+                        loaded_priv_fonts.push_back(fn);
+                        note("font patch: dat/%s loaded (%d bytes, AddFontResourceEx=%d)", fn.c_str(), int(fb.size()), added);
+                    }
+                }
+#else
+                loaded_priv_fonts.push_back(fn);
+                note("font patch: dat/%s present (%d bytes)", fn.c_str(), int(fb.size()));
+#endif
+            }
+            std::string cf = cfg_get(cfg, "CONFIG.FONT.NAME", "");
+            if (!cf.empty()) {
+                if (std::find(faces.begin(), faces.end(), cf) == faces.end()) faces.insert(faces.begin(), cf);
+                face = cf; face_index = 0;
+                glyph_raster = nullptr;
+                note("font patch: default face from Gameexe = %s", cf.c_str());
+            }
+        }
         ensure_scene_strings_not_needed();
         started = true; dead = false; title = true; dirty = true; pc = 0; st.clear(); marks.clear();
         return true;
     }
     void ensure_scene_strings_not_needed() {}
 
-    bool begin_scene(const std::string& n) {
+    static bool is_story_scene_name(const std::string& n) {
+        if (n.empty()) return false;
+        if (n[0] == '_' || n[0] == '$') return false;
+        if (n.rfind("99999", 0) == 0 || n.rfind("00", 0) == 0) return false;
+        if (n.find("_stella_") != std::string::npos) return true;
+        unsigned char c = (unsigned char)n[0];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;  // 在月/SSR：a共通… / bうぐいす… / c01… 等
+        if (c >= '0' && c <= '9') return true;      // 月彼 SSR：01雨音スクールアフター_01 / 02… 等
+        return false;
+    }
+    bool begin_scene(const std::string& n, bool keep_stack = false) {
         Scene s;
         if (!archive.scene(n, key, s)) {
             fail("scene not found/invalid: " + n);
@@ -621,13 +740,51 @@ struct SiglusEngine::Impl {
         }
         current = std::move(s);
         scene_name = n; pc = 0; line = 0; st.clear(); marks.clear(); gosub_stack.clear();
+        if (!keep_stack) { scene_stack.clear(); scene_hops = 0; }
         story_layers.clear(); text.clear(); name.clear(); pending_text.clear(); pages.clear();
         date_title.clear(); page_index = 0; dirty = true; bg_name.clear(); sprite_name.clear(); wait_mode = false;
         shown_cps = 0; auto_hold = 0; waiting_sel = false; choices.clear(); sel_result = -1;
+        sel_hover = 0; sel_wait_frames = 0; sel_auto_seen = false;
         for (auto& stg : stages) stg.clear();
         cg_name.clear();
+        scene_index = -1;
+        for (size_t i = 0; i < archive.scene_count(); ++i)
+            if (archive.name_at(i) == n) { scene_index = int(i); break; }
         note("scene -> %s (code=%zu strings=%zu labels=%zu)", n.c_str(), current.code.size(),
              current.strings.size(), current.labels.size());
+        return true;
+    }
+    // 顶层场景自然结束：先返回 FARCALL 调用者；否则顺序进入下一个剧情场景（连续场景自动切换）。
+    bool finish_scene() {
+        if (!scene_stack.empty()) {
+            CallFrame f = std::move(scene_stack.back());
+            scene_stack.pop_back();
+            current = std::move(f.scene);
+            scene_name = f.name; pc = f.pc; line = int(f.line);
+            gosub_stack.clear(); st.clear(); marks.clear();
+            scene_index = -1;
+            for (size_t i = 0; i < archive.scene_count(); ++i)
+                if (archive.name_at(i) == f.name) { scene_index = int(i); break; }
+            for (auto& stg : stages) stg.clear();
+            waiting_sel = false; choices.clear(); sel_result = -1; wait_mode = false;
+            dirty = true;
+            ++scene_calls;
+            note("scene return -> %s (pc=%zu)", scene_name.c_str(), pc);
+            return true;
+        }
+        if (!new_abi) return false;
+        int next = -1;
+        for (size_t i = size_t(std::max(0, scene_index + 1)); i < archive.scene_count(); ++i) {
+            const std::string& nm = archive.name_at(i);
+            if (nm == scene_name) continue;
+            if (is_story_scene_name(nm)) { next = int(i); break; }
+        }
+        if (next < 0) return false;
+        if (scene_hops >= kMaxSceneHops) { note("scene chain hop limit reached (%d)", scene_hops); return false; }
+        std::string nn = archive.name_at(size_t(next));
+        if (!begin_scene(nn, true)) return false;
+        ++scene_hops;
+        note("auto next scene #%d -> %s", scene_hops, nn.c_str());
         return true;
     }
 
@@ -816,7 +973,7 @@ struct SiglusEngine::Impl {
         }
         return "";
     }
-    void show_sprite(const std::string& n, int x = 0, int y = 0) {
+    void show_sprite(const std::string& n, int x = 0, int y = 0, int scale_x = 1000, int scale_y = 1000, int alpha = 255) {
         if (n.empty()) { sprite_name.clear(); erase_layer(story_layers, 1); return; }
         std::string old_sprite = sprite_name;
         sprite_name = n;
@@ -832,20 +989,78 @@ struct SiglusEngine::Impl {
             }
             auto p = image(asset, 0, true);
             if (!p) { erase_layer(story_layers, 1); return; }
-            int dw = p->image.width, dh = p->image.height, px = x, py = y;
-            // 放大立绘（1709x2920 / 1500x1500 等）等比缩至画布约 92% 高度，底部居中
+            int dw = p->image.width, dh = p->image.height;
+            // 放大立绘（1709x2920 / 1500x1500 等）等比缩至画布约 92% 高度，再应用 STAGE 的 SCALE 系数。
+            int px = 0, py = 0;
+            bool centered = (x == 0 && y == 0);
             if (dh > H || dw > W) {
                 double sc = std::min(double(H) * 0.92 / dh, double(W) * 0.96 / dw);
                 dw = int(dw * sc); dh = int(dh * sc);
             }
-            if (x == 0 && y == 0) { px = (W - dw) / 2; py = H - dh - H / 40; }
-            story_layers[1] = {p, px, py, dw, dh};
+            if (centered) { px = (W - dw) / 2; py = H - dh - H / 40; }
+            else {
+                // STAGE 以画布中心/底部为锚点：x 为水平中心偏移，y 为底部纵向偏移（脚本坐标系）。
+                double sx = scale_x > 0 ? scale_x / 1000.0 : 1.0;
+                double sy = scale_y > 0 ? scale_y / 1000.0 : 1.0;
+                // 脚本 x,y 多为“中心点”坐标：将其换算成左上角
+                int base_dw = dw, base_dh = dh;
+                dw = int(dw * std::clamp(sx, 0.05, 8.0));
+                dh = int(dh * std::clamp(sy, 0.05, 8.0));
+                px = x - (dw - base_dw) / 2 - dw / 2;
+                py = y - dh;
+                if (px < -W * 2 || px > W * 2) px = (W - dw) / 2;
+                if (py < -H * 2 || py > H * 2) py = H - dh;
+                px = std::clamp(px, -W, W);
+                py = std::clamp(py, -H, H);
+            }
+            story_layers[1] = {p, px, py, dw, dh, uint8_t(std::clamp(alpha, 0, 255)), asset, 0};
             dirty = true;
-            note("CHR -> %s (asset=%s %dx%d @%d,%d)", n.c_str(), asset.c_str(), dw, dh, px, py);
+            note("CHR -> %s (asset=%s %dx%d @%d,%d s=%d,%d a=%d)", n.c_str(), asset.c_str(), dw, dh, px, py, scale_x, scale_y, alpha);
             return;
         }
         if (!set_layer(story_layers, 1, n, x, y, 0)) { note("CHR missing: %s", n.c_str()); erase_layer(story_layers, 1); }
         else { story_layers[1].x = x; story_layers[1].y = y; note("CHR -> %s @%d,%d", n.c_str(), x, y); }
+    }
+    // 把差分部件（同尺寸、带 alpha 的 BGRA）叠加到底图上。
+    static void alpha_over_bgra(Image& dst, const Image& src) {
+        if (src.width != dst.width || src.height != dst.height || dst.bgra.size() < size_t(dst.width) * dst.height * 4) return;
+        const size_t n = size_t(dst.width) * size_t(dst.height);
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* s = src.bgra.data() + i * 4;
+            const int a = (src.has_alpha ? s[3] : 255);
+            if (a <= 0) continue;
+            if (a >= 255) { for (int c = 0; c < 3; ++c) dst.bgra[i * 4 + c] = s[c]; dst.bgra[i * 4 + 3] = 255; continue; }
+            uint8_t* d = dst.bgra.data() + i * 4;
+            for (int c = 0; c < 3; ++c) d[c] = uint8_t((s[c] * a + d[c] * (255 - a)) / 255);
+            d[3] = 255;
+        }
+    }
+    // 差分部件名：CG_<ID>_FACE / _FACE2；返回叠加在 base_asset 之上的部件列表。
+    std::shared_ptr<const G00Cut> composite_cg(const std::string& logical, const std::string& base_asset,
+                                               const std::vector<std::string>& parts, std::string& used) {
+        std::string key = "cgc:" + siglus::lower_ascii(logical);
+        auto it = composite_cache.find(key);
+        if (it != composite_cache.end()) return it->second;
+        auto base = image(base_asset, 0, true);
+        if (!base) return {};
+        G00Cut out = *base;
+        out.image.has_alpha = true;
+        if (out.image.bgra.size() != size_t(out.image.width) * size_t(out.image.height) * 4) return base;
+        int applied = 0;
+        for (const auto& pn : parts) {
+            auto part = image(pn, 0, true);
+            if (!part) continue;
+            if (part->image.width != out.image.width || part->image.height != out.image.height) continue;
+            alpha_over_bgra(out.image, part->image);
+            ++applied;
+            if (!used.empty()) used += "+";
+            used += pn;
+        }
+        auto sp = std::make_shared<const G00Cut>(std::move(out));
+        if (composite_cache.size() > 48) composite_cache.clear();
+        composite_cache[key] = sp;
+        cg_parts_used = applied;
+        return sp;
     }
     void show_cg(const std::string& n) {
         if (n.empty()) { cg_name.clear(); erase_layer(story_layers, 2); return; }
@@ -853,31 +1068,62 @@ struct SiglusEngine::Impl {
         auto p = image(n, 0, new_abi);
         std::string used = n;
         if (!p && new_abi) {
-            // SSR/在月：CG 由 BASE + FACE 等部件合成；原始 cg_<ch>_<nn> 缺失时退回同前缀 BASE 图
+            // SSR/在月：CG 由 BASE + FACE + FACE2 等部件合成；逻辑名缺失时按同前缀找 BASE 底图并叠加差分。
             std::string lo = siglus::lower_ascii(n);
-            std::vector<std::string> cands;
+            std::vector<std::string> cands;      // (base, prefix)
+            std::vector<std::string> prefixes;
             size_t pos = lo.rfind('_');
             while (pos != std::string::npos && pos > 2) {
-                std::string pre = upper_ascii(lo.substr(0, pos));
-                cands.push_back(pre + "_BASE___000");
-                cands.push_back(pre + "_BASE");
-                cands.push_back(lo.substr(0, pos) + "_base___000");
+                std::string pre_up = upper_ascii(lo.substr(0, pos));
+                std::string pre_lo = lo.substr(0, pos);
+                cands.push_back(pre_up + "_BASE___000");
+                prefixes.push_back(pre_up);
+                cands.push_back(pre_up + "_BASE");
+                prefixes.push_back(pre_up);
+                cands.push_back(pre_lo + "_base___000");
+                prefixes.push_back(pre_up);
                 if (pos == 0) break;
                 pos = lo.rfind('_', pos - 1);
             }
-            for (const auto& c : cands) {
-                if (auto q = image(c, 0, true)) { p = q; used = c; break; }
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                if (auto q = image(cands[ci], 0, true)) {
+                    p = q; used = cands[ci];
+                    // 只在找到 BASE 底图时才尝试叠加 FACE/FACE2 差分（避免把无关资源当差分）
+                    if (cands[ci].find("BASE") != std::string::npos || cands[ci].find("base") != std::string::npos) {
+                        const std::string& pre = prefixes[ci];
+                        std::vector<std::string> parts;
+                        for (const char* suf : {"_FACE", "_FACE2", "_EX"}) {
+                            std::string pn = pre + suf;
+                            Bytes prob;
+                            if (read_resource(source, "g00/" + pn + ".g00", prob) ||
+                                read_resource(source, "g00/" + upper_ascii(pn) + ".g00", prob) ||
+                                read_resource(source, "g00/" + siglus::lower_ascii(pn) + ".g00", prob))
+                                parts.push_back(pn);
+                        }
+                        if (!parts.empty()) {
+                            std::string used_parts;
+                            if (auto cp = composite_cg(n, used, parts, used_parts)) {
+                                p = cp;
+                                used += "[" + used_parts + "]";
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
         if (!p) { note("CG missing: %s", n.c_str()); erase_layer(story_layers, 2); return; }
-        story_layers[2] = {p, 0, 0, 0, 0};
+        story_layers[2] = {p, 0, 0, 0, 0, 255, used, 0};
         dirty = true;
         note("CG -> %s (asset=%s)", n.c_str(), used.c_str());
     }
     void refresh_stage_obj(const StageObj& o) {
         if (o.name.empty()) return;
         if (o.tag == "bg") show_bg(o.name);
-        else if (o.tag == "chr") { if (sprite_name != o.name) show_sprite(o.name, o.x, o.y); else { story_layers[1].x = o.x; story_layers[1].y = o.y; dirty = true; } }
+        else if (o.tag == "chr") {
+            if (sprite_name != o.name || o.x != 0 || o.y != 0 || o.scale_x != 1000 || o.scale_y != 1000 || o.alpha != 255)
+                show_sprite(o.name, o.x, o.y, o.scale_x, o.scale_y, o.alpha);
+        }
         else if (o.tag == "cg") show_cg(o.name);
     }
     void unbind_stage_obj(const StageObj& o) {
@@ -967,12 +1213,70 @@ struct SiglusEngine::Impl {
         std::vector<Arg> aa{ar};
         handle_stage(chain, aa);
     }
+    // 过场 wipe：在 N 帧内由全屏黑/白淡出到新画面，并递增 transition 计数。
+    void start_wipe(const std::string& wname, int dur_ms) {
+        if (!new_abi) return;
+        wipe_kind = wname;
+        wipe_white = (wname.find("white") != std::string::npos || wname.find("flash") != std::string::npos) ? 1 : 0;
+        int total = dur_ms > 0 ? dur_ms * 60 / 1000 : 12;
+        wipe_total = std::clamp(total, 8, 40);
+        wipe_frames = wipe_total;
+        ++transition_events;
+        dirty = true;
+    }
+    int choice_font_size() const {
+        return std::clamp(parse_int(cfg_get(cfg, "SELBTN.000.MOJI_SIZE", "30"), 30), 16, 80);
+    }
+    void layout_choices() {
+        if (choices.empty()) { sel_rect_xy.clear(); return; }
+        int size = choice_font_size();
+        int maxw = 0;
+        for (const auto& c : choices) maxw = std::max(maxw, soft_text_width(c, size));
+        sel_rect_w = std::clamp(maxw + 112, 360, std::max(360, int(W * 0.72)));
+        sel_rect_h = size + 44;
+        sel_gap = 20;
+        int n = int(choices.size());
+        int total = n * sel_rect_h + (n - 1) * sel_gap;
+        int y0 = std::clamp((H - total) / 2 - H / 12, 24, std::max(24, H - total - 24));
+        int x0 = (W - sel_rect_w) / 2;
+        sel_rect_xy.clear();
+        for (int i = 0; i < n; ++i) sel_rect_xy.push_back({x0, y0 + i * (sel_rect_h + sel_gap)});
+    }
+    // 选定分支：压入 SELBTN 返回值并恢复 VM 执行。
+    void resolve_choice(int idx) {
+        if (!waiting_sel || choices.empty()) return;
+        int n = int(choices.size());
+        idx = std::clamp(idx, 0, n - 1);
+        sel_result = idx;
+        sel_hover = idx;
+        waiting_sel = false;
+        note("choice resolved -> %d [%s] (return_form=%d)", idx, choices[size_t(idx)].c_str(), sel_return_form);
+        pushi(idx, 10);
+        dirty = true;
+    }
     std::set<std::string> user_logged;
     void user_command(uint32_t idx, const std::vector<Arg>& a) {
         const std::string& name = archive.cmd_name(idx);
         if (name.empty()) {
             if (user_logged.insert("#" + std::to_string(idx)).second) note("user cmd #%u (unnamed) -> no-op", idx);
             return;
+        }
+        // wipe/转场：仅 $$wipe_exec（及带正整数时长的 wipe 命令）播放淡入过场；
+        // $$wipe_effects_base / wipe_prm / wipe_copy 只是参数准备，不触发全屏遮罩。
+        {
+            bool is_exec = name.find("wipe_exec") != std::string::npos;
+            bool is_other_wipe = name.find("wipe") != std::string::npos && name.find("wipe_prm") == std::string::npos &&
+                                 name.find("wipe_copy") == std::string::npos && name.find("wipe_effects_base") == std::string::npos;
+            int dur = 0;
+            for (size_t i = a.size(); i-- > 0;) {
+                if (a[i].form == 10) { dur = int(a[i].i); break; }
+            }
+            if (is_exec || (is_other_wipe && dur > 0)) {
+                start_wipe(name, dur);
+                if (user_logged.insert(name).second) note("wipe %s (%zu args dur=%d)", name.c_str(), a.size(), dur);
+                return;
+            }
+            if (is_other_wipe || name.find("wipe_effects_base") != std::string::npos) return;  // 参数准备/空操作
         }
         // 背景 / CG / 立绘显示封装：按名参与实参中的资源名更新显示
         const bool is_bg_cmd = name.find("bg_object") != std::string::npos || name == "$$bg_disp" || name.find("_bg_") != std::string::npos;
@@ -1000,6 +1304,21 @@ struct SiglusEngine::Impl {
         const int32_t op = elm.size() > 1 ? elm[1] : -1;
         auto as_i = [](const Arg& v) -> int64_t { return v.i; };
         auto as_s = [](const Arg& v) -> const std::string& { return v.s; };
+        // SELBTN / 选择支：COMMAND 76(字符串选项..., 返回所选序号)。
+        // 真实字节码：ELM_POINT 写回 GLOBAL[27][-1][90] ← COMMAND 76("行くなと言う","灯華の好きにさせる")
+        if (root == 76 && new_abi) {
+            choices.clear();
+            for (const auto& v : a)
+                if ((v.form == 20 || v.form == 23) && !v.s.empty()) choices.push_back(v.s);
+            if (choices.empty()) return;
+            waiting_sel = true; sel_hover = 0; sel_wait_frames = 0; sel_result = -1; sel_auto_seen = false;
+            ++sel_events;
+            std::string joined;
+            for (size_t i = 0; i < choices.size(); ++i) { if (i) joined += " | "; joined += choices[i]; }
+            note("choice #%d count=%zu: %s", sel_events, choices.size(), joined.c_str());
+            dirty = true;
+            return;
+        }
         // 包级用户命令（0x7e000000 + inc_cmd 索引）：按名拦截显示封装，其余 no-op
         if (uint32_t(root) >= 0x7e000000u) {
             // 新 ABI 用户命令编码：0x7e000000 / 0x7f000000 保留高字节，低 24 位为 inc_cmd 索引
@@ -1031,6 +1350,12 @@ struct SiglusEngine::Impl {
                         return;
                     }
                     if (dest == "_00grp" || dest == "_00bupSub") return;
+                    if (archive.has(dest) && is_story_scene_name(dest) && scene_stack.size() < 12) {
+                        CallFrame f{current, scene_name, pc, uint32_t(line)};
+                        scene_stack.push_back(std::move(f));
+                        if (begin_scene(dest, true)) { title = false; note("FARCALL scene -> %s (depth=%zu)", dest.c_str(), scene_stack.size()); return; }
+                        scene_stack.pop_back();
+                    }
                     if (ignored_farcalls++ < 30) note("FARCALL %s ignored (new ABI)", dest.c_str());
                     return;
                 }
@@ -1102,7 +1427,7 @@ struct SiglusEngine::Impl {
     void advance() {
         if (dead || wait_mode) return;
         int guard = budget;
-        while (guard-- > 0 && !dead && !wait_mode) {
+        while (guard-- > 0 && !dead && !wait_mode && !waiting_sel) {
             if (!need(1)) { fail("pc past end of bytecode"); break; }
             const uint8_t op = current.code[pc++];
             switch (op) {
@@ -1199,8 +1524,9 @@ struct SiglusEngine::Impl {
                     read_arg_list();
                     if (gosub_stack.empty()) {
                         if (new_abi) {
-                            // 新 ABI：顶层剧情场景自然结束（调用方由标题/菜单包装场景负责），不视为错误
+                            // 新 ABI：顶层剧情场景自然结束 → 返回调用场景或顺序续接下一场景
                             note("scene end: %s (RETURN without gosub, pc=%zu/%zu)", scene_name.c_str(), pc, current.code.size());
+                            if (finish_scene()) continue;
                             dead = true;
                             break;
                         }
@@ -1212,10 +1538,12 @@ struct SiglusEngine::Impl {
                     pc = r.first;
                     continue;
                 }
-                case 0x16:  // EOF
+                case 0x16: {  // EOF
+                    if (new_abi && finish_scene()) continue;
                     dead = true;
                     if (error.empty() && !new_abi) error = "scene EOF: " + scene_name;
                     break;
+                }
                 case 0x20: {  // ASSIGN left_form right_form arg_list_id
                     int lform = take_u32(), rform = take_u32(); (void)take_u32();
                     Val rhs = pop();
@@ -1315,6 +1643,7 @@ struct SiglusEngine::Impl {
                             pc += 4;
                     }
                     command(elm, args);
+                    if (waiting_sel) { sel_return_form = ret_form; (void)al_id; continue; }  // 选择支暂停，选定后压入返回值
                     if (ret_form != 0) {
                         if (ret_form == 20 || ret_form == 23) pushs("");
                         else pushi(0, 10);
@@ -1363,9 +1692,23 @@ struct SiglusEngine::Impl {
         if (title) {
             if (title_variant == 1) canvas.clear(170, 190, 212, 255);
             else canvas.clear(12, 26, 44, 255);
+            // 新 ABI 标题动画：logo 由下向上滑入并缓动，START 按钮呼吸闪烁；Rewrite 旧路径保持静态。
+            double tt = title_anim_total > 0 ? std::min(1.0, double(title_frames) / double(title_anim_total)) : 1.0;
+            double ease = 1.0 - (1.0 - tt) * (1.0 - tt);
             for (const auto& kv : title_layers) {
                 const Layer& l = kv.second;
-                canvas.blit_bgra(l.cut->image, l.x, l.y);
+                int dx = 0, dy = 0;
+                uint8_t op = 255;
+                if (title_variant != 0) {
+                    if (kv.first == 1) dy = int((1.0 - ease) * 36.0);
+                    else if (kv.first == 2) {
+                        int phase = (title_frames / 9) & 1;
+                        op = phase ? 210 : 255;
+                        dy = int(std::max(0.0, (1.0 - ease) * 18.0));
+                    }
+                }
+                if (op == 255) canvas.blit_bgra(l.cut->image, l.x + dx, l.y + dy);
+                else canvas.blit_bgra(l.cut->image, l.x + dx, l.y + dy, op);
             }
             // 标题提示文字（用当前字体绘制，便于验证字体切换真实改变输出）
             if (title_variant == 0) {
@@ -1380,8 +1723,8 @@ struct SiglusEngine::Impl {
         for (const auto& kv : story_layers) {
             const Layer& l = kv.second;
             if (!l.cut || l.cut->image.width <= 0) continue;
-            if (l.dw > 0 && l.dh > 0) canvas.blit_bgra_scaled(l.cut->image, l.x, l.y, l.dw, l.dh);
-            else canvas.blit_bgra(l.cut->image, l.x, l.y);
+            if (l.dw > 0 && l.dh > 0) canvas.blit_bgra_scaled(l.cut->image, l.x, l.y, l.dw, l.dh, l.opacity);
+            else canvas.blit_bgra(l.cut->image, l.x, l.y, l.opacity);
         }
         if (!text.empty() || !name.empty()) {
             if (frame_cut && frame_cut->image.height > 0) {
@@ -1399,6 +1742,27 @@ struct SiglusEngine::Impl {
                                        : std::min(W - msg_x - 16, W * 820 / 1280);
                 draw_text(display, msg_x, text_y, tw, std::max(1, H - text_y - 10), msg_size, 0);
             }
+        }
+        if (waiting_sel && !choices.empty()) {
+            layout_choices();
+            int fsz = choice_font_size();
+            // 半透明遮罩使选择支突出
+            canvas.fill_rect(0, 0, W, H, 0, 0, 0, 96);
+            for (size_t i = 0; i < choices.size() && i < sel_rect_xy.size(); ++i) {
+                int rx = sel_rect_xy[i].first, ry = sel_rect_xy[i].second;
+                bool hot = (int(i) == sel_hover);
+                canvas.fill_rect(rx - 4, ry - 4, sel_rect_w + 8, sel_rect_h + 8, 236, 200, 120, 255);
+                canvas.fill_rect(rx, ry, sel_rect_w, sel_rect_h, hot ? 54 : 22, hot ? 74 : 34, hot ? 112 : 60, 248);
+                int tx = rx + (sel_rect_w - soft_text_width(choices[i], fsz)) / 2;
+                int ty = ry + (sel_rect_h - fsz) / 2 - 2;
+                draw_text(choices[i], tx, ty, sel_rect_w, sel_rect_h, fsz, 1);
+            }
+        }
+        if (wipe_frames > 0 && wipe_total > 0) {
+            // wipe 过场：从全屏遮罩淡出（黑/白），让瞬时场景切换具有可见过渡。
+            int alpha = std::clamp(int(255.0 * double(wipe_frames) / double(wipe_total)), 0, 255);
+            int c = wipe_white ? 250 : 0;
+            canvas.fill_rect(0, 0, W, H, c, c, c, uint8_t(alpha));
         }
         dirty = false;
     }
@@ -1438,6 +1802,145 @@ struct SiglusEngine::Impl {
             begin_scene("seen01001");
         }
         dirty = true;
+    }
+
+    // ---------- 运行时存读档（VGEmu 自有格式 VGSG1；写入独立私有存档，不触碰游戏原生存档） ----------
+    size_t count_reads = 0;
+    bool save_state(const std::string& path_in) {
+        if (dead && title) return false;
+        std::string path = path_in;
+        if (path.empty()) path = source.root + "/savedata/vgemu_slot0.sav";
+        size_t sl = path.find_last_of("/\\");
+        if (sl != std::string::npos) ensure_dir_utf8(path.substr(0, sl));
+        std::string b;
+        auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(char((v >> (8 * i)) & 255)); };
+        auto i32 = [&](int v) { u32(uint32_t(v)); };
+        auto i64 = [&](int64_t v) { u32(uint32_t(uint64_t(v))); u32(uint32_t(uint64_t(v) >> 32)); };
+        auto str = [&](const std::string& s) { u32(uint32_t(s.size())); b.append(s); };
+        b.append("VGSG1", 5);
+        i32(W); i32(H); i32(profile); i32(title_variant);
+        i32(title ? 1 : 0); i32(dead ? 1 : 0); i32(wait_mode ? 1 : 0);
+        i32(waiting_sel ? 1 : 0); i32(sel_hover); i32(sel_result); i32(sel_return_form); i32(sel_auto_choice);
+        str(scene_name); i32(int(pc)); i32(line);
+        i32(page_index); i32(int(shown_cps)); i32(auto_hold);
+        str(bg_name); str(sprite_name); str(cg_name); str(bgm_name); str(date_title); str(face);
+        str(text); str(name); str(pending_text);
+        u32(uint32_t(pages.size()));
+        for (const auto& p : pages) str(p);
+        u32(uint32_t(vars_int.size()));
+        for (const auto& kv : vars_int) { u32(kv.first); i64(kv.second); }
+        u32(uint32_t(vars_str.size()));
+        for (const auto& kv : vars_str) { u32(kv.first); str(kv.second); }
+        u32(uint32_t(chain_vars_i.size()));
+        for (const auto& kv : chain_vars_i) { i64(int64_t(kv.first)); i64(kv.second); }
+        u32(uint32_t(chain_vars_s.size()));
+        for (const auto& kv : chain_vars_s) { i64(int64_t(kv.first)); str(kv.second); }
+        u32(uint32_t(gosub_stack.size()));
+        for (const auto& g : gosub_stack) { u32(uint32_t(g.first)); str(g.second); }
+        u32(uint32_t(scene_stack.size()));
+        for (const auto& f : scene_stack) { str(f.name); u32(uint32_t(f.pc)); u32(f.line); }
+        // VM 求值栈与标记
+        u32(uint32_t(st.size()));
+        for (const auto& v : st) { i32(v.form); i64(v.i); str(v.s); }
+        u32(uint32_t(marks.size()));
+        for (auto m : marks) u32(uint32_t(m));
+        // STAGE 对象
+        for (int s = 0; s < 3; ++s) {
+            u32(uint32_t(stages[s].size()));
+            for (const auto& kv : stages[s]) {
+                const StageObj& o = kv.second;
+                i32(kv.first); str(o.name); i32(o.patno); i32(o.created ? 1 : 0); i32(o.visible ? 1 : 0);
+                i32(o.x); i32(o.y); i32(o.order); i32(o.layer); i32(o.alpha); i32(o.scale_x); i32(o.scale_y);
+                u32(o.cut); str(o.tag);
+            }
+        }
+        // 可见图层（按资源名恢复）
+        u32(uint32_t(story_layers.size()));
+        for (const auto& kv : story_layers) {
+            const Layer& l = kv.second;
+            i32(kv.first); str(l.name); u32(l.cut_index); i32(l.x); i32(l.y); i32(l.dw); i32(l.dh); i32(int(l.opacity));
+        }
+        u32(uint32_t(choices.size()));
+        for (const auto& c : choices) str(c);
+        if (!write_file_utf8(path, b.data(), b.size())) { note("save_state FAILED: %s", path.c_str()); return false; }
+        note("state saved -> %s (%zu bytes scene=%s pc=%zu)", path.c_str(), b.size(), scene_name.c_str(), pc);
+        return true;
+    }
+    bool load_state(const std::string& path_in) {
+        std::string path = path_in;
+        if (path.empty()) path = source.root + "/savedata/vgemu_slot0.sav";
+        Bytes raw;
+        if (!read_file_utf8(path, raw)) { note("load_state missing: %s", path.c_str()); return false; }
+        std::string b(raw.begin(), raw.end());
+        size_t off = 0;
+        auto need = [&](size_t n) { return off + n <= b.size(); };
+        auto u32r = [&]() -> uint32_t { if (!need(4)) { off = b.size(); return 0; } uint32_t v = uint8_t(b[off]) | (uint32_t(uint8_t(b[off + 1])) << 8) | (uint32_t(uint8_t(b[off + 2])) << 16) | (uint32_t(uint8_t(b[off + 3])) << 24); off += 4; return v; };
+        auto i32r = [&]() -> int { return int(u32r()); };
+        auto i64r = [&]() -> int64_t { uint64_t lo = u32r(); uint64_t hi = u32r(); return int64_t(lo | (hi << 32)); };
+        auto strr = [&]() -> std::string { uint32_t n = u32r(); if (off + n > b.size()) { off = b.size(); return {}; } std::string s = b.substr(off, n); off += n; return s; };
+        if (b.size() < 5 || b.compare(0, 5, "VGSG1") != 0) { note("load_state bad magic: %s", path.c_str()); return false; }
+        off = 5;
+        W = i32r(); H = i32r(); profile = i32r(); title_variant = i32r();
+        auto i18 = [](int v) { return v ? 1 : 0; };
+        title = i18(i32r()); bool dead_s = i18(i32r()); wait_mode = i18(i32r());
+        waiting_sel = i18(i32r()); sel_hover = i32r(); sel_result = i32r(); sel_return_form = i32r(); sel_auto_choice = i32r();
+        scene_name = strr(); pc = size_t(uint32_t(i32r())); line = i32r();
+        page_index = i32r(); shown_cps = size_t(uint32_t(i32r())); auto_hold = i32r();
+        bg_name = strr(); sprite_name = strr(); cg_name = strr(); std::string bgm_saved = strr(); date_title = strr(); face = strr();
+        text = strr(); std::string name_s = strr(); pending_text = strr();
+        pages.clear();
+        uint32_t np = u32r(); for (uint32_t i = 0; i < np && need(4); ++i) pages.push_back(strr());
+        vars_int.clear(); uint32_t ni = u32r(); for (uint32_t i = 0; i < ni && need(8); ++i) { uint32_t k = u32r(); vars_int[k] = i64r(); }
+        vars_str.clear(); uint32_t ns = u32r(); for (uint32_t i = 0; i < ns && need(4); ++i) { uint32_t k = u32r(); vars_str[k] = strr(); }
+        chain_vars_i.clear(); uint32_t nc = u32r(); for (uint32_t i = 0; i < nc && need(16); ++i) { int64_t k = i64r(); chain_vars_i[uint64_t(k)] = i64r(); }
+        chain_vars_s.clear(); uint32_t ncs = u32r(); for (uint32_t i = 0; i < ncs && need(12); ++i) { int64_t k = i64r(); chain_vars_s[uint64_t(k)] = strr(); }
+        gosub_stack.clear(); uint32_t ng = u32r(); for (uint32_t i = 0; i < ng && need(8); ++i) { size_t p = u32r(); std::string sn = strr(); gosub_stack.emplace_back(p, sn); }
+        std::vector<CallFrame> nstack; uint32_t nf = u32r();
+        for (uint32_t i = 0; i < nf && need(8); ++i) { std::string sn = strr(); size_t p = u32r(); uint32_t ln = uint32_t(u32r()); Scene sc; if (archive.scene(sn, key, sc)) nstack.push_back({std::move(sc), sn, p, ln}); }
+        scene_stack = std::move(nstack);
+        st.clear(); uint32_t nst = u32r();
+        for (uint32_t i = 0; i < nst && need(16); ++i) { Val v; v.form = i32r(); v.i = i64r(); v.s = strr(); st.push_back(std::move(v)); }
+        marks.clear(); uint32_t nm = u32r(); for (uint32_t i = 0; i < nm && need(4); ++i) marks.push_back(size_t(uint32_t(u32r())));
+        for (int s = 0; s < 3; ++s) {
+            stages[s].clear(); uint32_t no = u32r();
+            for (uint32_t i = 0; i < no && need(16); ++i) {
+                int idx = i32r(); StageObj o; o.name = strr(); o.patno = i32r(); o.created = i32r() != 0; o.visible = i32r() != 0;
+                o.x = i32r(); o.y = i32r(); o.order = i32r(); o.layer = i32r(); o.alpha = i32r(); o.scale_x = i32r(); o.scale_y = i32r();
+                o.cut = u32r(); o.tag = strr(); stages[s][idx] = std::move(o);
+            }
+        }
+        story_layers.clear();
+        uint32_t nl = u32r();
+        for (uint32_t i = 0; i < nl && need(24); ++i) {
+            int id = i32r(); std::string lname = strr(); uint32_t cut = u32r(); int x = i32r(), y = i32r(), dw = i32r(), dh = i32r(), op = i32r();
+            if (!lname.empty()) {
+                auto p = image(lname, cut, true);
+                if (p) story_layers[id] = {p, x, y, dw, dh, uint8_t(std::clamp(op, 0, 255)), lname, cut};
+            }
+        }
+        choices.clear(); uint32_t nch = u32r(); for (uint32_t i = 0; i < nch && need(4); ++i) choices.push_back(strr());
+        // 恢复当前场景字节码（code/strings/labels 不入档，由归档重建）
+        if (!scene_name.empty()) {
+            Scene sc;
+            if (!archive.scene(scene_name, key, sc)) { note("load_state scene missing: %s", scene_name.c_str()); return false; }
+            current = std::move(sc);
+        }
+        scene_index = -1;
+        for (size_t i = 0; i < archive.scene_count(); ++i) if (archive.name_at(i) == scene_name) { scene_index = int(i); break; }
+        name = name_s;
+        dead = dead_s;
+        // 音频：按存档中的 BGM 名重新开始
+        bgm = {}; bgm_pos = 0; bgm_name.clear();
+        if (!bgm_saved.empty()) start_bgm(bgm_saved);
+        // 字体可能已变化：同步缓存
+        glyph_raster = nullptr;
+        #ifdef _WIN32
+        if (!face.empty()) gdi_font(face, 20);
+        #endif
+        confirm = false; sel_wait_frames = 0; dirty = true; new_warned = 0;
+        note("state loaded <- %s (off=%zu/%zu scene=%s pc=%zu text=%s)", path.c_str(), off, b.size(), scene_name.c_str(), pc,
+             siglus::lower_ascii(text.substr(0, 24)).c_str());
+        return true;
     }
 
     void cycle_font_impl() {
@@ -1493,12 +1996,15 @@ bool SiglusEngine::step(Frame& frame, AudioChunk& audio) {
     if (p_->title) {
         if (p_->confirm) p_->begin_story_from_title();
         if (p_->title) {
+            ++p_->title_frames;
+            if (p_->title_variant != 0) p_->dirty = true;  // 标题动画/按钮呼吸需要逐帧重绘
             p_->draw();
             p_->canvas.to_frame(frame);
             p_->mix(audio);
             return true;
         }
     }
+    if (p_->wipe_frames > 0) { --p_->wipe_frames; p_->dirty = true; }
     if (p_->dead && p_->wait_mode == false && p_->text.empty()) {
         // 场景结束（EOF）：仍可返回最后一帧，不再推进
     }
@@ -1511,6 +2017,12 @@ bool SiglusEngine::step(Frame& frame, AudioChunk& audio) {
         }
     }
     for (int spin = 0; spin < 8; ++spin) {
+        if (p_->waiting_sel) {
+            ++p_->sel_wait_frames;
+            if (p_->auto_click && p_->sel_wait_frames >= p_->sel_auto_delay) p_->resolve_choice(p_->sel_auto_choice);
+            if (p_->waiting_sel) break;
+            continue;  // 选定后同帧继续执行 VM
+        }
         if (p_->wait_mode) {
             bool typing = p_->tw_enabled && !p_->text.empty() && p_->shown_cps < utf8_count(p_->text);
             if (typing) {
@@ -1563,6 +2075,20 @@ void SiglusEngine::input(int key, bool down) {
     if (!down) return;
     if (key == 9) { p_->cycle_font_impl(); return; }
     if (key == 8) { p_->auto_click = true; return; }
+    if (p_->waiting_sel) {
+        // 选择支：确认键选当前高亮项；若指针落在某选项矩形内则按点击位置选择。
+        if (key == 0 || key == 13 || key == 32) {
+            p_->layout_choices();
+            int pick = p_->sel_hover;
+            for (size_t i = 0; i < p_->sel_rect_xy.size(); ++i) {
+                int rx = p_->sel_rect_xy[i].first, ry = p_->sel_rect_xy[i].second;
+                if (p_->pointer_x >= rx && p_->pointer_x < rx + p_->sel_rect_w &&
+                    p_->pointer_y >= ry && p_->pointer_y < ry + p_->sel_rect_h) { pick = int(i); break; }
+            }
+            p_->resolve_choice(pick);
+        }
+        return;
+    }
     if (key == 0 || key == 13 || key == 32 || key == 1) { p_->confirm = true; return; }
 }
 
@@ -1620,6 +2146,20 @@ int SiglusEngine::choice_count() const { return int(p_->choices.size()); }
 std::vector<std::string> SiglusEngine::choices() const { return p_->choices; }
 void SiglusEngine::set_typewriter(bool enabled) { p_->tw_enabled = enabled; p_->dirty = true; }
 bool SiglusEngine::typewriter_enabled() const { return p_->tw_enabled; }
+bool SiglusEngine::save_state(const std::string& path) { return p_->save_state(path); }
+bool SiglusEngine::load_state(const std::string& path) { return p_->load_state(path); }
+void SiglusEngine::set_auto_choice(int index) { p_->sel_auto_choice = std::max(0, index); }
+int SiglusEngine::transition_count() const { return p_->transition_events; }
+int SiglusEngine::choice_event_count() const { return p_->sel_events; }
+int SiglusEngine::scene_hop_count() const { return p_->scene_hops + p_->scene_calls; }
+void SiglusEngine::redraw(Frame& frame) {
+    if (!p_->started) return;
+    p_->dirty = true;
+    p_->draw();
+    p_->canvas.to_frame(frame);
+}
+std::vector<std::string> SiglusEngine::patch_overlay_files() const { return chs_hit_list(); }
+std::vector<std::string> SiglusEngine::patch_font_files() const { return p_->loaded_priv_fonts; }
 REGISTER_ENGINE(SiglusEngine, "siglus", "SiglusEngine")
 
 }  // namespace vgemu

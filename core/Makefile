@@ -10,7 +10,7 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Ithird_party/libwebp/src -It
 LDFLAGS  ?= -lgdi32 -lpowrprof -municode
 
 BUILD    := build
-SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/hxv4.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp src/image_io.cpp src/soft_surface.cpp src/nsa.cpp src/ons_engine.cpp src/tyrano_engine.cpp src/pfs.cpp src/artemis_engine.cpp src/mp4_video.cpp src/ogv_video.cpp src/generic_engine.cpp src/cs2_format.cpp src/cs2_engine.cpp src/siglus_format.cpp src/siglus_engine.cpp src/sys35_ain.cpp src/sys35_ald.cpp src/sys35_cg.cpp src/sys35_engine.cpp src/sys35_vm.cpp src/sys35_vm2.cpp src/sys35_vm3.cpp src/sys4_ain.cpp src/sys4_archive.cpp src/sys4_vm.cpp src/sys4_hll.cpp src/sys4_engine.cpp src/krkrz_names.cpp src/krkrz_psb.cpp src/krkrz_engine.cpp
+SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/hxv4.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp src/image_io.cpp src/soft_surface.cpp src/nsa.cpp src/ons_engine.cpp src/tyrano_engine.cpp src/pfs.cpp src/artemis_engine.cpp src/mp4_video.cpp src/ogv_video.cpp src/generic_engine.cpp src/cs2_format.cpp src/cs2_engine.cpp src/siglus_format.cpp src/siglus_engine.cpp src/sys35_ain.cpp src/sys35_ald.cpp src/sys35_cg.cpp src/sys35_engine.cpp src/sys35_vm.cpp src/sys35_vm2.cpp src/sys35_vm3.cpp src/sys4_ain.cpp src/sys4_archive.cpp src/sys4_vm.cpp src/sys4_hll.cpp src/sys4_engine.cpp src/krkrz_names.cpp src/krkrz_psb.cpp src/krkrz_engine.cpp src/overlay.cpp src/bgi_engine.cpp src/pac_engine.cpp
 CSRC     := third_party/stb_vorbis.c third_party/miniz.c
 HDR      := $(wildcard include/vgemu/*.h)
 # 第三方解压库：7-Zip LZMA SDK（7z/xz）与 unrar 7.0.9（rar，RARDLL 接口）
@@ -31,11 +31,13 @@ THEORA_OBJ := $(addprefix $(BUILD)/theora/,$(THEORA_C:.c=.o))
 OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRC)) $(patsubst third_party/%.c,$(BUILD)/%.o,$(CSRC)) $(LZMA_OBJ) $(UNRAR_OBJ) $(LIBWEBP_OBJ) $(H264_OBJ) $(OGG_OBJ) $(THEORA_OBJ)
 TEST_SRC := tests/test_core.cpp
 TEST_OBJ := $(BUILD)/test_core.o
+SYNTH_TEST_SRC := tests/harness_tjs2_synth.cpp
+SYNTH_TEST_OBJ := $(BUILD)/harness_tjs2_synth.o
 PLAYER_SRC := tools/player_win32.cpp
 PLAYER_OBJ := $(BUILD)/player_win32.o
 PLAYER_LDFLAGS ?= -lgdi32 -lwinmm -lshell32 -lcomdlg32 -lpowrprof -municode -mwindows
 
-all: $(BUILD)/vgtest.exe $(BUILD)/vgplayer.exe
+all: $(BUILD)/vgtest.exe $(BUILD)/vgplayer.exe $(BUILD)/harness_tjs2_synth.exe
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -76,6 +78,9 @@ $(BUILD)/unrar/%.o: third_party/unrar/%.cpp | $(BUILD)
 $(BUILD)/test_core.o: $(TEST_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(SYNTH_TEST_OBJ): $(SYNTH_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD)/player_win32.o: $(PLAYER_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -84,6 +89,9 @@ $(BUILD)/vgtest.exe: $(OBJ) $(TEST_OBJ)
 
 $(BUILD)/vgplayer.exe: $(OBJ) $(PLAYER_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(PLAYER_LDFLAGS)
+
+$(BUILD)/harness_tjs2_synth.exe: $(OBJ) $(SYNTH_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
 clean:
 	rm -rf $(BUILD)

@@ -6,11 +6,19 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
+#define DR_MP3_IMPLEMENTATION
+#define DR_MP3_NO_STDIO
+#include "vgemu/sys35_mp3.h"
+
+#include "vgemu/audio.h"
 #include "vgemu/fsutil.h"
+#include "vgemu/sys35_audio.h"
 #include "vgemu/sys35_impl.h"
 #include "vgemu/sys35_sact.h"
 #include "vgemu/sys35_s3.h"
@@ -18,6 +26,772 @@
 namespace vgemu {
 
 using namespace s35;
+
+// ===========================================================================
+// Audio decoding (WAV / MS-ADPCM / IMA-ADPCM / MP3 / Ogg Vorbis) + mixer
+// ===========================================================================
+namespace {
+
+inline uint16_t aud_rd16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+inline uint32_t aud_rd32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+inline int16_t aud_clamp16(int v) { return (int16_t)(v < -32768 ? -32768 : (v > 32767 ? 32767 : v)); }
+
+bool decode_wav_impl(const uint8_t* data, size_t size, S35Sound& out, std::string* err) {
+    auto fail = [&](const char* m) { if (err) *err = m; return false; };
+    if (size < 12 || memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WAVE", 4) != 0) return fail("not RIFF/WAVE");
+    int tag = 0, ch = 0, rate = 0, block = 0, bits = 0;
+    const uint8_t* dptr = nullptr;
+    size_t dlen = 0;
+    bool have_fmt = false;
+    size_t p = 12;
+    while (p + 8 <= size) {
+        uint32_t clen = aud_rd32(data + p + 4);
+        const uint8_t* cdata = data + p + 8;
+        size_t avail = size - (p + 8);
+        size_t take = clen <= avail ? clen : avail;
+        if (memcmp(data + p, "fmt ", 4) == 0 && take >= 16) {
+            tag = aud_rd16(cdata);
+            ch = aud_rd16(cdata + 2);
+            rate = (int)aud_rd32(cdata + 4);
+            block = aud_rd16(cdata + 12);
+            bits = aud_rd16(cdata + 14);
+            if (tag == 0xfffe && take >= 40) {
+                tag = aud_rd16(cdata + 24);  // first two bytes of the SubFormat GUID
+            }
+            have_fmt = true;
+        } else if (memcmp(data + p, "data", 4) == 0) {
+            dptr = cdata;
+            dlen = take;
+        }
+        p += 8 + (size_t)clen + (clen & 1);
+        if (clen > avail) break;
+    }
+    if (!have_fmt) return fail("WAVE without fmt chunk");
+    if (!dptr) return fail("WAVE without data chunk");
+    if (ch < 1 || ch > 8 || rate < 1000 || rate > 192000) return fail("WAVE bad channel count / rate");
+    out = S35Sound{};
+    out.rate = rate;
+    out.channels = ch == 1 ? 1 : 2;
+    out.kind = "wav";
+    std::vector<int16_t> pcm;
+    if (tag == 1) {
+        if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return fail("WAVE PCM unsupported bit depth");
+        size_t bytes = (size_t)bits / 8;
+        size_t frame_bytes = bytes * (size_t)ch;
+        if (frame_bytes == 0) return fail("WAVE bad block size");
+        size_t nframes = dlen / frame_bytes;
+        pcm.resize(nframes * (size_t)out.channels);
+        for (size_t i = 0; i < nframes; i++) {
+            int16_t smp[8];
+            const uint8_t* q = dptr + i * frame_bytes;
+            for (int c = 0; c < ch; c++) {
+                int v = 0;
+                if (bits == 8) v = ((int)q[c] - 128) << 8;
+                else if (bits == 16) v = (int)(int16_t)(q[c * 2] | (q[c * 2 + 1] << 8));
+                else if (bits == 24) {
+                    int32_t s = (int32_t)(q[c * 3] | (q[c * 3 + 1] << 8) | (q[c * 3 + 2] << 16));
+                    if (s & 0x800000) s |= ~0xFFFFFF;
+                    v = s >> 8;
+                } else {
+                    int32_t s = (int32_t)(q[c * 4] | (q[c * 4 + 1] << 8) | (q[c * 4 + 2] << 16) | ((uint32_t)q[c * 4 + 3] << 24));
+                    v = s >> 16;
+                }
+                smp[c] = aud_clamp16(v);
+            }
+            if (out.channels == 1) pcm[i] = smp[0];
+            else { pcm[i * 2] = smp[0]; pcm[i * 2 + 1] = smp[1]; }
+        }
+    } else if (tag == 2) {
+        // Microsoft ADPCM
+        static const int coef1[7] = {256, 512, 0, 192, 240, 460, 392};
+        static const int coef2[7] = {0, -256, 0, 64, 0, -208, 232};
+        static const int adapt[16] = {230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230};
+        if (ch > 2 || block < 7 * ch || dlen < (size_t)block) return fail("WAVE MS-ADPCM bad header");
+        int spb = ((block - 7 * ch) * 8) / (4 * ch) + 2;
+        if (spb <= 2) return fail("WAVE MS-ADPCM bad block");
+        out.kind = "wav:msadpcm";
+        size_t nblocks = dlen / (size_t)block;
+        for (size_t b = 0; b < nblocks; b++) {
+            const uint8_t* blk = dptr + b * (size_t)block;
+            int pred[2] = {0, 0}, delta[2] = {0, 0}, s1[2] = {0, 0}, s2[2] = {0, 0};
+            size_t q = 0;
+            for (int c = 0; c < ch; c++) {
+                pred[c] = blk[q++];
+                if (pred[c] > 6) pred[c] = 0;
+                delta[c] = (int16_t)aud_rd16(blk + q); q += 2;
+                s1[c] = (int16_t)aud_rd16(blk + q); q += 2;
+                s2[c] = (int16_t)aud_rd16(blk + q); q += 2;
+            }
+            auto emit_frame = [&](int c) -> int16_t { return aud_clamp16(c); };
+            (void)emit_frame;
+            // first two frames: s2 then s1
+            for (int c = 0; c < ch; c++) pcm.push_back(aud_clamp16(s2[c]));
+            for (int c = 0; c < ch; c++) pcm.push_back(aud_clamp16(s1[c]));
+            int nib_idx = 0, c = 0, total_nib = (spb - 2) * ch;
+            while (nib_idx < total_nib && q < (size_t)block) {
+                uint8_t byte = blk[q++];
+                for (int half = 0; half < 2 && nib_idx < total_nib; half++, nib_idx++) {
+                    int nib = half == 0 ? (byte >> 4) : (byte & 15);
+                    int sn = nib >= 8 ? nib - 16 : nib;
+                    int pv = ((s1[c] * coef1[pred[c]] + s2[c] * coef2[pred[c]]) / 256) + sn * delta[c];
+                    pv = pv < -32768 ? -32768 : (pv > 32767 ? 32767 : pv);
+                    s2[c] = s1[c];
+                    s1[c] = pv;
+                    delta[c] = (adapt[nib] * delta[c]) / 256;
+                    if (delta[c] < 16) delta[c] = 16;
+                    pcm.push_back((int16_t)pv);
+                    c++;
+                    if (c >= ch) c = 0;
+                }
+            }
+        }
+    } else if (tag == 0x11) {
+        // IMA ADPCM
+        static const int index_table[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+        static const int step_table[89] = {
+            7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,
+            157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,
+            1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,
+            10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767};
+        if (ch > 2 || block < 4 * ch || dlen < (size_t)block) return fail("WAVE IMA-ADPCM bad header");
+        int spb = (block - 4 * ch) * 2 / ch + 1;
+        out.kind = "wav:imadpcm";
+        size_t nblocks = dlen / (size_t)block;
+        for (size_t b = 0; b < nblocks; b++) {
+            const uint8_t* blk = dptr + b * (size_t)block;
+            int pred[2] = {0, 0}, idx[2] = {0, 0};
+            for (int c = 0; c < ch; c++) {
+                pred[c] = (int16_t)aud_rd16(blk + c * 4);
+                idx[c] = blk[c * 4 + 2];
+                if (idx[c] > 88) idx[c] = 88;
+            }
+            std::vector<int16_t> chbuf[2];
+            for (int c = 0; c < ch; c++) chbuf[c].push_back(aud_clamp16(pred[c]));
+            size_t q = (size_t)(4 * ch);
+            // groups of 4 bytes per channel, interleaved across channels
+            bool done = false;
+            while (!done) {
+                for (int c = 0; c < ch && !done; c++) {
+                    for (int k = 0; k < 4; k++) {
+                        if (q >= (size_t)block) { done = true; break; }
+                        uint8_t byte = blk[q++];
+                        for (int half = 0; half < 2; half++) {
+                            int nib = half == 0 ? (byte & 15) : (byte >> 4);
+                            int step = step_table[idx[c]];
+                            int diff = step >> 3;
+                            if (nib & 4) diff += step;
+                            if (nib & 2) diff += step >> 1;
+                            if (nib & 1) diff += step >> 2;
+                            if (nib & 8) pred[c] -= diff; else pred[c] += diff;
+                            pred[c] = pred[c] < -32768 ? -32768 : (pred[c] > 32767 ? 32767 : pred[c]);
+                            idx[c] += index_table[nib];
+                            if (idx[c] < 0) idx[c] = 0;
+                            if (idx[c] > 88) idx[c] = 88;
+                            if ((int)chbuf[c].size() < spb) chbuf[c].push_back((int16_t)pred[c]);
+                        }
+                    }
+                }
+            }
+            size_t maxn = 0;
+            for (int c = 0; c < ch; c++) maxn = std::max(maxn, chbuf[c].size());
+            for (size_t i = 0; i < maxn; i++)
+                for (int c = 0; c < ch; c++) pcm.push_back(i < chbuf[c].size() ? chbuf[c][i] : 0);
+        }
+    } else {
+        if (err) { char b[64]; snprintf(b, sizeof(b), "WAVE unsupported format tag 0x%04x", tag); *err = b; }
+        return false;
+    }
+    out.pcm = std::move(pcm);
+    if (out.pcm.empty()) return fail("WAVE empty");
+    return true;
+}
+
+bool decode_mp3_impl(const uint8_t* data, size_t size, S35Sound& out, std::string* err) {
+    drmp3 mp3;
+    if (!drmp3_init_memory(&mp3, data, size, nullptr)) {
+        if (err) *err = "drmp3_init_memory failed";
+        return false;
+    }
+    int ch = (int)mp3.channels;
+    int rate = (int)mp3.sampleRate;
+    if (ch < 1 || ch > 2 || rate <= 0) { drmp3_uninit(&mp3); if (err) *err = "MP3 bad channels/rate"; return false; }
+    out = S35Sound{};
+    out.rate = rate;
+    out.channels = ch;
+    out.kind = "mp3";
+    std::vector<int16_t> tmp(4096 * (size_t)ch);
+    for (;;) {
+        drmp3_uint64 got = drmp3_read_pcm_frames_s16(&mp3, 4096, tmp.data());
+        if (got == 0) break;
+        out.pcm.insert(out.pcm.end(), tmp.begin(), tmp.begin() + (size_t)got * (size_t)ch);
+        if (out.pcm.size() > (size_t)44100 * 2 * 60 * 30) break;  // 30 min safety cap
+    }
+    drmp3_uninit(&mp3);
+    if (out.pcm.empty()) { if (err) *err = "MP3 decoded zero frames"; return false; }
+    return true;
+}
+
+}  // namespace
+
+bool s35_decode_wav(const uint8_t* data, size_t size, S35Sound& out, std::string* err) {
+    return decode_wav_impl(data, size, out, err);
+}
+
+bool s35_decode_audio(const uint8_t* data, size_t size, S35Sound& out, std::string* err) {
+    if (!data || size < 12) { if (err) *err = "too small"; return false; }
+    if (memcmp(data, "RIFF", 4) == 0) return decode_wav_impl(data, size, out, err);
+    if (memcmp(data, "OggS", 4) == 0) {
+        OggPcm op;
+        if (!decode_ogg(data, size, op)) { if (err) *err = "ogg decode failed"; return false; }
+        out = S35Sound{};
+        out.rate = op.sample_rate;
+        out.channels = op.channels;
+        out.pcm = std::move(op.pcm);
+        out.kind = "ogg";
+        return !out.pcm.empty();
+    }
+    if (memcmp(data, "ID3", 3) == 0 || (data[0] == 0xff && (data[1] & 0xe0) == 0xe0)) return decode_mp3_impl(data, size, out, err);
+    if (err) *err = "unknown audio magic";
+    return false;
+}
+
+bool s35_decode_audio_file(const std::string& path, S35Sound& out, std::string* err) {
+    std::vector<uint8_t> buf;
+    if (!read_file_utf8(path, buf) || buf.empty()) { if (err) *err = "cannot read file"; return false; }
+    std::string e;
+    if (s35_decode_audio(buf.data(), buf.size(), out, &e)) return true;
+    // Extension fallback: some .mp3 files start with junk (APEv2 tags etc.); try MP3 decoder directly.
+    if (path.size() > 4) {
+        std::string ext = path.substr(path.size() - 4);
+        for (char& c : ext) c = (char)tolower((unsigned char)c);
+        if (ext == ".mp3" && decode_mp3_impl(buf.data(), buf.size(), out, &e)) return true;
+    }
+    if (err) *err = e;
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Mixer
+// ---------------------------------------------------------------------------
+static constexpr int AUD_OUT_RATE = 44100;
+
+struct S35Mp3Stream {
+    std::vector<uint8_t> comp;     // compressed MP3 data kept alive for dr_mp3 (init_memory)
+    drmp3 mp3{};
+    bool open = false;
+    int ch = 2, rate = 44100;
+    std::vector<int16_t> buf;      // decoded frames FIFO
+    size_t buf_pos = 0, buf_frames = 0;
+    bool eof = false;
+    ~S35Mp3Stream() { if (open) drmp3_uninit(&mp3); }
+};
+
+struct Sys35Audio::Impl {
+    struct Play {
+        std::shared_ptr<const S35Sound> snd;
+        std::shared_ptr<S35Mp3Stream> mp3s;  // streaming MP3 (BGM); when set, snd is null
+        double pos = 0.0;          // source frame position (fractional for resampling)
+        int loops_left = 0;        // 0 = infinite, n = remaining plays including current
+        bool active = false;
+        double vol = 1.0;          // instantaneous volume (0..1)
+        double vol_from = 1.0, vol_to = 1.0;
+        int fade_total = 0, fade_pos = 0;  // in output frames
+        bool stop_after_fade = false;
+        int id = 0;
+        long long played_frames = 0;  // output frames rendered so far
+        std::string tag;
+        int kind = 1;              // 1 pcm/wav, 2 mp3, 3 ogg
+    };
+    mutable std::mutex mu;
+    Play bgm;
+    std::map<int, Play> ses;
+    std::map<int, std::shared_ptr<const S35Sound>> loaded;  // SE channels preloaded via wavLoad
+    Stats st;
+
+    void begin_fade(Play& ch, double target, int fade_ms, bool stop_after) {
+        double cur = ch.active ? ch.vol : 0.0;
+        if (!ch.active) { ch.vol = target; }
+        if (fade_ms <= 0) {
+            ch.vol = target;
+            ch.vol_from = target;
+            ch.vol_to = target;
+            ch.fade_total = ch.fade_pos = 0;
+            ch.stop_after_fade = stop_after;
+            if (stop_after && target <= 0.0) ch.active = false;
+            return;
+        }
+        ch.vol_from = cur;
+        ch.vol_to = target;
+        ch.vol = cur;
+        ch.fade_total = (int)((long long)fade_ms * AUD_OUT_RATE / 1000);
+        if (ch.fade_total < 1) ch.fade_total = 1;
+        ch.fade_pos = 0;
+        ch.stop_after_fade = stop_after;
+    }
+
+    // Streaming MP3 renderer: decodes on demand in small chunks so mp3_play never blocks the VM.
+    int render_mp3(Play& ch, int frames, int32_t* accL, int32_t* accR) {
+        S35Mp3Stream& st = *ch.mp3s;
+        const int sch = st.ch;
+        const double step = (double)st.rate / (double)AUD_OUT_RATE;
+        int audible = 0;
+        auto ensure = [&]() -> bool {
+            int guard = 0;
+            while (st.buf_frames - st.buf_pos < 2 && ++guard < 16) {
+                // compact leftover frames to the front
+                size_t rem = st.buf_frames - st.buf_pos;
+                if (rem && st.buf_pos) {
+                    memmove(st.buf.data(), st.buf.data() + st.buf_pos * (size_t)sch, rem * (size_t)sch * sizeof(int16_t));
+                }
+                st.buf_pos = 0;
+                st.buf_frames = rem;
+                size_t want = 4096;
+                st.buf.resize((rem + want) * (size_t)sch);
+                if (st.eof) {
+                    if (ch.loops_left == 0) {
+                        // infinite loop: rewind the decoder
+                        drmp3_seek_to_pcm_frame(&st.mp3, 0);
+                        st.eof = false;
+                    } else {
+                        ch.loops_left--;
+                        if (ch.loops_left <= 0) return false;
+                        drmp3_seek_to_pcm_frame(&st.mp3, 0);
+                        st.eof = false;
+                    }
+                }
+                drmp3_uint64 got = drmp3_read_pcm_frames_s16(&st.mp3, want, st.buf.data() + rem * (size_t)sch);
+                st.buf_frames = rem + (size_t)got;
+                if (got == 0) {
+                    st.eof = true;
+                    if (st.buf_frames < 1) continue;
+                    if (st.buf_frames < 2) continue;  // loop rewind and try again
+                }
+            }
+            return st.buf_frames - st.buf_pos >= 2;
+        };
+        for (int i = 0; i < frames && ch.active; i++) {
+            if (ch.pos >= 1.0) {
+                size_t adv = (size_t)ch.pos;
+                st.buf_pos += adv;
+                ch.pos -= (double)adv;
+            }
+            if (!ensure()) { ch.active = false; break; }
+            double vol = ch.vol_to;
+            if (ch.fade_pos < ch.fade_total) {
+                vol = ch.vol_from + (ch.vol_to - ch.vol_from) * (double)ch.fade_pos / (double)ch.fade_total;
+                ch.fade_pos++;
+            }
+            ch.vol = vol;
+            if (ch.fade_pos >= ch.fade_total && ch.stop_after_fade && ch.vol_to <= 0.0) { ch.active = false; break; }
+            const int16_t* sp = st.buf.data();
+            size_t i0 = st.buf_pos, i1 = st.buf_pos + 1;
+            double fr = ch.pos;
+            double l0, r0, l1, r1;
+            if (sch == 1) {
+                l0 = r0 = (double)sp[i0]; l1 = r1 = (double)sp[i1];
+            } else {
+                l0 = (double)sp[i0 * 2]; r0 = (double)sp[i0 * 2 + 1];
+                l1 = (double)sp[i1 * 2]; r1 = (double)sp[i1 * 2 + 1];
+            }
+            accL[i] += (int32_t)lrint((l0 + (l1 - l0) * fr) * vol);
+            accR[i] += (int32_t)lrint((r0 + (r1 - r0) * fr) * vol);
+            ch.pos += step;
+            ch.played_frames++;
+            audible++;
+        }
+        return audible;
+    }
+
+    // Render one Play into the accumulation buffers. Returns number of frames audible.
+    int render(Play& ch, int frames, int32_t* accL, int32_t* accR) {
+        if (!ch.active) return 0;
+        if (ch.mp3s) return render_mp3(ch, frames, accL, accR);
+        if (!ch.snd) return 0;
+        const S35Sound& s = *ch.snd;
+        const size_t n = s.frames();
+        if (n == 0 || s.rate <= 0) { ch.active = false; return 0; }
+        const int sch = s.channels;
+        const double step = (double)s.rate / (double)AUD_OUT_RATE;
+        const int16_t* sp = s.pcm.data();
+        int audible = 0;
+        for (int i = 0; i < frames && ch.active; i++) {
+            if (ch.pos >= (double)n) {
+                if (ch.loops_left == 0) {
+                    ch.pos -= (double)n;
+                } else {
+                    ch.loops_left--;
+                    if (ch.loops_left <= 0 && ch.pos >= (double)n) { ch.active = false; break; }
+                    ch.pos -= (double)n;
+                }
+            }
+            double vol = ch.vol_to;
+            if (ch.fade_pos < ch.fade_total) {
+                vol = ch.vol_from + (ch.vol_to - ch.vol_from) * (double)ch.fade_pos / (double)ch.fade_total;
+                ch.fade_pos++;
+            }
+            ch.vol = vol;
+            if (ch.fade_pos >= ch.fade_total && ch.stop_after_fade && ch.vol_to <= 0.0) { ch.active = false; break; }
+            size_t i0 = (size_t)ch.pos;
+            if (i0 >= n) i0 = n - 1;
+            size_t i1 = i0 + 1;
+            if (i1 >= n) i1 = (ch.loops_left == 0) ? 0 : n - 1;
+            double fr = ch.pos - (double)i0;
+            double l0, r0, l1, r1;
+            if (sch == 1) {
+                l0 = r0 = (double)sp[i0 * 1];
+                l1 = r1 = (double)sp[i1 * 1];
+            } else {
+                l0 = (double)sp[i0 * 2]; r0 = (double)sp[i0 * 2 + 1];
+                l1 = (double)sp[i1 * 2]; r1 = (double)sp[i1 * 2 + 1];
+            }
+            double l = (l0 + (l1 - l0) * fr) * vol;
+            double r = (r0 + (r1 - r0) * fr) * vol;
+            accL[i] += (int32_t)lrint(l);
+            accR[i] += (int32_t)lrint(r);
+            ch.pos += step;
+            ch.played_frames++;
+            audible++;
+        }
+        if (ch.pos >= (double)n) {
+            // The stream ended exactly at the block boundary: handle the loop/finish transition now
+            // so that bgm_playing()/se_is_playing() are accurate between blocks.
+            if (ch.loops_left == 0) {
+                ch.pos -= (double)n;
+            } else {
+                ch.loops_left--;
+                if (ch.loops_left <= 0) ch.active = false;
+                else ch.pos -= (double)n;
+            }
+        }
+        return audible;
+    }
+};
+
+Sys35Audio::Sys35Audio() : p_(new Impl()) {}
+Sys35Audio::~Sys35Audio() = default;
+
+void Sys35Audio::reset() {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    p_->bgm = Impl::Play{};
+    p_->ses.clear();
+    p_->loaded.clear();
+    p_->st = Stats{};
+}
+
+void Sys35Audio::note_decode(bool ok, const std::string& err) {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    if (ok) p_->st.decode_ok++;
+    else { p_->st.decode_fail++; if (!err.empty()) p_->st.last_error = err; }
+}
+
+void Sys35Audio::mix(int frames, std::vector<int16_t>& out) {
+    out.assign((size_t)(frames > 0 ? frames : 0) * 2, 0);
+    if (frames <= 0) return;
+    std::lock_guard<std::mutex> lk(p_->mu);
+    std::vector<int32_t> accL((size_t)frames, 0), accR((size_t)frames, 0);
+    int bgm_aud = p_->render(p_->bgm, frames, accL.data(), accR.data());
+    int se_aud = 0;
+    for (auto it = p_->ses.begin(); it != p_->ses.end();) {
+        if (!it->second.active) { it = p_->ses.erase(it); continue; }
+        int a = p_->render(it->second, frames, accL.data(), accR.data());
+        if (a > se_aud) se_aud = a;
+        if (!it->second.active) it = p_->ses.erase(it);
+        else ++it;
+    }
+    long long nonzero = 0;
+    int peak = 0;
+    int16_t* dst = out.data();
+    for (int i = 0; i < frames; i++) {
+        int l = accL[(size_t)i], r = accR[(size_t)i];
+        if (l < -32768) l = -32768; else if (l > 32767) l = 32767;
+        if (r < -32768) r = -32768; else if (r > 32767) r = 32767;
+        dst[i * 2] = (int16_t)l;
+        dst[i * 2 + 1] = (int16_t)r;
+        if (l || r) {
+            nonzero++;
+            int al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+            if (al > peak) peak = al;
+            if (ar > peak) peak = ar;
+        }
+    }
+    p_->st.mixed_frames += frames;
+    p_->st.nonzero_frames += nonzero;
+    if (bgm_aud > 0) p_->st.bgm_frames += bgm_aud;
+    if (se_aud > 0) p_->st.se_frames += se_aud;
+    if (peak > p_->st.peak) p_->st.peak = peak;
+}
+
+Sys35Audio::Stats Sys35Audio::stats() const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    Stats s = p_->st;
+    s.bgm_kind = p_->bgm.active ? p_->bgm.kind : 0;
+    s.bgm_id = p_->bgm.active ? p_->bgm.id : 0;
+    s.bgm_name = p_->bgm.active ? p_->bgm.tag : std::string();
+    int act = 0;
+    for (auto& kv : p_->ses) if (kv.second.active) act++;
+    s.se_active = act;
+    return s;
+}
+
+bool Sys35Audio::bgm_play(int id, std::shared_ptr<const S35Sound> snd, int fade_ms, int volume, int loop_count, const std::string& name) {
+    if (!snd || snd->frames() == 0) return false;
+    std::lock_guard<std::mutex> lk(p_->mu);
+    Impl::Play& ch = p_->bgm;
+    ch = Impl::Play{};
+    ch.snd = std::move(snd);
+    ch.pos = 0.0;
+    ch.loops_left = loop_count < 0 ? 0 : loop_count;
+    ch.active = true;
+    ch.id = id;
+    ch.tag = name;
+    ch.kind = ch.snd->kind == "mp3" ? 2 : (ch.snd->kind == "ogg" ? 3 : 1);
+    double target = (double)std::max(0, std::min(100, volume)) / 100.0;
+    if (fade_ms > 0) {
+        ch.vol_from = 0.0; ch.vol_to = target; ch.vol = 0.0;
+        ch.fade_total = (int)((long long)fade_ms * AUD_OUT_RATE / 1000);
+        if (ch.fade_total < 1) ch.fade_total = 1;
+        ch.fade_pos = 0;
+    } else {
+        ch.vol = ch.vol_from = ch.vol_to = target;
+        ch.fade_total = ch.fade_pos = 0;
+    }
+    ch.stop_after_fade = false;
+    ch.played_frames = 0;
+    p_->st.bgm_plays++;
+    p_->st.bgm_kind = ch.kind;
+    p_->st.bgm_id = id;
+    p_->st.bgm_name = name;
+    return true;
+}
+
+bool Sys35Audio::bgm_play_file(int id, const std::string& path, int fade_ms, int volume, int loop_count, const std::string& name) {
+    std::vector<uint8_t> buf;
+    if (!read_file_utf8(path, buf) || buf.size() < 12) { note_decode(false, "bgm " + path + ": cannot read"); return false; }
+    bool is_mp3 = (memcmp(buf.data(), "ID3", 3) == 0) || (buf[0] == 0xff && (buf[1] & 0xe0) == 0xe0);
+    if (!is_mp3 && path.size() > 4) {
+        std::string ext = path.substr(path.size() - 4);
+        for (char& c : ext) c = (char)tolower((unsigned char)c);
+        if (ext == ".mp3") is_mp3 = true;
+    }
+    if (is_mp3) {
+        auto st = std::make_shared<S35Mp3Stream>();
+        st->comp = std::move(buf);
+        if (drmp3_init_memory(&st->mp3, st->comp.data(), st->comp.size(), nullptr)) {
+            st->open = true;
+            st->ch = (int)st->mp3.channels;
+            st->rate = (int)st->mp3.sampleRate;
+            if (st->ch >= 1 && st->ch <= 2 && st->rate > 0) {
+                std::lock_guard<std::mutex> lk(p_->mu);
+                Impl::Play& ch = p_->bgm;
+                ch = Impl::Play{};
+                ch.mp3s = st;
+                ch.loops_left = loop_count < 0 ? 0 : loop_count;
+                ch.active = true;
+                ch.id = id;
+                ch.tag = name.empty() ? path : name;
+                ch.kind = 2;
+                double target = (double)std::max(0, std::min(100, volume)) / 100.0;
+                if (fade_ms > 0) {
+                    ch.vol_from = 0.0; ch.vol_to = target; ch.vol = 0.0;
+                    ch.fade_total = (int)((long long)fade_ms * AUD_OUT_RATE / 1000);
+                    if (ch.fade_total < 1) ch.fade_total = 1;
+                } else {
+                    ch.vol = ch.vol_from = ch.vol_to = target;
+                }
+                p_->st.bgm_plays++;
+                p_->st.bgm_kind = 2;
+                p_->st.bgm_id = id;
+                p_->st.bgm_name = ch.tag;
+                p_->st.decode_ok++;
+                return true;
+            }
+            drmp3_uninit(&st->mp3);
+            st->open = false;
+        }
+        note_decode(false, "bgm " + path + ": drmp3_init_memory failed");
+        return false;
+    }
+    S35Sound snd;
+    std::string err;
+    if (!s35_decode_audio(buf.data(), buf.size(), snd, &err)) {
+        note_decode(false, "bgm " + path + ": " + err);
+        return false;
+    }
+    note_decode(true);
+    auto sp = std::make_shared<S35Sound>(std::move(snd));
+    return bgm_play(id, sp, fade_ms, volume, loop_count, name.empty() ? path : name);
+}
+
+void Sys35Audio::bgm_stop(int id, int fade_ms) {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    Impl::Play& ch = p_->bgm;
+    if (!ch.active) return;
+    if (id > 0 && ch.id != id) return;
+    p_->st.bgm_stops++;
+    if (fade_ms <= 0) { ch.active = false; p_->st.bgm_kind = 0; p_->st.bgm_id = 0; return; }
+    p_->begin_fade(ch, 0.0, fade_ms, true);
+}
+
+void Sys35Audio::bgm_stop_all(int fade_ms) { bgm_stop(0, fade_ms); }
+
+void Sys35Audio::bgm_fade(int id, int fade_ms, int volume) {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    Impl::Play& ch = p_->bgm;
+    if (!ch.active) return;
+    if (id > 0 && ch.id != id) return;
+    double target = (double)std::max(0, std::min(100, volume)) / 100.0;
+    p_->begin_fade(ch, target, fade_ms, false);
+}
+
+bool Sys35Audio::bgm_playing() const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    return p_->bgm.active;
+}
+
+bool Sys35Audio::bgm_id_playing(int id) const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    return p_->bgm.active && p_->bgm.id == id;
+}
+
+int Sys35Audio::bgm_id() const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    return p_->bgm.active ? p_->bgm.id : 0;
+}
+
+int Sys35Audio::bgm_pos_cs() const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    const Impl::Play& ch = p_->bgm;
+    if (!ch.active) return 0;
+    return (int)(ch.played_frames * 100 / AUD_OUT_RATE);
+}
+
+int Sys35Audio::bgm_len_cs() const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    const Impl::Play& ch = p_->bgm;
+    if (!ch.snd) return 0;
+    return (int)((long long)ch.snd->frames() * 100 / (ch.snd->rate > 0 ? ch.snd->rate : AUD_OUT_RATE));
+}
+
+int Sys35Audio::bgm_volume() const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    return (int)lrint(p_->bgm.vol_to * 100.0);
+}
+
+bool Sys35Audio::se_load(int key, std::shared_ptr<const S35Sound> snd) {
+    if (!snd || snd->frames() == 0) return false;
+    std::lock_guard<std::mutex> lk(p_->mu);
+    p_->loaded[key] = std::move(snd);
+    return true;
+}
+
+bool Sys35Audio::se_load_file(int key, const std::string& path) {
+    auto snd = std::make_shared<S35Sound>();
+    std::string err;
+    if (!s35_decode_audio_file(path, *snd, &err)) { note_decode(false, "se " + path + ": " + err); return false; }
+    note_decode(true);
+    return se_load(key, snd);
+}
+
+bool Sys35Audio::se_loaded(int key) const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    return p_->loaded.count(key) != 0;
+}
+
+bool Sys35Audio::se_play(int key, std::shared_ptr<const S35Sound> snd, int loop_count, int fade_ms, int volume) {
+    if (!snd || snd->frames() == 0) return false;
+    std::lock_guard<std::mutex> lk(p_->mu);
+    Impl::Play ch;
+    ch.snd = std::move(snd);
+    ch.loops_left = loop_count < 0 ? 0 : loop_count;  // 0 = infinite, n = play n times (Mix_PlayChannel convention)
+    ch.active = true;
+    ch.id = key;
+    ch.tag = "se";
+    ch.kind = ch.snd->kind == "mp3" ? 2 : (ch.snd->kind == "ogg" ? 3 : 1);
+    double target = (double)std::max(0, std::min(100, volume)) / 100.0;
+    if (fade_ms > 0) {
+        ch.vol_from = 0.0; ch.vol_to = target; ch.vol = 0.0;
+        ch.fade_total = (int)((long long)fade_ms * AUD_OUT_RATE / 1000);
+        if (ch.fade_total < 1) ch.fade_total = 1;
+        ch.fade_pos = 0;
+    } else {
+        ch.vol = ch.vol_from = ch.vol_to = target;
+    }
+    p_->ses[key] = ch;
+    p_->st.se_plays++;
+    return true;
+}
+
+bool Sys35Audio::se_play_loaded(int key, int loop_count, int fade_ms, int volume) {
+    std::shared_ptr<const S35Sound> snd;
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        auto it = p_->loaded.find(key);
+        if (it == p_->loaded.end()) return false;
+        snd = it->second;
+    }
+    return se_play(key, std::move(snd), loop_count, fade_ms, volume);
+}
+
+void Sys35Audio::se_stop(int key, int fade_ms) {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    auto it = p_->ses.find(key);
+    if (it == p_->ses.end() || !it->second.active) return;
+    p_->st.se_stops++;
+    if (fade_ms <= 0) { p_->ses.erase(it); return; }
+    p_->begin_fade(it->second, 0.0, fade_ms, true);
+}
+
+void Sys35Audio::se_stop_all(int fade_ms) {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    if (fade_ms <= 0) { p_->ses.clear(); return; }
+    for (auto& kv : p_->ses) {
+        if (kv.second.active) {
+            p_->st.se_stops++;
+            p_->begin_fade(kv.second, 0.0, fade_ms, true);
+        }
+    }
+}
+
+void Sys35Audio::se_unload(int key) {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    p_->loaded.erase(key);
+    p_->ses.erase(key);
+}
+
+bool Sys35Audio::se_is_playing(int key) const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    auto it = p_->ses.find(key);
+    return it != p_->ses.end() && it->second.active;
+}
+
+int Sys35Audio::se_pos_ms(int key) const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    auto it = p_->ses.find(key);
+    if (it == p_->ses.end() || !it->second.active) return 0;
+    return (int)(it->second.played_frames * 1000 / AUD_OUT_RATE);
+}
+
+int Sys35Audio::se_len_ms(int key) const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    auto it = p_->ses.find(key);
+    std::shared_ptr<const S35Sound> snd;
+    if (it != p_->ses.end() && it->second.snd) snd = it->second.snd;
+    else {
+        auto lit = p_->loaded.find(key);
+        if (lit != p_->loaded.end()) snd = lit->second;
+    }
+    return snd ? snd->ms() : 0;
+}
+
+int Sys35Audio::se_count() const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    int n = 0;
+    for (auto& kv : p_->ses) if (kv.second.active) n++;
+    return n;
+}
+
 
 bool Sys35Engine::Impl::sact_glyph(uint32_t cp, int size, SoftGlyph& g) const {
     if (!o->glyph_raster_) return false;
@@ -1801,6 +2575,8 @@ bool Sys35Engine::start(const GameSource& src, std::string* err) {
     }
     I.s3.reset();
     I.sact.reset();
+    if (!I.audio) I.audio = std::make_shared<Sys35Audio>();
+    else I.audio->reset();
     I.sl_page = -1;
     I.sl_index = 0;
     I.sco.clear();
@@ -1945,6 +2721,7 @@ bool Sys35Engine::start(const GameSource& src, std::string* err) {
     I.init_palette();
     I.init_msg();
     I.init_sel();
+    I.s39_audio_init();
     I.is_s380 = false;
     I.patch_ec = true;
     I.fnctbl_page.assign(1024, 0);
@@ -2002,9 +2779,9 @@ bool Sys35Engine::step(Frame& frame, AudioChunk& audio) {
     if (!started_) return false;
     if (I.variant == "dat") {
         if (I.s3 && I.s3->capture(frame.rgba, &frame.width, &frame.height, nullptr, nullptr)) {
-            audio.sample_rate = 0;
+            I.audio->mix(706, audio.pcm);
+            audio.sample_rate = 44100;
             audio.channels = 2;
-            audio.pcm.clear();
             I.sync_stats();
             return true;
         }
@@ -2016,9 +2793,9 @@ bool Sys35Engine::step(Frame& frame, AudioChunk& audio) {
         if (vw > 0 && vh > 0 && I.sact->capture(I.view_x, I.view_y, vw, vh, frame.rgba)) {
             frame.width = vw;
             frame.height = vh;
-            audio.sample_rate = 0;
+            I.audio->mix(706, audio.pcm);
+            audio.sample_rate = 44100;
             audio.channels = 2;
-            audio.pcm.clear();
             I.sync_stats();
             return true;
         }
@@ -2045,9 +2822,9 @@ bool Sys35Engine::step(Frame& frame, AudioChunk& audio) {
             dst[x * 4 + 3] = 255;
         }
     }
-    audio.sample_rate = 0;
+    I.audio->mix(706, audio.pcm);
+    audio.sample_rate = 44100;
     audio.channels = 2;
-    audio.pcm.clear();
     I.sync_stats();
     return true;
 }
@@ -2162,6 +2939,382 @@ std::string Sys35Engine::debug_history(int n) const {
         h += b;
     }
     return h;
+}
+
+
+// ===========================================================================
+// s39 audio helpers: CD tracks from _inmm.ini, WAV effects from *WA.ALD
+// ===========================================================================
+void Sys35Engine::Impl::s39_audio_init() {
+    s39_cd_tracks.clear();
+    s39_cd_cur = 0;
+    s39_next_loop = 0;
+    s39_waves.clear();
+    s39_cd_plays = s39_cd_fails = s39_wav_plays = s39_wav_decodes = s39_wav_fails = 0;
+    std::vector<uint8_t> raw;
+    if (read_file_utf8(root + "/_inmm.ini", raw)) {
+        std::string t((const char*)raw.data(), raw.size());
+        if (t.size() >= 3 && (uint8_t)t[0] == 0xEF && (uint8_t)t[1] == 0xBB && (uint8_t)t[2] == 0xBF) t.erase(0, 3);
+        size_t pos = 0;
+        while (pos <= t.size()) {
+            size_t e = t.find('\n', pos);
+            if (e == std::string::npos) e = t.size();
+            std::string line = t.substr(pos, e - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            for (char& c : line) if (c == '\\') c = '/';
+            size_t a = line.find_first_not_of(" \t");
+            if (a != std::string::npos) {
+                size_t b = line.find_last_not_of(" \t");
+                line = line.substr(a, b - a + 1);
+            } else line.clear();
+            if (!line.empty()) s39_cd_tracks.push_back(line);
+            if (e >= t.size()) break;
+            pos = e + 1;
+        }
+    }
+    logf("[sys35] s39 audio: _inmm.ini tracks=%d first='%s' last='%s' DR_WAVE=%s(%d entries) DR_BGM=%s\n",
+         (int)s39_cd_tracks.size(), s39_cd_tracks.empty() ? "" : s39_cd_tracks.front().c_str(),
+         s39_cd_tracks.empty() ? "" : s39_cd_tracks.back().c_str(), ald_open[DR_WAVE] ? "yes" : "no",
+         ald_open[DR_WAVE] ? ald[DR_WAVE].nr_files : 0, ald_open[DR_BGM] ? "yes" : "no");
+}
+
+void Sys35Engine::Impl::s39_cd_play(int track1, int loop) {
+    if (!audio || track1 <= 0 || track1 > (int)s39_cd_tracks.size()) {
+        s39_cd_fails++;
+        logf("[sys35] SS cd track=%d loop=%d -> FAILED (tracks=%d)\n", track1, loop, (int)s39_cd_tracks.size());
+        return;
+    }
+    const std::string& rel = s39_cd_tracks[track1 - 1];
+    bool ok = audio->bgm_play_file(track1, root + "/" + rel, 0, 100, loop, rel);
+    if (ok) { s39_cd_cur = track1; s39_cd_plays++; }
+    else { s39_cd_fails++; s39_cd_cur = 0; }
+    if (s39_cd_plays <= 40 || !ok)
+        logf("[sys35] SS cd track=%d loop=%d file='%s' -> %s\n", track1, loop, rel.c_str(), ok ? "playing" : "FAILED");
+}
+
+void Sys35Engine::Impl::s39_cd_stop() {
+    if (audio) audio->bgm_stop_all(0);
+    s39_cd_cur = 0;
+}
+
+std::shared_ptr<const S35Sound> Sys35Engine::Impl::s39_wave_get(int no) {
+    if (no <= 0) return nullptr;
+    auto it = s39_waves.find(no);
+    if (it != s39_waves.end()) return it->second;
+    int idx = no - 1;
+    if (!ald_open[DR_WAVE] || !ald[DR_WAVE].exists(idx)) return nullptr;
+    uint32_t sz = 0;
+    const uint8_t* p = ald[DR_WAVE].data(idx, &sz);
+    if (!p || sz < 12) return nullptr;
+    auto snd = std::make_shared<S35Sound>();
+    std::string err;
+    if (!s35_decode_audio(p, sz, *snd, &err)) {
+        s39_wav_fails++;
+        s39_waves[no] = nullptr;
+        if (audio) audio->note_decode(false, "s39 wave " + std::to_string(no) + ": " + err);
+        logf("[sys35] s39 wave decode failed no=%d: %s\n", no, err.c_str());
+        return nullptr;
+    }
+    s39_wav_decodes++;
+    if (audio) audio->note_decode(true);
+    s39_waves[no] = snd;
+    return snd;
+}
+
+void Sys35Engine::Impl::s39_pcm_play(int no, int loop) {
+    if (!audio) return;
+    auto snd = s39_wave_get(no);
+    if (!snd) { logf("[sys35] SP/SQ PCM no=%d loop=%d -> missing wave\n", no, loop); return; }
+    audio->se_play(20000, snd, loop, 0, 100);
+    s39_wav_plays++;
+    if (s39_wav_plays <= 60 || (s39_wav_plays % 100) == 0)
+        logf("[sys35] SP/PCM play wave=%d loop=%d (%d ms, %d Hz %dch) total=%lld\n", no, loop, snd->ms(), snd->rate, snd->channels, s39_wav_plays);
+}
+
+void Sys35Engine::Impl::s39_pcm_stop(int ms) {
+    if (!audio) return;
+    audio->se_stop(20000, ms > 0 ? ms : 0);
+}
+
+int Sys35Engine::Impl::s39_pcm_pos() {
+    if (!audio) return 0;
+    int pos = audio->se_pos_ms(20000);
+    if (pos > 65535) pos = 65535;
+    return pos;
+}
+
+void Sys35Engine::Impl::s39_wav_ch_play(int ch, int loop) {
+    if (!audio || ch < 0 || ch > 128) return;
+    if (!audio->se_play_loaded(20000 + ch, loop, 0, 100)) {
+        logf("[sys35] wavPlay ch=%d loop=%d -> not loaded\n", ch, loop);
+    }
+}
+
+void Sys35Engine::Impl::s39_wav_ch_stop(int ch) {
+    if (!audio || ch < 0 || ch > 128) return;
+    audio->se_stop(20000 + ch, 0);
+}
+
+// ===========================================================================
+// Diagnostics / self-test hooks (audio stats, S3 feature self-tests)
+// ===========================================================================
+void Sys35Engine::set_text_input(const std::string& s) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->in_mu);
+    impl_->text_input = s;
+    impl_->text_input_ready = true;
+    impl_->in_cv.notify_all();
+}
+
+std::string Sys35Engine::audio_stats_text() const {
+    const Impl& I = *impl_;
+    std::string o;
+    char b[700];
+    if (I.audio) {
+        Sys35Audio::Stats a = I.audio->stats();
+        snprintf(b, sizeof(b),
+                 "audio.bgm_plays=%lld\naudio.bgm_stops=%lld\naudio.se_plays=%lld\naudio.se_stops=%lld\n"
+                 "audio.decode_ok=%lld\naudio.decode_fail=%lld\naudio.mixed_frames=%lld\naudio.nonzero_frames=%lld\n"
+                 "audio.bgm_frames=%lld\naudio.se_frames=%lld\naudio.peak=%lld\naudio.bgm_kind=%d\naudio.bgm_id=%d\n"
+                 "audio.bgm_name=%s\naudio.se_active=%d\naudio.last_error=%s\n",
+                 a.bgm_plays, a.bgm_stops, a.se_plays, a.se_stops, a.decode_ok, a.decode_fail, a.mixed_frames,
+                 a.nonzero_frames, a.bgm_frames, a.se_frames, a.peak, a.bgm_kind, a.bgm_id, a.bgm_name.c_str(),
+                 a.se_active, a.last_error.c_str());
+        o += b;
+    } else {
+        o += "audio.bgm_plays=0\naudio.mixed_frames=0\naudio.nonzero_frames=0\n";
+    }
+    {
+        snprintf(b, sizeof(b),
+                 "s39.cd_tracks=%d\ns39.cd_cur=%d\ns39.cd_plays=%lld\ns39.cd_fails=%lld\n"
+                 "s39.wav_plays=%lld\ns39.wav_decodes=%lld\ns39.wav_fails=%lld\n",
+                 (int)I.s39_cd_tracks.size(), I.s39_cd_cur, I.s39_cd_plays, I.s39_cd_fails, I.s39_wav_plays,
+                 I.s39_wav_decodes, I.s39_wav_fails);
+        o += b;
+    }
+    if (I.s3) {
+        const Sys35S3& S = *I.s3;
+        snprintf(b, sizeof(b),
+                 "s3.music_plays=%lld\ns3.music_fails=%lld\ns3.music_stops=%lld\ns3.last_music_file=%s\ns3.last_music_ok=%d\n"
+                 "s3.pcm_plays=%lld\ns3.pcm_fails=%lld\ns3.decode_ok=%lld\ns3.decode_fail=%lld\n"
+                 "s3.fade_outs=%lld\ns3.fade_ins=%lld\ns3.fade_frames=%lld\ns3.fade_level=%d\n"
+                 "s3.cursor_loads=%lld\ns3.cursor_selects=%lld\ns3.cursor_drawn=%lld\n"
+                 "s3.dialogs=%lld\ns3.type_chars=%lld\ns3.type_waits=%lld\n"
+                 "s3.verb_menus=%lld\ns3.obj_menus=%lld\ns3.menus_shown=%lld\ns3.sel_count=%lld\n",
+                 S.music_plays, S.music_fails, S.music_stops, S.last_music_file.c_str(), S.last_music_ok ? 1 : 0,
+                 S.pcm_plays, S.pcm_fails, S.decode_ok, S.decode_fail, S.fade_outs, S.fade_ins, S.fade_frames, S.fade_level,
+                 S.cursor_loads, S.cursor_selects, S.cursor_drawn, S.dialogs, S.type_chars, S.type_waits,
+                 S.verb_menus, S.obj_menus, S.menus_shown, S.sel_count);
+        o += b;
+        std::string sd = "s3.s_used=";
+        for (auto& kv : S.s_used) { char t[32]; snprintf(t, sizeof(t), "%d:%d,", kv.first, kv.second); sd += t; }
+        o += sd + "\n";
+        sd = "s3.y_used=";
+        for (auto& kv : S.y_used) { char t[32]; snprintf(t, sizeof(t), "%d:%d,", kv.first, kv.second); sd += t; }
+        o += sd + "\n";
+        sd = "s3.z_used=";
+        for (auto& kv : S.z_used) { char t[32]; snprintf(t, sizeof(t), "%d:%d,", kv.first, kv.second); sd += t; }
+        o += sd + "\n";
+    }
+    return o;
+}
+
+std::string Sys35Engine::sact_stats_text() const {
+    const Impl& I = *impl_;
+    std::string o;
+    char b[512];
+    if (I.sact && I.sact->active) {
+        snprintf(b, sizeof(b),
+                 "sact.version=%d\nsact.wave_decodes=%lld\nsact.wave_fails=%lld\nsact.wave_cached=%d\n"
+                 "sact.music_plays=%lld\nsact.bgi_entries=%d\nsact.draws=%lld\nsact.msgs=%lld\nsact.selections=%lld\n",
+                 I.sact->version, I.sact->wave_decodes, I.sact->wave_fails, (int)I.sact->wave_cache.size(),
+                 I.sact->music_plays, (int)I.sact->bgi_len.size(), I.sact->draws, I.sact->msgs, I.sact->selections);
+        o += b;
+    } else {
+        o += "sact.version=0\n";
+    }
+    return o;
+}
+
+std::string Sys35Engine::s3_selftest(const std::string& which) {
+    Impl& I = *impl_;
+    if (!I.s3) return "NO_S3";
+    Sys35S3& S = *I.s3;
+    std::string out;
+    char b[512];
+    bool need_pause = !(which == "status" || which == "savedir" || which == "stats");
+    if (need_pause) {
+        S.pause_req = true;
+        for (int i = 0; i < 6000 && !S.pause_ack && !I.quit; i++) I.sleep_ms(1);
+        if (!S.pause_ack) return "PAUSE_TIMEOUT";
+    }
+    auto resume = [&]() {
+        if (!need_pause) return;
+        S.pause_req = false;
+        for (int i = 0; i < 6000 && S.pause_ack && !I.quit; i++) I.sleep_ms(1);
+    };
+    if (which == "fade_black") {
+        S.fade_out(250, false);
+        snprintf(b, sizeof(b), "OK fade=black level=%d fade_outs=%lld fade_frames=%lld", S.fade_level, S.fade_outs, S.fade_frames);
+        out = b;
+    } else if (which == "fade_white") {
+        S.fade_out(250, true);
+        snprintf(b, sizeof(b), "OK fade=white level=%d color=%d fade_outs=%lld fade_frames=%lld", S.fade_level, S.fade_color, S.fade_outs, S.fade_frames);
+        out = b;
+    } else if (which == "fade_in") {
+        S.fade_in(250);
+        snprintf(b, sizeof(b), "OK fade_in level=%d fade_ins=%lld fade_frames=%lld", S.fade_level, S.fade_ins, S.fade_frames);
+        out = b;
+    } else if (which == "cursor") {
+        S.mouse_x = 320; S.mouse_y = 240;
+        S.load_cursor(1);
+        S.select_cursor(1);
+        int pat1 = 0, pat2 = 0;
+        for (int y = 1; y <= 32; y++) for (int x = 1; x <= 32; x++) { if (S.cursor_pat[0][y][x] == 1) pat1++; else if (S.cursor_pat[0][y][x] == 2) pat2++; }
+        snprintf(b, sizeof(b), "OK cursor_index=%d shape_px=%d outline_px=%d loads=%lld selects=%lld drawn=%lld",
+                 S.cursor_index, pat1, pat2, S.cursor_loads, S.cursor_selects, S.cursor_drawn);
+        out = b;
+    } else if (which == "cursor_off") {
+        S.select_cursor(0);
+        snprintf(b, sizeof(b), "OK cursor_index=%d", S.cursor_index);
+        out = b;
+    } else if (which == "dialog") {
+        int sv_idx = S.tvar_index, sv_max = S.tvar_maxlen;
+        S.tvar_index = 1; S.tvar_maxlen = 8;
+        S.text_dialog();
+        snprintf(b, sizeof(b), "OK dialog tvar[1]='%s' dialogs=%lld", S.tvar[0].c_str(), S.dialogs);
+        S.tvar_index = sv_idx; S.tvar_maxlen = sv_max;
+        out = b;
+    } else if (which == "dialog_manual") {
+        // Manual-mode dialog path: draw the modal box and consume pending text (no keyboard needed).
+        int sv_idx = S.tvar_index, sv_max = S.tvar_maxlen;
+        S.tvar_index = 1; S.tvar_maxlen = 8;
+        {
+            std::lock_guard<std::mutex> lk(I.in_mu);
+            I.text_input = "手动输入XYZ"; I.text_input_ready = true;
+        }
+        I.suppress_auto = true;
+        S.text_dialog();
+        I.suppress_auto = false;
+        snprintf(b, sizeof(b), "OK dialog_manual tvar[1]='%s' dialogs=%lld", S.tvar[0].c_str(), S.dialogs);
+        S.tvar_index = sv_idx; S.tvar_maxlen = sv_max;
+        out = b;
+    } else if (which == "typewriter") {
+        S.text_wait_enb = true; S.text_wait_time = 0;
+        int x0 = S.text_pos_x, y0 = S.text_pos_y;
+        long long c0 = S.type_chars, w0 = S.type_waits;
+        I.suppress_auto = true;  // exercise the wait-per-character path even in --auto runs
+        S.draw_text("逐字打字机测试Typewriter", true);
+        I.suppress_auto = false;
+        snprintf(b, sizeof(b), "OK typewriter chars=%lld waits=%lld x=%d->%d y=%d", S.type_chars - c0, S.type_waits - w0, x0, S.text_pos_x, y0);
+        S.text_wait_enb = false;
+        out = b;
+    } else if (which == "verb") {
+        S.caption_verb = {"", "查看", "拿取", "使用"};
+        S.caption_obj = {"", "", "门", "钥匙", "宝箱"};
+        S.menu_items.clear();
+        S.menu_items.push_back(Sys35S3::MenuItem{0x1234, 1, 2});
+        S.menu_items.push_back(Sys35S3::MenuItem{0x1235, 1, 3});
+        S.menu_items.push_back(Sys35S3::MenuItem{0x1236, 2, 4});
+        S.menu_items.push_back(Sys35S3::MenuItem{0x1237, 3, 0});
+        S.verb_obj = true;
+        int sv_page = S.page, sv_addr = S.addr;
+        S.cmd_open_verb();
+        snprintf(b, sizeof(b), "OK verb_menu target=0x%x verb_menus=%lld obj_menus=%lld menus_shown=%lld items_left=%d",
+                 (unsigned)S.addr, S.verb_menus, S.obj_menus, S.menus_shown, (int)S.menu_items.size());
+        out = b;
+        S.page_jump(sv_page, sv_addr);
+    } else if (which == "verb0") {
+        S.caption_verb = {"", "查看"};
+        S.caption_obj = {"", "", "门"};
+        S.menu_items.clear();
+        S.menu_items.push_back(Sys35S3::MenuItem{0x2345, 1, 0});
+        S.verb_obj = true;
+        int sv_page = S.page, sv_addr = S.addr;
+        S.cmd_open_verb();
+        snprintf(b, sizeof(b), "OK verb0 direct target=0x%x verb_menus=%lld obj_menus=%lld", (unsigned)S.addr, S.verb_menus, S.obj_menus);
+        out = b;
+        S.page_jump(sv_page, sv_addr);
+    } else if (which == "saveload") {
+        uint16_t snapVar[Sys35S3::MAX_VAR], snapVStack[30][20];
+        memcpy(snapVar, S.var, sizeof(snapVar));
+        memcpy(snapVStack, S.var_stack, sizeof(snapVStack));
+        std::string snapT[Sys35S3::MAX_STRVAR], snapTS[30][Sys35S3::MAX_STRVAR];
+        for (int i = 0; i < Sys35S3::MAX_STRVAR; i++) snapT[i] = S.tvar[i];
+        for (int i = 0; i < 30; i++) for (int j = 0; j < Sys35S3::MAX_STRVAR; j++) snapTS[i][j] = S.tvar_stack[i][j];
+        int spage = S.page, saddr = S.addr, smusic = S.current_music, spb = S.palette_bank;
+        Sys35S3::TextStyle st0 = S.text_style, sm0 = S.menu_style;
+        int tsx = S.text_w[2].sx, msx = S.menu_w[1].sx; bool tfr = S.text_w[3].frame; bool msv = S.menu_w[4].save;
+        bool ok_save = S.save_slot(1);
+        // file size check
+        long long fsz = -1;
+        {
+            std::vector<uint8_t> fb;
+            if (read_file_utf8(S.save_dir() + "ASLEEP_A.DAT", fb)) fsz = (long long)fb.size();
+        }
+        // mutate everything the save contains
+        S.var[0] ^= 0xA5A5; S.var[77] = (uint16_t)(S.var[77] + 123);
+        S.tvar[0] += "#MUT"; S.tvar[9] = "changed";
+        S.tvar_stack[2][1] = "mut"; S.var_stack[4][7] = 0xBEEF;
+        S.menu_style.font_size = 24; S.text_style.font_size = 32; S.text_style.font_color = 7; S.menu_style.back_color = 3;
+        S.palette_bank = 5; S.text_w[2].sx = 100; S.menu_w[1].sx = 50; S.text_w[3].frame = !tfr; S.menu_w[4].save = !msv;
+        uint16_t r = 1;
+        bool ok_load = S.load_slot(1, false, &r);
+        int vdiff = 0, tdiff = 0, tsdiff = 0, vsdiff = 0;
+        for (int i = 0; i < Sys35S3::MAX_VAR; i++) if (S.var[i] != snapVar[i]) vdiff++;
+        for (int i = 0; i < Sys35S3::MAX_STRVAR; i++) if (S.tvar[i] != snapT[i]) tdiff++;
+        for (int i = 0; i < 30; i++) for (int j = 0; j < Sys35S3::MAX_STRVAR; j++) if (S.tvar_stack[i][j] != snapTS[i][j]) tsdiff++;
+        for (int i = 0; i < 30; i++) for (int j = 0; j < 20; j++) if (S.var_stack[i][j] != snapVStack[i][j]) vsdiff++;
+        bool style_ok = S.text_style.font_size == st0.font_size && S.menu_style.font_size == sm0.font_size &&
+                        S.text_style.font_color == st0.font_color && S.menu_style.back_color == sm0.back_color &&
+                        S.palette_bank == spb && S.text_w[2].sx == tsx && S.menu_w[1].sx == msx &&
+                        S.text_w[3].frame == tfr && S.menu_w[4].save == msv;
+        bool pc_ok = S.page == spage && S.addr == saddr && S.current_music == smusic;
+        uint16_t meta = 0;
+        bool ok_meta = S.load_slot(1, true, &meta);
+        // read meta again after mutation to prove it comes from the file
+        S.menu_style.font_size = 48;
+        uint16_t meta2 = 0;
+        S.load_slot(1, true, &meta2);
+        snprintf(b, sizeof(b),
+                 "save_ok=%d load_ok=%d file_bytes=%lld var_diff=%d tvar_diff=%d tvar_stack_diff=%d var_stack_diff=%d "
+                 "style_match=%d pc_match=%d page=%d addr=0x%x music=%d meta_ok=%d meta=%d meta2=%d",
+                 ok_save ? 1 : 0, ok_load ? 1 : 0, fsz, vdiff, tdiff, tsdiff, vsdiff, style_ok ? 1 : 0, pc_ok ? 1 : 0,
+                 S.page, (unsigned)S.addr, S.current_music, ok_meta ? 1 : 0, meta, meta2);
+        out = b;
+        S.menu_style.font_size = (int)meta;
+    } else if (which == "loadslot") {
+        // Cross-process persistence check: load slot A written by an earlier run.
+        uint16_t r = 1;
+        bool ok = S.load_slot(1, false, &r);
+        unsigned sum = 0;
+        for (int i = 0; i < Sys35S3::MAX_VAR; i++) sum = sum * 131u + S.var[i];
+        snprintf(b, sizeof(b), "load_ok=%d page=%d addr=0x%x music=%d var_sum=%08x var5=%u var6=%u tvar1='%s' tvar3='%s'", ok ? 1 : 0,
+                 S.page, (unsigned)S.addr, S.current_music, sum, S.var[5], S.var[6], S.tvar[0].c_str(), S.tvar[2].c_str());
+        out = b;
+        // return to the title entry so the VM keeps running normally after the probe
+        if (ok) S.page_jump(0, 2);
+    } else if (which == "setvar") {
+        // deterministic state marker used by the cross-process save/load test
+        S.var[5] = 0x1234; S.var[6] = 0x5678; S.tvar[2] = "跨进程存档";
+        unsigned sum = 0;
+        for (int i = 0; i < Sys35S3::MAX_VAR; i++) sum = sum * 131u + S.var[i];
+        snprintf(b, sizeof(b), "OK setvar var5=%u var6=%u var_sum=%08x tvar3='%s' page=%d addr=0x%x", S.var[5], S.var[6], sum, S.tvar[2].c_str(), S.page, (unsigned)S.addr);
+        out = b;
+    } else if (which == "savedir") {
+        out = S.save_dir();
+    } else if (which == "stats" || which == "status") {
+        snprintf(b, sizeof(b), "page=%d addr=0x%x cmds=%lld texts=%lld cg=%lld sel=%lld fade_level=%d cursor_index=%d current_music=%d",
+                 S.page, (unsigned)S.addr, S.cmds, S.texts, S.cg_loads, S.sel_count, S.fade_level, S.cursor_index, S.current_music);
+        out = b;
+    } else if (which == "reset_fade") {
+        S.fade_level = 0;
+        out = "OK fade_level=0";
+    } else {
+        out = "UNKNOWN_TEST";
+    }
+    resume();
+    return out;
 }
 
 Sys35Engine::Sys35Engine() : impl_(new Impl()) {

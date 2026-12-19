@@ -67,7 +67,7 @@ final class GameController: NSObject, ObservableObject {
         }
         renderer?.bind(view: view)
         renderer?.session = session
-        gameView?.applyRenderScale(VGSettings.renderQuality.renderScale)
+        gameView?.applyRenderScale(currentDisplayScale())
     }
 
     func start() {
@@ -103,7 +103,8 @@ final class GameController: NSObject, ObservableObject {
         displayLink = link
         lastTime = CACurrentMediaTime()
         lastInteraction = lastTime
-        gameView?.applyRenderScale(quality.renderScale)
+        gameView?.applyRenderScale(currentDisplayScale())
+        renderer?.setDisplayMode(VGSettings.displayScaleMode, scale: VGSettings.displayScale)
         applySettings()
         VGLog.write("controller.start: displaylink added quality=\(quality.title) fps=\(fps) gain=\(VGSettings.outputGain)")
     }
@@ -177,10 +178,17 @@ final class GameController: NSObject, ObservableObject {
 
     // MARK: - 外置设置同步（外置仅作辅助，游戏内设置优先）
 
+    private func currentDisplayScale() -> CGFloat {
+        VGSettings.renderQuality.renderScale
+    }
+
     private func applySettings() {
+        VGApplyFontSettings()
         audio.setGain(VGSettings.outputGain)
         let quality = VGSettings.renderQuality
-        gameView?.applyRenderScale(quality.renderScale)
+        gameView?.applyRenderScale(currentDisplayScale())
+        gameView?.applyDisplayMode(VGSettings.displayScaleMode, scale: VGSettings.displayScale)
+        renderer?.setDisplayMode(VGSettings.displayScaleMode, scale: VGSettings.displayScale)
         if let link = displayLink {
             let fps = quality.maxFramesPerSecond
             link.preferredFrameRateRange = CAFrameRateRange(minimum: max(Float(15), fps / 2), maximum: fps, preferred: fps)
@@ -271,6 +279,7 @@ final class GameController: NSObject, ObservableObject {
 
     /// 长按触发时的轻震动反馈
     func hapticLongPress() {
+        guard VGSettings.hapticFeedback else { return }
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.prepare()
         generator.impactOccurred()
@@ -361,6 +370,8 @@ final class GameMTKView: MTKView {
 
     // 外置画质辅助：渲染分辨率缩放（真实 Metal drawable 尺寸缩放；1.0 = 原始分辨率）
     private var renderScale: CGFloat = 1.0
+    private var displayMode: VGDisplayScaleMode = .fit
+    private var displayScale: CGFloat = 1.0
 
     // 互斥触屏手势状态机
     private enum TouchMode {
@@ -397,6 +408,12 @@ final class GameMTKView: MTKView {
         updateDrawableSize()
     }
 
+    func applyDisplayMode(_ mode: VGDisplayScaleMode, scale: CGFloat) {
+        displayMode = mode
+        displayScale = min(2, max(0.5, scale))
+        setNeedsDisplay()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         updateDrawableSize()
@@ -424,7 +441,7 @@ final class GameMTKView: MTKView {
     private func scriptPoint(_ p: CGPoint) -> (x: Int32, y: Int32, inside: Bool) {
         let fw = CGFloat(max(controller?.frameWidth ?? 1280, 1))
         let fh = CGFloat(max(controller?.frameHeight ?? 720, 1))
-        let rect = MetalRenderer.viewportRect(in: bounds.size, frameAspect: Double(fw / fh))
+        let rect = MetalRenderer.viewportRect(in: bounds.size, frameAspect: Double(fw / fh), mode: displayMode, scale: displayScale, frameWidth: fw)
         let nx = (p.x - rect.minX) / max(rect.width, 1)
         let ny = (p.y - rect.minY) / max(rect.height, 1)
         // 2% 容差：屏幕边缘 / 安全区附近的点按不会被误判为黑边（防漏触）；明显在黑边内则不触发点击
@@ -630,6 +647,7 @@ struct MetalGameView: UIViewRepresentable {
         v.autoResizeDrawable = false   // 画质辅助：drawableSize 由 renderScale 控制
         controller.attach(view: v)
         v.applyRenderScale(VGSettings.renderQuality.renderScale)
+        v.applyDisplayMode(VGSettings.displayScaleMode, scale: VGSettings.displayScale)
         return v
     }
 

@@ -7,6 +7,7 @@
 
 #include "vgemu/engine.h"
 #include "vgemu/krkr_host.h"
+#include "vgemu/overlay.h"
 #include "vgemu/xp3.h"
 
 namespace vgemu {
@@ -40,14 +41,23 @@ public:
     const Stats& stats() const { return stats_; }
     bool hxv4_protected() const { return hxv4_protected_; }
     const std::vector<std::string>& mounts() const { return mounts_; }
+    // Per-pack metadata-only audit (entry names/counts only; payloads are not read by the audit).
     // 状态说明（启动后可用）：例如 "data.xp3: 1234 files ..."
     const std::string& status_text() const { return status_; }
+    const std::string& overlay_audit_text() const;
+    const std::string& overlay_audit_json() const;
+    bool write_overlay_audit(const std::string& text_path, const std::string& json_path,
+                             std::string* err = nullptr) const;
     const Xp3Archive* pack(size_t i) const { return i < packs_.size() ? packs_[i].get() : nullptr; }
     size_t pack_count() const { return packs_.size(); }
 
 private:
     std::vector<std::unique_ptr<Xp3Archive>> packs_;  // 后面的包覆盖前面的（patch 覆盖 data）
     std::vector<std::string> mounts_;
+    OverlaySource pack_overlay_;
+    std::vector<OverlayLayerAudit> pack_audit_;
+    std::string overlay_audit_text_;
+    std::string overlay_audit_json_;
     Stats stats_;
     std::string status_;
     std::string err_;
@@ -58,6 +68,12 @@ private:
     int pointer_x_ = 0, pointer_y_ = 0;
     bool running_ = false;
     bool hxv4_protected_ = false;
+    std::vector<int> pack_priorities_;
+    std::vector<size_t> pack_unaddressable_entries_;
+    // source entry index -> OverlaySource detail index; SIZE_MAX means unaddressable.
+    std::vector<std::vector<size_t>> pack_source_to_audit_entry_;
+    void refresh_pack_audit(const std::string& game_root);
+    void update_pack_audit_reports();
 };
 
 }  // namespace vgemu

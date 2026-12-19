@@ -21,6 +21,7 @@
 #include "vgemu/engine.h"
 #include "vgemu/pb3.h"
 #include "vgemu/sys4_opcodes.h"
+#include "vgemu/soft_surface.h"
 
 namespace vgemu {
 namespace sys4 {
@@ -110,6 +111,7 @@ struct Ain {
     std::vector<HllLib> libs;
     std::vector<SwitchDef> switches;
     std::vector<std::pair<std::string, int32_t>> scenario_labels;
+    std::vector<std::string> enums;  // AIN v12+ ENUM section (enum type names)
     std::unordered_map<std::string, int> func_index;
     std::unordered_map<std::string, int> struct_index;
     std::unordered_map<std::string, int> lib_index;
@@ -263,7 +265,15 @@ enum : int32_t {
     T_WRAP = 82,
     T_OPTION = 86,
     T_IFACE = 89,
+    T_HLL_FUNC_71 = 71,
+    T_HLL_PARAM = 74,
+    T_REF_HLL_PARAM = 75,
+    T_UNKNOWN_87 = 87,
+    T_ENUM2 = 91,
     T_ENUM = 92,
+    T_REF_ENUM = 93,
+    T_HLL_FUNC = 95,
+    T_IFACE_WRAP = 100,
 };
 
 inline bool is_ref_type(int32_t t) {
@@ -275,7 +285,7 @@ inline bool is_array_type(int32_t t) {
 }
 inline bool is_heap_ptr_type(int32_t t) {
     // Types whose values in pages/stack are heap slot indices.
-    return t == T_STRING || t == T_STRUCT || t == T_DELEGATE || is_array_type(t) || is_ref_type(t) || t == 92 || t == 97;
+    return t == T_STRING || t == T_STRUCT || t == T_DELEGATE || is_array_type(t) || is_ref_type(t) || t == 92 || t == 93 || t == 97;
 }
 inline float bits_to_float(int32_t i) {
     float f;
@@ -313,6 +323,14 @@ struct SpriteState {
     int font_space = 0;
     int32_t blend_rate = 255;
     int32_t rate = 255;
+    // SACT2 / Stoat text layer (SP_TextDraw family): separate RGBA layer the
+    // size of the sprite, composited over the sprite image in engine step().
+    std::shared_ptr<Image> text_img;
+    int text_home_x = 0, text_home_y = 0;
+    int text_pos_x = 0, text_pos_y = 0;
+    int text_line_space = 0, text_char_space = 0;
+    int text_line_height = 0;
+    int draw_method = 0;
 };
 
 struct GfxState {
@@ -434,6 +452,22 @@ public:
     // delegates (simple)
     int32_t delegate_new(int32_t obj, int32_t fun);
 
+    // AIN v11+ changed the encoded operand counts of a few instructions.
+    int op_nargs(uint16_t op) const {
+        if (op >= kOpCount) return 0;
+        if (ain.version >= 11) {
+            switch (op) {
+                case OP_CALLHLL: return 3;
+                case OP_NEW: return 2;
+                case OP_S_MOD: return 1;
+                case OP_OBJSWAP: return 1;
+                case OP_DG_STR_TO_METHOD: return 1;
+                default: break;
+            }
+        }
+        return kOpNargs[op];
+    }
+
     // execution
     bool init(std::string* err);
     void run();          // run main to completion
@@ -488,6 +522,7 @@ public:
 
     // runtime services
     GfxState* gfx = nullptr;
+    SoftGlyphRaster glyph;  // platform glyph rasterizer (shared with engine)
     std::function<void()> on_tick_wait;
     // tick-based waiting (engine thread increments tick_counter)
     std::mutex wait_mu;

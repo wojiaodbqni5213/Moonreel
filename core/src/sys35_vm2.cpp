@@ -770,13 +770,20 @@ void Sys35Engine::Impl::cmd_q(int sub) {
 }
 
 // ===========================================================================
-// S commands (sound; silent stubs with correct arg decoding)
+// S commands — audio: CD music via _inmm.ini playlist (SS/SC/SR/SL), PCM via *WA.ALD (SP/ST/SU/SM/SQ),
+// MIDI (SG/SI) and mixer (SV/SX/SW) arguments are consumed; MIDI is not rendered in the CN build
+// (which uses CD audio through _inmm.ini / system3.ini playlist instead).
 // ===========================================================================
 void Sys35Engine::Impl::cmd_s(int sub) {
     switch (sub) {
-    case 'C': {
+    case 'C': {  // SC: CD position -> t-1,m,s,f or 999
         uint16_t* v = cali_var();
-        if (v) for (int i = 0; i < 4; i++) v[i] = 999;
+        int t = 999, m = 999, sec = 999, f = 999;
+        if (audio && s39_cd_cur > 0 && audio->bgm_id_playing(s39_cd_cur)) {
+            int cs = audio->bgm_pos_cs();
+            t = s39_cd_cur - 1; m = cs / 6000; sec = (cs / 100) % 60; f = (cs % 100) * 75 / 100;
+        }
+        if (v) { v[0] = (uint16_t)t; v[1] = (uint16_t)m; v[2] = (uint16_t)sec; v[3] = (uint16_t)f; }
         break;
     }
     case 'D': { get_cali_value(); get_cali_value(); break; }
@@ -784,7 +791,7 @@ void Sys35Engine::Impl::cmd_s(int sub) {
         int sw = sl_getc();
         switch (sw) {
         case 0: get_cali_value(); break;
-        case 1: get_cali_value(); break;
+        case 1: { int num = get_cali_value(); if (num) logf("[sys35] SG1 MIDI play %d (not rendered)\n", num); break; }
         case 2: { uint16_t* v = cali_var(); if (v) *v = 0; break; }
         case 3: get_cali_value(); break;
         case 4: get_cali_value(); break;
@@ -794,41 +801,98 @@ void Sys35Engine::Impl::cmd_s(int sub) {
         }
         break;
     }
-    case 'I': { sl_getc(); uint16_t* v = cali_var(); if (v) *v = 0; break; }
-    case 'L': get_cali_value(); break;
-    case 'M': get_cali_value(); break;
-    case 'O': { uint16_t* v = cali_var(); (void)v; break; }
-    case 'P': { get_cali_value(); get_cali_value(); break; }
-    case 'Q': { get_cali_value(); get_cali_value(); get_cali_value(); break; }
-    case 'R': {
-        int c = sl_getc_at(sl_index);
-        if (c < 0x40) sl_getc();
-        else get_cali_value();
+    case 'I': {  // SI: state query
+        int type = sl_getc();
         uint16_t* v = cali_var();
-        if (v) *v = 0;
+        if (v) *v = (type == 0 || type == 1) ? 1 : ((!s39_cd_tracks.empty() || (ald_open[DR_BGM] && ald[DR_BGM].nr_files > 0)) ? 1 : 0);
         break;
     }
-    case 'S': get_cali_value(); break;
-    case 'T': get_cali_value(); break;
-    case 'U': {
+    case 'L': s39_next_loop = get_cali_value(); break;  // SL: loop count for next SS
+    case 'M': {  // SM: PCM load (slot 0) from DR_WAVE
+        int no = get_cali_value();
+        auto snd = s39_wave_get(no);
+        if (snd && audio) audio->se_load(20000, snd);
+        logf("[sys35] SM pcm load wave=%d -> %s\n", no, snd ? "ok" : "missing");
+        break;
+    }
+    case 'O': { uint16_t* v = cali_var(); (void)v; break; }
+    case 'P': {  // SP: PCM start(no,loop) / stop if no==0
+        int no = get_cali_value(), loop = get_cali_value();
+        if (no == 0) s39_pcm_stop(0);
+        else s39_pcm_play(no, loop);
+        break;
+    }
+    case 'Q': {  // SQ: mix two WAVs left/right and play
+        int noL = get_cali_value(), noR = get_cali_value(), loop = get_cali_value();
+        if (noL < 1 || noR < 1) { s39_pcm_stop(0); break; }
+        auto L = s39_wave_get(noL), R = s39_wave_get(noR);
+        if (L && R && audio) {
+            auto mix = std::make_shared<S35Sound>();
+            mix->rate = std::max(L->rate, R->rate);
+            mix->channels = 2;
+            mix->kind = "mixlr";
+            size_t nl = L->frames(), nr = R->frames();
+            size_t n = std::max(nl, nr);
+            mix->pcm.assign(n * 2, 0);
+            for (size_t i = 0; i < n; i++) {
+                int l = 0, r = 0;
+                if (i < nl) { size_t k = (size_t)((double)i * L->rate / mix->rate); if (k < nl) l = L->channels == 1 ? L->pcm[k] : L->pcm[k * 2]; }
+                if (i < nr) { size_t k = (size_t)((double)i * R->rate / mix->rate); if (k < nr) r = R->channels == 1 ? R->pcm[k] : R->pcm[k * 2 + (R->channels > 1 ? 1 : 0)]; }
+                mix->pcm[i * 2] = (int16_t)l;
+                mix->pcm[i * 2 + 1] = (int16_t)r;
+            }
+            audio->se_play(20000, mix, loop, 0, 100);
+            s39_wav_plays++;
+            logf("[sys35] SQ mix LR wave=%d,%d loop=%d\n", noL, noR, loop);
+        }
+        break;
+    }
+    case 'R': {  // SR: music position: num==0 CD -> track seconds; else MIDI play no (0)
+        int c = sl_getc_at(sl_index);
+        int num;
+        if (c < 0x40) num = sl_getc();
+        else num = get_cali_value();
+        uint16_t* v = cali_var();
+        if (v) {
+            if (num == 0) *v = (audio && s39_cd_cur > 0 && audio->bgm_id_playing(s39_cd_cur)) ? (uint16_t)(audio->bgm_pos_cs() / 100) : 0;
+            else *v = 0;
+        }
+        break;
+    }
+    case 'S': {  // SS: CD start(num+1) or stop
+        int num = get_cali_value();
+        logf("[sys35] SS num=%d loop=%d\n", num, s39_next_loop);
+        if (num == 0) s39_cd_stop();
+        else s39_cd_play(num + 1, s39_next_loop);
+        s39_next_loop = 0;
+        break;
+    }
+    case 'T': {  // ST: PCM stop with fade time (ms)
+        int time = get_cali_value();
+        s39_pcm_stop(time);
+        break;
+    }
+    case 'U': {  // SU: PCM state + play position (ms)
         uint16_t* v1 = cali_var();
         uint16_t* v2 = cali_var();
-        if (v1) *v1 = 0;
-        if (v2) *v2 = 0;
+        int pos = s39_pcm_pos();
+        if (v2) *v2 = (uint16_t)pos;
+        if (v1) *v1 = pos > 0 ? 1 : 0;
         break;
     }
-    case 'V': { get_cali_value(); get_cali_value(); break; }
-    case 'W': {
+    case 'V': { int device = get_cali_value(), volume = get_cali_value(); logf("[sys35] SV device=%d vol=%d\n", device, volume); break; }
+    case 'W': {  // SW: audio state
         uint16_t* v = cali_var();
         get_cali_value(); get_cali_value(); get_cali_value();
-        if (v) *v = 0;
+        if (v) *v = audio ? 2 : 0;
         break;
     }
-    case 'X': {
-        sl_getc();
+    case 'X': {  // SX: mixer fade / level
+        int device = sl_getc();
         int sw = sl_getc();
         if (sw == 1) { get_cali_value(); get_cali_value(); get_cali_value(); }
         else if (sw == 2 || sw == 4) { uint16_t* v = cali_var(); if (v) *v = sw == 2 ? 1 : 255; }
+        (void)device;
         break;
     }
     default:

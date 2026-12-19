@@ -14,6 +14,7 @@
 #include "vgemu/fsutil.h"
 #include "vgemu/soft_surface.h"
 #include "vgemu/sys4_internal.h"
+#include "vgemu/zip.h"
 
 namespace vgemu {
 
@@ -50,6 +51,52 @@ Sys4Engine::~Sys4Engine() {
 static std::string lower_str(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
     return s;
+}
+
+// Patch-aware main-script selection: AliceSoft games declare their entry AIN in
+// AliceStart.ini / System40.ini as `CodeName = "..."`. Fan patches (e.g. Rance7
+// AliceCN.ain, Rance02 ランス０２.ain) change that value; honouring it ensures the
+// patched script wins over the original even when both files are present.
+static std::string sys4_ini_codename(const std::string& root) {
+    std::vector<DirEntry> ents;
+    if (!list_dir_utf8(root, ents)) return std::string();
+    const char* ini_names[] = {"system40.ini", "alicestart.ini"};
+    for (const char* want : ini_names) {
+        std::string ini_path;
+        for (const auto& e : ents) {
+            if (e.is_dir) continue;
+            if (lower_str(e.name) == want) { ini_path = root + "/" + e.name; break; }
+        }
+        if (ini_path.empty()) continue;
+        std::vector<uint8_t> raw;
+        if (!read_file_utf8(ini_path, raw) || raw.empty()) continue;
+        std::string txt((const char*)raw.data(), raw.size());
+        if (txt.size() >= 3 && (unsigned char)txt[0] == 0xEF && (unsigned char)txt[1] == 0xBB && (unsigned char)txt[2] == 0xBF) txt.erase(0, 3);
+        size_t pos = 0;
+        while (pos <= txt.size()) {
+            size_t nl = txt.find_first_of("\r\n", pos);
+            std::string line = txt.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = nl == std::string::npos ? txt.size() + 1 : nl + 1;
+            auto trim = [](std::string x) {
+                size_t a = x.find_first_not_of(" \t");
+                size_t b = x.find_last_not_of(" \t");
+                return a == std::string::npos ? std::string() : x.substr(a, b - a + 1);
+            };
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = trim(line.substr(0, eq));
+            if (lower_str(key) != "codename") continue;
+            std::string val = trim(line.substr(eq + 1));
+            if (val.size() >= 2 && val.front() == '"' && val.back() == '"') val = val.substr(1, val.size() - 2);
+            if (val.empty()) continue;
+            if (is_valid_utf8(val)) return val;
+            // INI files are usually Shift-JIS; a few fan patches rewrote them in GBK.
+            std::string u = sys4_to_utf8(val, "cp932");
+            if (!u.empty()) return u;
+            return val;
+        }
+    }
+    return std::string();
 }
 
 int Sys4Engine::probe(const GameSource& src) const {
@@ -141,6 +188,15 @@ bool Sys4Engine::start_impl(const GameSource& src, std::string* err) {
         if (ba != bb) return !ba;  // good ones first
         return a.size() > b.size();
     });
+    // Honour CodeName from the game's own INI first (Chinese patch scripts win).
+    {
+        std::string pref = sys4_ini_codename(src.root);
+        if (!pref.empty()) {
+            auto it = std::find_if(cands.begin(), cands.end(), [&](const std::string& c) { return lower_str(c) == lower_str(pref); });
+            if (it != cands.end()) cands.erase(it);
+            cands.insert(cands.begin(), pref);
+        }
+    }
     bool loaded = false;
     std::string first_err;
     for (const auto& name : cands) {
@@ -394,6 +450,9 @@ bool Sys4Engine::step(Frame& frame, AudioChunk& audio) {
             int op = sp->blend_rate != 255 ? sp->blend_rate : sp->alpha;
             if (op <= 0) op = sp->alpha;
             blit_sprite_rgba(rgba.data(), w, h, dx, dy, *sp->img, std::clamp(op, 0, 255), sp->bright);
+            // SACT2 text layer (SP_TextDraw / Stoat text sprites), drawn over the sprite image
+            if (sp->text_img && sp->text_img->width > 0 && sp->text_img->height > 0 && !sp->text_img->bgra.empty())
+                blit_sprite_rgba(rgba.data(), w, h, dx, dy, *sp->text_img, std::clamp(op, 0, 255), sp->bright);
         }
     }
     if (dbg) std::fprintf(stderr, "[step] compose done\n");
@@ -450,7 +509,10 @@ void Sys4Engine::set_pointer(int x, int y) {
     im.vm->mouse_y = y;
 }
 
-void Sys4Engine::set_glyph_raster(SoftGlyphRaster raster) { impl_->glyph = std::move(raster); }  // used lazily by step()
+void Sys4Engine::set_glyph_raster(SoftGlyphRaster raster) {
+    impl_->glyph = raster;
+    if (impl_->vm) impl_->vm->glyph = raster;  // HLL text drawing (SP_TextDraw) uses the same rasterizer
+}
 bool Sys4Engine::wait_vm_idle(int timeout_ms) {
     if (!impl_->vm) return false;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);

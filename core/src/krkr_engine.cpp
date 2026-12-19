@@ -8,6 +8,8 @@
 #include <tuple>
 
 #include <exception>
+#include <map>
+#include <sstream>
 #include <unordered_set>
 
 #include "vgemu/fsutil.h"
@@ -77,17 +79,82 @@ int krkr_priority(const std::string& rel) {
     size_t sl = base.find_last_of('/');
     if (sl != std::string::npos) base = base.substr(sl + 1);
     if (base == "data.xp3") return 0;
-    if (base.rfind("patch", 0) == 0) {
+    if (base == "data2.xp3" || base == "data3.xp3") return base == "data2.xp3" ? 1 : 2;
+    if (base.rfind("patch", 0) == 0 && base.size() >= 9 && base.substr(base.size() - 4) == ".xp3") {
         int n = 0;
-        for (size_t i = 5; i < base.size() && std::isdigit((unsigned char)base[i]); ++i) n = n * 10 + (base[i] - '0');
+        for (size_t i = 5; i + 4 < base.size() && std::isdigit((unsigned char)base[i]); ++i) n = n * 10 + (base[i] - '0');
         return 100 + n;
     }
-    if (base.rfind("chs", 0) == 0) {
+    if (base.rfind("chs", 0) == 0 && base.size() >= 7 && base.substr(base.size() - 4) == ".xp3") {
         int n = 0;
-        for (size_t i = 3; i < base.size() && std::isdigit((unsigned char)base[i]); ++i) n = n * 10 + (base[i] - '0');
+        for (size_t i = 3; i + 4 < base.size() && std::isdigit((unsigned char)base[i]); ++i) n = n * 10 + (base[i] - '0');
         return 200 + n;
     }
+    // XP3 archives outside the named data/patch/localization groups are ordinary
+    // resource packs and retain deterministic alphabetical order before patches.
     return 10;
+}
+
+std::string audit_json_escape(const std::string& value) {
+    std::string result;
+    for (unsigned char c : value) {
+        switch (c) {
+        case '"': result += "\\\""; break;
+        case '\\': result += "\\\\"; break;
+        case '\b': result += "\\b"; break;
+        case '\f': result += "\\f"; break;
+        case '\n': result += "\\n"; break;
+        case '\r': result += "\\r"; break;
+        case '\t': result += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                static const char* hex = "0123456789abcdef";
+                result += "\\u00";
+                result.push_back(hex[c >> 4]);
+                result.push_back(hex[c & 15]);
+            } else result.push_back((char)c);
+        }
+    }
+    return result;
+}
+
+std::string pack_audit_json(const std::vector<OverlayLayerAudit>& layers,
+                            const std::vector<size_t>& unaddressable_counts,
+                            const std::vector<int>& priorities) {
+    std::ostringstream out;
+    out << "{\"mappingScope\":\"XP3 archive mount precedence only; excludes loose files, autoPath prefix remapping and explicit archive-qualified requests\",\"layers\":[";
+    bool first_winner = true;
+    std::ostringstream mapping;
+    mapping << "[";
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (i) out << ',';
+        const auto& layer = layers[i];
+        out << "{\"name\":\"" << audit_json_escape(layer.name) << "\",\"priority\":"
+            << (i < priorities.size() ? priorities[i] : layer.priority)
+            << ",\"entries\":" << layer.entries << ",\"reads\":" << layer.reads
+            << ",\"overrides\":" << layer.overrides << ",\"overridden\":" << layer.overridden
+            << ",\"unused\":" << layer.unused << ",\"unavailable\":" << layer.unavailable
+            << ",\"unaddressableEntries\":" << (i < unaddressable_counts.size() ? unaddressable_counts[i] : 0)
+            << ",\"detail\":[";
+        for (size_t j = 0; j < layer.detail.size(); ++j) {
+            if (j) out << ',';
+            const auto& entry = layer.detail[j];
+            out << "{\"path\":\"" << audit_json_escape(entry.path) << "\",\"winner\":"
+                << (entry.winner ? "true" : "false") << ",\"reads\":" << entry.reads
+                << ",\"reason\":\"" << audit_json_escape(entry.reason) << "\"}";
+            if (entry.winner) {
+                if (!first_winner) mapping << ',';
+                first_winner = false;
+                mapping << "{\"path\":\"" << audit_json_escape(entry.path) << "\",\"layer\":\""
+                        << audit_json_escape(layer.name) << "\",\"priority\":"
+                        << (i < priorities.size() ? priorities[i] : layer.priority) << "}";
+            }
+        }
+        out << "]}";
+    }
+    mapping << "]";
+    out << "],\"effectiveMapping\":" << mapping.str() << "}";
+    return out.str();
 }
 
 // 读取 game/plugin 下首个含 Cx 控制块签名的 TPM/插件，返回取反后的控制块（与 GARbro 一致）。
@@ -278,6 +345,13 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
     pointer_x_ = pointer_y_ = 0;
     packs_.clear();
     mounts_.clear();
+    pack_audit_.clear();
+    pack_overlay_ = OverlaySource{};
+    overlay_audit_text_.clear();
+    overlay_audit_json_.clear();
+    pack_priorities_.clear();
+    pack_unaddressable_entries_.clear();
+    pack_source_to_audit_entry_.clear();
     stats_ = Stats{};
     status_.clear();
     err_.clear();
@@ -298,6 +372,8 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
             return;
         }
         mounts_.push_back(rel);
+        // Exact runtime precedence is the actual mount order: read_storage searches back-to-front.
+        pack_priorities_.push_back((int)packs_.size());
         packs_.push_back(std::move(arc));
     };
     // 根目录所有 *.xp3 都挂载（不少游戏把立绘/事件/语音拆成 char.xp3/parts.xp3/voice01.xp3 等），
@@ -399,6 +475,9 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
             host_->log_line("[krkr] chs.xp3 autoPath: amakoi_cn/");
         }
     }
+    // Build the XP3 metadata-only overlay report and install its read observer
+    // before startup opens scripts/resources, so successful runtime reads are counted.
+    refresh_pack_audit(src.root);
     try {
         running_ = host_->run_startup(&err_);
     } catch (const tjs2::ThrowSignal& ts) {
@@ -417,7 +496,135 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
         status_ += ", Hxv4/CxdecV2 protected (" + std::to_string(stats_.hxv4) + " packs)";
     if (stats_.hxv4_decrypted)
         status_ += ", Hxv4 decrypted (" + std::to_string(stats_.hxv4_decrypted) + " packs)";
+    update_pack_audit_reports();
     return running_;
+}
+
+void KrkrEngine::refresh_pack_audit(const std::string& game_root) {
+    pack_source_to_audit_entry_.clear();
+    pack_unaddressable_entries_.assign(packs_.size(), 0);
+    pack_source_to_audit_entry_.resize(packs_.size());
+    OverlaySource next_overlay;
+    std::string error;
+
+    for (size_t pack_index = 0; pack_index < packs_.size(); ++pack_index) {
+        const Xp3Archive* archive = packs_[pack_index].get();
+        std::vector<OverlayEntry> entries;
+        pack_source_to_audit_entry_[pack_index].assign(archive ? archive->entries().size() : 0, (size_t)-1);
+        if (archive) {
+            entries.reserve(archive->entries().size());
+            // OverlaySource breaks same-layer ties in insertion order. Add XP3 records
+            // backwards so duplicate names match Xp3Archive::find(), which returns first.
+            for (size_t n = archive->entries().size(); n > 0; --n) {
+                const size_t entry_index = n - 1;
+                const Xp3Entry& entry = archive->entries()[entry_index];
+                // Hxv4 records may expose placeholder names; do not treat them as logical
+                // filenames or try to access protected data in this metadata-only report.
+                if (entry.name.empty() || entry.hxv4_protected) {
+                    ++pack_unaddressable_entries_[pack_index];
+                    continue;
+                }
+                OverlayEntry layer_entry;
+                layer_entry.path = entry.name;
+                layer_entry.size = entry.size;
+                layer_entry.read = [archive, entry_index](std::vector<uint8_t>& out) {
+                    return archive->read(entry_index, out, nullptr);
+                };
+                if (entry.hxv4_protected)
+                    layer_entry.unavailable_reason = "protected entry; payload access is not attempted by audit";
+                entries.push_back(std::move(layer_entry));
+                pack_source_to_audit_entry_[pack_index][entry_index] = entries.size() - 1;
+            }
+        }
+        std::ostringstream layer_name;
+        layer_name << mounts_[pack_index];
+        if (!next_overlay.add_entries(layer_name.str(), pack_priorities_[pack_index], std::move(entries), &error)) {
+            overlay_audit_text_ += "WARN cannot register pack layer " + layer_name.str() + ": " + error + "\n";
+        }
+    }
+
+    // Loose files are resolved before XP3 archives by KrkrHost::read_storage(), but
+    // the pack report intentionally enumerates XP3 metadata only and does not recurse
+    // through the game directory. Document that separate source class explicitly.
+    (void)game_root;
+    pack_overlay_ = std::move(next_overlay);
+    pack_audit_ = pack_overlay_.audit();
+    for (size_t i = 0; i < packs_.size() && i < pack_audit_.size(); ++i) {
+        pack_audit_[i].name = mounts_[i];
+        pack_audit_[i].unavailable += pack_unaddressable_entries_[i];
+        pack_audit_[i].entries += pack_unaddressable_entries_[i];
+        std::unordered_set<std::string> first_names;
+        for (const auto& entry : pack_audit_[i].detail) first_names.insert(lower_copy(entry.path));
+        std::unordered_set<std::string> seen_lower_priority_names;
+        for (size_t n = packs_[i]->entries().size(); n > 0; --n) {
+            const size_t source_index = n - 1;
+            const size_t audit_index = pack_source_to_audit_entry_[i][source_index];
+            const std::string key = lower_copy(packs_[i]->entries()[source_index].name);
+            if (audit_index == (size_t)-1) continue;
+            const bool duplicate = !seen_lower_priority_names.insert(key).second;
+            if (!first_names.insert(key).second && duplicate && audit_index < pack_audit_[i].detail.size())
+                pack_audit_[i].detail[audit_index].reason = "shadowed by same-layer duplicate name";
+        }
+    }
+    for (size_t i = 0; i < pack_audit_.size(); ++i) {
+        pack_audit_[i].reads = 0;
+        pack_audit_[i].unused = 0;
+        pack_audit_[i].overridden = 0;
+        for (const auto& detail : pack_audit_[i].detail) {
+            pack_audit_[i].reads += detail.reads;
+            if (!detail.reads && !detail.winner && detail.reason.find("never requested") != std::string::npos)
+                ++pack_audit_[i].unused;
+        }
+        for (const auto& detail : pack_audit_[i].detail) {
+            const bool runtime_winner = detail.reads != 0 ||
+                (i + 1 == pack_audit_.size() && detail.winner && pack_priorities_[i] < 300);
+            if (detail.winner && !runtime_winner) ++pack_audit_[i].overridden;
+        }
+    }
+    update_pack_audit_reports();
+
+    if (host_) {
+        host_->set_pack_read_observer([this](size_t mount_index, size_t entry_index) {
+            if (mount_index >= pack_source_to_audit_entry_.size() ||
+                entry_index >= pack_source_to_audit_entry_[mount_index].size()) return;
+            const size_t audit_index = pack_source_to_audit_entry_[mount_index][entry_index];
+            if (audit_index == (size_t)-1 || mount_index >= pack_audit_.size() ||
+                audit_index >= pack_audit_[mount_index].detail.size()) return;
+            auto& detail = pack_audit_[mount_index].detail[audit_index];
+            ++detail.reads;
+            detail.reason = "read";
+            pack_audit_[mount_index].reads = 0;
+            for (const auto& item : pack_audit_[mount_index].detail) pack_audit_[mount_index].reads += item.reads;
+            update_pack_audit_reports();
+        });
+    }
+}
+
+void KrkrEngine::update_pack_audit_reports() {
+    overlay_audit_text_ = "KiriKiri XP3 overlay audit (entry names/counts; runtime winner is reported when successfully read)\n";
+    for (const auto& layer : pack_audit_) {
+        overlay_audit_text_ += "Layer " + layer.name + " priority=" + std::to_string(layer.priority) +
+            " entries=" + std::to_string(layer.entries) + " reads=" + std::to_string(layer.reads) +
+            " overrides=" + std::to_string(layer.overrides) + " overridden=" + std::to_string(layer.overridden) +
+            " unused=" + std::to_string(layer.unused) + " unavailable=" + std::to_string(layer.unavailable) + "\n";
+        for (const auto& entry : layer.detail)
+            overlay_audit_text_ += "  " + entry.path + " reads=" + std::to_string(entry.reads) +
+                (entry.winner ? " priority-winner" : "") + " reason=" + entry.reason + "\n";
+    }
+    overlay_audit_json_ = pack_audit_json(pack_audit_, pack_unaddressable_entries_, pack_priorities_);
+}
+
+const std::string& KrkrEngine::overlay_audit_text() const { return overlay_audit_text_; }
+const std::string& KrkrEngine::overlay_audit_json() const { return overlay_audit_json_; }
+
+bool KrkrEngine::write_overlay_audit(const std::string& text_path, const std::string& json_path,
+                                     std::string* err) const {
+    bool ok = true;
+    if (!text_path.empty()) ok = write_file_utf8(text_path, overlay_audit_text_.data(), overlay_audit_text_.size());
+    if (ok && !json_path.empty()) ok = write_file_utf8(json_path, overlay_audit_json_.data(), overlay_audit_json_.size());
+    if (!ok && err) *err = "failed to write KiriKiri overlay audit";
+    else if (err) err->clear();
+    return ok;
 }
 
 bool KrkrEngine::exited() const { return host_ && host_->exited(); }

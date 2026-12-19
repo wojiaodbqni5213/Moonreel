@@ -624,7 +624,7 @@ static int run_cli(int argc, char** argv) {
     std::vector<HoldEv> holds;
     bool auto_click = false, seed = false;
     int maxw = 0, trace = 0, text_tail = 0;
-    std::string story;
+    std::string story, save_dir;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a.rfind("--frames=", 0) == 0) frames = std::atoi(a.c_str() + 9);
@@ -647,8 +647,16 @@ static int run_cli(int argc, char** argv) {
         else if (a.rfind("--maxw=", 0) == 0) maxw = std::atoi(a.c_str() + 7);
         else if (a.rfind("--trace=", 0) == 0) trace = std::atoi(a.c_str() + 8);
         else if (a.rfind("--story=", 0) == 0) story = a.substr(8);
+        else if (a.rfind("--savedir=", 0) == 0) save_dir = a.substr(10);
         else if (a == "--seed-slots") seed = true;
         else if (a.rfind("--text-tail=", 0) == 0) text_tail = std::atoi(a.c_str() + 12);
+    }
+    if (!save_dir.empty()) {
+#ifdef _WIN32
+        _putenv_s("VGEMU_SAVEDIR", save_dir.c_str());
+#else
+        setenv("VGEMU_SAVEDIR", save_dir.c_str(), 1);
+#endif
     }
     if (cmd == "ons-run") return run_shell("ons", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
     if (cmd == "tyrano-run") return run_shell("tyrano", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
