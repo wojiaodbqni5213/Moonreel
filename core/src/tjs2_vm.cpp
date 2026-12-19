@@ -646,7 +646,14 @@ Value Vm::get_member(const Value& base, const std::string& name, bool* missing) 
     if (o->is_class) {
         Property* p = nullptr;
         std::shared_ptr<Object> owner;
-        if (find_class_prop(o, name, &p, &owner, true)) return bind_member(p->value, base);
+        if (find_class_prop(o, name, &p, &owner, true)) {
+            // Native base members can be qualified by a class object in a derived
+            // instance method (e.g. KAG's sbclass.fade and sbclass.status).
+            if (p->kind == Property::Kind::Accessor && p->getter && p->getter->is_native &&
+                !frames_.empty() && is_instance_of(Value::object(fr().this_obj), base))
+                return call(p->getter, Value::object(fr().this_obj), {});
+            return bind_member(p->value, base);
+        }
         // 类对象自身的 props 已含静态成员；再查内建 Object 方法
         if (missing) *missing = true;
         return Value::void_();
@@ -703,7 +710,18 @@ void Vm::set_member(const Value& base, const std::string& name, Value v) {
     if (base.t != VT::Object || !base.o) return;
     auto& o = base.o;
     if (o->type_tag == "Super") {
-        // super.xxx = v：属性实际写在 this（ref2）上（KAG3 的 super.width = ... 依赖此行为）
+        // Prefer the base accessor instead of recursively calling a derived override.
+        if (o->ref2 && o->ref1 && o->ref1->cls) {
+            for (const auto& b : o->ref1->cls->bases) {
+                Property* p = nullptr;
+                if (!find_class_prop(b, name, &p, nullptr, true)) continue;
+                if (p->kind == Property::Kind::Accessor && p->setter) {
+                    call(p->setter, Value::object(o->ref2), {std::move(v)});
+                    return;
+                }
+                break;
+            }
+        }
         if (o->ref2) instance_set(o->ref2, name, std::move(v));
         return;
     }
@@ -975,6 +993,16 @@ Value Vm::eval(const ExprPtr& e) {
             if (e->text.empty()) {
                 Value idx = eval(e->items[1]);
                 return get_member_index(base, idx);
+            }
+            // With-context shorthand `.name` falls back to outer lexical/global
+            // bindings when the context object itself has no such member.
+            // KAG plugins (e.g. CtrlSkip's `.CtrlSkip_obj`) rely on this.
+            if (e->items[0]->kind == Expr::Kind::Context) {
+                bool missing = false;
+                Value v = get_member(base, e->text, &missing);
+                if (!missing) return v;
+                Value gv;
+                return lookup_var(e->text, &gv) ? gv : Value::void_();
             }
             return get_member(base, e->text);
         }
@@ -1398,6 +1426,9 @@ Value Vm::eval_call(const ExprPtr& e) {
             thisval = base;
             if (mv.isObj() && mv.o->func) {
                 fn = mv.o->func;
+                if (fn->is_native && base.isObj() && base.o->is_class && !frames_.empty() &&
+                    is_instance_of(Value::object(fr().this_obj), base))
+                    thisval = Value::object(fr().this_obj);
             } else if (mv.isObj() && mv.o->native) {
                 std::vector<Value> args;
                 for (size_t i = 1; i < e->items.size(); ++i) {

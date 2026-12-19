@@ -1,0 +1,420 @@
+// VGEmu core — System4 engine (IEngine implementation: probe/start/step/input/render)
+#include "vgemu/sys4.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "vgemu/fsutil.h"
+#include "vgemu/sys4_internal.h"
+
+namespace vgemu {
+
+using namespace sys4;
+
+struct Sys4Engine::Impl {
+    std::unique_ptr<Vm> vm;
+    GfxState gfx;
+    std::thread th;
+    std::atomic<bool> exited{false};
+    std::atomic<int> frame_count{0};
+    std::atomic<bool> auto_click{false};
+    SoftGlyphRaster glyph;
+    std::string err;
+    std::string ain_file;
+    int probe_score = 0;
+    bool started = false;
+    std::mutex tick_mu;
+    std::condition_variable tick_cv;
+};
+
+Sys4Engine::Sys4Engine() : impl_(new Impl()) {}
+Sys4Engine::~Sys4Engine() {
+    if (impl_ && impl_->vm) {
+        impl_->vm->halted = true;
+        {
+            std::lock_guard<std::mutex> lk(impl_->vm->wait_mu);
+        }
+        impl_->vm->wait_cv.notify_all();
+    }
+    if (impl_ && impl_->th.joinable()) impl_->th.join();
+}
+
+static std::string lower_str(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+int Sys4Engine::probe(const GameSource& src) const {
+    std::vector<DirEntry> ents;
+    if (!list_dir_utf8(src.root, ents)) return 0;
+    int score = 0;
+    int ains = 0, alds = 0, afas = 0, ex = 0, fnl = 0, wai = 0;
+    for (const auto& e : ents) {
+        if (e.is_dir) continue;
+        std::string low = lower_str(e.name);
+        auto ends = [&](const char* suf) {
+            size_t n = std::strlen(suf);
+            return low.size() >= n && low.compare(low.size() - n, n, suf) == 0;
+        };
+        if (ends(".ain")) ains++;
+        else if (ends(".ald")) alds++;
+        else if (ends(".afa")) afas++;
+        else if (ends(".ex")) ex++;
+        else if (ends(".fnl")) fnl++;
+        else if (ends(".wai")) wai++;
+    }
+    if (ains == 0) return 0;
+    score += 45;
+    if (ains > 1) score += 5;
+    if (alds > 0) score += 15 + std::min(10, alds * 2);
+    if (afas > 0) score += 15 + std::min(10, afas * 2);
+    if (ex > 0) score += 5;
+    if (fnl > 0) score += 5;
+    if (wai > 0) score += 3;
+    // .bgi (System4 window parts config) is a strong signal too
+    for (const auto& e : ents) {
+        if (e.is_dir) continue;
+        std::string low = lower_str(e.name);
+        if (low.size() > 4 && low.compare(low.size() - 4, 4, ".bgi") == 0) { score += 3; break; }
+    }
+    return std::min(score, 100);
+}
+
+std::string Sys4Engine::last_error() const { return impl_->err.empty() && impl_->vm ? impl_->vm->last_error : impl_->err; }
+
+bool Sys4Engine::start(const GameSource& src, std::string* err) {
+    try {
+        return start_impl(src, err);
+    } catch (const std::exception& e) {
+        impl_->err = std::string("exception: ") + e.what();
+        if (err) *err = impl_->err;
+        return false;
+    } catch (...) {
+        impl_->err = "unknown exception during start";
+        if (err) *err = impl_->err;
+        return false;
+    }
+}
+
+bool Sys4Engine::start_impl(const GameSource& src, std::string* err) {
+    Impl& im = *impl_;
+    im.vm.reset(new Vm());
+    Vm& vm = *im.vm;
+    vm.gfx = &im.gfx;
+    vm.root_dir = src.root;
+    // game name = last path component
+    {
+        std::string r = src.root;
+        while (r.size() > 1 && (r.back() == '/' || r.back() == '\\')) r.pop_back();
+        size_t sl = r.find_last_of("/\\");
+        vm.game_name = sl == std::string::npos ? r : r.substr(sl + 1);
+    }
+    std::string serr;
+    if (!vm.ars.scan_dir(src.root, &serr)) {
+        im.err = "scan_dir failed: " + serr;
+        if (err) *err = im.err;
+        return false;
+    }
+    // pick main AIN
+    std::vector<DirEntry> ents;
+    list_dir_utf8(src.root, ents);
+    std::vector<std::string> cands;
+    for (const auto& e : ents) {
+        if (e.is_dir) continue;
+        std::string low = lower_str(e.name);
+        if (low.size() > 4 && low.compare(low.size() - 4, 4, ".ain") == 0) cands.push_back(e.name);
+    }
+    std::sort(cands.begin(), cands.end(), [](const std::string& a, const std::string& b) {
+        auto bad = [](const std::string& s) {
+            std::string l = lower_str(s);
+            return l.find("back") != std::string::npos || l.find("beifen") != std::string::npos || l.find(".bak") != std::string::npos;
+        };
+        bool ba = bad(a), bb = bad(b);
+        if (ba != bb) return !ba;  // good ones first
+        return a.size() > b.size();
+    });
+    bool loaded = false;
+    std::string first_err;
+    for (const auto& name : cands) {
+        std::vector<uint8_t> raw;
+        if (!read_file_utf8(src.root + "/" + name, raw) || raw.size() < 64) continue;
+        std::vector<uint8_t> plain;
+        std::string e1;
+        if (!ain_decode_container(raw, plain, &e1)) {
+            if (first_err.empty()) first_err = e1;
+            continue;
+        }
+        Ain a;
+        std::string e2;
+        bool ok = ain_parse(plain, a, &e2);
+        if (!ok && a.code.empty()) {
+            if (first_err.empty()) first_err = e2;
+            continue;
+        }
+        vm.ain = std::move(a);
+        im.ain_file = name;
+        loaded = true;
+        break;
+    }
+    if (!loaded) {
+        im.err = "no usable .ain in " + src.root + (first_err.empty() ? "" : " (" + first_err + ")");
+        if (err) *err = im.err;
+        return false;
+    }
+    vm.encoding = ain_detect_encoding(vm.ain);
+    vm.trace_hll = false;
+    std::string ierr;
+    if (!vm.init(&ierr)) {
+        im.err = "vm init failed: " + ierr;
+        if (err) *err = im.err;
+        return false;
+    }
+    im.gfx.width = 800;
+    im.gfx.height = 600;
+    ensure_screen:
+    {
+        std::lock_guard<std::recursive_mutex> lk(im.gfx.mu);
+        im.gfx.screen.width = 800;
+        im.gfx.screen.height = 600;
+        im.gfx.screen.bgra.assign(800 * 600 * 4, 0);
+        for (size_t i = 0; i < 800 * 600; i++) im.gfx.screen.bgra[i * 4 + 3] = 255;
+    }
+    im.started = true;
+    im.exited = false;
+    im.th = std::thread([this]() {
+        Vm& v = *impl_->vm;
+        v.run();
+        impl_->exited = true;
+        {
+            std::lock_guard<std::mutex> lk(v.wait_mu);
+        }
+        v.wait_cv.notify_all();
+    });
+    return true;
+}
+
+static void blit_sprite_rgba(uint8_t* dst, int dw, int dh, int dx, int dy, const Image& img, int opacity, int bright) {
+    if (opacity <= 0) return;
+    const bool has_a = img.has_alpha;
+    for (int y = 0; y < img.height; y++) {
+        int ty = dy + y;
+        if (ty < 0 || ty >= dh) continue;
+        for (int x = 0; x < img.width; x++) {
+            int tx = dx + x;
+            if (tx < 0 || tx >= dw) continue;
+            const uint8_t* s = &img.bgra[((size_t)y * img.width + x) * 4];
+            int a = has_a ? s[3] : 255;
+            if (bright > 0) a = a * (255 - bright) / 255;
+            a = a * opacity / 255;
+            if (a <= 0) continue;
+            uint8_t* d = dst + ((size_t)ty * dw + tx) * 4;
+            int ia = 255 - a;
+            d[0] = (uint8_t)((s[2] * a + d[0] * ia) / 255);
+            d[1] = (uint8_t)((s[1] * a + d[1] * ia) / 255);
+            d[2] = (uint8_t)((s[0] * a + d[2] * ia) / 255);
+            d[3] = 255;
+        }
+    }
+}
+
+bool Sys4Engine::step(Frame& frame, AudioChunk& audio) {
+    Impl& im = *impl_;
+    if (!im.started) return false;
+    Vm& vm = *im.vm;
+    // advance VM clock
+    bool dbg = std::getenv("VG_SYS4_DEBUG") != nullptr;
+    if (dbg) std::fprintf(stderr, "[step] f=%d wait_mu...\n", im.frame_count.load() + 1);
+    {
+        std::lock_guard<std::mutex> lk(vm.wait_mu);
+        vm.tick_counter++;
+    }
+    if (dbg) std::fprintf(stderr, "[step] tick=%lld\n", (long long)vm.tick_counter);
+    vm.wait_cv.notify_all();
+    im.frame_count++;
+    // auto click: periodic confirm
+    if (im.auto_click.load()) {
+        int f = im.frame_count.load();
+        if (f % 30 == 10) {
+            std::lock_guard<std::mutex> lk(vm.wait_mu);
+            vm.key_state[0x1c] = 1;
+            vm.key_state[0x0d] = 1;
+            vm.key_state[0x01] = 1;  // VK_LBUTTON
+            vm.key_state[0x20] = 1;  // VK_SPACE
+            vm.mouse_down = 1;
+        } else if (f % 30 == 13) {
+            std::lock_guard<std::mutex> lk(vm.wait_mu);
+            vm.key_state[0x1c] = 0;
+            vm.key_state[0x0d] = 0;
+            vm.key_state[0x01] = 0;
+            vm.key_state[0x20] = 0;
+            vm.mouse_down = 0;
+        }
+    }
+    // compose frame
+    std::vector<uint8_t> rgba;
+    int w = im.gfx.width, h = im.gfx.height;
+    {
+        if (dbg) std::fprintf(stderr, "[step] gfx_mu...\n");
+        std::lock_guard<std::recursive_mutex> lk(im.gfx.mu);
+        if (dbg) std::fprintf(stderr, "[step] gfx_locked\n");
+        rgba.assign((size_t)w * h * 4, 0);
+        for (int i = 0; i < w * h; i++) rgba[i * 4 + 3] = 255;
+        if (!im.gfx.screen.bgra.empty()) {
+            for (int y = 0; y < h && y < im.gfx.screen.height; y++) {
+                for (int x = 0; x < w && x < im.gfx.screen.width; x++) {
+                    const uint8_t* s = &im.gfx.screen.bgra[((size_t)y * im.gfx.screen.width + x) * 4];
+                    uint8_t* d = &rgba[((size_t)y * w + x) * 4];
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+        }
+        if (dbg) std::fprintf(stderr, "[step] screen copied\n");
+        // sprites sorted by z
+        std::vector<const SpriteState*> order;
+        for (auto& kv : im.gfx.sprites)
+            if (kv.second.exists && kv.second.show && kv.second.img) order.push_back(&kv.second);
+        std::stable_sort(order.begin(), order.end(), [](const SpriteState* a, const SpriteState* b) {
+            if (a->z != b->z) return a->z < b->z;
+            return a->id < b->id;
+        });
+        if (dbg) std::fprintf(stderr, "[step] sprites=%zu\n", order.size());
+        for (const SpriteState* sp : order) {
+            if (dbg) std::fprintf(stderr, "[step] sprite id=%d z=%d pos=%d,%d img=%dx%d img_has_a=%d\n", sp->id, sp->z, sp->x, sp->y, sp->img->width, sp->img->height, (int)sp->img->has_alpha);
+            int dx = sp->origin_x ? sp->x - sp->origin_x : sp->x;
+            int dy = sp->origin_y ? sp->y - sp->origin_y : sp->y;
+            int op = sp->blend_rate != 255 ? sp->blend_rate : sp->alpha;
+            if (op <= 0) op = sp->alpha;
+            blit_sprite_rgba(rgba.data(), w, h, dx, dy, *sp->img, std::clamp(op, 0, 255), sp->bright);
+        }
+    }
+    if (dbg) std::fprintf(stderr, "[step] compose done\n");
+    frame.width = w;
+    frame.height = h;
+    frame.rgba = std::move(rgba);
+    audio = AudioChunk();
+    return true;
+}
+
+void Sys4Engine::input(int key, bool down) {
+    Impl& im = *impl_;
+    if (!im.vm) return;
+    Vm& vm = *im.vm;
+    std::lock_guard<std::mutex> lk(vm.wait_mu);
+    int code = -1;
+    switch (key) {
+        case 0: code = 0x0d; break;  // VK_RETURN
+        case 1: code = 0x1b; break;  // VK_ESCAPE
+        case 2: code = 0x26; break;  // VK_UP
+        case 3: code = 0x28; break;  // VK_DOWN
+        case 4: code = 0x25; break;  // VK_LEFT
+        case 5: code = 0x27; break;  // VK_RIGHT
+        case 6: code = 0x09; break;  // VK_TAB
+        case 7: code = 0x20; break;  // VK_SPACE
+        case 8:  // auto
+            im.auto_click = down;
+            return;
+        default: break;
+    }
+    if (key == 0) {
+        // confirm also acts as mouse button press at pointer pos
+        vm.mouse_down = down ? 1 : 0;
+        vm.key_state[0x01] = down ? 1 : 0;  // VK_LBUTTON
+        vm.key_state[0x0d] = down ? 1 : 0;
+        vm.key_state[0x1c] = down ? 1 : 0;
+        vm.key_state[0x20] = down ? 1 : 0;
+    }
+    if (key == 8) {
+        vm.key_state[0x11] = down ? 1 : 0;  // VK_CONTROL
+    }
+    if (code >= 0 && code < 256) {
+        vm.key_state[code] = down ? 1 : 0;
+        if (down) vm.key_pressed[code] = 1;
+    }
+    vm.wait_cv.notify_all();
+}
+
+void Sys4Engine::set_pointer(int x, int y) {
+    Impl& im = *impl_;
+    if (!im.vm) return;
+    std::lock_guard<std::mutex> lk(im.vm->wait_mu);
+    im.vm->mouse_x = x;
+    im.vm->mouse_y = y;
+}
+
+void Sys4Engine::set_glyph_raster(SoftGlyphRaster raster) { impl_->glyph = std::move(raster); }
+void Sys4Engine::set_auto_click(bool on) { impl_->auto_click = on; }
+bool Sys4Engine::exited() const { return impl_->exited.load(); }
+sys4::Vm* Sys4Engine::vm() { return impl_->vm.get(); }
+int Sys4Engine::frames() const { return impl_->frame_count.load(); }
+void Sys4Engine::set_trace_hll(bool on) { if (impl_->vm) impl_->vm->trace_hll = on; }
+void Sys4Engine::set_insn_limit(int64_t n) { if (impl_->vm) impl_->vm->insn_limit = n; }
+
+std::string Sys4Engine::stats() const {
+    if (!impl_->vm) return "";
+    Vm& v = *impl_->vm;
+    std::string s;
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "ain=%s ver=%d enc=%s gver=%d main=%d msgf=%d alloc=%d funcs=%d globals=%d strings=%d msgs=%d libs=%d code=%zu insns=%llu ip=%lld fn=%s halted=%d exited=%d heap=%zu archs=%zu",
+                  impl_->ain_file.c_str(), v.ain.version, v.encoding.c_str(), v.ain.gver, v.ain.main, v.ain.msgf, v.ain.alloc,
+                  (int)v.ain.funcs.size(), (int)v.ain.globals.size(), (int)v.ain.strings.size(), (int)v.ain.messages.size(),
+                  (int)v.ain.libs.size(), v.ain.code.size(), (unsigned long long)v.insn_count, (long long)v.ip,
+                  v.cur_func_name().c_str(), (int)v.halted, (int)impl_->exited.load(), v.heap.size(), v.ars.archives.size());
+    s = buf;
+    if (!v.last_error.empty()) s += " err=" + v.last_error;
+    if (!impl_->err.empty()) s += " engine_err=" + impl_->err;
+    return s;
+}
+
+std::string Sys4Engine::trace_summary(int max_lines) const {
+    if (!impl_->vm) return "";
+    Vm& v = *impl_->vm;
+    std::vector<std::pair<int, std::string>> items;
+    for (auto& kv : v.hll_counts) items.push_back({kv.second, kv.first});
+    std::sort(items.begin(), items.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::string out;
+    int n = 0;
+    for (auto& it : items) {
+        if (n++ >= max_lines) break;
+        out += it.second + " x" + std::to_string(it.first) + "\n";
+    }
+    if (out.empty()) out = "(no HLL calls recorded)\n";
+    return out;
+}
+
+std::string Sys4Engine::get_trace(int max_lines) const {
+    if (!impl_->vm) return "";
+    const auto& t = impl_->vm->trace_tail;
+    int start = (int)t.size() > max_lines ? (int)t.size() - max_lines : 0;
+    std::string out;
+    for (int i = start; i < (int)t.size(); i++) out += t[i] + "\n";
+    return out;
+}
+
+std::string Sys4Engine::missing_summary(int max_lines) const {
+    if (!impl_->vm) return "";
+    Vm& v = *impl_->vm;
+    std::vector<std::pair<int, std::string>> items;
+    for (auto& kv : v.missing_hll_counts) items.push_back({kv.second, kv.first});
+    std::sort(items.begin(), items.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::string out;
+    int n = 0;
+    for (auto& it : items) {
+        if (n++ >= max_lines) break;
+        out += it.second + " x" + std::to_string(it.first) + "\n";
+    }
+    return out;
+}
+
+REGISTER_ENGINE(Sys4Engine, "sys4", "System4 (AI2)")
+
+}  // namespace vgemu

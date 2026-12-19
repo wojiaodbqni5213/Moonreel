@@ -41,9 +41,9 @@ std::string strip_inline_comment(const std::string& s) {
 
 // 会改变画面的命令：print 之前若有过这些命令，就应让出一帧把画面刷出来
 bool is_visual_command(const std::string& cmd) {
-    static const char* kVisual[] = {"bg", "ld", "ldl", "ldh", "cl", "lsp", "lsph", "csp", "csp2",
-                                    "vsp", "msp", "amsp", "allsphide", "allspresume",
-                                    "btndef", "btn", "exbtn", "texton", "textoff", "setwindow"};
+    static const char* kVisual[] = {"bg", "ld", "ldl", "ldh", "cl", "lsp", "lsph", "lsp2", "amsp2", "csp", "csp2",
+                                    "vsp", "msp", "amsp", "allsphide", "allspresume", "exbtn_d", "exbtn",
+                                    "btndef", "btn", "texton", "textoff", "setwindow"};
     for (const char* v : kVisual)
         if (cmd == v) return true;
     return false;
@@ -114,6 +114,65 @@ std::vector<std::string> split_csv(const std::string& s) {
         }
     }
     out.push_back(trim(cur));
+    return out;
+}
+
+// 按单字符 sep 切分（不处理引号；用于 [1|name|voice] 文本标签）
+std::vector<std::string> split_char(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    for (;;) {
+        size_t p = s.find(sep, start);
+        if (p == std::string::npos) {
+            out.push_back(s.substr(start));
+            break;
+        }
+        out.push_back(s.substr(start, p - start));
+        start = p + 1;
+    }
+    return out;
+}
+
+// token 是否像数值表达式（数字、负号、%变量、括号/运算符、数字别名）。用于 lsp 省略精灵编号的判定
+bool ons_looks_numeric(const std::string& tok_in) {
+    std::string t = trim(tok_in);
+    if (t.size() >= 2 && (t.front() == '"' || t.front() == '`') ) return false;
+    if (!t.empty() && t[0] == ':') return false;  // 图片前缀 :c;... / :s/...
+    if (t.find('.') != std::string::npos && t.find_first_not_of("0123456789.-+ %()*/") != std::string::npos) return false;
+    if (t.empty()) return false;
+    for (char c : t) {
+        if (std::isdigit((unsigned char)c) || c == '%' || c == '-' || c == '+' || c == '*' || c == '/' ||
+            c == '(' || c == ')' || c == ' ' || c == '$')
+            continue;
+        return false;
+    }
+    return true;
+}
+
+// 最近邻缩放 Image（lsp2 / amsp2 的 scale_x, scale_y 百分比，100 = 原尺寸）
+Image ons_scale_image(const Image& src, int sx, int sy) {
+    if (src.width <= 0 || src.height <= 0) return Image{};
+    int w = std::max(1, (int)((int64_t)src.width * sx / 100));
+    int h = std::max(1, (int)((int64_t)src.height * sy / 100));
+    if (w == src.width && h == src.height) return src;
+    Image out;
+    out.width = w;
+    out.height = h;
+    out.has_alpha = src.has_alpha;
+    out.bgra.resize((size_t)w * (size_t)h * 4);
+    for (int y = 0; y < h; ++y) {
+        int syy = (int)((int64_t)y * src.height / h);
+        if (syy >= src.height) syy = src.height - 1;
+        const uint8_t* row = src.bgra.data() + (size_t)syy * (size_t)src.width * 4;
+        uint8_t* drow = out.bgra.data() + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; ++x) {
+            int sxx = (int)((int64_t)x * src.width / w);
+            if (sxx >= src.width) sxx = src.width - 1;
+            const uint8_t* s = row + (size_t)sxx * 4;
+            uint8_t* d = drow + (size_t)x * 4;
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+        }
+    }
     return out;
 }
 
@@ -210,6 +269,213 @@ bool valid_num_token(const std::string& t) {
     for (; i < t.size(); ++i)
         if (!std::isdigit((unsigned char)t[i])) return false;
     return true;
+}
+
+// ===== ONS 文本窗按词预折行 + 标点避头尾 =====
+// 宽度模型与 soft_draw_text 完全一致：ASCII 码点宽 max(1,size/2)，非 ASCII 宽 size；
+// 每个码点推进 (宽 + spacing)；字符能放进当前行当且仅当 cur_w + 宽 <= max_width。
+// 预折行后的视觉行再用 max_width=0 绘制，不会二次折行；纯 CJK 的折行点也与原逐字模型一致。
+struct OnsWrapUnit {
+    std::string bytes;
+    int kind = 0;  // 0 = 单个非 ASCII 码点（CJK/全角标点），1 = ASCII 连续非空白词，2 = 空白
+    int adv = 0;   // 推进宽度（含 spacing）
+    uint32_t first_cp = 0, last_cp = 0;
+};
+
+std::string ons_encode_utf8(uint32_t cp) {
+    std::string s;
+    if (cp < 0x80) {
+        s.push_back((char)cp);
+    } else if (cp < 0x800) {
+        s.push_back((char)(0xC0 | (cp >> 6)));
+        s.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        s.push_back((char)(0xE0 | (cp >> 12)));
+        s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        s.push_back((char)(0xF0 | (cp >> 18)));
+        s.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+    return s;
+}
+
+// 行首禁则（不能出现在行首）：句读/闭括号/省略号/长音符/小假名等。
+bool ons_no_line_start(uint32_t c) {
+    switch (c) {
+        case 0x3001: case 0x3002: case 0xFF0C: case 0xFF0E: case 0xFF01: case 0xFF1F:
+        case 0xFF1A: case 0xFF1B: case 0xFF09: case 0xFF3D: case 0xFF5D: case 0x300D:
+        case 0x300F: case 0x300B: case 0x3009: case 0x3011: case 0x3015: case 0x3017:
+        case 0x2025: case 0x2026: case 0x30FC: case 0x30FB: case 0xFF64: case 0xFF61:
+        case ',': case '.': case '!': case '?': case ':': case ';': case ')': case ']': case '}':
+            return true;
+        default: break;
+    }
+    // 小假名 ぁぃぅぇぉっゃゅょゎ ァィゥェォッャュョヮ
+    switch (c) {
+        case 0x3041: case 0x3043: case 0x3045: case 0x3047: case 0x3049:
+        case 0x3063: case 0x3083: case 0x3085: case 0x3087: case 0x308E:
+        case 0x30A1: case 0x30A3: case 0x30A5: case 0x30A7: case 0x30A9:
+        case 0x30C3: case 0x30E3: case 0x30E5: case 0x30E7: case 0x30EE:
+            return true;
+        default: return false;
+    }
+}
+
+// 行尾禁则（不能出现在行尾）：开括号/开引号。
+bool ons_no_line_end(uint32_t c) {
+    switch (c) {
+        case 0xFF3B: case 0xFF5B: case 0x300C: case 0x300E: case 0x300A: case 0x3008:
+        case 0xFF08: case 0x3010: case 0x3014: case 0x201C: case 0x2018:
+        case '[': case '{': case '(':
+            return true;
+        default: return false;
+    }
+}
+
+std::vector<std::string> ons_wrap_lines(const std::string& line, int size, int spacing, int max_width) {
+    std::vector<std::string> out;
+    if (max_width <= 0) max_width = 1;
+    if (size <= 0) size = 1;
+    if (spacing < 0) spacing = 0;
+    const auto cps = utf8_codepoints(line);
+    auto char_w = [&](uint32_t cp) { return (cp < 0x80) ? std::max(1, size / 2) : size; };
+
+    // 1) 切成单元：ASCII 连续可打印非空白 → 不可拆单词（字母/数字/撇号/连字符等整体保持）；
+    //    空白 → Space；其余（CJK、全角标点、带音调拉丁字母等非 ASCII）逐码点可折行。
+    std::vector<OnsWrapUnit> units;
+    for (size_t i = 0; i < cps.size();) {
+        uint32_t cp = cps[i];
+        if (cp == '\r') { ++i; continue; }
+        OnsWrapUnit u;
+        if (cp == ' ' || cp == '\t') {
+            u.kind = 2;
+            u.first_cp = ' ';
+            while (i < cps.size() && (cps[i] == ' ' || cps[i] == '\t')) {
+                u.bytes += ons_encode_utf8(cps[i]);
+                u.adv += char_w(cps[i]) + spacing;
+                u.last_cp = cps[i];
+                ++i;
+            }
+            units.push_back(std::move(u));
+        } else if (cp >= 0x21 && cp <= 0x7E) {
+            u.kind = 1;
+            bool first = true;
+            while (i < cps.size() && cps[i] >= 0x21 && cps[i] <= 0x7E) {
+                if (first) { u.first_cp = cps[i]; first = false; }
+                u.last_cp = cps[i];
+                u.bytes += ons_encode_utf8(cps[i]);
+                u.adv += char_w(cps[i]) + spacing;
+                ++i;
+            }
+            units.push_back(std::move(u));
+        } else {
+            u.kind = 0;
+            u.first_cp = u.last_cp = cp;
+            u.bytes = ons_encode_utf8(cp);
+            u.adv = char_w(cp) + spacing;
+            ++i;
+            units.push_back(std::move(u));
+        }
+    }
+
+    std::vector<OnsWrapUnit> cur;
+    int cur_w = 0;
+    bool first_visual = true;
+    auto commit_line = [&]() {
+        // 换行处行尾空白不保留（避免把空格推到行尾影响对齐）
+        size_t end = cur.size();
+        while (end > 0 && cur[end - 1].kind == 2) --end;
+        std::string s;
+        for (size_t k = 0; k < end; ++k) s += cur[k].bytes;
+        out.push_back(std::move(s));
+        cur.clear();
+        cur_w = 0;
+    };
+    // 单元末字符放得下：cur_w + (adv - spacing) <= max_width（adv 含每个字的 spacing）
+    auto fits = [&](const OnsWrapUnit& u) { return cur_w + u.adv - spacing <= max_width; };
+    auto append = [&](const OnsWrapUnit& u) {
+        cur.push_back(u);
+        cur_w += u.adv;
+    };
+    auto single_unit = [&](uint32_t cp) {
+        OnsWrapUnit u;
+        u.kind = (cp >= 0x21 && cp <= 0x7E) ? 1 : 0;
+        u.first_cp = u.last_cp = cp;
+        u.bytes = ons_encode_utf8(cp);
+        u.adv = char_w(cp) + spacing;
+        return u;
+    };
+
+    for (size_t ui = 0; ui < units.size(); ++ui) {
+        const OnsWrapUnit& u = units[ui];
+        if (u.kind == 2) {  // 空白
+            if (cur.empty()) {
+                if (first_visual) append(u);  // 逻辑行本身的首行前导空白保留（与原绘制一致）
+                continue;                      // 折行后的行首空格丢弃
+            }
+            if (fits(u)) { append(u); continue; }
+            commit_line();  // 空白放不下：结束当前行，后续空白在行首被丢弃
+            first_visual = false;
+            continue;
+        }
+        if (fits(u)) { append(u); continue; }
+        if (!cur.empty()) {
+            // 换行处先去掉行尾空白
+            while (!cur.empty() && cur.back().kind == 2) {
+                cur_w -= cur.back().adv;
+                cur.pop_back();
+            }
+        }
+        if (cur.empty()) {
+            if (fits(u)) { append(u); continue; }
+            // 单元本身宽于整行：逐码点硬拆（只有超长单词/单字超过行宽才会走到这里）
+            const auto ucps = utf8_codepoints(u.bytes);
+            for (uint32_t cp : ucps) {
+                OnsWrapUnit one = single_unit(cp);
+                if (!cur.empty() && cur_w + one.adv - spacing > max_width) {
+                    commit_line();
+                    first_visual = false;
+                }
+                append(one);
+            }
+            continue;
+        }
+        const bool need_pull = ons_no_line_start(u.first_cp) || ons_no_line_end(cur.back().last_cp);
+        if (need_pull) {
+            // 避头尾：把当前行尾字符（若是连续禁则标点则连同前面的标点一起）回拉到下一行，与 u 同排。
+            // 例：「文字。」放不下 → 下一行放「字。」；「……？！」放不下 → 连同前一个字一起下移。
+            std::vector<OnsWrapUnit> pulled;
+            while (!cur.empty()) {
+                pulled.insert(pulled.begin(), cur.back());
+                cur_w -= cur.back().adv;
+                cur.pop_back();
+                if (!ons_no_line_start(pulled.front().first_cp)) break;
+            }
+            int total = u.adv - spacing;
+            for (const auto& p : pulled) total += p.adv;
+            if (total <= max_width || cur.empty()) {
+                if (!cur.empty()) {
+                    commit_line();
+                    first_visual = false;
+                }
+                for (const auto& p : pulled) append(p);
+                append(u);
+                continue;
+            }
+            // 回拉后仍放不下（行宽极小等极端情况）：把标点/开括号留在本行（悬挂），不破坏避头尾。
+            for (const auto& p : pulled) append(p);
+            append(u);
+            continue;
+        }
+        commit_line();
+        first_visual = false;
+        append(u);
+    }
+    if (!cur.empty() || out.empty()) commit_line();
+    return out;
 }
 
 }  // namespace
@@ -1166,15 +1432,17 @@ void OnsEngine::do_click(int action) {
             }
             if (!hit && textbtn_wait_) result = 0;  // textbtnwait：点文本区/空白 = 0（继续显示文本）
             if (!hit) {
-                // exbtn：把可见精灵的矩形区域当作图片按钮（ONScripter 常用做法）
+                // exbtn：把精灵的矩形区域当作图片按钮（ONScripter 常用做法）。
+                // 精灵本身可能被 exbtn_d 的默认态隐藏（只作区域/悬停图），命中不看 visible。
                 for (const auto& e : exbtns_) {
                     auto sit = sprites_.find(e.sprite);
-                    if (sit == sprites_.end() || !sit->second.valid || !sit->second.visible) continue;
+                    if (sit == sprites_.end() || !sit->second.valid) continue;
                     const Texture& t = sit->second;
                     if (pointer_x_ >= t.x && pointer_x_ < t.x + (int)t.img.width &&
                         pointer_y_ >= t.y && pointer_y_ < t.y + (int)t.img.height) {
                         result = e.button;
                         hit = true;
+                        if (!e.expr.empty()) apply_exbtn_expr(e.expr);
                         break;
                     }
                 }
@@ -1246,7 +1514,8 @@ void OnsEngine::tick_wait() {
                     if (e.button < best_id) { best_id = e.button; best_spr = e.sprite; }
                 if (best_spr >= 0) {
                     auto sit = sprites_.find(best_spr);
-                    if (sit != sprites_.end() && sit->second.valid && sit->second.visible) {
+                    // exbtn 精灵可能被 exbtn_d 隐藏（仅保留按钮区域），自动点击时仍按其矩形中心命中
+                    if (sit != sprites_.end() && sit->second.valid) {
                         pointer_x_ = sit->second.x + (int)sit->second.img.width / 2;
                         pointer_y_ = sit->second.y + (int)sit->second.img.height / 2;
                         picked = true;
@@ -1323,8 +1592,30 @@ void OnsEngine::exec_line(size_t idx) {
             page_text_.clear();
             clear_on_next_text_ = false;
         }
+        // ONScripter 文本标签：[<type>|<speaker>|<voice>]正文（gettag/pretextgosub 机制，Ikikoi 汉化版等使用）。
+        // 我们的骨架不执行 pretextgosub：在此直接剥掉标签，把说话人名作为首行输出（紫色）。
+        std::string body = l.text;
+        std::string speaker;
+        if (!body.empty() && body[0] == '[') {
+            size_t rb = body.find(']');
+            if (rb != std::string::npos && rb > 1) {
+                std::string tag = body.substr(1, rb - 1);
+                if (tag.find('|') != std::string::npos && tag.find('[') == std::string::npos) {
+                    auto fields = split_char(tag, '|');
+                    if (fields.size() >= 2) speaker = trim(fields[1]);
+                    body = body.substr(rb + 1);
+                }
+            }
+        }
         if (!page_text_.empty()) page_text_.push_back('\n');
-        page_text_ += l.text;
+        if (!speaker.empty()) {
+            page_text_ += speaker;
+            page_text_.push_back('\n');
+        }
+        page_text_ += body;
+        stats_.texts++;
+        if (std::getenv("VG_ONS_TEXTLOG"))
+            log_ += "[text] " + (speaker.empty() ? std::string() : "[" + speaker + "] ") + body + "\n";
         if (l.text_mode == '@' || l.text_mode == '\\' || l.text_mode == '`') {
             wait_ = Wait::Click;
             auto_click_timer_ = 0;
@@ -1517,6 +1808,29 @@ bool OnsEngine::exec_if(const std::string& args, size_t idx) {
     return true;
 }
 
+void OnsEngine::apply_exbtn_expr(const std::string& expr) {
+    // exbtn 命令串：C<no> = 隐藏（clear）精灵 no；P<no> = 显示（put）精灵 no
+    size_t i = 0;
+    while (i < expr.size()) {
+        char c = (char)std::toupper((unsigned char)expr[i]);
+        size_t j = i + 1;
+        while (j < expr.size() && std::isdigit((unsigned char)expr[j])) ++j;
+        if (j > i + 1 && (c == 'C' || c == 'P')) {
+            int n = std::atoi(expr.substr(i + 1, j - i - 1).c_str());
+            auto it = sprites_.find(n);
+            if (it != sprites_.end()) {
+                bool vis = (c == 'P');
+                if (it->second.visible != vis) {
+                    it->second.visible = vis;
+                    visual_dirty_ = true;
+                }
+            }
+        }
+        if (j == i) ++j;
+        i = j;
+    }
+}
+
 bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in, size_t idx) {
     auto noop = [&]() { return true; };
     const std::string args = strip_inline_comment(args_in);
@@ -1529,7 +1843,8 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
         cmd == "dwaveplay" || cmd == "bgmstop_se" || cmd == "bgmstop" || cmd == "waittimer" ||
         cmd == "savename" || cmd == "midi" || cmd == "cdd" || cmd == "textspeeddefault" || cmd == "englishmode" ||
         cmd == "rubyon" || cmd == "rubyoff" || cmd == "italic" || cmd == "date" || cmd == "lookbackon" ||
-        cmd == "lookbackoff" || cmd == "usewheel" || cmd == "windowchip" || cmd == "clickvoice" || cmd == "shake")
+        cmd == "lookbackoff" || cmd == "usewheel" || cmd == "windowchip" || cmd == "clickvoice" || cmd == "shake" ||
+        cmd == "!sd")  // !sd：ONScripter 系统保留命令（存档数据区标记），无视觉/流程影响
         return noop();
 
     // ---- 文本窗口 ----
@@ -1879,6 +2194,10 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
     }
     if (cmd == "lsp" || cmd == "lsph") {
         auto parts = split_csv(args);
+        // ONScripter 移植版允许省略精灵编号：lsp ":c;image/xxx.png",x,y（3 参数且首 token 不是数值表达式）
+        if (parts.size() == 3 && !ons_looks_numeric(parts[0])) {
+            parts.insert(parts.begin(), std::to_string(auto_sprite_id_--));
+        }
         if (parts.size() >= 2) {
             int no = (int)eval_num_expr(parts[0]);
             Image img;
@@ -1889,6 +2208,10 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
                 t.x = parts.size() >= 3 ? (int)eval_num_expr(parts[2]) : 0;
                 t.y = parts.size() >= 4 ? (int)eval_num_expr(parts[3]) : 0;
                 t.visible = (cmd == "lsp");
+                if (parts.size() >= 5) {
+                    int a = (int)eval_num_expr(parts[4]);
+                    if (a >= 0 && a <= 255) t.alpha = (uint8_t)a;
+                }
                 auto old = sprites_.find(no);
                 t.order = (old != sprites_.end() && old->second.order > 0) ? old->second.order : ++sprite_order_;
                 log_ += "[spr] " + std::to_string(no) + " " + parts[1] + " @" + std::to_string(t.x) + "," +
@@ -1900,9 +2223,94 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
         }
         return true;
     }
+    if (cmd == "lsp2") {
+        // lsp2 <no>,<file>,<center x>,<center y>,<scale x>,<scale y>,<mode>[,<alpha>]
+        // 以 (center x, center y) 为图片中心，按 scale 百分比缩放（ONScripter 移植版常用：背景/立绘/表情）
+        auto parts = split_csv(args);
+        if (parts.size() >= 6) {
+            int no = (int)eval_num_expr(parts[0]);
+            int cx = (int)eval_num_expr(parts[2]);
+            int cy = (int)eval_num_expr(parts[3]);
+            int sx = (int)eval_num_expr(parts[4]);
+            int sy = (int)eval_num_expr(parts[5]);
+            int alpha = parts.size() >= 8 ? (int)eval_num_expr(parts[7]) : 255;
+            if (sx <= 0) sx = 100;
+            if (sy <= 0) sy = 100;
+            Image img;
+            if (load_image(parts[1], img, false)) {
+                img = ons_scale_image(img, sx, sy);
+                Texture t;
+                t.img = std::move(img);
+                t.valid = true;
+                t.x = cx - t.img.width / 2;
+                t.y = cy - t.img.height / 2;
+                t.visible = true;
+                t.alpha = (uint8_t)std::clamp(alpha, 0, 255);
+                t.scale_x = sx;
+                t.scale_y = sy;
+                auto old = sprites_.find(no);
+                t.order = (old != sprites_.end() && old->second.order > 0) ? old->second.order : ++sprite_order_;
+                log_ += "[spr2] " + std::to_string(no) + " " + parts[1] + " center=" + std::to_string(cx) + "," +
+                        std::to_string(cy) + " @" + std::to_string(t.x) + "," + std::to_string(t.y) + " " +
+                        std::to_string(t.img.width) + "x" + std::to_string(t.img.height) + " scale=" +
+                        std::to_string(sx) + "x" + std::to_string(sy) + " alpha=" + std::to_string((int)t.alpha) +
+                        " vis order=" + std::to_string(t.order) + "\n";
+                sprites_[no] = std::move(t);
+            }
+        }
+        return true;
+    }
+    if (cmd == "amsp2") {
+        // amsp2 <no>,<center x>,<center y>,<scale x>,<scale y>,<mode>[,<alpha>]：与 lsp2 同参数，但修改已有精灵
+        auto parts = split_csv(args);
+        if (parts.size() >= 3) {
+            int no = (int)eval_num_expr(parts[0]);
+            auto it = sprites_.find(no);
+            if (it != sprites_.end() && it->second.valid) {
+                Texture& t = it->second;
+                if (parts.size() >= 5) {
+                    int sx = (int)eval_num_expr(parts[3]);
+                    int sy = (int)eval_num_expr(parts[4]);
+                    if (sx > 0 && sy > 0 && (sx != t.scale_x || sy != t.scale_y)) {
+                        int old_sx = t.scale_x > 0 ? t.scale_x : 100;
+                        int old_sy = t.scale_y > 0 ? t.scale_y : 100;
+                        t.img = ons_scale_image(t.img, std::max(1, sx * 100 / old_sx), std::max(1, sy * 100 / old_sy));
+                        t.scale_x = sx;
+                        t.scale_y = sy;
+                    }
+                }
+                int cx = (int)eval_num_expr(parts[1]);
+                int cy = (int)eval_num_expr(parts[2]);
+                t.x = cx - t.img.width / 2;
+                t.y = cy - t.img.height / 2;
+                if (parts.size() >= 7) {
+                    int a = (int)eval_num_expr(parts[6]);
+                    if (a >= 0 && a <= 255) t.alpha = (uint8_t)a;
+                }
+            }
+        }
+        return true;
+    }
+    if (cmd == "getspsize") {
+        // getspsize <sprite no>,<%w>,<%h>：取精灵（含 lsph 隐藏加载的）图片尺寸
+        auto parts = split_csv(args);
+        if (parts.size() >= 3) {
+            int no = (int)eval_num_expr(parts[0]);
+            int w = 0, h = 0;
+            auto it = sprites_.find(no);
+            if (it != sprites_.end() && it->second.valid) {
+                w = it->second.img.width;
+                h = it->second.img.height;
+            }
+            set_var(parts[1], w);
+            set_var(parts[2], h);
+        }
+        return true;
+    }
     if (cmd == "csp" || cmd == "csp2") {
         int no = (int)eval_num_expr(args);
-        log_ += "[csp] " + std::to_string(no) + " sprites_before=" + std::to_string(sprites_.size()) + "\n";
+        if (std::getenv("VG_ONS_DBG_CSP"))
+            log_ += "[csp] " + std::to_string(no) + " sprites_before=" + std::to_string(sprites_.size()) + "\n";
         if (no < 0) sprites_.clear();
         else sprites_.erase(no);
         return true;
@@ -2013,18 +2421,26 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
     }
     if (cmd == "exbtn") {
         // exbtn <sprite>, <button id>, "<扩展命令串>"：精灵区域作为图片按钮
+        // 命令串由 C<no>（隐藏精灵）/ P<no>（显示精灵）组成，按下/悬停时切换按钮图片
         auto parts = split_csv(args);
         if (parts.size() >= 2) {
             int spr = (int)eval_num_expr(parts[0]);
             int bid = (int)eval_num_expr(parts[1]);
+            std::string expr = parts.size() >= 3 ? strip_quotes(trim(parts[2])) : std::string();
             bool found = false;
             for (auto& e : exbtns_)
                 if (e.sprite == spr) {
                     e.button = bid;
+                    e.expr = expr;
                     found = true;
                 }
-            if (!found) exbtns_.push_back(ExBtn{spr, bid});
+            if (!found) exbtns_.push_back(ExBtn{spr, bid, expr});
         }
+        return true;
+    }
+    if (cmd == "exbtn_d") {
+        // exbtn_d "<命令串>"：按钮默认态（隐藏/显示一组按钮精灵）。ONScripter 移植版在 btnwait 前调用
+        apply_exbtn_expr(strip_quotes(trim(args)));
         return true;
     }
     if (cmd == "textgosub") {
@@ -2049,7 +2465,7 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
                     e.button = bid;
                     found = true;
                 }
-            if (!found) exbtns_.push_back(ExBtn{spr, bid});
+            if (!found) exbtns_.push_back(ExBtn{spr, bid, std::string()});
         }
         return true;
     }
@@ -2234,7 +2650,7 @@ void OnsEngine::render(Frame& frame) {
         std::stable_sort(ordered.begin(), ordered.end(),
                          [](const Texture* a, const Texture* b) { return a->order < b->order; });
         for (const Texture* t : ordered)
-            if (t->valid && t->visible) surface_.blit_bgra(t->img, t->x, t->y);
+            if (t->valid && t->visible) surface_.blit_bgra(t->img, t->x, t->y, t->alpha);
     }
     // 图片按钮（btndef + btn 裁剪贴到按钮位置）
     if (btndef_valid_ && !buttons_.empty()) {
@@ -2272,11 +2688,18 @@ void OnsEngine::render(Frame& frame) {
             SoftTextStyle os = st;  // 描边
             os.r = os.g = os.b = 20;
             os.shadow = false;
-            for (int oy = -2; oy <= 2; ++oy)
-                for (int ox = -2; ox <= 2; ++ox)
-                    if (ox || oy) soft_draw_text(surface_, glyph_, line, win_.x + ox, y + oy, maxw, os, 1);
-            soft_draw_text(surface_, glyph_, line, win_.x, y, maxw, st, 1);
-            y += st.line_height;
+            // 按词预折行（ASCII 单词整体换行、CJK 逐字可折、标点避头尾）；
+            // 视觉行以 max_width=0 绘制，soft_draw_text 不再二次折行。行高沿用 st.line_height。
+            std::vector<std::string> vis = ons_wrap_lines(line, win_.font_y, win_.spacing_x, maxw);
+            for (const std::string& vline : vis) {
+                if (!vline.empty()) {
+                    for (int oy = -2; oy <= 2; ++oy)
+                        for (int ox = -2; ox <= 2; ++ox)
+                            if (ox || oy) soft_draw_text(surface_, glyph_, vline, win_.x + ox, y + oy, 0, os, 1);
+                    soft_draw_text(surface_, glyph_, vline, win_.x, y, 0, st, 1);
+                }
+                y += st.line_height;
+            }
         }
     }
     {  // 临时调试：窗口按钮精灵状态

@@ -7,6 +7,7 @@
 
 #include "GlyphRaster.h"
 #include "vgemu/cmvs_engine.h"
+#include "vgemu/cs2_engine.h"
 #include "vgemu/engine.h"
 #include "vgemu/generic_engine.h"
 #include "vgemu/fsutil.h"
@@ -15,6 +16,10 @@
 #include "vgemu/ons_engine.h"
 #include "vgemu/tyrano_engine.h"
 #include "vgemu/ps2a_vm.h"
+#include "vgemu/siglus_engine.h"
+#include "vgemu/krkrz_engine.h"
+#include "vgemu/sys35.h"
+#include "vgemu/sys4.h"
 
 using namespace vgemu;
 
@@ -25,6 +30,11 @@ using namespace vgemu;
     OnsEngine *_ons;
     TyranoEngine *_tyrano;
     GenericEngine *_generic;
+    Cs2Engine *_cs2;
+    SiglusEngine *_siglus;
+    Sys35Engine *_sys35;
+    Sys4Engine *_sys4;
+    KrkrzEngine *_krkrz;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -65,6 +75,11 @@ using namespace vgemu;
     _ons = dynamic_cast<OnsEngine *>(_holder.get());
     _tyrano = dynamic_cast<TyranoEngine *>(_holder.get());
     _generic = dynamic_cast<GenericEngine *>(_holder.get());
+    _cs2 = dynamic_cast<Cs2Engine *>(_holder.get());
+    _siglus = dynamic_cast<SiglusEngine *>(_holder.get());
+    _sys35 = dynamic_cast<Sys35Engine *>(_holder.get());
+    _sys4 = dynamic_cast<Sys4Engine *>(_holder.get());
+    _krkrz = dynamic_cast<KrkrzEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
@@ -73,6 +88,23 @@ using namespace vgemu;
     if (_ons) _ons->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_tyrano) _tyrano->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_generic) _generic->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_cs2) _cs2->set_glyph_raster(make_ios_soft_glyph_raster());
+    // Siglus 必须注入 face-aware 的字体光栅，字体切换才会在 iOS 画面真实生效
+    if (_siglus) _siglus->set_font_raster(make_ios_siglus_font_raster());
+    if (_sys35) _sys35->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_sys4) _sys4->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_krkrz) {
+        SoftGlyphRaster base = make_ios_soft_glyph_raster();
+        _krkrz->set_glyph_raster([base](uint32_t cp, int size, KrkrzEngine::Glyph &g) -> bool {
+            SoftGlyph sg;
+            if (!base(cp, size, sg)) return false;
+            g.width = sg.width;
+            g.height = sg.height;
+            g.advance = size;
+            g.alpha = sg.alpha;
+            return true;
+        });
+    }
     _serial = 0;
     return self;
 }
@@ -95,6 +127,10 @@ using namespace vgemu;
         if (_ons) _ons->set_auto_click(false);
         if (_tyrano) _tyrano->set_auto_click(false);
         if (_generic) _generic->set_auto_click(false);
+        if (_cs2) _cs2->set_auto_click(false);
+        if (_siglus) _siglus->set_auto_click(false);
+        if (_sys35) _sys35->set_auto_click(false);
+        if (_sys4) _sys4->set_auto_click(false);
         _lastError = @"";
         return YES;
     } catch (const std::exception &e) {
@@ -137,7 +173,9 @@ using namespace vgemu;
 - (int)frameSerial { return _serial; }
 - (BOOL)exited {
     return (_cmvs && _cmvs->exited()) || (_krkr && _krkr->exited()) || (_ons && _ons->exited()) ||
-           (_tyrano && _tyrano->exited()) || (_generic && _generic->exited());
+           (_tyrano && _tyrano->exited()) || (_generic && _generic->exited()) || (_cs2 && _cs2->exited()) ||
+           (_siglus && _siglus->exited()) || (_sys35 && _sys35->exited()) || (_sys4 && _sys4->exited()) ||
+           (_krkrz && _krkrz->exited());
 }
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
@@ -150,6 +188,10 @@ using namespace vgemu;
     else if (_ons) _ons->set_pointer(x, y);
     else if (_tyrano) _tyrano->set_pointer(x, y);
     else if (_generic) _generic->set_pointer(x, y);
+    else if (_cs2) _cs2->set_pointer(x, y);
+    else if (_siglus) _siglus->set_pointer(x, y);
+    else if (_sys35) _sys35->set_pointer(x, y);
+    else if (_sys4) _sys4->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
@@ -157,12 +199,22 @@ using namespace vgemu;
     else if (_ons) _ons->input(action, down);
     else if (_tyrano) _tyrano->input(action, down);
     else if (_generic) _generic->input(action, down);
+    else if (_cs2) _cs2->input(action, down);
+    else if (_siglus) _siglus->input(action, down);
+    else if (_sys35) _sys35->input(action, down);
+    else if (_sys4) _sys4->input(action, down);
+    else if (_krkrz) _krkrz->input(action, down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);
     else if (_krkr && key >= 1 && key <= 12) {
         _krkr->input(0x6f + key, true);
         _krkr->input(0x6f + key, false);
+    }
+    // Siglus：功能键 9 = 循环字体（与桌面 F9 对应）
+    else if (_siglus && key == 9) {
+        _siglus->input(9, true);
+        _siglus->input(9, false);
     }
 }
 

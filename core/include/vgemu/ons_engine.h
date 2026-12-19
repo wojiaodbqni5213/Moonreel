@@ -36,6 +36,7 @@ struct OnsStats {
     int unsupported = 0;         // 未实现命令（去重计数）
     int videos = 0;              // mpegplay 视频命令数（校验资源后跳过播放）
     int musics_played = 0;       // musicplayed 记录的已播放 BGM 编号数
+    int texts = 0;               // 已输出的文本行数（对白推进计数）
     int width = 0, height = 0;   // 画面分辨率
     std::string script_name;     // 实际读取的脚本文件
     std::string encoding;        // utf-8 / cp932 / gbk
@@ -62,6 +63,7 @@ public:
     const OnsStats& stats() const { return stats_; }
     const std::string& status_text() const { return status_; }
     const std::string& log_text() const { return log_; }
+    const std::string& page_text() const { return page_text_; }  // 当前文本窗内容（验收/调试）
 
     // 测试/调试钩子
     int archive_count() const;
@@ -92,6 +94,7 @@ private:
     struct ExBtn {
         int sprite = 0;
         int button = 0;
+        std::string expr;  // exbtn 第三参数：C<n> 隐藏精灵 / P<n> 显示精灵（按钮态切换）
     };
     // for/next 循环栈
     struct ForFrame {
@@ -110,6 +113,8 @@ private:
         int x = 0, y = 0;
         bool visible = false;
         int order = 0;  // 加载顺序：ONScripter 里后 lsp 的精灵画在上层（编号只是标识，不能按编号叠）
+        uint8_t alpha = 255;  // 精灵不透明度（lsp 第 5 参数 / lsp2 第 8 参数）
+        int scale_x = 100, scale_y = 100;  // lsp2 缩放百分比（图片已按此预缩放）
     };
     struct Bgm {
         OggPcm pcm;
@@ -152,6 +157,8 @@ private:
     bool has_label(const std::string& name) const;
     void set_var(const std::string& tok, int64_t value);
     int var_index(const std::string& name, bool create);
+    void apply_exbtn_expr(const std::string& expr);  // exbtn / exbtn_d：C<n> 隐藏精灵、P<n> 显示精灵
+    int auto_sprite_id_ = -2;  // lsp 省略精灵编号时的自动编号（避免与数字编号冲突）
     void advance_clock_ms(int ms);
     void tick_wait();
     void do_click(int action);

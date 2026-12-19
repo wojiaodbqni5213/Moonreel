@@ -30,6 +30,13 @@ struct GenericStats {
     int audio_files = 0;     // 扫描到的 ogg 数
     int scenes = 0;          // 总场景数（图片 + 视频 + 文本页）
     int width = 0, height = 0;
+    // 文本编码自动判定统计（decode_text 结果）
+    int enc_utf8 = 0;        // UTF-8 / ASCII（含带 BOM）
+    int enc_utf16 = 0;       // UTF-16 LE/BE（含带 BOM 与无 BOM 探测）
+    int enc_gbk = 0;         // GBK / GB18030 超集（CP936）
+    int enc_sjis = 0;        // Shift-JIS（CP932）
+    int enc_fallback = 0;    // 均失败，回退非法字节清洗
+    std::string last_encoding;  // 最近一次文本编码判定（utf8/gbk/sjis/utf16le/...）
     std::string title;
     std::string first_scene;
 };
@@ -80,7 +87,8 @@ private:
     static void scan_dir(const std::string& root, const std::string& rel, int depth, Scan& out, bool probe_mode);
     static std::string to_lower_ascii(std::string s);
     static std::string base_name(const std::string& path);
-    static bool decode_text(const std::vector<uint8_t>& raw, std::string& out);
+    static bool decode_text(const std::vector<uint8_t>& raw, std::string& out, std::string* enc = nullptr,
+                            bool* tie = nullptr);
     static std::vector<std::string> wrap_lines(const std::string& text, int size, int max_width);
     void build_text_scenes(const std::string& rel);
     void advance_scene(int delta);

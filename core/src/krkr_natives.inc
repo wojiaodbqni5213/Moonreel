@@ -432,7 +432,6 @@ void KrkrHost::register_graphics_natives() {
             Value cur_pl = v.get_property(a[0], "primaryLayer");
             if (!cur_pl.isObj()) {
                 set_prop(a[0].o.get(), "primaryLayer", tv);
-                set_prop(a[0].o.get(), "focusedLayer", tv);
             }
         }
         if (parent) {
@@ -713,7 +712,13 @@ void KrkrHost::register_graphics_natives() {
         if (!a.empty()) set_prop(tv.o.get(), "type", a[0]);
         return Value::void_();
     });
-    vm_.define_native_method(layer_cls, "focus", [](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(layer_cls, "focus", [](Vm& v, const Value& tv, std::vector<Value>&) {
+        if (prop_num(tv.o, "focusable", 0) != 0) {
+            Value win = v.get_property(tv, "window");
+            if (win.isObj()) set_prop(win.o.get(), "focusedLayer", tv);
+        }
+        return Value::void_();
+    });
     vm_.define_native_method(layer_cls, "bringToFront", [](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "bringToBack", [](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "beginTransition", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
@@ -1101,38 +1106,155 @@ void KrkrHost::register_graphics_natives() {
     vm_.set_global("KAGParser", Value::object(kp_cls));
 
     // ---------------- 声音 / 视频 / 其他占位类 ----------------
-    auto wsb = vm_.define_native_class("WaveSoundBuffer", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        set_prop(tv.o.get(), "status", S("stop"));
-        set_prop(tv.o.get(), "volume", I(100000));
-        set_prop(tv.o.get(), "panning", I(0));
+    auto wsb = vm_.define_native_class("WaveSoundBuffer", [](Vm& v, const Value& tv, std::vector<Value>&) {
+        auto& wave = host_of(v)->wave_buffers_[tv.o.get()];
+        wave = WaveBuffer{};
+        wave.owner = tv.o;
+        set_prop(tv.o.get(), "_wave_status", S("unload"));
+        set_prop(tv.o.get(), "_wave_volume", I(100000));
+        set_prop(tv.o.get(), "volume2", I(100000));
+        set_prop(tv.o.get(), "pan", I(0));
         set_prop(tv.o.get(), "looping", I(0));
+        set_prop(tv.o.get(), "paused", I(0));
         return Value::void_();
     });
-    vm_.define_native_method(wsb, "play", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        set_prop(tv.o.get(), "status", S("play"));
+    auto wave_find = [](Vm& v, const Value& tv) -> WaveBuffer* {
+        auto& buffers = host_of(v)->wave_buffers_;
+        auto it = buffers.find(tv.o.get());
+        return it == buffers.end() ? nullptr : &it->second;
+    };
+    auto wave_property = [&](const char* name, tjs2::NativeFn get, tjs2::NativeFn set = {}) {
+        Property p;
+        p.kind = Property::Kind::Accessor;
+        p.getter = vm_.make_native(name, std::move(get));
+        if (set) p.setter = vm_.make_native(name, std::move(set));
+        wsb->cls->accessors[name] = std::move(p);
+    };
+    wave_property("status", [](Vm&, const Value& tv, std::vector<Value>&) {
+        return S(prop_str(tv.o, "_wave_status", "unload"));
+    });
+    wave_property("volume", [](Vm&, const Value& tv, std::vector<Value>&) {
+        return I(int64_t(prop_num(tv.o, "_wave_volume", 100000)));
+    }, [](Vm&, const Value& tv, std::vector<Value>& a) {
+        set_prop(tv.o.get(), "_wave_volume", I(std::clamp<int64_t>(arg_i(a, 0), 0, 100000)));
         return Value::void_();
     });
-    vm_.define_native_method(wsb, "stop", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        set_prop(tv.o.get(), "status", S("stop"));
+    wave_property("panning", [](Vm&, const Value& tv, std::vector<Value>&) {
+        return I(int64_t(prop_num(tv.o, "pan", 0)));
+    }, [](Vm&, const Value& tv, std::vector<Value>& a) {
+        set_prop(tv.o.get(), "pan", I(std::clamp<int64_t>(arg_i(a, 0), -100000, 100000)));
         return Value::void_();
     });
-    vm_.define_native_method(wsb, "fade", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        set_prop(tv.o.get(), "status", S("play"));
-        return Value::void_();
-    });
-    vm_.define_native_method(wsb, "fadeOutAndStop", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        set_prop(tv.o.get(), "status", S("stop"));
-        return Value::void_();
-    });
-    vm_.define_native_method(wsb, "fadeOutAndPause", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        set_prop(tv.o.get(), "status", S("pause"));
-        return Value::void_();
-    });
-    for (const char* m : {"stopFade", "setVolume", "setPanning", "setLooping", "setPosition", "open", "close", "reopen",
-                          "prepare", "setBufferCount", "setVolume2", "clear", "getViseme"}) {
-        vm_.define_native_method(wsb, m, [](Vm& v, const Value& tv, std::vector<Value>& a) { return Value::void_(); });
+    for (const bool milliseconds : {false, true}) {
+        const char* name = milliseconds ? "position" : "samplePosition";
+        wave_property(name, [wave_find, milliseconds](Vm& v, const Value& tv, std::vector<Value>&) {
+            auto* wave = wave_find(v, tv);
+            if (!wave || !wave->pcm.sample_rate) return I(0);
+            const uint64_t pos = wave->cursor / krkr_audio_rate;
+            return I(int64_t(milliseconds ? pos * 1000 / wave->pcm.sample_rate : pos));
+        }, [wave_find, milliseconds](Vm& v, const Value& tv, std::vector<Value>& a) {
+            if (auto* wave = wave_find(v, tv)) {
+                uint64_t pos = uint64_t(std::max<int64_t>(0, arg_i(a, 0)));
+                const uint64_t end = wave->pcm.frames();
+                if (milliseconds && wave->pcm.sample_rate > 0) {
+                    const uint64_t rate = wave->pcm.sample_rate;
+                    pos = std::min(pos, end * 1000 / rate + 1) * rate / 1000;
+                }
+                wave->cursor = std::min(pos, end) * krkr_audio_rate;
+            }
+            return Value::void_();
+        });
     }
-    vm_.define_native_method(wsb, "finalize", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(wsb, "open", [wave_find](Vm& v, const Value& tv, std::vector<Value>& a) {
+        auto* h = host_of(v);
+        auto* wave = wave_find(v, tv);
+        if (!wave) return Value::void_();
+        const std::string storage = a.empty() ? std::string{} : a[0].asString();
+        const bool same = prop_str(tv.o, "_wave_storage") == storage && wave->pcm.frames() != 0;
+        wave->playing = false;
+        wave->fading = false;
+        wave->cursor = 0;
+        if (!same) {
+            wave->pcm = OggPcm{};
+            std::vector<uint8_t> data;
+            if (h->read_storage(storage, data)) {
+                if (data.size() >= 4 && !std::memcmp(data.data(), "OggS", 4)) {
+                    OggPcm decoded;
+                    if (decode_ogg(data.data(), data.size(), decoded) && decoded.sample_rate > 0 &&
+                        decoded.channels >= 1 && decoded.channels <= 2)
+                        wave->pcm = std::move(decoded);
+                } else {
+                    decode_wave_pcm(data, wave->pcm);
+                }
+            }
+        }
+        set_prop(tv.o.get(), "_wave_storage", S(storage));
+        if (std::getenv("VG_TRACE_AUDIO"))
+            h->log_line("[wave] open " + storage + " source_frames=" + std::to_string(wave->pcm.frames()));
+        // Missing/unsupported sound must not stall KAG's wait-for-sound tags.
+        h->wave_status(tv.o, wave->pcm.frames() ? "stop" : "unload");
+        return Value::void_();
+    });
+    vm_.define_native_method(wsb, "play", [wave_find](Vm& v, const Value& tv, std::vector<Value>&) {
+        if (auto* wave = wave_find(v, tv); wave && wave->pcm.frames()) {
+            if (wave->cursor >= uint64_t(wave->pcm.frames()) * krkr_audio_rate) wave->cursor = 0;
+            wave->playing = true;
+            host_of(v)->wave_status(tv.o, "play");
+        }
+        return Value::void_();
+    });
+    vm_.define_native_method(wsb, "stop", [wave_find](Vm& v, const Value& tv, std::vector<Value>&) {
+        if (auto* wave = wave_find(v, tv)) {
+            wave->playing = false;
+            wave->fading = false;
+            wave->cursor = 0;
+            set_prop(tv.o.get(), "paused", I(0));
+            host_of(v)->wave_status(tv.o, wave->pcm.frames() ? "stop" : "unload");
+        }
+        return Value::void_();
+    });
+    for (const char* name : {"close", "clear", "finalize"}) {
+        vm_.define_native_method(wsb, name, [wave_find](Vm& v, const Value& tv, std::vector<Value>&) {
+            if (auto* wave = wave_find(v, tv)) {
+                *wave = WaveBuffer{};
+                wave->owner = tv.o;
+                host_of(v)->wave_status(tv.o, "unload");
+            }
+            return Value::void_();
+        });
+    }
+    for (auto action : {WaveBuffer::FadeAction::None, WaveBuffer::FadeAction::Stop, WaveBuffer::FadeAction::Pause}) {
+        const char* name = action == WaveBuffer::FadeAction::None ? "fade" :
+                           action == WaveBuffer::FadeAction::Stop ? "fadeOutAndStop" : "fadeOutAndPause";
+        vm_.define_native_method(wsb, name, [wave_find, action](Vm& v, const Value& tv, std::vector<Value>& a) {
+            if (auto* wave = wave_find(v, tv)) {
+                const bool normal = action == WaveBuffer::FadeAction::None;
+                const int time_arg = normal ? 1 : 0;
+                wave->fade_from = int(prop_num(tv.o, "_wave_volume", 100000));
+                wave->fade_to = normal ? int(std::clamp<int64_t>(arg_i(a, 0), 0, 100000)) : 0;
+                wave->fade_start = host_of(v)->now_ms_ + std::clamp<int64_t>(arg_i(a, time_arg + 1), 0, INT32_MAX);
+                wave->fade_end = wave->fade_start + std::clamp<int64_t>(arg_i(a, time_arg), 0, INT32_MAX);
+                wave->fade_action = action;
+                wave->fading = true;
+            }
+            return Value::void_();
+        });
+    }
+    vm_.define_native_method(wsb, "stopFade", [wave_find](Vm& v, const Value& tv, std::vector<Value>&) {
+        if (auto* wave = wave_find(v, tv)) wave->fading = false;
+        return Value::void_();
+    });
+    for (const auto& pair : {std::pair{"setVolume", "volume"}, {"setVolume2", "volume2"},
+                             {"setPanning", "panning"}, {"setLooping", "looping"},
+                             {"setPosition", "position"}}) {
+        vm_.define_native_method(wsb, pair.first, [key = pair.second](Vm& v, const Value& tv, std::vector<Value>& a) {
+            if (!a.empty()) v.set_property(tv, key, a[0]);
+            return Value::void_();
+        });
+    }
+    for (const char* m : {"reopen", "prepare", "setBufferCount", "getViseme", "onStatusChanged", "onFadeCompleted"}) {
+        vm_.define_native_method(wsb, m, [](Vm&, const Value&, std::vector<Value>&) { return Value::void_(); });
+    }
     vm_.set_global("WaveSoundBuffer", Value::object(wsb));
 
     auto snd = vm_.define_native_class("Sound", [](Vm& v, const Value& tv, std::vector<Value>& a) { return Value::void_(); });
@@ -1735,15 +1857,25 @@ void KrkrHost::mouse_up(int x, int y, int button) {
 
 void KrkrHost::key_down(int vk) {
     key_state_[vk] = true;
-    if (main_window_) fire_event(main_window_, "onKeyDown", {I(vk), I(0)});
-    // KiriKiri：按键同时派发给焦点层（骨架以主图层/primaryLayer 视为默认焦点层）
-    if (primary_layer_) fire_layer_event(primary_layer_, "onKeyDown", {I(vk), I(0)});
+    if (std::getenv("VG_TRACE_INPUT")) std::fprintf(stderr, "[input] key_down vk=%d\n", vk);
+    if (main_window_) {
+        fire_event(main_window_, "onKeyDown", {I(vk), I(0)});
+        // A focused layer owns the event. With none, KAG handles it in the Window;
+        // keep delivering to the primary layer for simple non-KAG TJS scripts/smoke.
+        Value focused = vm_.get_property(Value::object(main_window_), "focusedLayer");
+        if (focused.isObj() && !(primary_layer_ && focused.o == primary_layer_->tjs)) fire_event(focused.o, "onKeyDown", {I(vk), I(0)});
+        else if (!focused.isObj() && primary_layer_) fire_layer_event(primary_layer_, "onKeyDown", {I(vk), I(0)});
+    }
 }
 
 void KrkrHost::key_up(int vk) {
     key_state_[vk] = false;
-    if (main_window_) fire_event(main_window_, "onKeyUp", {I(vk), I(0)});
-    if (primary_layer_) fire_layer_event(primary_layer_, "onKeyUp", {I(vk), I(0)});
+    if (main_window_) {
+        fire_event(main_window_, "onKeyUp", {I(vk), I(0)});
+        Value focused = vm_.get_property(Value::object(main_window_), "focusedLayer");
+        if (focused.isObj() && !(primary_layer_ && focused.o == primary_layer_->tjs)) fire_event(focused.o, "onKeyUp", {I(vk), I(0)});
+        else if (!focused.isObj() && primary_layer_) fire_layer_event(primary_layer_, "onKeyUp", {I(vk), I(0)});
+    }
 }
 
 void KrkrHost::shutdown() {
@@ -1755,6 +1887,8 @@ void KrkrHost::shutdown() {
     pending_async_.clear();
     timer_next_.clear();
     timer_prev_enabled_.clear();
+    wave_buffers_.clear();
+    audio_remainder_ = 0;
     kag_parsers_.clear();
     for (auto& item : layers_) {
         item.second->parent.reset();

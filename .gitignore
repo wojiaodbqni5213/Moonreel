@@ -23,3 +23,4 @@ save/
 
 # krkr2 参考源码（MIT，仅本地研究/后续移植用，不入库）
 third_party/krkr2/
+core/build_*/

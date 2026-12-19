@@ -10,6 +10,7 @@
 #include "vgemu/image_io.h"
 #include "vgemu/mp4_video.h"
 #include "vgemu/ogv_video.h"
+#include "vgemu/zip.h"  // is_valid_utf8 / gbk_to_utf8 / cp932_to_utf8
 
 namespace vgemu {
 
@@ -45,6 +46,187 @@ bool is_skip_dir(const std::string& lower) {
     for (const char* s : kSkip)
         if (lower == s) return true;
     return false;
+}
+
+void append_cp_utf8(uint32_t cp, std::string& out) {
+    if (cp < 0x80) out.push_back((char)cp);
+    else if (cp < 0x800) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+// UTF-16（LE/BE，含代理对）→ UTF-8；奇数尾部残余字节忽略
+void utf16_to_utf8(const uint8_t* p, size_t n, bool big_endian, std::string& out) {
+    auto unit = [&](size_t i) -> uint32_t {
+        return big_endian ? (((uint32_t)p[i] << 8) | p[i + 1])
+                          : ((uint32_t)p[i] | ((uint32_t)p[i + 1] << 8));
+    };
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        uint32_t cp = unit(i);
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 3 < n) {
+            uint32_t lo = unit(i + 2);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                i += 2;
+            }
+        }
+        append_cp_utf8(cp, out);
+    }
+}
+
+// 无 BOM UTF-16 探测：ASCII/半角为主的 UTF-16LE(高字节 0x00 在奇数位)/BE(偶数位) 呈现明显交替 0x00
+bool detect_utf16_nobom(const uint8_t* p, size_t n, bool& big_endian) {
+    if (n < 8 || (n & 1)) return false;  // 至少 4 个码元，避免短二进制串误判
+    const size_t pairs = n / 2;
+    size_t z_even = 0, z_odd = 0;
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        if (p[i] == 0) ++z_even;
+        if (p[i + 1] == 0) ++z_odd;
+    }
+    const double r_even = (double)z_even / (double)pairs;
+    const double r_odd = (double)z_odd / (double)pairs;
+    if (r_odd >= 0.30 && r_even <= 0.02 && r_odd >= 4.0 * r_even) {
+        big_endian = false;
+        return true;
+    }
+    if (r_even >= 0.30 && r_odd <= 0.02 && r_even >= 4.0 * r_odd) {
+        big_endian = true;
+        return true;
+    }
+    return false;
+}
+
+// 既有逻辑：清洗非法 UTF-8 字节（至少保留 ASCII 与换行）
+void sanitize_utf8_bytes(const uint8_t* p, size_t n, std::string& out) {
+    size_t i = 0;
+    while (i < n) {
+        uint8_t c = p[i];
+        size_t len = 0;
+        if (c < 0x80) len = 1;
+        else if ((c & 0xE0) == 0xC0 && c >= 0xC2) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0 && c <= 0xF4) len = 4;
+        bool ok = len > 0 && i + len <= n;
+        if (ok) {
+            for (size_t k = 1; k < len; ++k)
+                if ((p[i + k] & 0xC0) != 0x80) { ok = false; break; }
+        }
+        if (ok) {
+            out.append((const char*)p + i, len);
+            i += len;
+        } else {
+            ++i;
+        }
+    }
+}
+
+// 解码后 UTF-8 文本的特征计数（用于 GBK / Shift-JIS 启发式判定）
+struct TextCharStats {
+    int cjk = 0;     // CJK 统一表意文字 U+4E00..9FFF
+    int kana = 0;    // 平假名/片假名 U+3040..30FF
+    int half_kana = 0;  // CP932 半角片假名 U+FF61..FF9F
+    int punct = 0;   // 中文/日文标点与全角符号 U+3000..303F / FF01..FF60 / FFE0..FFE5
+};
+
+TextCharStats decode_char_stats(const std::string& u) {
+    TextCharStats st;
+    const uint8_t* p = (const uint8_t*)u.data();
+    const size_t n = u.size();
+    for (size_t i = 0; i < n;) {
+        uint8_t c = p[i];
+        uint32_t cp = c;
+        size_t len = 1;
+        if (c < 0x80) {
+            len = 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+            len = 2;
+            cp = ((uint32_t)(c & 0x1F) << 6) | (p[i + 1] & 0x3F);
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+            len = 3;
+            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+            len = 4;
+            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(p[i + 1] & 0x3F) << 12) |
+                 ((uint32_t)(p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F);
+        }
+        i += len;
+        if (cp >= 0x4E00 && cp <= 0x9FFF) ++st.cjk;
+        else if (cp >= 0x3040 && cp <= 0x30FF) ++st.kana;
+        else if (cp >= 0xFF61 && cp <= 0xFF9F) ++st.half_kana;
+        else if ((cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF01 && cp <= 0xFF60) ||
+                 (cp >= 0xFFE0 && cp <= 0xFFE5))
+            ++st.punct;
+    }
+    return st;
+}
+
+// 原始字节层面统计 GBK / CP932 的“合法双字节特征”
+int raw_gbk_common_score(const std::string& s) {
+    const uint8_t* p = (const uint8_t*)s.data();
+    const size_t n = s.size();
+    int score = 0;
+    for (size_t i = 0; i < n;) {
+        uint8_t b = p[i];
+        if (b < 0x80) { ++i; continue; }
+        if (b >= 0x81 && b <= 0xFE && i + 1 < n) {
+            uint8_t t = p[i + 1];
+            if (t >= 0x40 && t <= 0xFE && t != 0x7F) {
+                if (b >= 0xA1 && b <= 0xF7 && t >= 0xA1) ++score;  // GB2312 区（常用汉字/标点）
+                i += 2;
+                continue;
+            }
+        }
+        ++i;
+    }
+    return score;
+}
+
+int raw_sjis_score(const std::string& s, int* half_out) {
+    const uint8_t* p = (const uint8_t*)s.data();
+    const size_t n = s.size();
+    int score = 0, half = 0;
+    for (size_t i = 0; i < n;) {
+        uint8_t b = p[i];
+        if (b < 0x80) { ++i; continue; }
+        if (b >= 0xA1 && b <= 0xDF) { ++half; ++i; continue; }  // 半角片假名单字节
+        if ((b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC)) {
+            if (i + 1 < n) {
+                uint8_t t = p[i + 1];
+                if ((t >= 0x40 && t <= 0x7E) || (t >= 0x80 && t <= 0xFC)) {
+                    if (b == 0x82 || b == 0x83) score += 2;            // 平假名/片假名引导字节
+                    else if (b >= 0x88 && b <= 0x9F) score += 1;       // JIS 第一水准汉字引导字节
+                    else if (b >= 0xE0 && b <= 0xEA) score += 1;       // JIS 第二水准汉字
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        ++i;
+    }
+    if (half_out) *half_out = half;
+    return score;
+}
+
+int score_gbk_candidate(const std::string& u, const std::string& raw) {
+    TextCharStats st = decode_char_stats(u);
+    return 3 * st.cjk + 2 * st.punct - 4 * st.half_kana - 3 * st.kana + raw_gbk_common_score(raw);
+}
+
+int score_sjis_candidate(const std::string& u, const std::string& raw) {
+    TextCharStats st = decode_char_stats(u);
+    int half = 0;
+    int rs = raw_sjis_score(raw, &half);
+    return 4 * st.kana + 3 * st.cjk + 2 * st.punct - 4 * st.half_kana + rs - 2 * half;
 }
 
 }  // namespace
@@ -133,80 +315,91 @@ int GenericEngine::probe(const GameSource& src) const {
     return std::min(score, 20);
 }
 
-bool GenericEngine::decode_text(const std::vector<uint8_t>& raw, std::string& out) {
+bool GenericEngine::decode_text(const std::vector<uint8_t>& raw, std::string& out, std::string* enc, bool* tie) {
     out.clear();
-    if (raw.empty()) return true;
+    auto set_enc = [&](const char* e) {
+        if (enc) *enc = e;
+    };
+    if (raw.empty()) {
+        set_enc("empty");
+        return true;
+    }
     const uint8_t* p = raw.data();
     size_t n = raw.size();
+    bool had_utf8_bom = false;
     if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) {
         p += 3;
         n -= 3;
-    } else if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) {  // UTF-16LE
+        had_utf8_bom = true;
+    } else if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) {  // UTF-16LE BOM
         p += 2;
         n -= 2;
-        for (size_t i = 0; i + 1 < n; i += 2) {
-            uint32_t cp = (uint32_t)p[i] | ((uint32_t)p[i + 1] << 8);
-            if (cp >= 0xD800 && cp <= 0xDBFF && i + 3 < n) {
-                uint32_t lo = (uint32_t)p[i + 2] | ((uint32_t)p[i + 3] << 8);
-                if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    i += 2;
-                }
-            }
-            if (cp < 0x80) out.push_back((char)cp);
-            else if (cp < 0x800) {
-                out.push_back((char)(0xC0 | (cp >> 6)));
-                out.push_back((char)(0x80 | (cp & 0x3F)));
-            } else if (cp < 0x10000) {
-                out.push_back((char)(0xE0 | (cp >> 12)));
-                out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                out.push_back((char)(0x80 | (cp & 0x3F)));
-            } else {
-                out.push_back((char)(0xF0 | (cp >> 18)));
-                out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-                out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                out.push_back((char)(0x80 | (cp & 0x3F)));
-            }
-        }
+        utf16_to_utf8(p, n, false, out);
+        set_enc("utf16le");
         return true;
-    } else if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF) {  // UTF-16BE
+    } else if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF) {  // UTF-16BE BOM
         p += 2;
         n -= 2;
-        for (size_t i = 0; i + 1 < n; i += 2) {
-            uint32_t cp = ((uint32_t)p[i] << 8) | (uint32_t)p[i + 1];
-            if (cp < 0x80) out.push_back((char)cp);
-            else if (cp < 0x800) {
-                out.push_back((char)(0xC0 | (cp >> 6)));
-                out.push_back((char)(0x80 | (cp & 0x3F)));
-            } else {
-                out.push_back((char)(0xE0 | (cp >> 12)));
-                out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                out.push_back((char)(0x80 | (cp & 0x3F)));
-            }
-        }
+        utf16_to_utf8(p, n, true, out);
+        set_enc("utf16be");
         return true;
     }
-    // 清理非法 UTF-8 字节（GBK/Shift-JIS 文本至少保留 ASCII 与换行）
-    size_t i = 0;
-    while (i < n) {
-        uint8_t c = p[i];
-        size_t len = 0;
-        if (c < 0x80) len = 1;
-        else if ((c & 0xE0) == 0xC0 && c >= 0xC2) len = 2;
-        else if ((c & 0xF0) == 0xE0) len = 3;
-        else if ((c & 0xF8) == 0xF0 && c <= 0xF4) len = 4;
-        bool ok = len > 0 && i + len <= n;
-        if (ok) {
-            for (size_t k = 1; k < len; ++k)
-                if ((p[i + k] & 0xC0) != 0x80) { ok = false; break; }
+
+    // 无 BOM：交替 0x00 模式明显的 UTF-16（LE/BE）优先于 UTF-8 判定（UTF-16 ASCII 文本本身也是合法 UTF-8 字节流）
+    if (!had_utf8_bom) {
+        bool be = false;
+        if (detect_utf16_nobom(p, n, be)) {
+            utf16_to_utf8(p, n, be, out);
+            set_enc(be ? "utf16be" : "utf16le");
+            return true;
         }
-        if (ok) {
-            out.append((const char*)p + i, len);
-            i += len;
+    }
+
+    const std::string s((const char*)p, n);
+    if (is_valid_utf8(s)) {
+        out = s;
+        set_enc(had_utf8_bom ? "utf8-bom" : "utf8");
+        return true;
+    }
+    if (had_utf8_bom) {
+        // UTF-8 BOM 文本：保持旧行为，只清洗非法字节，不做 GBK/SJIS 猜测
+        sanitize_utf8_bytes(p, n, out);
+        set_enc("utf8-bom");
+        return true;
+    }
+
+    // 非合法 UTF-8：尝试 GBK(CP936) 与 Shift-JIS(CP932)
+    bool gok = false, sok = false;
+    std::string g = gbk_to_utf8(s, &gok);
+    std::string j = cp932_to_utf8(s, &sok);
+    if (gok && !sok) {
+        out = std::move(g);
+        set_enc("gbk");
+        return true;
+    }
+    if (sok && !gok) {
+        out = std::move(j);
+        set_enc("sjis");
+        return true;
+    }
+    if (gok && sok) {
+        const int gs = score_gbk_candidate(g, s);
+        const int js = score_sjis_candidate(j, s);
+        if (js > gs) {
+            out = std::move(j);
+            set_enc("sjis");
         } else {
-            ++i;
+            // 平手默认 GBK（打平时由调用方日志记录 tie）
+            out = std::move(g);
+            set_enc("gbk");
+            if (tie && js == gs) *tie = true;
         }
+        return true;
     }
+    // 两者都失败：回退旧的非法字节清洗；确保不空输出
+    sanitize_utf8_bytes(p, n, out);
+    if (out.empty() && n > 0) out = "\xEF\xBF\xBD";  // U+FFFD
+    set_enc("fallback");
     return true;
 }
 
@@ -246,8 +439,16 @@ void GenericEngine::build_text_scenes(const std::string& rel) {
         return;
     }
     if (raw.size() > 512 * 1024) raw.resize(512 * 1024);
-    std::string text;
-    decode_text(raw, text);
+    std::string text, enc;
+    bool tie = false;
+    decode_text(raw, text, &enc, &tie);
+    if (enc == "gbk") ++stats_.enc_gbk;
+    else if (enc == "sjis") ++stats_.enc_sjis;
+    else if (enc == "utf16le" || enc == "utf16be") ++stats_.enc_utf16;
+    else if (enc == "fallback") ++stats_.enc_fallback;
+    else ++stats_.enc_utf8;
+    stats_.last_encoding = enc;
+    log_line("text enc: " + enc + (tie ? " (gbk/sjis tie, default gbk)" : "") + " file=" + rel);
     text += '\n';
     const int margin = width_ >= 1400 ? 96 : 64;
     const int maxw = width_ - margin * 2;
@@ -394,6 +595,10 @@ bool GenericEngine::start(const GameSource& src, std::string* err) {
     }
     surface_.reset(width_, height_);
     running_ = true;
+    if (stats_.enc_utf8 + stats_.enc_utf16 + stats_.enc_gbk + stats_.enc_sjis + stats_.enc_fallback > 0)
+        log_line("text enc summary: utf8=" + std::to_string(stats_.enc_utf8) + " utf16=" +
+                 std::to_string(stats_.enc_utf16) + " gbk=" + std::to_string(stats_.enc_gbk) + " sjis=" +
+                 std::to_string(stats_.enc_sjis) + " fallback=" + std::to_string(stats_.enc_fallback));
     log_line("generic: title=" + title_ + " scenes=" + std::to_string(scenes_.size()) + " canvas=" +
              std::to_string(width_) + "x" + std::to_string(height_));
     int img_scenes = 0, vid_scenes = 0;

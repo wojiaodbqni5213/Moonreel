@@ -439,6 +439,18 @@ void CmvsEngine::input(int key, bool down) {
     vm_->press(key, down);
 }
 
+void CmvsEngine::set_pointer(int x, int y) {
+    if (!vm_) return;
+    if (vm_->cvns.used) {
+        // CVNS（PSS0）场景/消息框命中测试以 800x600 原生逻辑坐标比较；输出帧固定 1280x720
+        int lx = (int)((int64_t)x * 800 / 1280);
+        int ly = (int)((int64_t)y * 600 / 720);
+        vm_->set_pointer(lx, ly);
+    } else {
+        vm_->set_pointer(x, y);
+    }
+}
+
 bool CmvsEngine::load_audio(const std::string& name, OggPcm& out) {
     out = OggPcm{};
     if (name.empty()) return false;

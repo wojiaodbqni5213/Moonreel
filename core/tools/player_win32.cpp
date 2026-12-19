@@ -20,8 +20,13 @@
 #include <shellapi.h>
 
 #include "vgemu/artemis_engine.h"
+#include "vgemu/cs2_engine.h"
 #include "vgemu/generic_engine.h"
 #include "vgemu/cmvs_engine.h"
+#include "vgemu/siglus_engine.h"
+#include "vgemu/sys35.h"
+#include "vgemu/sys4.h"
+#include "vgemu/krkrz_engine.h"
 #include "vgemu/engine.h"
 #include "vgemu/krkr_engine.h"
 #include "vgemu/ons_engine.h"
@@ -286,6 +291,68 @@ static KrkrGlyphRaster make_krkr_glyph_raster() {
 #endif
 }
 
+
+// ---------------- KrkrZ（何度目かのはじめまして）字形光栅（GDI glyph outline） ----------------
+static KrkrzEngine::GlyphRaster make_krkrz_engine_glyph_raster() {
+#ifdef _WIN32
+    return [](uint32_t codepoint, int size, KrkrzEngine::Glyph& out) -> bool {
+        HDC hdc = GetDC(nullptr);
+        if (!hdc) return false;
+        LOGFONTW lf{};
+        lf.lfHeight = -size;
+        lf.lfWeight = FW_NORMAL;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        wcscpy_s(lf.lfFaceName, L"Yu Gothic UI");
+        HFONT font = CreateFontIndirectW(&lf);
+        HFONT old = (HFONT)SelectObject(hdc, font);
+        UINT cp = codepoint;
+        wchar_t wc[2] = {0, 0};
+        if (cp < 0x10000) {
+            wc[0] = (wchar_t)cp;
+        } else {
+            cp -= 0x10000;
+            wc[0] = (wchar_t)(0xD800 + (cp >> 10));
+            wc[1] = (wchar_t)(0xDC00 + (cp & 0x3FF));
+        }
+        ABC abc{};
+        if (!GetCharABCWidthsW(hdc, wc[0], wc[0], &abc)) {
+            TEXTMETRICW tm;
+            GetTextMetricsW(hdc, &tm);
+            abc.abcA = 0;
+            abc.abcB = tm.tmAveCharWidth;
+            abc.abcC = 0;
+        }
+        int advance = abc.abcA + abc.abcB + abc.abcC;
+        GLYPHMETRICS gm{};
+        MAT2 mat = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+        DWORD need = GetGlyphOutlineW(hdc, wc[0], GGO_GRAY8_BITMAP, &gm, 0, nullptr, &mat);
+        bool ok = false;
+        if (need > 0 && need < (1u << 24)) {
+            std::vector<uint8_t> buf(need);
+            if (GetGlyphOutlineW(hdc, wc[0], GGO_GRAY8_BITMAP, &gm, need, buf.data(), &mat) != GDI_ERROR) {
+                int bw = (int)((gm.gmBlackBoxX + 3) & ~3);
+                out.width = (int)gm.gmBlackBoxX;
+                out.height = (int)gm.gmBlackBoxY;
+                out.advance = advance;
+                out.alpha.assign((size_t)out.width * out.height, 0);
+                for (int y = 0; y < out.height; ++y)
+                    for (int x = 0; x < out.width; ++x) {
+                        uint8_t v = buf[(size_t)y * bw + x];
+                        out.alpha[(size_t)y * out.width + x] = (uint8_t)(v >= 64 ? 255 : v * 255 / 64);
+                    }
+                ok = true;
+            }
+        }
+        SelectObject(hdc, old);
+        DeleteObject(font);
+        ReleaseDC(nullptr, hdc);
+        return ok;
+    };
+#else
+    return KrkrzEngine::GlyphRaster();
+#endif
+}
+
 // ---------------- 音频输出（waveOut，独立线程 + 环形缓冲，8 块 16ms 轮转） ----------------
 struct AudioOut {
     HWAVEOUT hwo = nullptr;
@@ -519,6 +586,10 @@ void key_action(int action, bool down) {
         else if (auto* a = dynamic_cast<ArtemisEngine*>(p->eng)) a->set_auto_click(down);
         else if (auto* t = dynamic_cast<TyranoEngine*>(p->eng)) t->set_auto_click(down);
         else if (auto* g = dynamic_cast<GenericEngine*>(p->eng)) g->set_auto_click(down);
+        else if (auto* sg = dynamic_cast<SiglusEngine*>(p->eng)) sg->set_auto_click(down);
+        else if (auto* c2 = dynamic_cast<Cs2Engine*>(p->eng)) c2->set_auto_click(down);
+        else if (auto* s35 = dynamic_cast<Sys35Engine*>(p->eng)) s35->set_auto_click(down);
+        else if (auto* s4 = dynamic_cast<Sys4Engine*>(p->eng)) s4->set_auto_click(down);
         return;
     }
     p->eng->input(action, down);
@@ -605,6 +676,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case VK_UP: action = 2; break;
                     case VK_DOWN: action = 3; break;
                     case VK_CONTROL: action = 8; break;  // 按住快进
+                    case VK_F9: action = 9; break;  // Siglus 循环字体
                     default: break;
                 }
                 if (action >= 0 && !(lp & (1 << 30))) p->vm->press(action, true);
@@ -631,6 +703,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case VK_UP: action = 2; break;
                     case VK_DOWN: action = 3; break;
                     case VK_CONTROL: action = 8; break;
+                    case VK_F9: action = 9; break;  // Siglus 循环字体
                     default: break;
                 }
                 if (action >= 0) p->vm->press(action, false);
@@ -686,7 +759,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // 未指定引擎时按指纹自动挑最匹配的（CMVS 优先，其次 ONS/Artemis/Tyrano/Krkr）
     if (engine_id.empty()) {
         // generic 放最后：probe 分数 <=20，只有专用引擎都不认识时才兜底
-        static const char* order[] = {"cmvs", "artemis", "ons", "tyrano", "krkr", "generic"};
+        static const char* order[] = {"cmvs", "artemis", "ons", "tyrano", "krkr", "krkrz", "siglus", "cs2", "sys4", "sys35", "generic"};
         auto best_of = [&](const GameSource& s, int* score_out) -> std::string {
             std::string best_id;
             int best = -1;
@@ -756,6 +829,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     TyranoEngine* tyrano = dynamic_cast<TyranoEngine*>(eng.get());
     KrkrEngine* krkr = dynamic_cast<KrkrEngine*>(eng.get());
     GenericEngine* generic = dynamic_cast<GenericEngine*>(eng.get());
+    SiglusEngine* siglus = dynamic_cast<SiglusEngine*>(eng.get());
+    Cs2Engine* cs2 = dynamic_cast<Cs2Engine*>(eng.get());
+    Sys35Engine* sys35 = dynamic_cast<Sys35Engine*>(eng.get());
+    Sys4Engine* sys4 = dynamic_cast<Sys4Engine*>(eng.get());
+    KrkrzEngine* krkrz = dynamic_cast<KrkrzEngine*>(eng.get());
     if (cmvs) {
         if (!story.empty()) cmvs->set_story_override(story, seed);
         // 真实交互时关闭自动点击/自动选按钮
@@ -767,6 +845,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (tyrano) tyrano->set_glyph_raster(make_unicode_glyph_raster());
     if (krkr) krkr->set_glyph_raster(make_krkr_glyph_raster());
     if (generic) generic->set_glyph_raster(make_unicode_glyph_raster());
+    if (cs2) cs2->set_glyph_raster(make_unicode_glyph_raster());
+    if (sys35) sys35->set_glyph_raster(make_unicode_glyph_raster());
+    if (sys4) sys4->set_glyph_raster(make_unicode_glyph_raster());
+    if (krkrz) krkrz->set_glyph_raster(make_krkrz_engine_glyph_raster());
+    // siglus：Windows 下引擎内置按字体名的 GDI 光栅（换字体生效）；保持默认即可
     std::string err;
     if (!eng->start(src, &err)) {
         std::fprintf(stderr, "start FAIL: %s\n", err.c_str());
@@ -921,6 +1004,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             else if (tyrano) exited = tyrano->exited();
             else if (krkr) exited = krkr->exited();
             else if (generic) exited = generic->exited();
+            else if (siglus) exited = siglus->exited();
+            else if (cs2) exited = cs2->exited();
+            else if (sys35) exited = sys35->exited();
+            else if (sys4) exited = sys4->exited();
+            else if (krkrz) exited = krkrz->exited();
             if (exited) {
                 player.running = false;
                 break;

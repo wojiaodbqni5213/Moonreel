@@ -1,0 +1,315 @@
+// VGEmu — sys35 (AliceSoft System35/39) standalone harness.
+// Build (Git Bash):
+//   export PATH=/g/dev/w64devkit/bin:$PATH
+//   g++ -std=c++17 -O2 -I../../core/include -I../../core/third_party/libwebp/src \
+//       sys35_ain.cpp sys35_ald.cpp sys35_cg.cpp sys35_engine.cpp sys35_vm.cpp \
+//       sys35_vm2.cpp sys35_vm3.cpp harness_sys35.cpp /g/VGEmu/core/build/*.o \
+//       -lgdi32 -lpowrprof -municode -o harness_sys35.exe
+// Usage:
+//   harness_sys35 <game-dir> [--frames=N] [--auto] [--shot=PATH] [--shot-at=N:PATH]
+//                  [--click=N:X:Y] [--log] [--sleep=MS]
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include "vgemu/engine.h"
+#include "vgemu/fsutil.h"
+#include "vgemu/sys35.h"
+
+#ifndef MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#endif
+#include "../third_party/miniz.h"
+
+using namespace vgemu;
+
+#ifdef _WIN32
+static LONG CALLBACK sys35_veh(EXCEPTION_POINTERS* ep) {
+    EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    CONTEXT* c = ep->ContextRecord;
+    HMODULE h = GetModuleHandleW(nullptr);
+    std::fprintf(stderr, "CRASH code=%08lx addr=%p rip=%p base=%p rva=0x%llx rsp=%p\n",
+                 (unsigned long)er->ExceptionCode, er->ExceptionAddress, (void*)c->Rip, (void*)h,
+                 (unsigned long long)((uintptr_t)c->Rip - (uintptr_t)h), (void*)c->Rsp);
+    std::fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// GDI glyph raster (Windows harness only; iOS provides its own CoreText raster)
+// ---------------------------------------------------------------------------
+static SoftGlyphRaster make_unicode_glyph_raster() {
+#ifdef _WIN32
+    struct GdiState {
+        HDC dc = nullptr;
+        HFONT font = nullptr;
+        HBITMAP bmp = nullptr;
+        void* bits = nullptr;
+        int size = -1, w = 0, h = 0;
+    };
+    static GdiState st;
+    return [](uint32_t cp, int size, SoftGlyph& out) -> bool {
+        if (cp == 0 || cp > 0xFFFF) return false;
+        if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
+        if (st.size != size || !st.bmp) {
+            if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
+            if (st.font) { DeleteObject(st.font); st.font = nullptr; }
+            const wchar_t* faces[] = {L"Microsoft YaHei", L"SimHei", L"MS Gothic", L"SimSun"};
+            for (const wchar_t* face : faces) {
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      DEFAULT_PITCH, face);
+                if (st.font) break;
+            }
+            int tm_h = size;
+            if (st.font) {
+                TEXTMETRICW tm{};
+                HGDIOBJ of = SelectObject(st.dc, st.font);
+                GetTextMetricsW(st.dc, &tm);
+                SelectObject(st.dc, of);
+                if (tm.tmHeight > tm_h) tm_h = tm.tmHeight;
+            }
+            st.w = size + 4;
+            st.h = tm_h + 4;
+            BITMAPINFO bi;
+            std::memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = st.w;
+            bi.bmiHeader.biHeight = -st.h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            st.bmp = CreateDIBSection(st.dc, &bi, DIB_RGB_COLORS, &st.bits, nullptr, 0);
+            st.size = size;
+        }
+        if (!st.bmp) return false;
+        wchar_t wc[2] = {(wchar_t)cp, 0};
+        HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
+        HGDIOBJ oldfont = SelectObject(st.dc, st.font);
+        RECT rc = {0, 0, st.w, st.h};
+        HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        FillRect(st.dc, &rc, black);
+        SetBkMode(st.dc, TRANSPARENT);
+        SetTextColor(st.dc, RGB(255, 255, 255));
+        TextOutW(st.dc, 2, 2, wc, 1);
+        GdiFlush();
+        out.width = st.w;
+        out.height = st.h;
+        out.alpha.assign((size_t)st.w * (size_t)st.h, 0);
+        const uint8_t* px = (const uint8_t*)st.bits;
+        for (int i = 0; i < st.w * st.h; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
+        SelectObject(st.dc, oldfont);
+        SelectObject(st.dc, oldbmp);
+        return true;
+    };
+#else
+    (void)0;
+    return SoftGlyphRaster();
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Minimal PNG writer (RGBA8)
+// ---------------------------------------------------------------------------
+static void put32be(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back((uint8_t)(x >> 24)); v.push_back((uint8_t)(x >> 16));
+    v.push_back((uint8_t)(x >> 8)); v.push_back((uint8_t)x);
+}
+static uint32_t crc_chunk(const std::string& type, const std::vector<uint8_t>& data) {
+    uint32_t c = mz_crc32(MZ_CRC32_INIT, (const unsigned char*)type.data(), type.size());
+    if (!data.empty()) c = mz_crc32(c, data.data(), data.size());
+    return c;
+}
+static void png_chunk(std::vector<uint8_t>& out, const char* type, const std::vector<uint8_t>& data) {
+    put32be(out, (uint32_t)data.size());
+    std::string t(type, 4);
+    out.insert(out.end(), t.begin(), t.end());
+    out.insert(out.end(), data.begin(), data.end());
+    put32be(out, crc_chunk(t, data));
+}
+static bool write_png_rgba(const std::string& path, const Frame& f) {
+    if (f.width <= 0 || f.height <= 0) return false;
+    std::vector<uint8_t> raw;
+    raw.reserve((size_t)(f.width * 4 + 1) * f.height);
+    for (int y = 0; y < f.height; y++) {
+        raw.push_back(0);
+        raw.insert(raw.end(), f.rgba.begin() + (size_t)y * f.width * 4, f.rgba.begin() + (size_t)(y + 1) * f.width * 4);
+    }
+    mz_ulong clen = mz_compressBound((mz_ulong)raw.size());
+    std::vector<uint8_t> comp(clen);
+    if (mz_compress(comp.data(), &clen, raw.data(), (mz_ulong)raw.size()) != MZ_OK) return false;
+    comp.resize(clen);
+    std::vector<uint8_t> out;
+    const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    out.insert(out.end(), sig, sig + 8);
+    std::vector<uint8_t> ihdr;
+    put32be(ihdr, (uint32_t)f.width); put32be(ihdr, (uint32_t)f.height);
+    ihdr.push_back(8); ihdr.push_back(6); ihdr.push_back(0); ihdr.push_back(0); ihdr.push_back(0);
+    png_chunk(out, "IHDR", ihdr);
+    png_chunk(out, "IDAT", comp);
+    png_chunk(out, "IEND", {});
+    FILE* fp = open_file_utf8(path, "wb");
+    if (!fp) return false;
+    bool ok = fwrite(out.data(), 1, out.size(), fp) == out.size();
+    fclose(fp);
+    return ok;
+}
+
+static void print_stats(Sys35Engine& e) {
+    const Sys35Stats& s = e.stats();
+    std::printf("[sys35] variant=%s page=%d idx=0x%x cmds=%lld texts=%lld cg=%lld fail=%lld unknown=%lld waits=%lld size=%dx%d title=\"%s\"\n",
+                s.variant.c_str(), s.page, s.index, s.cmds, s.texts, s.cg_loads, s.cg_fail, s.unknown, s.waits,
+                s.width, s.height, e.title().c_str());
+    std::printf("[sys35] entries sco=%d cg=%d wav=%d bgm=%d data=%d ain(vars=%d msgs=%d dlls=%d fnc=%d)\n",
+                s.sco_pages, s.cg_entries, s.wav_entries, s.bgm_entries, s.data_entries,
+                s.ain_vars, s.ain_msgs, s.ain_dlls, s.ain_fnc);
+    if (!s.last_text.empty()) std::printf("[sys35] last_text: %s\n", s.last_text.c_str());
+}
+
+int main(int argc, char** argv) {
+    std::vector<std::string> wargs;
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    {
+        int wargc = 0;
+        LPWSTR* wv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wv) {
+            for (int i = 0; i < wargc; i++) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, wv[i], -1, nullptr, 0, nullptr, nullptr);
+                std::string s8(n > 0 ? n - 1 : 0, '\0');
+                if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wv[i], -1, &s8[0], n, nullptr, nullptr);
+                wargs.push_back(s8);
+            }
+            LocalFree(wv);
+        }
+    }
+    if (!wargs.empty()) { argc = (int)wargs.size(); argv = nullptr; }
+#else
+    for (int i = 0; i < argc; i++) wargs.push_back(argv[i]);
+#endif
+    if (const char* envargs = std::getenv("VG_ARGS")) {
+        if (*envargs) {
+            wargs.clear();
+            std::string all = envargs, cur;
+            for (char ch : all) {
+                if (ch == '|') { if (!cur.empty()) wargs.push_back(cur); cur.clear(); }
+                else cur.push_back(ch);
+            }
+            if (!cur.empty()) wargs.push_back(cur);
+            argc = (int)wargs.size();
+        }
+    }
+    auto arg = [&](int i) -> std::string { return (i >= 0 && i < (int)wargs.size()) ? wargs[i] : std::string(); };
+    if (argc < 2) {
+        std::printf("usage: %s <game-dir> [--frames=N] [--auto] [--shot=PATH] [--shot-at=N:PATH] [--click=N:X:Y] [--log] [--sleep=MS]\n", argv[0]);
+        return 2;
+    }
+    setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef _WIN32
+    AddVectoredExceptionHandler(1, sys35_veh);
+#endif
+    std::string dir = arg(1);
+    int frames = 300;
+    bool autoclk = false, log = false, probe_only = false;
+    int sleep_ms = 16;
+    std::string shot_path;
+    std::vector<std::pair<int, std::string>> shot_at;
+    struct Click { int frame, x, y; };
+    std::vector<Click> clicks;
+    for (int i = 2; i < argc; i++) {
+        std::string a = arg(i);
+        if (a.rfind("--frames=", 0) == 0) frames = atoi(a.c_str() + 9);
+        else if (a == "--auto") autoclk = true;
+        else if (a == "--probe") probe_only = true;
+        else if (a == "--log") log = true;
+        else if (a.rfind("--sleep=", 0) == 0) sleep_ms = atoi(a.c_str() + 8);
+        else if (a.rfind("--shot=", 0) == 0) shot_path = a.substr(7);
+        else if (a.rfind("--shot-at=", 0) == 0) {
+            std::string v = a.substr(10);
+            size_t c = v.find(':');
+            if (c != std::string::npos) shot_at.emplace_back(atoi(v.substr(0, c).c_str()), v.substr(c + 1));
+        } else if (a.rfind("--click=", 0) == 0) {
+            int f = 0, x = 0, y = 0;
+            if (sscanf(a.c_str() + 8, "%d:%d:%d", &f, &x, &y) == 3) clicks.push_back({f, x, y});
+        }
+    }
+    if (std::getenv("VG_AUTO")) autoclk = true;
+    if (std::getenv("VG_FRAMES")) frames = std::atoi(std::getenv("VG_FRAMES"));
+    GameSource src = make_dir_source(dir);
+    Sys35Engine engine;
+    int probe = engine.probe(src);
+    std::printf("[sys35] probe=%d dir=%s\n", probe, dir.c_str());
+    if (probe_only || probe <= 0) {
+        std::printf("[sys35] probe=%d %s\n", probe, probe > 0 ? "(sys35 candidate)" : "(not sys35)");
+        return 0;
+    }
+    engine.set_log_enabled(log);
+    engine.set_glyph_raster(make_unicode_glyph_raster());
+    engine.set_auto_click(autoclk);
+    std::string err;
+    if (!engine.start(src, &err)) {
+        std::printf("[sys35] START FAIL: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("[sys35] START OK variant=%s\n", engine.stats().variant.c_str());
+    engine.set_auto_click(autoclk);
+
+    Frame frame;
+    AudioChunk audio;
+    bool have_frame = false;
+    int distinct = 0;
+    uint64_t last_hash = 0;
+    int nonblack_frames = 0;
+    for (int f = 0; f < frames && !engine.exited(); f++) {
+        for (auto& c : clicks) {
+            if (c.frame == f) {
+                engine.set_pointer(c.x, c.y);
+                engine.input(0, true);
+            }
+        }
+        bool ok = engine.step(frame, audio);
+        if (ok) {
+            have_frame = true;
+            uint64_t h = 1469598103934665603ull;
+            size_t n = 0;
+            for (size_t i = 0; i < frame.rgba.size(); i += 37) { h ^= frame.rgba[i]; h *= 1099511628211ull; n++; }
+            if (h != last_hash) { distinct++; last_hash = h; }
+            int nonblack = 0;
+            for (size_t i = 0; i < frame.rgba.size(); i += 4 * 101) if (frame.rgba[i] || frame.rgba[i + 1] || frame.rgba[i + 2]) nonblack++;
+            if (nonblack > 0) nonblack_frames++;
+            for (auto& s : shot_at) if (s.first == f) {
+                if (write_png_rgba(s.second, frame)) std::printf("[sys35] shot frame %d -> %s\n", f, s.second.c_str());
+            }
+        }
+        for (auto& c : clicks) if (c.frame == f) engine.input(0, false);
+        if ((f % 60) == 0) print_stats(engine);
+        if (sleep_ms > 0) {
+#ifdef _WIN32
+            Sleep((DWORD)sleep_ms);
+#else
+            usleep(sleep_ms * 1000);
+#endif
+        }
+    }
+    if (have_frame && !shot_path.empty()) {
+        if (write_png_rgba(shot_path, frame)) std::printf("[sys35] shot -> %s\n", shot_path.c_str());
+    }
+    print_stats(engine);
+    if (std::getenv("VG_SYS35_HIST")) std::printf("[sys35] lastcmds: %s\n", engine.debug_history(120).c_str());
+    std::printf("[sys35] frames=%d distinct=%d nonblack_frames=%d exited=%d\n", frames, distinct, nonblack_frames, engine.exited() ? 1 : 0);
+    if (!engine.last_error().empty()) std::printf("[sys35] last_error: %s\n", engine.last_error().c_str());
+    if (log) {
+        const std::string& lg = engine.log();
+        size_t start = lg.size() > 20000 ? lg.size() - 20000 : 0;
+        std::printf("---- log tail ----\n%s\n---- end log ----\n", lg.c_str() + start);
+    }
+    return !have_frame ? 1 : 0;
+}

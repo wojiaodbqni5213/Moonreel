@@ -1,0 +1,2190 @@
+// VGEmu core — System4 AI2 bytecode VM (heap/pages/arrays/structs/instructions)
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <thread>
+#include <cstdio>
+#include <cstdlib>
+
+#include "vgemu/fsutil.h"
+#include "vgemu/sys4_internal.h"
+
+namespace vgemu {
+namespace sys4 {
+
+Vm::Vm() {
+    std::memset(key_state, 0, sizeof(key_state));
+    std::memset(key_pressed, 0, sizeof(key_pressed));
+    hs.reset(new HllState());
+}
+Vm::~Vm() = default;
+
+const std::string& Vm::str(int32_t slot) {
+    static const std::string empty;
+    if (slot < 0 || slot >= (int32_t)heap.size() || !heap[slot].str) return empty;
+    return heap[slot].str->s;
+}
+
+int32_t Vm::alloc_slot(uint8_t type) {
+    if (!free_slots.empty()) {
+        int32_t s = free_slots.back();
+        free_slots.pop_back();
+        heap[s].type = type;
+        heap[s].page.reset();
+        heap[s].str.reset();
+        return s;
+    }
+    heap.emplace_back();
+    heap.back().type = type;
+    return (int32_t)heap.size() - 1;
+}
+
+int32_t Vm::new_string_slot(const std::string& raw) {
+    int32_t s = alloc_slot(2);
+    heap[s].str = std::make_shared<StrObj>();
+    heap[s].str->s = raw;
+    return s;
+}
+
+void Vm::set_str(int32_t slot, const std::string& raw) {
+    if (slot < 0 || slot >= (int32_t)heap.size()) return;
+    heap[slot].type = 2;
+    if (heap[slot].str && heap[slot].str.use_count() == 1)
+        heap[slot].str->s = raw;
+    else {
+        heap[slot].str = std::make_shared<StrObj>();
+        heap[slot].str->s = raw;
+    }
+}
+
+int32_t Vm::local_slot() { return call_stack.empty() ? -1 : call_stack.back().page_slot; }
+int32_t Vm::struct_slot() { return call_stack.empty() ? -1 : call_stack.back().struct_page; }
+Page* Vm::local_page() {
+    Page* p = page(local_slot());
+    if (!p) {
+        // defensive: create a dummy page so the VM never dereferences null
+        static std::shared_ptr<Page> dummy;
+        if (!dummy) {
+            dummy = std::make_shared<Page>();
+            dummy->kind = 1;
+            dummy->v.assign(256, 0);
+        }
+        return dummy.get();
+    }
+    return p;
+}
+Page* Vm::struct_page() {
+    Page* p = page(struct_slot());
+    return p;
+}
+
+int32_t* Vm::pop_var() {
+    int32_t var = pop();
+    int32_t slot = pop();
+    Page* p = page(slot);
+    if (!p || var < 0 || var >= (int32_t)p->v.size()) {
+        static int32_t dummy = 0;
+        return &dummy;
+    }
+    return &p->v[var];
+}
+
+int32_t Vm::array_elem_type(int32_t t) {
+    switch (t) {
+        case T_ARRAY_INT: return T_INT;
+        case T_ARRAY_FLOAT: return T_FLOAT;
+        case T_ARRAY_STRING: return T_STRING;
+        case T_ARRAY_STRUCT: return T_STRUCT;
+        case T_ARRAY_FUNC_TYPE: return T_FUNC_TYPE;
+        case T_ARRAY_BOOL: return T_BOOL;
+        case T_ARRAY_LONG_INT: return T_LONG_INT;
+        case T_ARRAY_DELEGATE: return T_DELEGATE;
+        case T_ARRAY: return T_INT;
+        default: return t;
+    }
+}
+
+int32_t Vm::variable_type(Page* p, int var, int32_t* struct_type) {
+    if (!p) return T_VOID;
+    switch (p->kind) {
+        case 0: {
+            if (var < 0 || var >= (int32_t)ain.globals.size()) return T_VOID;
+            const Type& t = ain.globals[var].type;
+            if (struct_type) *struct_type = t.struc;
+            return t.data;
+        }
+        case 1: {
+            if (p->index < 0 || p->index >= (int32_t)ain.funcs.size()) return T_VOID;
+            const auto& vars = ain.funcs[p->index].vars;
+            if (var < 0 || var >= (int32_t)vars.size()) return T_VOID;
+            if (struct_type) *struct_type = vars[var].type.struc;
+            return vars[var].type.data;
+        }
+        case 2: {
+            if (p->index < 0 || p->index >= (int32_t)ain.structs.size()) return T_VOID;
+            const auto& ms = ain.structs[p->index].members;
+            if (var < 0 || var >= (int32_t)ms.size()) return T_VOID;
+            if (struct_type) *struct_type = ms[var].type.struc;
+            return ms[var].type.data;
+        }
+        case 3:
+            if (struct_type) *struct_type = p->struct_type;
+            return p->rank > 1 ? p->a_type : array_elem_type(p->a_type);
+        default:
+            return T_VOID;
+    }
+}
+
+int32_t Vm::variable_initval(int32_t type) {
+    switch (type) {
+        case T_STRING:
+            return new_string_slot(std::string());
+        case T_STRUCT:
+        case T_REF_INT:
+        case T_REF_FLOAT:
+        case T_REF_STRING:
+        case T_REF_STRUCT:
+        case T_REF_ARRAY:
+        case T_REF_BOOL:
+        case T_REF_LONG_INT:
+        case T_REF_DELEGATE:
+        case T_REF_FUNC_TYPE:
+            return -1;
+        case T_DELEGATE:
+        case T_ARRAY_INT:
+        case T_ARRAY_FLOAT:
+        case T_ARRAY_STRING:
+        case T_ARRAY_STRUCT:
+        case T_ARRAY_BOOL:
+        case T_ARRAY_LONG_INT:
+        case T_ARRAY_DELEGATE:
+        case T_ARRAY_FUNC_TYPE:
+        case T_ARRAY:
+        case T_OPTION:
+        case T_IFACE:
+            return alloc_slot(1);  // slot with null page = empty array/delegate
+        default:
+            return 0;
+    }
+}
+
+std::shared_ptr<Page> Vm::copy_page_rec(const std::shared_ptr<Page>& src,
+                                        std::unordered_map<const Page*, std::shared_ptr<Page>>& memo) {
+    if (!src) return nullptr;
+    auto mit = memo.find(src.get());
+    if (mit != memo.end()) return mit->second;
+    auto dst = std::make_shared<Page>();
+    dst->kind = src->kind;
+    dst->index = src->index;
+    dst->a_type = src->a_type;
+    dst->struct_type = src->struct_type;
+    dst->rank = src->rank;
+    dst->struct_ptr = src->struct_ptr;
+    dst->v.resize(src->v.size());
+    memo[src.get()] = dst;
+    for (size_t i = 0; i < src->v.size(); i++) {
+        int32_t t = variable_type(src.get(), (int)i);
+        if (t == T_STRING) {
+            int32_t sv = src->v[i];
+            dst->v[i] = new_string_slot(sv >= 0 && sv < (int32_t)heap.size() && heap[sv].str ? heap[sv].str->s : std::string());
+        } else if (t == T_STRUCT || t == T_DELEGATE || is_array_type(t)) {
+            int32_t cv = src->v[i];
+            if (cv >= 0 && cv < (int32_t)heap.size()) {
+                auto child = heap[cv].page;
+                if (child) {
+                    auto copied = copy_page_rec(child, memo);
+                    dst->v[i] = new_page_slot(copied);
+                } else {
+                    dst->v[i] = alloc_slot(1);
+                }
+            } else {
+                dst->v[i] = cv;  // -1 etc.
+            }
+        } else {
+            dst->v[i] = src->v[i];
+        }
+    }
+    memo.erase(src.get());
+    return dst;
+}
+
+std::shared_ptr<Page> Vm::copy_page(const std::shared_ptr<Page>& src) {
+    if (!src) return nullptr;
+    std::unordered_map<const Page*, std::shared_ptr<Page>> memo;
+    return copy_page_rec(src, memo);
+}
+
+int32_t Vm::copy_page_slot(int32_t slot) {
+    Page* p = page(slot);
+    if (!p) return alloc_slot(1);
+    return new_page_slot(copy_page(heap[slot].page));
+}
+
+int32_t Vm::vm_copy(int32_t val, int32_t type) {
+    switch (type) {
+        case T_STRING:
+            return new_string_slot(val >= 0 && val < (int32_t)heap.size() && heap[val].str ? heap[val].str->s : std::string());
+        case T_STRUCT:
+        case T_DELEGATE:
+        case T_ARRAY_INT:
+        case T_ARRAY_FLOAT:
+        case T_ARRAY_STRING:
+        case T_ARRAY_STRUCT:
+        case T_ARRAY_BOOL:
+        case T_ARRAY_LONG_INT:
+        case T_ARRAY_DELEGATE:
+        case T_ARRAY_FUNC_TYPE:
+        case T_ARRAY:
+            return copy_page_slot(val);
+        default:
+            return val;
+    }
+}
+
+// ---------------------------------------------------------------- structs
+int32_t Vm::alloc_struct(int32_t struct_no) {
+    if (struct_no < 0 || struct_no >= (int32_t)ain.structs.size()) return -1;
+    const StructDef& s = ain.structs[struct_no];
+    auto p = std::make_shared<Page>();
+    p->kind = 2;
+    p->index = struct_no;
+    p->v.resize(s.members.size());
+    for (size_t i = 0; i < s.members.size(); i++) {
+        if (s.members[i].type.data == T_STRUCT) {
+            int32_t inner = alloc_struct(s.members[i].type.struc);
+            p->v[i] = inner;
+        } else {
+            p->v[i] = variable_initval(s.members[i].type.data);
+        }
+    }
+    return new_page_slot(p);
+}
+
+void Vm::init_struct(int32_t struct_no, int32_t slot) {
+    if (struct_no < 0 || struct_no >= (int32_t)ain.structs.size()) return;
+    gc_pinned.push_back(slot);
+    Page* p = page(slot);
+    if (!p) return;
+    const StructDef& s = ain.structs[struct_no];
+    for (size_t i = 0; i < s.members.size(); i++) {
+        if (s.members[i].type.data == T_STRUCT && i < p->v.size()) init_struct(s.members[i].type.struc, p->v[i]);
+    }
+    if (s.ctor >= 0) {
+        int64_t saved = ip;
+        push(slot);
+        vm_call(s.ctor, slot);
+        ip = saved;
+    }
+    gc_pinned.pop_back();
+}
+
+int32_t Vm::create_struct(int32_t struct_no) {
+    int32_t slot = alloc_struct(struct_no);
+    gc_pinned.push_back(slot);
+    init_struct(struct_no, slot);
+    gc_pinned.pop_back();
+    return slot;
+}
+
+void Vm::destroy_page_slot(int32_t slot) {
+    if (slot <= 0 || slot >= (int32_t)heap.size()) return;
+    heap[slot].page.reset();
+    heap[slot].str.reset();
+    heap[slot].type = 0;
+    free_slots.push_back(slot);
+}
+
+// ---------------------------------------------------------------- arrays
+std::shared_ptr<Page> Vm::do_alloc_array(int rank, const int32_t* dims, int32_t data_type, int32_t struct_type,
+                                         bool init_structs) {
+    if (rank < 1) return nullptr;
+    int32_t elem_t = array_elem_type(data_type);
+    int32_t n = std::max(0, dims[0]);
+    auto p = std::make_shared<Page>();
+    p->kind = 3;
+    p->a_type = data_type;
+    p->struct_type = struct_type;
+    p->rank = rank;
+    p->v.resize((size_t)n);
+    for (int32_t i = 0; i < n; i++) {
+        if (rank == 1) {
+            if (elem_t == T_STRUCT && init_structs)
+                p->v[i] = create_struct(struct_type);
+            else
+                p->v[i] = variable_initval(elem_t);
+        } else {
+            auto child = do_alloc_array(rank - 1, dims + 1, data_type, struct_type, init_structs);
+            p->v[i] = new_page_slot(child);
+        }
+    }
+    return p;
+}
+
+std::shared_ptr<Page> Vm::do_realloc_array(std::shared_ptr<Page> src, int rank, const int32_t* dims,
+                                           int32_t data_type, int32_t struct_type, bool init_structs) {
+    if (!src) return do_alloc_array(rank, dims, data_type, struct_type, init_structs);
+    if (src->kind != 3) return src;
+    int32_t n = std::max(0, dims[0]);
+    int32_t elem_t = array_elem_type(data_type);
+    if (n == (int32_t)src->v.size()) return src;
+    if (n < (int32_t)src->v.size()) {
+        src->v.resize((size_t)n);
+        return src;
+    }
+    size_t old = src->v.size();
+    src->v.resize((size_t)n);
+    for (size_t i = old; i < (size_t)n; i++) {
+        if (rank == 1) {
+            if (elem_t == T_STRUCT && init_structs)
+                src->v[i] = create_struct(struct_type);
+            else
+                src->v[i] = variable_initval(elem_t);
+        } else {
+            auto child = do_alloc_array(rank - 1, dims + 1, data_type, struct_type, init_structs);
+            src->v[i] = new_page_slot(child);
+        }
+    }
+    return src;
+}
+
+int32_t Vm::numof(Page* p, int rank) {
+    if (!p || p->kind != 3 || rank < 1 || rank > p->rank) return 0;
+    if (rank == 1) return (int32_t)p->v.size();
+    if (p->v.empty()) return 0;
+    return numof(page(p->v[0]), rank - 1);
+}
+
+void Vm::arr_copy(Page* dst, int dst_i, Page* src, int src_i, int n) {
+    if (!dst || !src || n <= 0) return;
+    if (dst->kind != 3 || src->kind != 3) return;
+    int32_t et = array_elem_type(dst->a_type);
+    for (int k = 0; k < n; k++) {
+        int di = dst_i + k, si = src_i + k;
+        if (di < 0 || di >= (int32_t)dst->v.size() || si < 0 || si >= (int32_t)src->v.size()) break;
+        dst->v[di] = vm_copy(src->v[si], et);
+    }
+}
+
+int Vm::arr_fill(Page* dst, int dst_i, int n, int32_t val) {
+    if (!dst || dst->kind != 3) return 0;
+    if (dst_i < 0) {
+        n += dst_i;
+        dst_i = 0;
+    }
+    if (dst_i >= (int32_t)dst->v.size()) return 0;
+    if (dst_i + n > (int32_t)dst->v.size()) n = (int32_t)dst->v.size() - dst_i;
+    int32_t et = array_elem_type(dst->a_type);
+    for (int k = 0; k < n; k++) dst->v[dst_i + k] = vm_copy(val, et);
+    return n;
+}
+
+std::shared_ptr<Page> Vm::arr_pushback(std::shared_ptr<Page> dst, int32_t val, int32_t data_type, int32_t struct_type) {
+    if (!dst) {
+        int32_t d[1] = {1};
+        dst = do_alloc_array(1, d, data_type, struct_type, false);
+    }
+    if (dst->kind != 3) return dst;
+    int32_t et = array_elem_type(data_type);
+    dst->v.push_back(vm_copy(val, et));
+    return dst;
+}
+
+std::shared_ptr<Page> Vm::arr_popback(std::shared_ptr<Page> dst) {
+    if (dst && dst->kind == 3 && !dst->v.empty()) dst->v.pop_back();
+    return dst;
+}
+
+std::shared_ptr<Page> Vm::arr_erase(std::shared_ptr<Page> pg, int i, bool& ok) {
+    ok = false;
+    if (!pg || pg->kind != 3) return pg;
+    if (i < 0 || i >= (int32_t)pg->v.size()) return pg;
+    pg->v.erase(pg->v.begin() + i);
+    ok = true;
+    return pg;
+}
+
+std::shared_ptr<Page> Vm::arr_insert(std::shared_ptr<Page> pg, int i, int32_t val, int32_t data_type, int32_t struct_type) {
+    if (!pg) return arr_pushback(nullptr, val, data_type, struct_type);
+    if (pg->kind != 3) return pg;
+    if (i < 0) i = 0;
+    if (i > (int32_t)pg->v.size()) i = (int32_t)pg->v.size();
+    int32_t et = array_elem_type(data_type);
+    pg->v.insert(pg->v.begin() + i, vm_copy(val, et));
+    return pg;
+}
+
+void Vm::arr_sort(Page* pg, int compare_fno) {
+    (void)compare_fno;
+    if (!pg || pg->kind != 3) return;
+    int32_t et = array_elem_type(pg->a_type);
+    if (et == T_INT || et == T_BOOL || et == T_LONG_INT)
+        std::sort(pg->v.begin(), pg->v.end());
+    else if (et == T_FLOAT)
+        std::sort(pg->v.begin(), pg->v.end(), [](int32_t a, int32_t b) { return bits_to_float(a) < bits_to_float(b); });
+    else if (et == T_STRING)
+        std::sort(pg->v.begin(), pg->v.end(), [this](int32_t a, int32_t b) { return str(a) < str(b); });
+}
+
+void Vm::arr_sort_mem(Page* pg, int member_no) {
+    (void)member_no;
+    if (!pg || pg->kind != 3) return;
+    if (array_elem_type(pg->a_type) == T_STRUCT) {
+        std::sort(pg->v.begin(), pg->v.end(), [this, member_no](int32_t a, int32_t b) {
+            Page* pa = page(a);
+            Page* pb = page(b);
+            if (!pa || !pb) return false;
+            int32_t ta = variable_type(pa, member_no);
+            if (ta == T_STRING) return str(pa->v[member_no]) < str(pb->v[member_no]);
+            return pa->v[member_no] < pb->v[member_no];
+        });
+    }
+}
+
+int Vm::arr_find(Page* pg, int start, int end, int32_t val, int compare_fno) {
+    (void)compare_fno;
+    if (!pg || pg->kind != 3) return -1;
+    int n = (int)pg->v.size();
+    if (start < 0) start = 0;
+    if (end < 0 || end > n) end = n;
+    int32_t et = array_elem_type(pg->a_type);
+    for (int i = start; i < end; i++) {
+        if (et == T_STRING) {
+            if (str(pg->v[i]) == str(val)) return i;
+        } else if (pg->v[i] == val) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void Vm::arr_reverse(Page* pg) {
+    if (pg && pg->kind == 3) std::reverse(pg->v.begin(), pg->v.end());
+}
+
+int32_t Vm::delegate_new(int32_t obj, int32_t fun) {
+    auto p = std::make_shared<Page>();
+    p->kind = 4;
+    p->v = {obj, fun, 0};
+    return new_page_slot(p);
+}
+
+// ---------------------------------------------------------------- execution
+int32_t Vm::function_call(int fno, int64_t return_addr) {
+    if (fno < 0 || fno >= (int32_t)ain.funcs.size()) return -1;
+    const Function& f = ain.funcs[fno];
+    auto p = std::make_shared<Page>();
+    p->kind = 1;
+    p->index = fno;
+    p->struct_ptr = -1;
+    p->v.resize(f.nr_vars);
+    for (int i = f.nr_args; i < f.nr_vars; i++) p->v[i] = variable_initval(i < (int)f.vars.size() ? f.vars[i].type.data : T_INT);
+    int32_t slot = new_page_slot(p);
+    CallFrame fr;
+    fr.fno = fno;
+    fr.return_addr = return_addr;
+    fr.page_slot = slot;
+    fr.struct_page = -1;
+    fr.call_addr = (uint32_t)ip;
+    call_stack.push_back(fr);
+    // pop arguments (last first)
+    for (int i = f.nr_args - 1; i >= 0; i--) {
+        if (stack.empty()) break;
+        p->v[i] = pop();
+    }
+    ip = f.address;
+    return slot;
+}
+
+void Vm::function_return() {
+    if (call_stack.empty()) {
+        ip = -1;
+        return;
+    }
+    CallFrame fr = call_stack.back();
+    call_stack.pop_back();
+    ip = fr.return_addr;
+}
+
+void Vm::vm_call(int fno, int32_t struct_slot_) {
+    if (fno < 0 || fno >= (int32_t)ain.funcs.size()) return;
+    size_t base = call_stack.size();
+    if (struct_slot_ < 0) {
+        function_call(fno, -1);
+    } else {
+        push(struct_slot_);
+        int32_t slot = function_call(fno, -1);
+        int32_t sp = pop();
+        if (slot >= 0 && !call_stack.empty()) {
+            call_stack.back().struct_page = sp;
+            Page* p = page(slot);
+            if (p) p->struct_ptr = sp;
+        }
+    }
+    while (!halted && ip >= 0 && call_stack.size() > base) {
+        if (!step_one()) break;
+    }
+}
+
+// Helper: read instruction argument
+static inline int32_t arg_at(const std::vector<uint8_t>& code, int64_t ip, int n) {
+    int32_t v = 0;
+    size_t off = (size_t)ip + 2 + (size_t)n * 4;
+    if (off + 4 <= code.size()) std::memcpy(&v, code.data() + off, 4);
+    return v;
+}
+
+bool Vm::step_one() {
+    if (halted || ip < 0) return false;
+    if (ip + 2 > (int64_t)ain.code.size()) {
+        halted = true;
+        last_error = "instruction pointer out of code";
+        return false;
+    }
+    uint16_t op = 0;
+    std::memcpy(&op, ain.code.data() + ip, 2);
+    execute_op(op);
+    insn_count++;
+    if ((insn_count & 0x1fff) == 0 && heap.size() > 65536 && call_stack.size() < 200) gc();
+    if (insn_limit > 0 && insn_count >= insn_limit) {
+        halted = true;
+        last_error = "instruction limit reached";
+    }
+    return !halted && ip >= 0;
+}
+
+void Vm::gc() {
+    size_t n = heap.size();
+    if (n < 1024) return;
+    std::vector<uint8_t> mark(n, 0);
+    std::vector<int32_t> work;
+    auto push_slot = [&](int32_t s) {
+        if (s > 0 && s < (int32_t)n && !mark[s]) {
+            mark[s] = 1;
+            work.push_back(s);
+        }
+    };
+    push_slot(0);
+    for (int32_t s : gc_pinned) push_slot(s);
+    for (const auto& fr : call_stack) {
+        push_slot(fr.page_slot);
+        push_slot(fr.struct_page);
+    }
+    for (int32_t v : stack) push_slot(v);
+    while (!work.empty()) {
+        int32_t s = work.back();
+        work.pop_back();
+        HeapSlot& h = heap[s];
+        if (h.type != 1 || !h.page) continue;
+        Page* p = h.page.get();
+        if (p->kind == 4) {
+            for (int32_t v : p->v) push_slot(v);
+            continue;
+        }
+        if (p->struct_ptr >= 0) push_slot(p->struct_ptr);
+        for (int i = 0; i < (int32_t)p->v.size(); i++) {
+            int32_t t = variable_type(p, i);
+            if (is_heap_ptr_type(t)) push_slot(p->v[i]);
+        }
+    }
+    size_t freed = 0;
+    for (size_t s = 1; s < n; s++) {
+        if (!mark[s] && heap[s].type != 0) {
+            heap[s].page.reset();
+            heap[s].str.reset();
+            heap[s].type = 0;
+            free_slots.push_back((int32_t)s);
+            freed++;
+        }
+    }
+    (void)freed;
+}
+
+std::string Vm::dump_var_info() {
+    std::string s = "frames=[";
+    for (int i = (int)call_stack.size() - 1; i >= 0 && i >= (int)call_stack.size() - 8; i--) {
+        const CallFrame& fr = call_stack[i];
+        s += (fr.fno >= 0 && fr.fno < (int32_t)ain.funcs.size() ? ain.funcs[fr.fno].name : "?");
+        s += "(page=" + std::to_string(fr.page_slot) + ",this=" + std::to_string(fr.struct_page) + ") ";
+    }
+    s += "] sp=" + std::to_string(stack.size());
+    return s;
+}
+
+std::string Vm::cur_func_name() {
+    if (call_stack.empty()) return "<none>";
+    int fno = call_stack.back().fno;
+    if (fno >= 0 && fno < (int32_t)ain.funcs.size()) return ain.funcs[fno].name;
+    return "<bad>";
+}
+
+void Vm::hll_default_return(int32_t type) {
+    hret_type = type;
+    hret_set = true;
+    switch (type) {
+        case T_VOID: hret_set = false; break;
+        case T_STRING: hret_str = std::string(); break;
+        case T_STRUCT:
+        case T_ARRAY_INT:
+        case T_ARRAY_FLOAT:
+        case T_ARRAY_STRING:
+        case T_ARRAY_STRUCT:
+        case T_ARRAY_BOOL:
+        case T_ARRAY_LONG_INT:
+        case T_ARRAY_DELEGATE:
+        case T_ARRAY_FUNC_TYPE:
+        case T_DELEGATE:
+        case T_ARRAY:
+            hret_slot = alloc_slot(1);
+            break;
+        default:
+            hret_raw = 0;
+            break;
+    }
+}
+
+void Vm::hll_call(int32_t libno, int32_t fno) {
+    if (libno < 0 || libno >= (int32_t)ain.libs.size()) return;
+    HllLib& lib = ain.libs[libno];
+    if (fno < 0 || fno >= (int32_t)lib.funcs.size()) return;
+    HllFunc& f = lib.funcs[fno];
+
+    hargs.clear();
+    hargs.resize(f.args.size());
+    for (int i = (int)f.args.size() - 1; i >= 0; i--) {
+        HArg& a = hargs[i];
+        a.type = f.args[i].type.data;
+        switch (a.type) {
+            case T_REF_INT:
+            case T_REF_LONG_INT:
+            case T_REF_BOOL:
+            case T_REF_FLOAT: {
+                int32_t var = pop();
+                int32_t pg = pop();
+                a.ref_page = pg;
+                a.ref_var = var;
+                a.raw = 0;
+                break;
+            }
+            case T_STRING:
+            case T_REF_STRING:
+            case T_STRUCT:
+            case T_REF_STRUCT:
+            case T_ARRAY_INT:
+            case T_ARRAY_FLOAT:
+            case T_ARRAY_STRING:
+            case T_ARRAY_STRUCT:
+            case T_ARRAY_BOOL:
+            case T_ARRAY_LONG_INT:
+            case T_ARRAY_DELEGATE:
+            case T_ARRAY_FUNC_TYPE:
+            case T_REF_ARRAY_INT:
+            case T_REF_ARRAY_FLOAT:
+            case T_REF_ARRAY_STRING:
+            case T_REF_ARRAY_STRUCT:
+            case T_REF_ARRAY:
+            case T_DELEGATE:
+            case T_REF_DELEGATE:
+            case T_ARRAY:
+                a.raw = pop();
+                break;
+            default:
+                a.raw = pop();
+                break;
+        }
+    }
+
+    hret_type = 0;
+    hret_set = false;
+    hret_raw = 0;
+    hret_str.clear();
+    hret_slot = -1;
+
+    bool trace_noise = f.name == "KEY_GetState" || f.name == "Key_IsDown" || f.name == "Joystick_IsKeyDown" ||
+                       f.name == "Joystick_ClearCaptureFlag" || f.name == "SYSTEM_SetReadMessageSkipping" ||
+                       f.name == "Mouse_GetWheel" || f.name == "TRANS_Update" || f.name == "Update" || f.name == "Mouse_GetPos" ||
+                       f.name == "Mouse_ClearWheel";
+    if (trace_hll && !trace_noise) {
+        std::string line = lib.name + "." + f.name + "(";
+        for (size_t i = 0; i < hargs.size(); i++) {
+            if (i) line += ", ";
+            const HArg& a = hargs[i];
+            switch (a.type) {
+                case T_STRING:
+                case T_REF_STRING: {
+                    std::string u = sys4_to_utf8(str(a.raw), encoding);
+                    if (u.size() > 40) u = u.substr(0, 40) + "...";
+                    line += "\"" + u + "\"";
+                    break;
+                }
+                case T_REF_INT:
+                case T_REF_BOOL:
+                case T_REF_LONG_INT:
+                    line += "&" + std::to_string(a.ref_var) + ":" + std::to_string(page(a.ref_page) && a.ref_var < (int)page(a.ref_page)->v.size() ? page(a.ref_page)->v[a.ref_var] : 0);
+                    break;
+                case T_REF_FLOAT:
+                    line += "&" + std::to_string(a.ref_var) + ":" + std::to_string(page(a.ref_page) && a.ref_var < (int)page(a.ref_page)->v.size() ? bits_to_float(page(a.ref_page)->v[a.ref_var]) : 0.0f);
+                    break;
+                case T_FLOAT:
+                    line += std::to_string(bits_to_float(a.raw));
+                    break;
+                case T_STRUCT:
+                case T_REF_STRUCT:
+                case T_ARRAY_INT:
+                case T_ARRAY_FLOAT:
+                case T_ARRAY_STRING:
+                case T_ARRAY_STRUCT:
+                case T_ARRAY_BOOL:
+                case T_ARRAY_LONG_INT:
+                case T_ARRAY_DELEGATE:
+                case T_ARRAY_FUNC_TYPE:
+                case T_ARRAY:
+                case T_REF_ARRAY:
+                case T_DELEGATE:
+                case T_REF_DELEGATE:
+                    line += "<slot " + std::to_string(a.raw) + ">";
+                    break;
+                default:
+                    line += std::to_string(a.raw);
+                    break;
+            }
+        }
+        line += ")";
+        trace_tail.push_back(line);
+        if (trace_tail.size() > 3000) trace_tail.erase(trace_tail.begin(), trace_tail.begin() + 500);
+    }
+
+    bool implemented = hll_impl(libno, fno);
+    if (!implemented) {
+        note_missing(lib.name, f.name);
+        hll_default_return(f.ret.data);
+    } else if (!hret_set) {
+        hll_default_return(f.ret.data);
+    }
+
+    // push return value
+    int32_t rt = f.ret.data;
+    switch (rt) {
+        case T_VOID:
+            break;
+        case T_STRING: {
+            int32_t s = new_string_slot(hret_str);
+            push(s);
+            break;
+        }
+        case T_STRUCT:
+        case T_ARRAY_INT:
+        case T_ARRAY_FLOAT:
+        case T_ARRAY_STRING:
+        case T_ARRAY_STRUCT:
+        case T_ARRAY_BOOL:
+        case T_ARRAY_LONG_INT:
+        case T_ARRAY_DELEGATE:
+        case T_ARRAY_FUNC_TYPE:
+        case T_DELEGATE:
+        case T_ARRAY:
+            push(hret_slot >= 0 ? hret_slot : alloc_slot(1));
+            break;
+        default:
+            push(hret_raw);
+            break;
+    }
+    hll_counts[lib.name + "." + f.name]++;
+}
+
+const std::string& Vm::hraw(int i) {
+    static const std::string empty;
+    if (i < 0 || i >= (int)hargs.size()) return empty;
+    return str(hargs[i].raw);
+}
+std::string Vm::hutf8(int i) { return sys4_to_utf8(hraw(i), encoding); }
+void Vm::ret_string(const std::string& utf8) {
+    hret_type = T_STRING;
+    hret_str = sys4_from_utf8(utf8, encoding);
+    hret_set = true;
+}
+void Vm::ret_raw_string(const std::string& native) {
+    hret_type = T_STRING;
+    hret_str = native;
+    hret_set = true;
+}
+
+void Vm::log_hll(const std::string& s) {
+    if (!trace_hll) return;
+    trace_tail.push_back(s);
+    if ((int)trace_tail.size() > 64) trace_tail.erase(trace_tail.begin());
+}
+
+void Vm::note_missing(const std::string& lib, const std::string& fn) {
+    std::string k = lib + "." + fn;
+    auto it = missing_hll_counts.find(k);
+    if (it == missing_hll_counts.end()) {
+        missing_hll_counts[k] = 1;
+        missing_hll.push_back(k);
+        if ((int)missing_hll.size() > 4000) missing_hll.erase(missing_hll.begin());
+    } else {
+        it->second++;
+    }
+}
+
+int64_t Vm::wait_until_tick(int64_t target) {
+    std::unique_lock<std::mutex> lk(wait_mu);
+    if (tick_counter >= target) return tick_counter;
+    wait_cv.wait_for(lk, std::chrono::seconds(30), [&] { return tick_counter >= target || halted.load(); });
+    return tick_counter;
+}
+void Vm::wait_frames(int n) {
+    if (n <= 0) { std::this_thread::yield(); return; }
+    int64_t target = tick_counter + n;
+    wait_until_tick(target);
+}
+void Vm::wait_ms(int ms) {
+    if (ms <= 0) { wait_frames(1); return; }
+    int64_t frames = (ms + 15) / 16;
+    if (frames < 1) frames = 1;
+    wait_frames((int)frames);
+}
+void Vm::sleep_yield() { wait_frames(1); }
+void Vm::request_tick_wait() {}
+
+// ---------------------------------------------------------------- instruction interpreter
+void Vm::execute_op(uint16_t opcode) {
+    auto arg = [&](int n) { return arg_at(ain.code, ip, n); };
+    auto adv = [&]() { ip += 2 + (int64_t)kOpNargs[opcode < kOpCount ? opcode : 0] * 4; };
+    bool jumped = false;
+
+    switch (opcode) {
+        // stack
+        case OP_PUSH: push(arg(0)); break;
+        case OP_POP: if (!stack.empty()) pop(); break;
+        case OP_F_PUSH: push(arg(0)); break;
+        case OP_REF: {
+            int32_t* p = pop_var();
+            push(*p);
+            break;
+        }
+        case OP_REFREF: {
+            int32_t* p = pop_var();
+            push(p[0]);
+            push(p[1]);
+            break;
+        }
+        case OP_DUP: push(peek(0)); break;
+        case OP_DUP2: {
+            int32_t a = peek(1), b = peek(0);
+            push(a);
+            push(b);
+            break;
+        }
+        case OP_DUP_X2: {
+            int32_t a = peek(2), b = peek(1), c = peek(0);
+            set_top(2, c);
+            set_top(1, a);
+            set_top(0, b);
+            push(c);
+            break;
+        }
+        case OP_DUP2_X1: {
+            int32_t a = peek(2), b = peek(1), c = peek(0);
+            set_top(2, b);
+            set_top(1, c);
+            set_top(0, a);
+            push(b);
+            push(c);
+            break;
+        }
+        case OP_DUP_U2: push(peek(1)); break;
+        case OP_SWAP: {
+            int32_t a = peek(1);
+            set_top(1, peek(0));
+            set_top(0, a);
+            break;
+        }
+        // variables
+        case OP_PUSHGLOBALPAGE: push(0); break;
+        case OP_PUSHLOCALPAGE: push(local_slot()); break;
+        case OP_PUSHSTRUCTPAGE: push(struct_slot()); break;
+        case OP_ASSIGN:
+        case OP_F_ASSIGN: {
+            int32_t val = pop();
+            int32_t* p = pop_var();
+            *p = val;
+            push(val);
+            break;
+        }
+        case OP_SH_GLOBALREF: push(global_get(arg(0))); break;
+        case OP_SH_LOCALREF: push(local_get(arg(0))); break;
+        case OP_SH_STRUCTREF: push(member_get(arg(0))); break;
+        case OP_SH_LOCALASSIGN: local_set(arg(0), arg(1)); break;
+        case OP_SH_LOCALINC: local_set(arg(0), local_get(arg(0)) + 1); break;
+        case OP_SH_LOCALDEC: local_set(arg(0), local_get(arg(0)) - 1); break;
+        case OP_SH_LOCALDELETE: {
+            int32_t s = local_get(arg(0));
+            if (s != -1) destroy_page_slot(s);
+            local_set(arg(0), -1);
+            break;
+        }
+        case OP_SH_LOCALCREATE: {
+            int32_t s = create_struct(arg(1));
+            if (arg(1) < 0 || arg(1) >= (int32_t)ain.structs.size()) {
+                if (last_error.empty()) last_error = "create_struct bad struct no " + std::to_string(arg(1)) + " at " + std::to_string(ip);
+                s = -1;
+            }
+            local_set(arg(0), s);
+            break;
+        }
+        case OP_R_ASSIGN: {
+            int32_t src_var = pop(), src_page = pop(), dst_var = pop();
+            int32_t dst_slot = pop();
+            Page* dst = page(dst_slot);
+            if (dst) {
+                if (dst_var >= 0 && dst_var + 1 < (int32_t)dst->v.size()) {
+                    dst->v[dst_var] = src_page;
+                    dst->v[dst_var + 1] = src_var;
+                }
+            }
+            push(dst_slot);
+            push(dst_var);
+            break;
+        }
+        case OP_R_EQUALE: {
+            int32_t rv = pop(), rp = pop(), lv = pop(), lp = pop();
+            push(rp == lp && rv == lv ? 1 : 0);
+            break;
+        }
+        case OP_R_NOTE: {
+            int32_t rv = pop(), rp = pop(), lv = pop(), lp = pop();
+            push((rp == lp && rv == lv) ? 0 : 1);
+            break;
+        }
+        case OP_NEW: {
+            int32_t s = create_struct(pop());
+            push(s);
+            break;
+        }
+        case OP_DEL: {
+            int32_t s = pop();
+            if (s != -1) destroy_page_slot(s);
+            break;
+        }
+        case OP_SP_INC: break;
+        case OP_SP_DEC: {
+            int32_t s = pop();
+            destroy_page_slot(s);
+            break;
+        }
+        case OP_OBJSWAP: {
+            pop();  // type
+            int32_t* b = pop_var();
+            int32_t* a = pop_var();
+            int32_t tmp = *a;
+            *a = *b;
+            *b = tmp;
+            break;
+        }
+        // control flow
+        case OP_CALLFUNC: {
+            int32_t fno = arg(0);
+            function_call(fno, ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            jumped = true;
+            break;
+        }
+        case OP_CALLFUNC2: {
+            pop();  // function type
+            int32_t fno = pop();
+            function_call(fno, ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            jumped = true;
+            break;
+        }
+        case OP_CALLMETHOD: {
+            int32_t fno = arg(0);
+            function_call(fno, ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            int32_t struct_pg = pop();
+            if (!page(struct_pg) && last_error.empty()) {
+                last_error = "CALLMETHOD invalid this=" + std::to_string(struct_pg) + " fno=" + std::to_string(fno) + " at " + std::to_string(ip) + " sp=" + std::to_string(stack.size());
+                // Do not halt: several titles probe methods on null handles during
+                // startup and recover on their own. Struct member writes guard
+                // themselves separately.
+            }
+            if (!call_stack.empty()) {
+                call_stack.back().struct_page = struct_pg;
+                Page* lp = page(call_stack.back().page_slot);
+                if (lp) lp->struct_ptr = struct_pg;
+            }
+            jumped = true;
+            break;
+        }
+        case OP_CALLHLL: hll_call(arg(0), arg(1)); break;
+        case OP_RETURN: function_return(); jumped = true; break;
+        case OP_CALLSYS: system_call(arg(0)); break;
+        case OP_CALLONJUMP: {
+            int32_t s = pop();
+            if (!ain.scenario_labels.empty()) push(0);
+            else push(new_page_slot(nullptr));
+            (void)s;
+            break;
+        }
+        case OP_SJUMP: {
+            int32_t addr = pop();
+            ip = addr;
+            jumped = true;
+            break;
+        }
+        case OP_MSG: {
+            int32_t idx = arg(0);
+            if (ain.msgf < 0) break;
+            push(idx);
+            push((int32_t)ain.messages.size());
+            push(new_string_slot(idx >= 0 && idx < (int32_t)ain.messages.size() ? ain.messages[idx] : std::string()));
+            function_call(ain.msgf, ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            jumped = true;
+            break;
+        }
+        case OP_JUMP: ip = arg(0); jumped = true; break;
+        case OP_IFZ: {
+            int32_t v = pop();
+            if (!v) { ip = arg(0); jumped = true; }
+            break;
+        }
+        case OP_IFNZ: {
+            int32_t v = pop();
+            if (v) { ip = arg(0); jumped = true; }
+            break;
+        }
+        case OP_SWITCH: {
+            int32_t val = pop();
+            int32_t no = arg(0);
+            int64_t next = ip + 2 + (int64_t)kOpNargs[opcode] * 4;
+            ip = next;
+            jumped = true;
+            if (no >= 0 && no < (int32_t)ain.switches.size()) {
+                const SwitchDef& sw = ain.switches[no];
+                for (auto& c : sw.cases)
+                    if (c.first == val) { ip = c.second; break; }
+                if (ip == next && sw.default_addr > 0) ip = sw.default_addr;
+            }
+            break;
+        }
+        case OP_STRSWITCH: {
+            int32_t slot = pop();
+            std::string v = str(slot);
+            int32_t no = arg(0);
+            int64_t next = ip + 2 + (int64_t)kOpNargs[opcode] * 4;
+            ip = next;
+            jumped = true;
+            if (no >= 0 && no < (int32_t)ain.switches.size()) {
+                const SwitchDef& sw = ain.switches[no];
+                for (auto& c : sw.cases) {
+                    if (c.first >= 0 && c.first < (int32_t)ain.strings.size() && ain.strings[c.first] == v) {
+                        ip = c.second;
+                        break;
+                    }
+                }
+                if (ip == next && sw.default_addr > 0) ip = sw.default_addr;
+            }
+            break;
+        }
+        case OP_ASSERT: {
+            pop();
+            pop();
+            pop();
+            pop();
+            break;
+        }
+        // arithmetic
+        case OP_INV: set_top(0, -peek(0)); break;
+        case OP_NOT: set_top(0, !peek(0)); break;
+        case OP_COMPL: set_top(0, ~peek(0)); break;
+        case OP_ADD: { int32_t b = pop(); set_top(0, peek(0) + b); break; }
+        case OP_SUB: { int32_t b = pop(); set_top(0, peek(0) - b); break; }
+        case OP_MUL: { int32_t b = pop(); set_top(0, peek(0) * b); break; }
+        case OP_DIV: { int32_t b = pop(); set_top(0, b ? peek(0) / b : 0); break; }
+        case OP_MOD: { int32_t b = pop(); set_top(0, b ? peek(0) % b : 0); break; }
+        case OP_AND: { int32_t b = pop(); set_top(0, peek(0) & b); break; }
+        case OP_OR: { int32_t b = pop(); set_top(0, peek(0) | b); break; }
+        case OP_XOR: { int32_t b = pop(); set_top(0, peek(0) ^ b); break; }
+        case OP_LSHIFT: { int32_t b = pop(); set_top(0, peek(0) << b); break; }
+        case OP_RSHIFT: { int32_t b = pop(); set_top(0, peek(0) >> b); break; }
+        case OP_LT: { int32_t b = pop(), a = pop(); push(a < b ? 1 : 0); break; }
+        case OP_GT: { int32_t b = pop(), a = pop(); push(a > b ? 1 : 0); break; }
+        case OP_LTE: { int32_t b = pop(), a = pop(); push(a <= b ? 1 : 0); break; }
+        case OP_GTE: { int32_t b = pop(), a = pop(); push(a >= b ? 1 : 0); break; }
+        case OP_NOTE: { int32_t b = pop(), a = pop(); push(a != b ? 1 : 0); break; }
+        case OP_EQUALE: { int32_t b = pop(), a = pop(); push(a == b ? 1 : 0); break; }
+        case OP_CMP: { int32_t b = pop(), a = pop(); push(a < b ? -1 : (a > b ? 1 : 0)); break; }
+        case OP_PLUSA: { int32_t n = pop(); int32_t* p = pop_var(); *p += n; push(*p); break; }
+        case OP_MINUSA: { int32_t n = pop(); int32_t* p = pop_var(); *p -= n; push(*p); break; }
+        case OP_MULA: { int32_t n = pop(); int32_t* p = pop_var(); *p *= n; push(*p); break; }
+        case OP_DIVA: { int32_t n = pop(); int32_t* p = pop_var(); *p = n ? *p / n : 0; push(*p); break; }
+        case OP_MODA: { int32_t n = pop(); int32_t* p = pop_var(); *p = n ? *p % n : 0; push(*p); break; }
+        case OP_ANDA: { int32_t n = pop(); int32_t* p = pop_var(); *p &= n; push(*p); break; }
+        case OP_ORA: { int32_t n = pop(); int32_t* p = pop_var(); *p |= n; push(*p); break; }
+        case OP_XORA: { int32_t n = pop(); int32_t* p = pop_var(); *p ^= n; push(*p); break; }
+        case OP_LSHIFTA: { int32_t n = pop(); int32_t* p = pop_var(); *p <<= n; push(*p); break; }
+        case OP_RSHIFTA: { int32_t n = pop(); int32_t* p = pop_var(); *p >>= n; push(*p); break; }
+        case OP_INC: { int32_t* p = pop_var(); (*p)++; break; }
+        case OP_DEC: { int32_t* p = pop_var(); (*p)--; break; }
+        case OP_ITOB: set_top(0, peek(0) ? 1 : 0); break;
+        // long int (32-bit clamped semantics)
+        case OP_ITOLI: break;
+        case OP_LI_ADD: { int32_t b = pop(); set_top(0, peek(0) + b); break; }
+        case OP_LI_SUB: { int32_t b = pop(); set_top(0, peek(0) - b); break; }
+        case OP_LI_MUL: { int32_t b = pop(); set_top(0, peek(0) * b); break; }
+        case OP_LI_DIV: { int32_t b = pop(); set_top(0, b ? peek(0) / b : 0); break; }
+        case OP_LI_MOD: { int32_t b = pop(); set_top(0, b ? peek(0) % b : 0); break; }
+        case OP_LI_ASSIGN: { int32_t v = pop(); int32_t* p = pop_var(); *p = v; push(v); break; }
+        case OP_LI_PLUSA: { int32_t n = pop(); int32_t* p = pop_var(); *p += n; push(*p); break; }
+        case OP_LI_MINUSA: { int32_t n = pop(); int32_t* p = pop_var(); *p -= n; push(*p); break; }
+        case OP_LI_MULA: { int32_t n = pop(); int32_t* p = pop_var(); *p *= n; push(*p); break; }
+        case OP_LI_DIVA: { int32_t n = pop(); int32_t* p = pop_var(); *p = n ? *p / n : 0; push(*p); break; }
+        case OP_LI_MODA: { int32_t n = pop(); int32_t* p = pop_var(); *p = n ? *p % n : 0; push(*p); break; }
+        case OP_LI_ANDA: { int32_t n = pop(); int32_t* p = pop_var(); *p &= n; push(*p); break; }
+        case OP_LI_ORA: { int32_t n = pop(); int32_t* p = pop_var(); *p |= n; push(*p); break; }
+        case OP_LI_XORA: { int32_t n = pop(); int32_t* p = pop_var(); *p ^= n; push(*p); break; }
+        case OP_LI_LSHIFTA: { int32_t n = pop(); int32_t* p = pop_var(); *p <<= n; push(*p); break; }
+        case OP_LI_RSHIFTA: { int32_t n = pop(); int32_t* p = pop_var(); *p >>= n; push(*p); break; }
+        case OP_LI_INC: { int32_t* p = pop_var(); (*p)++; break; }
+        case OP_LI_DEC: { int32_t* p = pop_var(); (*p)--; break; }
+        // float
+        case OP_FTOI: set_top(0, (int32_t)bits_to_float(peek(0))); break;
+        case OP_ITOF: set_top(0, float_to_bits((float)peek(0))); break;
+        case OP_F_INV: set_top(0, float_to_bits(-bits_to_float(peek(0)))); break;
+        case OP_F_ADD: { float b = bits_to_float(pop()); set_top(0, float_to_bits(bits_to_float(peek(0)) + b)); break; }
+        case OP_F_SUB: { float b = bits_to_float(pop()); set_top(0, float_to_bits(bits_to_float(peek(0)) - b)); break; }
+        case OP_F_MUL: { float b = bits_to_float(pop()); set_top(0, float_to_bits(bits_to_float(peek(0)) * b)); break; }
+        case OP_F_DIV: { float b = bits_to_float(pop()); set_top(0, float_to_bits(bits_to_float(peek(0)) / b)); break; }
+        case OP_F_LT: { float b = bits_to_float(pop()); set_top(0, bits_to_float(peek(0)) < b ? 1 : 0); break; }
+        case OP_F_GT: { float b = bits_to_float(pop()); set_top(0, bits_to_float(peek(0)) > b ? 1 : 0); break; }
+        case OP_F_LTE: { float b = bits_to_float(pop()); set_top(0, bits_to_float(peek(0)) <= b ? 1 : 0); break; }
+        case OP_F_GTE: { float b = bits_to_float(pop()); set_top(0, bits_to_float(peek(0)) >= b ? 1 : 0); break; }
+        case OP_F_NOTE: { float b = bits_to_float(pop()); set_top(0, bits_to_float(peek(0)) != b ? 1 : 0); break; }
+        case OP_F_EQUALE: { float b = bits_to_float(pop()); set_top(0, bits_to_float(peek(0)) == b ? 1 : 0); break; }
+        case OP_F_PLUSA: { float n = bits_to_float(pop()); int32_t* p = pop_var(); *p = float_to_bits(bits_to_float(*p) + n); push(*p); break; }
+        case OP_F_MINUSA: { float n = bits_to_float(pop()); int32_t* p = pop_var(); *p = float_to_bits(bits_to_float(*p) - n); push(*p); break; }
+        case OP_F_MULA: { float n = bits_to_float(pop()); int32_t* p = pop_var(); *p = float_to_bits(bits_to_float(*p) * n); push(*p); break; }
+        case OP_F_DIVA: { float n = bits_to_float(pop()); int32_t* p = pop_var(); *p = float_to_bits(bits_to_float(*p) / n); push(*p); break; }
+        // strings
+        case OP_S_PUSH: {
+            int32_t idx = arg(0);
+            push(new_string_slot(idx >= 0 && idx < (int32_t)ain.strings.size() ? ain.strings[idx] : std::string()));
+            break;
+        }
+        case OP_S_POP: { int32_t s = pop(); destroy_page_slot(s); break; }
+        case OP_S_REF: {
+            int32_t* p = pop_var();
+            push(new_string_slot(str(*p)));
+            break;
+        }
+        case OP_S_REFREF: {
+            int32_t* p = pop_var();
+            push(p[0]);
+            push(p[1]);
+            break;
+        }
+        case OP_S_ASSIGN: {
+            int32_t rval = peek(0);
+            int32_t lval = peek(1);
+            set_str(lval, str(rval));
+            set_top(1, rval);
+            pop();
+            break;
+        }
+        case OP_S_PLUSA:
+        case OP_S_PLUSA2: {
+            int32_t a = peek(1), b = peek(0);
+            set_str(a, str(a) + str(b));
+            destroy_page_slot(b);
+            pop();
+            pop();
+            push(new_string_slot(str(a)));
+            break;
+        }
+        case OP_S_ADD: {
+            int32_t b = pop(), a = pop();
+            push(new_string_slot(str(a) + str(b)));
+            destroy_page_slot(a);
+            destroy_page_slot(b);
+            break;
+        }
+        case OP_S_LT: { int32_t b = pop(), a = pop(); push(str(a) < str(b) ? 1 : 0); break; }
+        case OP_S_GT: { int32_t b = pop(), a = pop(); push(str(a) > str(b) ? 1 : 0); break; }
+        case OP_S_LTE: { int32_t b = pop(), a = pop(); push(str(a) <= str(b) ? 1 : 0); break; }
+        case OP_S_GTE: { int32_t b = pop(), a = pop(); push(str(a) >= str(b) ? 1 : 0); break; }
+        case OP_S_NOTE: { int32_t b = pop(), a = pop(); push(str(a) != str(b) ? 1 : 0); break; }
+        case OP_S_EQUALE: { int32_t b = pop(), a = pop(); push(str(a) == str(b) ? 1 : 0); break; }
+        case OP_S_LENGTH: {
+            int32_t* p = pop_var();
+            const std::string& s = str(*p);
+            int cnt = 0;
+            for (size_t i = 0; i < s.size();) {
+                unsigned char c = (unsigned char)s[i];
+                i += (c < 0x80) ? 1 : 2;
+                cnt++;
+            }
+            push(cnt);
+            break;
+        }
+        case OP_S_LENGTH2: {
+            int32_t slot = pop();
+            const std::string& s = str(slot);
+            int cnt = 0;
+            for (size_t i = 0; i < s.size();) {
+                unsigned char c = (unsigned char)s[i];
+                i += (c < 0x80) ? 1 : 2;
+                cnt++;
+            }
+            push(cnt);
+            destroy_page_slot(slot);
+            break;
+        }
+        case OP_S_LENGTHBYTE: {
+            int32_t* p = pop_var();
+            push((int32_t)str(*p).size());
+            break;
+        }
+        case OP_S_EMPTY: {
+            int32_t s = pop();
+            push(str(s).empty() ? 1 : 0);
+            break;
+        }
+        case OP_S_FIND: {
+            int32_t b = pop(), a = pop();
+            size_t pos = str(a).find(str(b));
+            push(pos == std::string::npos ? -1 : (int32_t)pos);
+            break;
+        }
+        case OP_S_GETPART: {
+            int32_t len = pop(), index = pop();
+            int32_t s = peek(0);
+            const std::string& src = str(s);
+            std::string out;
+            int ci = 0;
+            for (size_t i = 0; i < src.size() && ci < index + len;) {
+                unsigned char c = (unsigned char)src[i];
+                size_t adv = (c < 0x80) ? 1 : 2;
+                if (ci >= index) out.append(src, i, adv);
+                i += adv;
+                ci++;
+            }
+            pop();
+            push(new_string_slot(out));
+            break;
+        }
+        case OP_S_PUSHBACK2: {
+            int32_t c = pop(), slot = pop();
+            std::string s = str(slot);
+            if (c > 0xff) {
+                s.push_back((char)(c & 0xff));
+                s.push_back((char)((c >> 8) & 0xff));
+            } else {
+                s.push_back((char)(c & 0xff));
+            }
+            set_str(slot, s);
+            break;
+        }
+        case OP_S_POPBACK2: {
+            int32_t slot = pop();
+            std::string s = str(slot);
+            if (!s.empty()) {
+                unsigned char last = (unsigned char)s.back();
+                s.pop_back();
+                if (last >= 0x80 && !s.empty()) s.pop_back();
+            }
+            set_str(slot, s);
+            break;
+        }
+        case OP_S_ERASE2: {
+            pop();
+            int32_t i = pop(), slot = pop();
+            std::string s = str(slot);
+            int ci = 0;
+            size_t pos = std::string::npos, adv = 1;
+            for (size_t k = 0; k < s.size();) {
+                unsigned char c = (unsigned char)s[k];
+                size_t a = (c < 0x80) ? 1 : 2;
+                if (ci == i) { pos = k; adv = a; break; }
+                k += a;
+                ci++;
+            }
+            if (pos != std::string::npos) s.erase(pos, adv);
+            set_str(slot, s);
+            break;
+        }
+        case OP_S_MOD: {
+            int32_t type = pop();
+            int32_t val = pop();
+            int32_t fmt = pop();
+            std::string f = str(fmt);
+            std::string out;
+            for (size_t i = 0; i < f.size(); i++) {
+                if (f[i] == '%' && i + 1 < f.size()) {
+                    char c = f[++i];
+                    if (c == 'd') out += std::to_string(val);
+                    else if (c == 's') out += str(val);
+                    else if (c == '%') out.push_back('%');
+                    else out += c;
+                } else out.push_back(f[i]);
+            }
+            (void)type;
+            destroy_page_slot(fmt);
+            push(new_string_slot(out));
+            break;
+        }
+        case OP_I_STRING: {
+            int32_t v = pop();
+            push(new_string_slot(std::to_string(v)));
+            break;
+        }
+        case OP_FTOS: {
+            int32_t prec = pop();
+            float f = bits_to_float(pop());
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.*f", prec, f);
+            push(new_string_slot(buf));
+            break;
+        }
+        case OP_STOI: {
+            int32_t slot = pop();
+            push(std::atoi(str(slot).c_str()));
+            break;
+        }
+        case OP_FT_ASSIGNS: {
+            pop();
+            int32_t s = pop();
+            int32_t fno = 0;
+            auto it = ain.func_index.find(str(s));
+            if (it != ain.func_index.end()) fno = it->second;
+            int32_t* p = pop_var();
+            *p = fno;
+            push(s);
+            break;
+        }
+        case OP_C_REF: {
+            int32_t idx = pop(), slot = pop();
+            const std::string& s = str(slot);
+            int ci = 0;
+            int32_t code = 0;
+            for (size_t i = 0; i < s.size();) {
+                unsigned char c = (unsigned char)s[i];
+                size_t a = (c < 0x80) ? 1 : 2;
+                if (ci == idx) {
+                    if (a == 2 && i + 1 < s.size())
+                        code = ((int32_t)c << 8) | (uint8_t)s[i + 1];
+                    else
+                        code = c;
+                    break;
+                }
+                i += a;
+                ci++;
+            }
+            push(code);
+            break;
+        }
+        case OP_C_ASSIGN: {
+            int32_t c = pop(), idx = pop(), slot = pop();
+            std::string s = str(slot);
+            int ci = 0;
+            size_t pos = std::string::npos, clen = 1;
+            for (size_t i = 0; i < s.size();) {
+                unsigned char ch = (unsigned char)s[i];
+                size_t a = (ch < 0x80) ? 1 : 2;
+                if (ci == idx) { pos = i; clen = a; break; }
+                i += a;
+                ci++;
+            }
+            if (pos != std::string::npos) {
+                std::string rep;
+                if (c > 0xff) {
+                    rep.push_back((char)((c >> 8) & 0xff));
+                    rep.push_back((char)(c & 0xff));
+                } else {
+                    rep.push_back((char)(c & 0xff));
+                }
+                s.replace(pos, clen, rep);
+                set_str(slot, s);
+            }
+            push(c);
+            break;
+        }
+        case OP_SR_REF: {
+            int32_t* p = pop_var();
+            push(copy_page_slot(*p));
+            break;
+        }
+        case OP_SR_REF2: {
+            push(copy_page_slot(pop()));
+            break;
+        }
+        case OP_SR_POP: { int32_t s = pop(); destroy_page_slot(s); break; }
+        case OP_SR_ASSIGN: {
+            if (ain.version > 1) pop();
+            int32_t rval = pop(), lval = pop();
+            Page* rp = page(rval);
+            Page* lp = page(lval);
+            if (rval > 0 && rval < (int32_t)heap.size() && lval > 0 && lval < (int32_t)heap.size() && heap[rval].page) {
+                auto copy = copy_page(heap[rval].page);
+                heap[lval].page = copy;
+            } else if (lval == -1 && last_error.empty()) {
+                last_error = "SR_ASSIGN to null struct at " + std::to_string(ip) + " fn=" + cur_func_name();
+            }
+            push(rval);
+            break;
+        }
+        // arrays
+        case OP_A_ALLOC: {
+            int32_t rank = pop();
+            int32_t varno = peek(rank);
+            int32_t pageno = peek(rank + 1);
+            Page* holder = page(pageno);
+            int32_t array_slot = holder && varno >= 0 && varno < (int32_t)holder->v.size() ? holder->v[varno] : -1;
+            int32_t st = -1;
+            int32_t at = holder ? variable_type(holder, varno, &st) : T_ARRAY;
+            std::vector<int32_t> dims(rank);
+            for (int k = 0; k < rank; k++) dims[k] = peek(rank - 1 - k);
+            auto p = do_alloc_array(rank, dims.data(), at, st, true);
+            if (vs(array_slot)) heap[array_slot].page = p;
+            for (int k = 0; k < rank + 2; k++) pop();
+            break;
+        }
+        case OP_A_REALLOC: {
+            int32_t rank = pop();
+            int32_t varno = peek(rank);
+            int32_t pageno = peek(rank + 1);
+            Page* holder = page(pageno);
+            int32_t array_slot = holder && varno >= 0 && varno < (int32_t)holder->v.size() ? holder->v[varno] : -1;
+            int32_t st = -1;
+            int32_t at = holder ? variable_type(holder, varno, &st) : T_ARRAY;
+            std::vector<int32_t> dims(rank);
+            for (int k = 0; k < rank; k++) dims[k] = peek(rank - 1 - k);
+            std::shared_ptr<Page> old = vs(array_slot) ? heap[array_slot].page : nullptr;
+            auto p = do_realloc_array(old, rank, dims.data(), at, st, true);
+            if (vs(array_slot)) heap[array_slot].page = p;
+            for (int k = 0; k < rank + 2; k++) pop();
+            break;
+        }
+        case OP_A_FREE: {
+            int32_t* p = pop_var();
+            if (vs(*p)) heap[*p].page.reset();
+            break;
+        }
+        case OP_A_REF: {
+            int32_t slot = pop();
+            push(copy_page_slot(slot));
+            break;
+        }
+        case OP_A_NUMOF: {
+            int32_t rank = pop();
+            int32_t* p = pop_var();
+            push(numof(page(*p), rank));
+            break;
+        }
+        case OP_A_COPY: {
+            int32_t n = pop(), src_i = pop(), src = pop(), dst_i = pop();
+            int32_t* dst_slot = pop_var();
+            arr_copy(page(*dst_slot), dst_i, page(src), src_i, n);
+            push(n);
+            break;
+        }
+        case OP_A_FILL: {
+            int32_t val = pop(), n = pop(), i = pop();
+            int32_t* p = pop_var();
+            push(arr_fill(page(*p), i, n, val));
+            break;
+        }
+        case OP_A_PUSHBACK: {
+            int32_t val = pop(), varno = pop(), pageno = pop();
+            Page* holder = page(pageno);
+            if (holder && varno >= 0 && varno < (int32_t)holder->v.size()) {
+                int32_t st = -1;
+                int32_t at = variable_type(holder, varno, &st);
+                int32_t aslot = holder->v[varno];
+                if (vs(aslot)) heap[aslot].page = arr_pushback(heap[aslot].page, val, at, st);
+            }
+            break;
+        }
+        case OP_A_POPBACK: {
+            int32_t* p = pop_var();
+            if (vs(*p)) heap[*p].page = arr_popback(heap[*p].page);
+            break;
+        }
+        case OP_A_EMPTY: {
+            int32_t* p = pop_var();
+            Page* pg = page(*p);
+            push(!pg || pg->v.empty() ? 1 : 0);
+            break;
+        }
+        case OP_A_ERASE: {
+            int32_t i = pop();
+            int32_t* p = pop_var();
+            bool ok = false;
+            if (vs(*p)) heap[*p].page = arr_erase(heap[*p].page, i, ok);
+            push(ok ? 1 : 0);
+            break;
+        }
+        case OP_A_INSERT: {
+            int32_t val = pop(), i = pop(), varno = pop(), pageno = pop();
+            Page* holder = page(pageno);
+            if (holder && varno >= 0 && varno < (int32_t)holder->v.size()) {
+                int32_t st = -1;
+                int32_t at = variable_type(holder, varno, &st);
+                int32_t aslot = holder->v[varno];
+                if (vs(aslot)) heap[aslot].page = arr_insert(heap[aslot].page, i, val, at, st);
+            }
+            break;
+        }
+        case OP_A_SORT: {
+            int32_t fno = pop();
+            int32_t* p = pop_var();
+            arr_sort(page(*p), fno);
+            break;
+        }
+        case OP_A_FIND: {
+            int32_t fno = pop(), val = pop(), end = pop(), start = pop();
+            int32_t* p = pop_var();
+            push(arr_find(page(*p), start, end, val, fno));
+            break;
+        }
+        case OP_A_REVERSE: {
+            int32_t* p = pop_var();
+            arr_reverse(page(*p));
+            break;
+        }
+        // shorthand instructions
+        case OP_SH_SR_ASSIGN: {
+            int32_t* r = pop_var();
+            int32_t lval = pop();
+            Page* rp = page(*r);
+            if (rp && lval > 0 && lval < (int32_t)heap.size()) {
+                heap[lval].page = copy_page(heap[*r].page);
+            } else if (lval == -1 && last_error.empty()) {
+                last_error = "SH_SR_ASSIGN to null struct at " + std::to_string(ip) + " fn=" + cur_func_name();
+            }
+            break;
+        }
+        case OP_SH_MEM_ASSIGN_LOCAL:
+            if (!struct_page()) {
+                last_error = "null this in SH_MEM_ASSIGN_LOCAL at " + std::to_string(ip) + " fn=" + cur_func_name() + " stack=" + dump_var_info();
+                break;
+            }
+            member_set(arg(0), local_get(arg(1)));
+            break;
+        case OP_A_NUMOF_GLOB_1: push(numof(page(global_get(arg(0))), 1)); break;
+        case OP_A_NUMOF_STRUCT_1: push(numof(page(member_get(arg(0))), 1)); break;
+        case OP_SH_MEM_ASSIGN_IMM:
+            if (!struct_page()) {
+                last_error = "null this in SH_MEM_ASSIGN_IMM at " + std::to_string(ip) + " fn=" + cur_func_name() + " stack=" + dump_var_info();
+                break;
+            }
+            member_set(arg(0), arg(1));
+            break;
+        case OP_SH_LOCALREFREF: push(local_get(arg(0))); push(local_get(arg(0) + 1)); break;
+        case OP_SH_LOCALASSIGN_SUB_IMM: local_set(arg(0), local_get(arg(0)) - arg(1)); break;
+        case OP_SH_IF_LOC_LT_IMM:
+            if (local_get(arg(0)) < arg(1)) { ip = arg(2); jumped = true; }
+            break;
+        case OP_SH_IF_LOC_GE_IMM:
+            if (local_get(arg(0)) >= arg(1)) { ip = arg(2); jumped = true; }
+            break;
+        case OP_SH_LOCREF_ASSIGN_MEM: {
+            Page* pg = page(local_get(arg(0)));
+            int idx = local_get(arg(0) + 1);
+            if (pg && idx >= 0 && idx < (int32_t)pg->v.size()) pg->v[idx] = member_get(arg(1));
+            break;
+        }
+        case OP_PAGE_REF: {
+            Page* pg = page(pop());
+            push(pg && arg(0) >= 0 && arg(0) < (int32_t)pg->v.size() ? pg->v[arg(0)] : 0);
+            break;
+        }
+        case OP_SH_GLOBAL_ASSIGN_LOCAL: global_set(arg(0), local_get(arg(1))); break;
+        case OP_SH_STRUCTREF_GT_IMM: push(member_get(arg(0)) > arg(1) ? 1 : 0); break;
+        case OP_SH_STRUCT_ASSIGN_LOCALREF_ITOB: member_set(arg(0), local_get(arg(1)) ? 1 : 0); break;
+        case OP_SH_LOCAL_ASSIGN_STRUCTREF: local_set(arg(0), member_get(arg(1))); break;
+        case OP_SH_IF_STRUCTREF_NE_LOCALREF:
+            if (member_get(arg(0)) != local_get(arg(1))) { ip = arg(2); jumped = true; }
+            break;
+        case OP_SH_IF_STRUCTREF_GT_IMM:
+            if (member_get(arg(0)) > arg(1)) { ip = arg(2); jumped = true; }
+            break;
+        case OP_SH_STRUCTREF_CALLMETHOD_NO_PARAM: {
+            int32_t memb = member_get(arg(0));
+            function_call(arg(1), ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            if (!call_stack.empty()) call_stack.back().struct_page = memb;
+            jumped = true;
+            break;
+        }
+        case OP_SH_STRUCTREF2: {
+            Page* pg = page(member_get(arg(0)));
+            push(pg && arg(1) >= 0 && arg(1) < (int32_t)pg->v.size() ? pg->v[arg(1)] : 0);
+            break;
+        }
+        case OP_SH_REF_STRUCTREF2: {
+            Page* pg = page(pop());
+            int32_t memb = pg && arg(0) < (int32_t)pg->v.size() ? pg->v[arg(0)] : 0;
+            Page* mp = page(memb);
+            push(mp && arg(1) < (int32_t)mp->v.size() ? mp->v[arg(1)] : 0);
+            break;
+        }
+        case OP_SH_STRUCTREF3: {
+            Page* p0 = page(member_get(arg(0)));
+            int32_t m1 = p0 && arg(1) < (int32_t)p0->v.size() ? p0->v[arg(1)] : 0;
+            Page* p1 = page(m1);
+            push(p1 && arg(2) < (int32_t)p1->v.size() ? p1->v[arg(2)] : 0);
+            break;
+        }
+        case OP_SH_STRUCTREF2_CALLMETHOD_NO_PARAM: {
+            Page* p0 = page(member_get(arg(0)));
+            int32_t m2 = p0 && arg(1) < (int32_t)p0->v.size() ? p0->v[arg(1)] : 0;
+            function_call(arg(2), ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            if (!call_stack.empty()) call_stack.back().struct_page = m2;
+            jumped = true;
+            break;
+        }
+        case OP_SH_IF_STRUCTREF_Z:
+            if (!member_get(arg(0))) { ip = arg(1); jumped = true; }
+            break;
+        case OP_SH_IF_STRUCT_A_NOT_EMPTY: {
+            Page* pg = page(member_get(arg(0)));
+            if (pg && !pg->v.empty()) { ip = arg(1); jumped = true; }
+            break;
+        }
+        case OP_SH_IF_LOC_GT_IMM:
+            if (local_get(arg(0)) > arg(1)) { ip = arg(2); jumped = true; }
+            break;
+        case OP_SH_IF_STRUCTREF_NE_IMM:
+            if (member_get(arg(0)) != arg(1)) { ip = arg(2); jumped = true; }
+            break;
+        case OP_THISCALLMETHOD_NOPARAM: {
+            int32_t this_page = struct_slot();
+            function_call(arg(0), ip + 2 + (int64_t)kOpNargs[opcode] * 4);
+            if (!call_stack.empty()) call_stack.back().struct_page = this_page;
+            jumped = true;
+            break;
+        }
+        case OP_SH_IF_LOC_NE_IMM:
+            if (local_get(arg(0)) != arg(1)) { ip = arg(2); jumped = true; }
+            break;
+        case OP_SH_IF_STRUCTREF_EQ_IMM:
+            if (member_get(arg(0)) == arg(1)) { ip = arg(2); jumped = true; }
+            break;
+        case OP_SH_GLOBAL_ASSIGN_IMM: global_set(arg(0), arg(1)); break;
+        case OP_SH_LOCALSTRUCT_ASSIGN_IMM: {
+            Page* pg = page(local_get(arg(0)));
+            if (pg && arg(1) >= 0 && arg(1) < (int32_t)pg->v.size()) pg->v[arg(1)] = arg(2);
+            break;
+        }
+        case OP_SH_STRUCT_A_PUSHBACK_LOCAL_STRUCT: {
+            Page* holder = struct_page();
+            if (holder && arg(0) < (int32_t)holder->v.size() && local_page() && arg(1) < (int32_t)local_page()->v.size()) {
+                int32_t st = -1;
+                int32_t at = variable_type(holder, arg(0), &st);
+                int32_t aslot = holder->v[arg(0)];
+                if (vs(aslot)) heap[aslot].page = arr_pushback(heap[aslot].page, local_get(arg(1)), at, st);
+            }
+            break;
+        }
+        case OP_SH_GLOBAL_A_PUSHBACK_LOCAL_STRUCT: {
+            Page* holder = page(0);
+            if (holder && arg(0) < (int32_t)holder->v.size()) {
+                int32_t st = -1;
+                int32_t at = variable_type(holder, arg(0), &st);
+                int32_t aslot = holder->v[arg(0)];
+                if (vs(aslot)) heap[aslot].page = arr_pushback(heap[aslot].page, local_get(arg(1)), at, st);
+            }
+            break;
+        }
+        case OP_SH_LOCAL_A_PUSHBACK_LOCAL_STRUCT: {
+            Page* holder = local_page();
+            if (holder && arg(0) < (int32_t)holder->v.size()) {
+                int32_t st = -1;
+                int32_t at = variable_type(holder, arg(0), &st);
+                int32_t aslot = holder->v[arg(0)];
+                if (vs(aslot)) heap[aslot].page = arr_pushback(heap[aslot].page, local_get(arg(1)), at, st);
+            }
+            break;
+        }
+        case OP_SH_IF_SREF_NE_STR0: {
+            int32_t* p = pop_var();
+            std::string a = str(*p);
+            std::string b = arg(0) >= 0 && arg(0) < (int32_t)ain.strings.size() ? ain.strings[arg(0)] : std::string();
+            if (a != b) { ip = arg(1); jumped = true; }
+            break;
+        }
+        case OP_SH_S_ASSIGN_REF: {
+            int32_t* r = pop_var();
+            int32_t lval = pop();
+            set_str(lval, str(*r));
+            break;
+        }
+        case OP_SH_A_FIND_SREF: {
+            int32_t* v = pop_var();
+            int32_t end = pop(), start = pop();
+            int32_t* arr = pop_var();
+            push(arr_find(page(*arr), start, end, *v, 0));
+            break;
+        }
+        case OP_SH_SREF_EMPTY: {
+            int32_t* p = pop_var();
+            push(str(*p).empty() ? 1 : 0);
+            break;
+        }
+        case OP_SH_STRUCTSREF_EQ_LOCALSREF: {
+            std::string a = str(member_get(arg(0)));
+            std::string b = str(local_get(arg(1)));
+            push(a == b ? 1 : 0);
+            break;
+        }
+        case OP_SH_LOCALSREF_EQ_STR0: {
+            std::string a = str(local_get(arg(0)));
+            std::string b = arg(1) >= 0 && arg(1) < (int32_t)ain.strings.size() ? ain.strings[arg(1)] : std::string();
+            push(a == b ? 1 : 0);
+            break;
+        }
+        case OP_SH_STRUCTSREF_NE_LOCALSREF: {
+            std::string a = str(member_get(arg(0)));
+            std::string b = str(local_get(arg(1)));
+            push(a != b ? 1 : 0);
+            break;
+        }
+        case OP_SH_LOCALSREF_NE_STR0: {
+            std::string a = str(local_get(arg(0)));
+            std::string b = arg(1) >= 0 && arg(1) < (int32_t)ain.strings.size() ? ain.strings[arg(1)] : std::string();
+            push(a != b ? 1 : 0);
+            break;
+        }
+        case OP_SH_STRUCT_SR_REF: {
+            push(copy_page_slot(member_get(arg(0))));
+            break;
+        }
+        case OP_SH_STRUCT_S_REF: {
+            push(new_string_slot(str(member_get(arg(0)))));
+            break;
+        }
+        case OP_S_REF2: {
+            Page* pg = page(pop());
+            push(new_string_slot(pg && arg(0) < (int32_t)pg->v.size() ? str(pg->v[arg(0)]) : std::string()));
+            break;
+        }
+        case OP_SH_REF_LOCAL_ASSIGN_STRUCTREF2: {
+            Page* memb = page(member_get(arg(0)));
+            int32_t pageSlot = local_get(arg(1));
+            int32_t var = local_get(arg(1) + 1);
+            Page* dst = page(pageSlot);
+            if (dst && memb && var >= 0 && var < (int32_t)dst->v.size() && arg(2) < (int32_t)memb->v.size())
+                dst->v[var] = memb->v[arg(2)];
+            break;
+        }
+        case OP_SH_GLOBAL_S_REF: push(new_string_slot(str(global_get(arg(0))))); break;
+        case OP_SH_LOCAL_S_REF: push(new_string_slot(str(local_get(arg(0))))); break;
+        case OP_SH_LOCALREF_SASSIGN_LOCALSREF: {
+            int32_t lval = local_get(arg(0));
+            int32_t rval = local_get(arg(1));
+            set_str(lval, str(rval));
+            break;
+        }
+        case OP_SH_LOCAL_APUSHBACK_LOCALSREF: {
+            Page* holder = local_page();
+            if (holder && arg(0) < (int32_t)holder->v.size()) {
+                int32_t aslot = holder->v[arg(0)];
+                if (vs(aslot)) heap[aslot].page = arr_pushback(heap[aslot].page, local_get(arg(1)), T_ARRAY_STRING, -1);
+            }
+            break;
+        }
+        case OP_SH_S_ASSIGN_CALLSYS19: {
+            int32_t idx = pop();
+            int32_t lval = pop();
+            std::string name = cur_func_name();
+            (void)idx;
+            set_str(lval, name);
+            break;
+        }
+        case OP_SH_S_ASSIGN_STR0: {
+            int32_t lval = pop();
+            set_str(lval, arg(0) >= 0 && arg(0) < (int32_t)ain.strings.size() ? ain.strings[arg(0)] : std::string());
+            break;
+        }
+        case OP_SH_SASSIGN_LOCALSREF: {
+            int32_t lval = pop();
+            set_str(lval, str(local_get(arg(0))));
+            break;
+        }
+        case OP_SH_STRUCTREF_SASSIGN_LOCALSREF: {
+            set_str(member_get(arg(0)), str(local_get(arg(1))));
+            break;
+        }
+        case OP_SH_LOCALSREF_EMPTY: {
+            push(str(local_get(arg(0))).empty() ? 1 : 0);
+            break;
+        }
+        case OP_SH_GLOBAL_APUSHBACK_LOCALSREF: {
+            Page* holder = page(0);
+            if (holder && arg(0) < (int32_t)holder->v.size()) {
+                int32_t aslot = holder->v[arg(0)];
+                if (vs(aslot)) heap[aslot].page = arr_pushback(heap[aslot].page, local_get(arg(1)), T_ARRAY_STRING, -1);
+            }
+            break;
+        }
+        case OP_SH_STRUCT_APUSHBACK_LOCALSREF: {
+            Page* holder = struct_page();
+            if (holder && arg(0) < (int32_t)holder->v.size()) {
+                int32_t aslot = holder->v[arg(0)];
+                if (vs(aslot)) heap[aslot].page = arr_pushback(heap[aslot].page, local_get(arg(1)), T_ARRAY_STRING, -1);
+            }
+            break;
+        }
+        case OP_SH_STRUCTSREF_EMPTY: push(str(member_get(arg(0))).empty() ? 1 : 0); break;
+        case OP_SH_GLOBALSREF_EMPTY: push(str(global_get(arg(0))).empty() ? 1 : 0); break;
+        case OP_SH_SASSIGN_STRUCTSREF: { int32_t lval = pop(); set_str(lval, str(member_get(arg(0)))); break; }
+        case OP_SH_SASSIGN_GLOBALSREF: { int32_t lval = pop(); set_str(lval, str(global_get(arg(0)))); break; }
+        case OP_SH_STRUCTSREF_NE_STR0: {
+            std::string a = str(member_get(arg(0)));
+            std::string b = arg(1) >= 0 && arg(1) < (int32_t)ain.strings.size() ? ain.strings[arg(1)] : std::string();
+            push(a != b ? 1 : 0);
+            break;
+        }
+        case OP_SH_GLOBALSREF_NE_STR0: {
+            std::string a = str(global_get(arg(0)));
+            std::string b = arg(1) >= 0 && arg(1) < (int32_t)ain.strings.size() ? ain.strings[arg(1)] : std::string();
+            push(a != b ? 1 : 0);
+            break;
+        }
+        case OP_SH_LOC_LT_IMM_OR_LOC_GE_IMM: {
+            int32_t v = local_get(arg(0));
+            push((v < arg(1) || v >= arg(2)) ? 1 : 0);
+            break;
+        }
+        case OP_A_SORT_MEM: {
+            int32_t mno = pop();
+            int32_t* p = pop_var();
+            arr_sort_mem(page(*p), mno);
+            break;
+        }
+        // delegates
+        case OP_DG_SET: {
+            int32_t fun = pop(), obj = pop(), slot = pop();
+            heap[slot].page = std::make_shared<Page>();
+            heap[slot].page->kind = 4;
+            heap[slot].page->v = {obj, fun, 0};
+            break;
+        }
+        case OP_DG_ADD: {
+            int32_t fun = pop(), obj = pop(), slot = pop();
+            Page* pg = page(slot);
+            if (!pg) { pg = new Page(); pg->kind = 4; heap[slot].page.reset(pg); }
+            pg->v.push_back(obj);
+            pg->v.push_back(fun);
+            pg->v.push_back(0);
+            break;
+        }
+        case OP_DG_CALL: {
+            int32_t dg_no = arg(0);
+            int32_t dg_slot = peek(1);
+            Page* dg = page(dg_slot);
+            if (dg && dg->v.size() >= 3) {
+                int obj = dg->v[0], fun = dg->v[1];
+                int slot = function_call(fun, -1);
+                if (slot >= 0) {
+                    int32_t nargs = call_stack.back().fno >= 0 ? ain.funcs[call_stack.back().fno].nr_args : 0;
+                    for (int i = 0; i < nargs; i++) {
+                        Page* lp = page(slot);
+                        if (lp) lp->v[i] = 0;
+                    }
+                    if (!call_stack.empty()) call_stack.back().struct_page = obj;
+                }
+            }
+            (void)dg_no;
+            jumped = true;
+            break;
+        }
+        case OP_DG_NUMOF: {
+            Page* pg = page(pop());
+            push(pg && pg->kind == 4 ? (int32_t)(pg->v.size() / 3) : 0);
+            break;
+        }
+        case OP_DG_EXIST: {
+            int32_t fun = pop(), obj = pop(), slot = pop();
+            Page* pg = page(slot);
+            bool found = false;
+            if (pg && pg->kind == 4)
+                for (size_t i = 0; i + 2 < pg->v.size(); i += 3)
+                    if (pg->v[i] == obj && pg->v[i + 1] == fun) { found = true; break; }
+            push(found ? 1 : 0);
+            break;
+        }
+        case OP_DG_ERASE: {
+            int32_t fun = pop(), obj = pop(), slot = pop();
+            Page* pg = page(slot);
+            if (pg && pg->kind == 4)
+                for (size_t i = 0; i + 2 < pg->v.size(); i += 3)
+                    if (pg->v[i] == obj && pg->v[i + 1] == fun) { pg->v.erase(pg->v.begin() + i, pg->v.begin() + i + 3); break; }
+            break;
+        }
+        case OP_DG_CLEAR: {
+            int32_t slot = pop();
+            if (slot > 0) heap[slot].page = std::make_shared<Page>();
+            break;
+        }
+        case OP_DG_COPY: push(copy_page_slot(pop())); break;
+        case OP_DG_ASSIGN: {
+            int32_t set_i = pop(), dst_i = pop();
+            if (set_i >= 0 && set_i < (int32_t)heap.size()) heap[dst_i].page = copy_page(heap[set_i].page);
+            push(set_i);
+            break;
+        }
+        case OP_DG_PLUSA:
+        case OP_DG_MINUSA: {
+            int32_t add_i = pop(), dst_i = pop();
+            Page* a = page(add_i);
+            Page* d = page(dst_i);
+            if (a && d) {
+                if (opcode == OP_DG_PLUSA) {
+                    for (size_t i = 0; i + 2 < a->v.size(); i += 3) d->v.insert(d->v.end(), {a->v[i], a->v[i + 1], 0});
+                } else {
+                    for (size_t i = 0; i + 2 < d->v.size();) {
+                        bool rem = false;
+                        for (size_t j = 0; j + 2 < a->v.size(); j += 3)
+                            if (d->v[i] == a->v[j] && d->v[i + 1] == a->v[j + 1]) { rem = true; break; }
+                        if (rem) d->v.erase(d->v.begin() + i, d->v.begin() + i + 3);
+                        else i += 3;
+                    }
+                }
+            }
+            push(dst_i);
+            break;
+        }
+        case OP_DG_POP: { int32_t s = pop(); destroy_page_slot(s); break; }
+        case OP_DG_NEW_FROM_METHOD: {
+            int32_t fun = pop(), obj = pop();
+            push(delegate_new(obj, fun));
+            break;
+        }
+        case OP_DG_CALLBEGIN: {
+            int32_t dg_no = arg(0);
+            int nargs = 0;
+            if (dg_no >= 0 && dg_no < (int32_t)ain.libs.size()) nargs = 0;
+            (void)nargs;
+            break;
+        }
+        case OP_DG_NEW: {
+            push(new_page_slot(std::make_shared<Page>()));
+            break;
+        }
+        case OP_DG_STR_TO_METHOD: {
+            int32_t dg_no = pop(), s = pop();
+            auto it = ain.func_index.find(str(s));
+            push(it != ain.func_index.end() ? it->second : 0);
+            (void)dg_no;
+            break;
+        }
+        case OP_FUNC: break;
+        case OP_ENDFUNC:
+        case OP_EOF_:
+        case OP_CHECKUDO:
+            break;
+        case OP_SR_REFREF: {
+            int32_t* p = pop_var();
+            push(p[0]);
+            push(p[1]);
+            break;
+        }
+        case OP_S_LENGTHBYTE2: {
+            int32_t slot = pop();
+            push((int32_t)str(slot).size());
+            destroy_page_slot(slot);
+            break;
+        }
+        default:
+            // Unknown opcode: stop with a descriptive error rather than crashing.
+            halted = true;
+            last_error = "illegal opcode 0x" + std::to_string(opcode) + " at " + std::to_string(ip) + " in " +
+                         cur_func_name();
+            break;
+    }
+    if (!jumped && !halted) adv();
+}
+
+// ---------------------------------------------------------------- system calls
+void Vm::system_call(int32_t code) {
+    switch (code) {
+        case 0x00: {  // system.Exit
+            int32_t n = pop();
+            exit_code = n;
+            halted = true;
+            exited_clean = true;
+            break;
+        }
+        case 0x01:
+        case 0x02: {  // GlobalSave / GlobalLoad
+            if (stack.size() >= 2) {
+                pop();
+                pop();
+            }
+            push(0);
+            break;
+        }
+        case 0x03:
+        case 0x04:
+            push(1);
+            break;
+        case 0x05:  // Reset
+            halted = true;
+            last_error = "system.Reset requested";
+            break;
+        case 0x06:  // Output
+            if (!stack.empty()) {
+                if (trace_hll) log_hll("Output: " + sys4_to_utf8(str(peek(0)), encoding));
+            }
+            break;
+        case 0x07:  // MsgBox
+            if (!stack.empty()) last_error = std::string("MsgBox: ") + sys4_to_utf8(str(peek(0)), encoding);
+            break;
+        case 0x08: {  // ResumeSave
+            if (stack.size() >= 5) {
+                int32_t* ok = pop_var();
+                if (ok) *ok = 0;
+                pop();
+                pop();
+            }
+            push(1);
+            break;
+        }
+        case 0x09: {  // ResumeLoad
+            pop();
+            pop();
+            push(0);
+            break;
+        }
+        case 0x0A: {  // ExistsFile
+            int32_t s = pop();
+            std::string name = sys4_to_utf8(str(s), encoding);
+            bool exists = ars.file_exists(name);
+            if (!exists && path_exists_utf8(root_dir + "/" + name)) exists = true;
+            push(exists ? 1 : 0);
+            break;
+        }
+        case 0x0B: pop(); break;  // OpenWeb
+        case 0x0C: push(new_string_slot(std::string())); break;
+        case 0x0D: {  // GetTime
+            int64_t ms = (int64_t)std::time(nullptr) * 1000;
+            push((int32_t)(ms & 0x7fffffff));
+            break;
+        }
+        case 0x0E: push(new_string_slot(sys4_from_utf8(game_name, encoding))); break;
+        case 0x0F:  // Error
+            if (!stack.empty()) last_error = std::string("system.Error: ") + sys4_to_utf8(str(peek(0)), encoding);
+            break;
+        case 0x10: pop(); push(0); break;  // ExistsSaveFile
+        case 0x11: push(0); break;         // IsDebugMode
+        case 0x12: pop(); push(1); break;  // MsgBoxOkCancel
+        case 0x13: {                        // GetFuncStackName
+            pop();
+            push(new_string_slot(sys4_from_utf8(cur_func_name(), encoding)));
+            break;
+        }
+        case 0x14: break;  // Peek
+        case 0x15: {       // Sleep
+            int32_t ms = pop();
+            wait_ms(ms);
+            break;
+        }
+        case 0x16: {  // ResumeWriteComment
+            if (stack.size() >= 3) {
+                int32_t* ok = pop_var();
+                if (ok) *ok = 0;
+                pop();
+                pop();
+            }
+            push(0);
+            break;
+        }
+        case 0x17: {  // ResumeReadComment
+            if (stack.size() >= 4) {
+                int32_t* ok = pop_var();
+                if (ok) *ok = 0;
+                pop();
+                pop();
+                pop();
+            }
+            push(0);
+            break;
+        }
+        case 0x18:
+        case 0x19: {
+            for (int i = 0; i < 4 && !stack.empty(); i++) pop();
+            push(0);
+            break;
+        }
+        case 0x1A: {  // DeleteSaveFile
+            pop();
+            push(1);
+            break;
+        }
+        case 0x1B: {  // ExistFunc
+            int32_t s = pop();
+            push(ain.func_index.count(str(s)) ? 1 : 0);
+            break;
+        }
+        case 0x1C: {  // CopySaveFile
+            pop();
+            pop();
+            push(1);
+            break;
+        }
+        default:
+            last_error = "unimplemented syscall " + std::to_string(code);
+            break;
+    }
+}
+
+// ---------------------------------------------------------------- startup
+bool Vm::init(std::string* err) {
+    heap.clear();
+    stack.clear();
+    call_stack.clear();
+    ip = 0;
+    halted = false;
+    // global page at slot 0
+    heap.emplace_back();
+    heap[0].type = 1;
+    auto gp = std::make_shared<Page>();
+    gp->kind = 0;
+    gp->v.resize(ain.globals.size());
+    for (size_t i = 0; i < ain.globals.size(); i++) {
+        if (ain.globals[i].type.data == T_STRUCT) {
+            gp->v[i] = alloc_struct(ain.globals[i].type.struc);
+        } else {
+            gp->v[i] = variable_initval(ain.globals[i].type.data);
+        }
+    }
+    heap[0].page = gp;
+    for (const InitVal& iv : ain.gset) {
+        if (iv.gi < 0 || iv.gi >= (int32_t)gp->v.size()) continue;
+        int32_t t = ain.globals[iv.gi].type.data;
+        if (t == T_STRING) {
+            gp->v[iv.gi] = new_string_slot(encoding == "utf-8" ? iv.sv : iv.sv);
+        } else {
+            gp->v[iv.gi] = iv.iv;
+        }
+    }
+    // global struct constructors
+    for (size_t i = 0; i < ain.globals.size(); i++) {
+        if (ain.globals[i].type.data == T_STRUCT) init_struct(ain.globals[i].type.struc, gp->v[i]);
+    }
+    // alloc global arrays
+    if (ain.alloc >= 0) vm_call(ain.alloc, -1);
+    if (err && !last_error.empty()) *err = last_error;
+    return true;
+}
+
+void Vm::run() {
+    if (ain.main < 0) {
+        last_error = "AIN has no main function";
+        halted = true;
+        return;
+    }
+    vm_call(ain.main, -1);
+    halted = true;
+}
+
+}  // namespace sys4
+}  // namespace vgemu

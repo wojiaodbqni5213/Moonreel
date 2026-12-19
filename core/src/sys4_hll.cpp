@@ -1,0 +1,946 @@
+// VGEmu core — System4 HLL (system library) implementations
+// Clean-room implementations of the subset of System4 HLL libraries needed to
+// start the games and draw their title / ADV screens. Unimplemented functions
+// fall through to a logged default stub (see Vm::hll_call / note_missing).
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <random>
+
+#include "vgemu/fsutil.h"
+#include "vgemu/image_io.h"
+#include "vgemu/soft_surface.h"
+#include "vgemu/sys4_internal.h"
+
+namespace vgemu {
+namespace sys4 {
+
+namespace {
+
+// ---------------------------------------------------------------- image helpers
+void ensure_image(Image& im, int w, int h) {
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    if (im.width != w || im.height != h || im.bgra.size() < (size_t)w * h * 4) {
+        im.width = w;
+        im.height = h;
+        im.bgra.assign((size_t)w * h * 4, 0);
+    }
+}
+
+inline void blend_px(Image& im, int x, int y, uint8_t sb, uint8_t sg, uint8_t sr, int sa) {
+    if (x < 0 || y < 0 || x >= im.width || y >= im.height) return;
+    if (sa <= 0) return;
+    uint8_t* p = &im.bgra[((size_t)y * im.width + x) * 4];
+    if (sa >= 255) {
+        p[0] = sb;
+        p[1] = sg;
+        p[2] = sr;
+        p[3] = 255;
+        return;
+    }
+    // standard source-over (dest is opaque RGB unless it has alpha)
+    int da = p[3];
+    int ia = 255 - sa;
+    int outa = sa + da * ia / 255;
+    if (outa <= 0) {
+        p[0] = p[1] = p[2] = p[3] = 0;
+        return;
+    }
+    p[0] = (uint8_t)((sb * sa + p[0] * da * ia / 255) / outa);
+    p[1] = (uint8_t)((sg * sa + p[1] * da * ia / 255) / outa);
+    p[2] = (uint8_t)((sr * sa + p[2] * da * ia / 255) / outa);
+    p[3] = (uint8_t)outa;
+}
+
+Image* dst_image(Vm& vm, int no) {
+    GfxState* g = vm.gfx;
+    if (!g) return nullptr;
+    if (no < 0) {
+        ensure_image(g->screen, g->width, g->height);
+        return &g->screen;
+    }
+    auto& sp = g->sprites[no];
+    sp.exists = true;
+    if (!sp.img) sp.img = std::make_shared<Image>();
+    return sp.img.get();
+}
+
+const Image* src_image(Vm& vm, int no) {
+    GfxState* g = vm.gfx;
+    if (!g) return nullptr;
+    if (no < 0) return g->screen.bgra.empty() ? nullptr : &g->screen;
+    auto it = g->sprites.find(no);
+    if (it == g->sprites.end() || !it->second.img) return nullptr;
+    return it->second.img.get();
+}
+
+void draw_rect(Vm& vm, int dst, int dx, int dy, const Image* src, int sx, int sy, int w, int h, int mode, int alpha) {
+    // mode 0: copy (src alpha map applied for dest alpha-less surfaces via blend too)
+    // mode 1: blend with alpha (0..255)
+    // mode 2: copy using src alpha as mask over dest (BlendAMap)
+    Image* d = dst_image(vm, dst);
+    if (!d || !src || w <= 0 || h <= 0) return;
+    if (alpha <= 0) return;
+    for (int y = 0; y < h; y++) {
+        int ty = dy + y, fy = sy + y;
+        if (ty < 0 || ty >= d->height || fy < 0 || fy >= src->height) continue;
+        for (int x = 0; x < w; x++) {
+            int tx = dx + x, fx = sx + x;
+            if (tx < 0 || tx >= d->width || fx < 0 || fx >= src->width) continue;
+            const uint8_t* s = &src->bgra[((size_t)fy * src->width + fx) * 4];
+            uint8_t* dp = &d->bgra[((size_t)ty * d->width + tx) * 4];
+            int sa = src->has_alpha ? s[3] : 255;
+            if (mode == 1) sa = sa * alpha / 255;
+            else if (mode == 2) sa = s[3] * alpha / 255;
+            if (mode == 0 && dst >= 0) {
+                dp[0] = s[0];
+                dp[1] = s[1];
+                dp[2] = s[2];
+                dp[3] = src->has_alpha ? s[3] : 255;
+            } else if (sa >= 255) {
+                dp[0] = s[0];
+                dp[1] = s[1];
+                dp[2] = s[2];
+                dp[3] = 255;
+            } else if (sa > 0) {
+                if (d->bgra[((size_t)ty * d->width + tx) * 4 + 3] == 0) {
+                    dp[0] = s[0];
+                    dp[1] = s[1];
+                    dp[2] = s[2];
+                    dp[3] = (uint8_t)sa;
+                } else {
+                    blend_px(*d, tx, ty, s[0], s[1], s[2], sa);
+                }
+            }
+        }
+    }
+}
+
+bool load_cg_by_number(Vm& vm, int cg_no, Image& out) {
+    std::string err;
+    // AFA CG archives first
+    for (const auto& ar : vm.ars.archives) {
+        if (ar.kind != 0) continue;
+        std::string p = sys4_norm_name(ar.path);
+        size_t sl = p.find_last_of('/');
+        std::string base = sl == std::string::npos ? p : p.substr(sl + 1);
+        if (base.find("cg") == std::string::npos) continue;
+        if (base.find("cgpact") != std::string::npos) continue;
+        std::vector<uint8_t> data;
+        if (vm.ars.read_afa_number(base, cg_no, data)) {
+            if (decode_sys4_image(data, out, &err)) return true;
+        }
+    }
+    // CG ALD archives (e.g. *GA.ald /*GZ.ald)
+    for (const auto& ar : vm.ars.archives) {
+        if (ar.kind != 1) continue;
+        std::string p = sys4_norm_name(ar.path);
+        size_t sl = p.find_last_of('/');
+        std::string base = sl == std::string::npos ? p : p.substr(sl + 1);
+        // heuristic: basename has "g?" near end (GA/GB/GM/GZ)
+        bool cg_ald = false;
+        if (base.size() >= 7) {
+            std::string tail = base.substr(base.size() - 7);  // "??.ald"
+            (void)tail;
+        }
+        if (base.find("ga.ald") != std::string::npos || base.find("gm.ald") != std::string::npos ||
+            base.find("gz.ald") != std::string::npos || base.find("gb.ald") != std::string::npos ||
+            base.find("cg.ald") != std::string::npos)
+            cg_ald = true;
+        if (!cg_ald) continue;
+        std::vector<uint8_t> data;
+        if (vm.ars.read_ald_number(base, cg_no, data)) {
+            if (decode_sys4_image(data, out, &err)) return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- soft text
+void draw_text_into(Image& img, int x, int y, const std::string& text, int size, uint32_t color, int edge_w,
+                    uint32_t edge_color) {
+    SoftSurface surf;
+    surf.width = img.width;
+    surf.height = img.height;
+    surf.rgba.resize((size_t)img.width * img.height * 4);
+    // convert BGRA -> RGBA
+    for (size_t i = 0; i < (size_t)img.width * img.height; i++) {
+        surf.rgba[i * 4 + 0] = img.bgra[i * 4 + 2];
+        surf.rgba[i * 4 + 1] = img.bgra[i * 4 + 1];
+        surf.rgba[i * 4 + 2] = img.bgra[i * 4 + 0];
+        surf.rgba[i * 4 + 3] = img.bgra[i * 4 + 3];
+    }
+    // built-in tiny ASCII 5x7 fallback if no raster is injected
+    SoftGlyphRaster raster = [](uint32_t cp, int sz, SoftGlyph& g) -> bool {
+        if (cp >= 0x80) return false;
+        g.width = sz / 2 + 1;
+        g.height = sz;
+        g.alpha.assign((size_t)g.width * g.height, 0);
+        // draw a simple hollow box for non-ASCII-less: use 5x7 bitmap font for A-Z0-9 basic
+        static const uint8_t fontDummy = 0;
+        (void)fontDummy;
+        // minimal 5x7 glyphs for digits/uppercase would be verbose; fallback draws block
+        for (int yy = 1; yy < sz - 1; yy++)
+            for (int xx = 1; xx < g.width - 1; xx++) {
+                if (yy == 1 || yy == sz - 2 || xx == 1 || xx == g.width - 2) g.alpha[yy * g.width + xx] = 160;
+            }
+        return true;
+    };
+    SoftTextStyle st;
+    st.size = size;
+    st.r = (uint8_t)(color & 0xff);
+    st.g = (uint8_t)((color >> 8) & 0xff);
+    st.b = (uint8_t)((color >> 16) & 0xff);
+    st.a = 255;
+    if (edge_w > 0) {
+        SoftTextStyle es = st;
+        es.r = (uint8_t)(edge_color & 0xff);
+        es.g = (uint8_t)((edge_color >> 8) & 0xff);
+        es.b = (uint8_t)((edge_color >> 16) & 0xff);
+        for (int oy = -edge_w; oy <= edge_w; oy++)
+            for (int ox = -edge_w; ox <= edge_w; ox++)
+                if (ox || oy) soft_draw_text(surf, raster, text, x + ox, y + oy, 0, es);
+    }
+    soft_draw_text(surf, raster, text, x, y, 0, st);
+    for (size_t i = 0; i < (size_t)img.width * img.height; i++) {
+        uint8_t a = surf.rgba[i * 4 + 3];
+        if (a) {
+            img.bgra[i * 4 + 0] = surf.rgba[i * 4 + 2];
+            img.bgra[i * 4 + 1] = surf.rgba[i * 4 + 1];
+            img.bgra[i * 4 + 2] = surf.rgba[i * 4 + 0];
+            img.bgra[i * 4 + 3] = 255;
+        }
+    }
+}
+
+std::recursive_mutex& dummy_gfx_mu() {
+    static std::recursive_mutex m;
+    return m;
+}
+
+std::mt19937& rng() {
+    static std::mt19937 r(12345);
+    return r;
+}
+
+bool contains_ci(const std::string& s, const char* needle) {
+    std::string n = needle;
+    std::string ls = s;
+    for (auto& c : ls) c = (char)std::tolower((unsigned char)c);
+    for (auto& c : n) c = (char)std::tolower((unsigned char)c);
+    return ls.find(n) != std::string::npos;
+}
+
+}  // namespace
+
+// ================================================================ dispatcher
+bool Vm::hll_impl(int libno, int fno) {
+    const std::string& lib = ain.libs[libno].name;
+    const std::string& fn = ain.libs[libno].funcs[fno].name;
+    HllState& s = *hs;
+    GfxState* g = gfx;
+    std::unique_lock<std::recursive_mutex> glk(g ? g->mu : dummy_gfx_mu());
+    auto set_surface = [&](int no, int w, int h) -> Image* {
+        Image* im = dst_image(*this, no);
+        if (im && w > 0 && h > 0) ensure_image(*im, w, h);
+        return im;
+    };
+
+    // ---------------- Math ----------------
+    if (lib == "Math") {
+        const double D2R = 3.14159265358979323846 / 180.0;
+        if (fn == "Cos") { ret_float((float)std::cos(hfloat(0) * D2R)); return true; }
+        if (fn == "Sin") { ret_float((float)std::sin(hfloat(0) * D2R)); return true; }
+        if (fn == "Tan") { ret_float((float)std::tan(hfloat(0) * D2R)); return true; }
+        if (fn == "Sqrt") { ret_float(std::sqrt(std::max(0.0f, hfloat(0)))); return true; }
+        if (fn == "Asin") { ret_float((float)(std::asin(std::clamp(hfloat(0), -1.0f, 1.0f)) / D2R)); return true; }
+        if (fn == "Acos") { ret_float((float)(std::acos(std::clamp(hfloat(0), -1.0f, 1.0f)) / D2R)); return true; }
+        if (fn == "Atan") { ret_float((float)(std::atan(hfloat(0)) / D2R)); return true; }
+        if (fn == "Atan2") { ret_float((float)(std::atan2(hfloat(0), hfloat(1)) / D2R)); return true; }
+        if (fn == "Abs") { ret_int(std::abs(hint(0))); return true; }
+        if (fn == "AbsF") { ret_float(std::fabs(hfloat(0))); return true; }
+        if (fn == "Pow") { ret_float((float)std::pow(hfloat(0), hfloat(1))); return true; }
+        if (fn == "Log") { ret_float((float)std::log(hfloat(0))); return true; }
+        if (fn == "Log10") { ret_float((float)std::log10(hfloat(0))); return true; }
+        if (fn == "Ceil") { ret_int((int32_t)std::ceil(hfloat(0))); return true; }
+        if (fn == "Floor") { ret_int((int32_t)std::floor(hfloat(0))); return true; }
+        if (fn == "SetSeed") { rng().seed((uint32_t)hint(0)); ret_void(); return true; }
+        if (fn == "SetSeedByCurrentTime") { rng().seed((uint32_t)std::time(nullptr)); ret_void(); return true; }
+        if (fn == "Rand") { ret_int((int32_t)(rng()() & 0x7fffffff)); return true; }
+        if (fn == "RandF") { std::uniform_real_distribution<float> d(0.0f, 1.0f); ret_float(d(rng())); return true; }
+        if (fn == "Min") { ret_int(std::min(hint(0), hint(1))); return true; }
+        if (fn == "Max") { ret_int(std::max(hint(0), hint(1))); return true; }
+        if (fn == "MinF") { ret_float(std::min(hfloat(0), hfloat(1))); return true; }
+        if (fn == "MaxF") { ret_float(std::max(hfloat(0), hfloat(1))); return true; }
+        if (fn == "Swap") { int32_t t = href_i(0); href_i(0) = href_i(1); href_i(1) = t; ret_void(); return true; }
+        if (fn == "SwapF") { float t = href_f(0); href_setf(0, href_f(1)); href_setf(1, t); ret_void(); return true; }
+        return false;
+    }
+
+    // ---------------- SystemService ----------------
+    if (lib == "SystemService") {
+        if (fn == "GetMixerNumof") { ret_int(8); return true; }
+        if (fn == "GetMixerName") { set_str(hargs[1].raw, "Master"); ret_bool(true); return true; }
+        if (fn == "GetMixerVolume" || fn == "GetMixerDefaultVolume") { href_i(1) = 100; ret_bool(true); return true; }
+        if (fn == "GetMixerMute") { href_i(1) = 0; ret_bool(true); return true; }
+        if (fn == "SetMixerName" || fn == "SetMixerVolume" || fn == "SetMixerMute") { ret_bool(true); return true; }
+        if (fn == "GetGameVersion") { ret_int(ain.gver ? ain.gver : 100); return true; }
+        if (fn == "GetGameName") { set_str(hargs[0].raw, sys4_from_utf8(game_name, encoding)); ret_void(); return true; }
+        if (fn == "GetGameFolderPath") { set_str(hargs[0].raw, root_dir); ret_void(); return true; }
+        if (fn == "GetViewWidth" || fn == "GetScreenWidth") { ret_int(g ? g->width : 800); return true; }
+        if (fn == "GetViewHeight" || fn == "GetScreenHeight") { ret_int(g ? g->height : 600); return true; }
+        if (fn == "IsFullScreen") { ret_bool(false); return true; }
+        if (fn == "GetUsePower2Texture") { ret_bool(false); return true; }
+        if (fn == "GetAntiAliasingMode" || fn == "GetWaitVSyncMode") { ret_int(0); return true; }
+        if (fn == "GetWindowSetting" || fn == "GetMouseCursorConfig") { if (hargs.size() > 1) href_i(1) = 0; ret_bool(true); return true; }
+        if (fn == "GetDate") {
+            std::time_t t = std::time(nullptr);
+            std::tm tm{};
+#ifdef _WIN32
+            localtime_s(&tm, &t);
+#else
+            localtime_r(&t, &tm);
+#endif
+            if (hargs.size() >= 4) { href_i(0) = tm.tm_year + 1900; href_i(1) = tm.tm_mon + 1; href_i(2) = tm.tm_mday; href_i(3) = tm.tm_wday; }
+            ret_void();
+            return true;
+        }
+        if (fn == "GetTime") {
+            std::time_t t = std::time(nullptr);
+            std::tm tm{};
+#ifdef _WIN32
+            localtime_s(&tm, &t);
+#else
+            localtime_r(&t, &tm);
+#endif
+            if (hargs.size() >= 3) { href_i(0) = tm.tm_hour; href_i(1) = tm.tm_min; href_i(2) = tm.tm_sec; }
+            ret_void();
+            return true;
+        }
+        if (fn == "IsResetOnce" || fn == "IsExistPlayingManual" || fn == "IsExistSystemMessage") { ret_bool(false); return true; }
+        if (fn == "PopSystemMessage") { ret_bool(false); return true; }
+        if (fn == "Debug_GetUseVideoMemorySize") { ret_int(64 * 1024 * 1024); return true; }
+        if (fn == "UpdateView" || fn == "ChangeNormalScreen" || fn == "ChangeFullScreen" || fn == "InitMainWindowPosAndSize" ||
+            fn == "SetUsePower2Texture" || fn == "SetAntiAliasingMode" || fn == "SetWaitVSyncMode" || fn == "SetWindowSetting" ||
+            fn == "SetMouseCursorConfig" || fn == "MoveMouseCursorPosImmediately" || fn == "SetHideMouseCursorByGame" ||
+            fn == "RestrainScreensaver" || fn == "OpenPlayingManual") { ret_bool(true); return true; }
+        if (fn == "GetHideMouseCursorByGame" || fn == "RunProgram" || fn == "IsOpenedMutex") { ret_bool(false); return true; }
+        // Built-in "trial / integrity" helpers used by several AliceSoft titles.
+        if (fn == "Rance0123456789") { set_str(hargs[0].raw, "-RANCE010ECNAR-"); ret_void(); return true; }
+        if (fn == "XXXXX01XXXXXXXX") { set_str(hargs[0].raw, "RANCE01RANCEKAKKOII"); ret_void(); return true; }
+        if (fn == "Rance96161988") { set_str(hargs[0].raw, "=Rance99/RANCE99="); ret_void(); return true; }
+        if (fn == "Test") { set_str(hargs[0].raw, "DELETE ALL 758490275489207548093"); ret_void(); return true; }
+        if (fn == "DRPKT") { set_str(hargs[0].raw, "DRPKT QWERTY NUFUAUEO 75849027582754829"); ret_void(); return true; }
+        if (fn == "XXX") { set_str(hargs[0].raw, "FORMAT HDD ERASE 578205024758284076520478254092784789752384758204687293"); ret_void(); return true; }
+        return false;
+    }
+
+    // ---------------- IbisInputEngine / input ----------------
+    if (lib == "IbisInputEngine") {
+        if (fn == "Mouse_GetPos") {
+            if (hargs.size() >= 2) { href_i(0) = mouse_x; href_i(1) = mouse_y; }
+            ret_bool(true);
+            return true;
+        }
+        if (fn == "Mouse_MovePosImmediately") { mouse_x = hint(0); mouse_y = hint(1); ret_bool(true); return true; }
+        if (fn == "Mouse_HideCursorByGame") { ret_bool(true); return true; }
+        if (fn == "Mouse_IsHideCursorByGame") { ret_bool(false); return true; }
+        if (fn == "Mouse_HideByStepMessage" || fn == "MouseWheel_ClearCount") { mouse_wheel = 0; ret_void(); return true; }
+        if (fn == "MouseWheel_GetCount") { if (hargs.size() >= 2) { href_i(0) = 0; href_i(1) = 0; } ret_void(); return true; }
+        if (fn == "Key_IsDown") {
+            int kc = hint(0);
+            bool down = (kc >= 0 && kc < 256) ? key_state[kc] != 0 : false;
+            ret_bool(down || (auto_mode && (kc == 0x1c || kc == 0x0d || kc == 0x20)));
+            return true;
+        }
+        if (fn == "Joystick_ClearCaptureFlag") { ret_void(); return true; }
+        if (fn == "Joystick_GetNumofDevice") { ret_int(0); return true; }
+        if (fn == "Joystick_IsKeyDown") { ret_bool(false); return true; }
+        if (fn == "Joystick_GetAxis") { ret_float(0.0f); return true; }
+        if (fn == "GetKeyState" || fn == "Keyboard_GetState") { ret_bool(false); return true; }
+        return false;
+    }
+
+    // ---------------- FileOperation / File / File2 / TextFile / VSFile ----------------
+    if (lib == "FileOperation") {
+        if (fn == "ExistFile") {
+            std::string nm = hutf8(0);
+            bool ex = ars.file_exists(nm) || path_exists_utf8(root_dir + "/" + nm);
+            ret_bool(ex);
+            return true;
+        }
+        if (fn == "ExistFolder") { ret_bool(path_exists_utf8(root_dir + "/" + hutf8(0))); return true; }
+        if (fn == "GetFileSize") {
+            std::vector<uint8_t> d;
+            if (ars.read_file(hutf8(0), d)) { ret_int((int32_t)d.size()); return true; }
+            uint64_t sz = 0;
+            if (file_size_utf8(root_dir + "/" + hutf8(0), sz)) { ret_int((int32_t)sz); return true; }
+            ret_int(0);
+            return true;
+        }
+        if (fn == "GetFileCreationTime" || fn == "GetFileLastAccessTime" || fn == "GetFileLastWriteTime") { ret_int(0); return true; }
+        if (fn == "CreateFolder" || fn == "DeleteFile" || fn == "DeleteFolder" || fn == "CopyFile") { ret_bool(false); return true; }
+        return false;
+    }
+    if (lib == "File" || lib == "File2" || lib == "VSFile" || lib == "TextFile" || fn == "TextFileWriter") {
+        // Not needed for the title path; minimal defaults
+        if (fn == "Exist" || fn == "IsExist") { ret_bool(ars.file_exists(hutf8(0))); return true; }
+        return false;
+    }
+
+    // ---------------- AFAFactory / CGManager ----------------
+    if (lib == "AFAFactory") {
+        if (fn == "IsExistArchive") { ret_bool(ars.find_archive(hutf8(0)) != nullptr); return true; }
+        if (fn == "LoadArchive") {
+            // type 2 = CG, type 3 = Flat; archives are already scanned
+            const Archive* a = ars.find_archive(hutf8(1));
+            ret_bool(a != nullptr);
+            return true;
+        }
+        if (fn == "GetCountOfData") {
+            ret_int((int32_t)ars.archives.size());
+            return true;
+        }
+        if (fn == "SearchTitle" || fn == "PrefixSearchTitle" || fn == "SuffixSearchTitle") { ret_int(-1); return true; }
+        if (fn == "GetTitleByIndex") {
+            if (hargs.size() > 1) set_str(hargs[1].raw, "");
+            ret_void();
+            return true;
+        }
+        return false;
+    }
+    if (lib == "CGManager") {
+        if (fn == "Init") { ret_bool(true); return true; }
+        if (fn == "LoadArchive") { ret_bool(ars.find_archive(hutf8(0)) != nullptr); return true; }
+        if (fn == "IsExist") { ret_bool(ars.file_exists(hutf8(0))); return true; }
+        if (fn == "GetInfo") {
+            std::vector<uint8_t> d;
+            Image im;
+            bool ok = ars.read_file(hutf8(0), d) && decode_sys4_image(d, im);
+            if (hargs.size() >= 6) {
+                href_i(1) = ok ? im.width : 0;
+                href_i(2) = ok ? im.height : 0;
+                href_i(3) = 24;
+                href_i(4) = ok ? 1 : 0;
+                href_i(5) = ok && im.has_alpha ? 1 : 0;
+            }
+            ret_void();
+            return true;
+        }
+        return false;
+    }
+
+    // ---------------- OutputLog / MsgSkip / PassRegister / CommonSystemData / misc ----------------
+    if (lib == "OutputLog") {
+        if (fn == "Create") { ret_int(1); return true; }
+        if (fn == "Output" || fn == "EnableAutoSave" || fn == "DisableAutoSave" || fn == "Clear" || fn == "Save") { ret_int(1); return true; }
+        return false;
+    }
+    if (lib == "DrawPluginManager") {
+        if (fn == "Load") { ret_bool(true); return true; }
+        if (fn == "IsLoad") { ret_bool(true); return true; }
+        return false;
+    }
+    if (lib == "MsgSkip") { ret_int(0); return true; }
+    if (lib == "PassRegister") {
+        if (fn == "ExistNumber" || fn == "ExistText") { ret_bool(false); return true; }
+        if (fn == "RegistNumber" || fn == "RegistText") { ret_bool(true); return true; }
+        ret_bool(true);
+        return true;
+    }
+    if (lib == "CommonSystemData") {
+        if (fn.rfind("Get", 0) == 0 && hargs.size() >= 1) {
+            if (fn == "GetDataInt") { href_i(1) = 0; ret_bool(true); return true; }
+            if (fn == "GetDataFloat") { href_setf(1, 0.0f); ret_bool(true); return true; }
+            if (fn == "GetDataString") { if (hargs.size() > 2) set_str(hargs[2].raw, ""); ret_bool(true); return true; }
+            if (fn == "GetDataBool") { href_i(1) = 0; ret_bool(true); return true; }
+        }
+        if (fn.rfind("Set", 0) == 0 || fn == "LoadAtStartup") { ret_bool(true); return true; }
+        return false;
+    }
+    if (lib == "MarmotModelEngine" || lib == "DrawPluginManager" || lib == "InstallInfo") {
+        if (fn == "IsInstalledGame") { ret_bool(true); return true; }
+        return false;
+    }
+    if (lib == "AliceLogo" || lib == "AliceLogo2" || lib == "AliceLogo3" || lib == "AliceLogo4" || lib == "AliceLogo5") {
+        if (fn == "Run") { glk.unlock(); wait_frames(30); ret_int(1); return true; }
+        if (fn == "Init" || fn == "SetWaveNum") { ret_int(1); return true; }
+        return false;
+    }
+    if (lib == "Confirm" || lib == "Confirm2" || lib == "Confirm3") {
+        // Copy-protection / key-file checks: report "present and valid".
+        if (fn == "CheckProtectFile" || fn == "ExistKeyFile" || fn == "CreateKeyFile" || fn == "Init") { ret_int(1); return true; }
+        if (fn == "GetDrive") { ret_int(0); return true; }
+        ret_int(1);
+        return true;
+    }
+    if (lib == "KiwiSoundEngine" || lib == "MusicSystem" || lib == "Sound2ex") {
+        if (fn == "Music_IsPlay" || fn == "Music_IsFade" || fn == "Music_IsPause" || fn == "Sound_IsPlay" || fn == "Sound_IsFade")
+            { ret_int(0); return true; }
+        if (fn == "Music_IsExist" || fn == "Sound_IsExist") { ret_int(1); return true; }
+        if (fn == "GetFreeID" || fn == "GetFreeSeID" || fn == "Sound_GetUnuseChannel" || fn == "GetFreeNum") { ret_int(0); return true; }
+        if (fn == "GetMixerNumof") { ret_int(8); return true; }
+        ret_int(1);
+        return true;
+    }
+    if (lib == "InputString") { return false; }
+    if (lib == "CrayfishLogViewer" || lib == "MainEXFile" || lib == "Sys43VM" || lib == "Clipboard" || lib == "HTTPDownloader") {
+        if (fn == "IsExist" || fn == "IsOpenedViewer") { ret_bool(false); return true; }
+        return false;
+    }
+
+    // ---------------- DrawGraph (and simple DrawGraph4 / DrawGraph2 variants) ----------------
+    if (lib == "DrawGraph" || lib.rfind("DrawGraph", 0) == 0) {
+        auto A = [&](int i) -> int { return i < (int)hargs.size() ? hint(i) : 0; };
+        if (fn == "Fill" || fn == "FillScreen") {
+            int dst = A(0), x = A(1), y = A(2), w = A(3), h = A(4), r = A(5), g_ = A(6), b = A(7);
+            Image* im = dst_image(*this, dst);
+            if (im) {
+                for (int yy = std::max(0, y); yy < std::min(im->height, y + h); yy++)
+                    for (int xx = std::max(0, x); xx < std::min(im->width, x + w); xx++) {
+                        uint8_t* p = &im->bgra[((size_t)yy * im->width + xx) * 4];
+                        p[0] = (uint8_t)b; p[1] = (uint8_t)g_; p[2] = (uint8_t)r; p[3] = 255;
+                    }
+            }
+            ret_void();
+            return true;
+        }
+        if (fn == "FillAlphaColor" || fn == "FillWithAlpha") {
+            int dst = A(0), x = A(1), y = A(2), w = A(3), h = A(4), r = A(5), g_ = A(6), b = A(7);
+            int rate = hargs.size() > 8 ? A(8) : (fn == "FillAlphaColor" ? 255 : A(8));
+            Image* im = dst_image(*this, dst);
+            if (im) {
+                for (int yy = std::max(0, y); yy < std::min(im->height, y + h); yy++)
+                    for (int xx = std::max(0, x); xx < std::min(im->width, x + w); xx++)
+                        blend_px(*im, xx, yy, (uint8_t)b, (uint8_t)g_, (uint8_t)r, rate);
+            }
+            ret_void();
+            return true;
+        }
+        if (fn == "FillAMap" || fn == "FillAMapOverBorder" || fn == "FillAMapUnderBorder") {
+            int dst = A(0), x = A(1), y = A(2), w = A(3), h = A(4), a = A(5);
+            Image* im = dst_image(*this, dst);
+            if (im) {
+                for (int yy = std::max(0, y); yy < std::min(im->height, y + h); yy++)
+                    for (int xx = std::max(0, x); xx < std::min(im->width, x + w); xx++)
+                        blend_px(*im, xx, yy, 0, 0, 0, a);
+            }
+            ret_void();
+            return true;
+        }
+        if (fn == "Copy" || fn == "CopyBright" || fn == "CopyAMap" || fn == "CopySprite" || fn == "CopyColorReverse") {
+            int dst = A(0), dx = A(1), dy = A(2), src = A(3), sx = A(4), sy = A(5), w = A(6), h = A(7);
+            const Image* si = src_image(*this, src);
+            if (si) draw_rect(*this, dst, dx, dy, si, sx, sy, w, h, fn == "Copy" ? 0 : 1, fn == "CopyAMap" ? 255 : 255);
+            ret_void();
+            return true;
+        }
+        if (fn == "Blend" || fn == "BlendAMap" || fn == "BlendAMapAlpha" || fn == "BlendSrcBright" || fn == "BlendScreen" ||
+            fn == "BlendScreenAlpha" || fn == "BlendMultiply" || fn == "BlendAddSatur" || fn == "BlendAMapBright" ||
+            fn == "BlendAMapSrcOnly" || fn == "CopyWithAlphaMap" || fn == "CopyWithAlphaMap") {
+            int dst = A(0), dx = A(1), dy = A(2), src = A(3), sx = A(4), sy = A(5), w = A(6), h = A(7);
+            int alpha = 255;
+            if (fn == "Blend") alpha = A(8);
+            if (fn == "BlendAMapAlpha" || fn == "BlendScreenAlpha") alpha = A(8);
+            if (fn == "BlendAMapBright") alpha = 255;
+            const Image* si = src_image(*this, src);
+            if (si) draw_rect(*this, dst, dx, dy, si, sx, sy, w, h, 1, alpha);
+            ret_void();
+            return true;
+        }
+        if (fn == "CopyStretch" || fn == "CopyStretchBlend" || fn == "CopyStretchInterp" || fn == "CopyStretchBlendAMap" ||
+            fn == "CopyStretchAMap") {
+            int dst = A(0), dx = A(1), dy = A(2), dw = A(3), dh = A(4), src = A(5), sx = A(6), sy = A(7), sw = A(8), sh = A(9);
+            const Image* si = src_image(*this, src);
+            Image* di = dst_image(*this, dst);
+            int alpha = fn == "CopyStretchBlend" ? A(10) : 255;
+            if (si && di && sw > 0 && sh > 0 && dw > 0 && dh > 0) {
+                for (int y = 0; y < dh; y++) {
+                    for (int x = 0; x < dw; x++) {
+                        int fx = sx + x * sw / dw, fy = sy + y * sh / dh;
+                        if (fx < 0 || fy < 0 || fx >= si->width || fy >= si->height) continue;
+                        const uint8_t* spx = &si->bgra[((size_t)fy * si->width + fx) * 4];
+                        int sa = si->has_alpha ? spx[3] : 255;
+                        if (fn == "CopyStretchBlend") sa = sa * alpha / 255;
+                        blend_px(*di, dx + x, dy + y, spx[0], spx[1], spx[2], sa);
+                    }
+                }
+            }
+            ret_void();
+            return true;
+        }
+        if (fn == "CopyReduce") {
+            int dst = A(0), dx = A(1), dy = A(2), dw = A(3), dh = A(4), src = A(5), sx = A(6), sy = A(7), sw = A(8), sh = A(9);
+            const Image* si = src_image(*this, src);
+            Image* di = dst_image(*this, dst);
+            if (si && di && sw > 0 && sh > 0 && dw > 0 && dh > 0) {
+                for (int y = 0; y < dh; y++)
+                    for (int x = 0; x < dw; x++) {
+                        int fx = sx + x * sw / dw, fy = sy + y * sh / dh;
+                        if (fx < 0 || fy < 0 || fx >= si->width || fy >= si->height) continue;
+                        const uint8_t* spx = &si->bgra[((size_t)fy * si->width + fx) * 4];
+                        blend_px(*di, dx + x, dy + y, spx[0], spx[1], spx[2], si->has_alpha ? spx[3] : 255);
+                    }
+            }
+            ret_void();
+            return true;
+        }
+        if (fn == "DrawLine") {
+            int dst = A(0), x0 = A(1), y0 = A(2), x1 = A(3), y1 = A(4), r = A(5), g_ = A(6), b = A(7);
+            Image* di = dst_image(*this, dst);
+            if (di) {
+                int dx = std::abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+                int dy = -std::abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+                int err = dx + dy;
+                for (;;) {
+                    if (x0 >= 0 && y0 >= 0 && x0 < di->width && y0 < di->height) {
+                        uint8_t* p = &di->bgra[((size_t)y0 * di->width + x0) * 4];
+                        p[0] = (uint8_t)b; p[1] = (uint8_t)g_; p[2] = (uint8_t)r; p[3] = 255;
+                    }
+                    if (x0 == x1 && y0 == y1) break;
+                    int e2 = 2 * err;
+                    if (e2 >= dy) { err += dy; x0 += sx; }
+                    if (e2 <= dx) { err += dx; y0 += sy; }
+                }
+            }
+            ret_void();
+            return true;
+        }
+        if (fn == "GetPixelColor") {
+            int surf = A(0), x = A(1), y = A(2);
+            const Image* si = src_image(*this, surf);
+            if (si && x >= 0 && y >= 0 && x < si->width && y < si->height) {
+                const uint8_t* p = &si->bgra[((size_t)y * si->width + x) * 4];
+                href_i(3) = p[2]; href_i(4) = p[1]; href_i(5) = p[0];
+                ret_bool(true);
+            } else ret_bool(false);
+            return true;
+        }
+        if (fn == "GetAlphaColor") {
+            int surf = A(0), x = A(1), y = A(2);
+            const Image* si = src_image(*this, surf);
+            if (si && x >= 0 && y >= 0 && x < si->width && y < si->height) {
+                href_i(3) = si->bgra[((size_t)y * si->width + x) * 4 + 3];
+                ret_bool(true);
+            } else ret_bool(false);
+            return true;
+        }
+        if (fn == "SetFontSize") { s.msg_font_size = hint(0); ret_void(); return true; }
+        if (fn == "GetFontSize") { ret_int(s.msg_font_size); return true; }
+        if (fn == "SetFontName" || fn == "SetFontWeight" || fn == "SetFontUnderline" || fn == "SetFontStrikeOut" || fn == "SetFontSpace") {
+            ret_void();
+            return true;
+        }
+        if (fn == "GetFontName") { ret_string(""); return true; }
+        if (fn == "SetFontColor") { ret_void(); return true; }
+        if (fn == "GetFontColor") { if (hargs.size() >= 3) { href_i(0) = 255; href_i(1) = 255; href_i(2) = 255; } ret_void(); return true; }
+        if (fn == "BrightDestOnly" || fn == "FillMultiply" || fn == "FillOverlay" || fn == "FillOverlayAlpha" || fn == "BlendUseAMapColor" ||
+            fn == "CopyBright" || fn == "CopyReverseLR" || fn == "CopyReverseUD") { ret_void(); return true; }
+        return false;
+    }
+
+    // ---------------- sprite engines: SACT2 / StoatSpriteEngine / ChipmunkSpriteEngine / LoadCG ----------------
+    if (lib == "SACT2" || lib == "StoatSpriteEngine" || lib == "ChipmunkSpriteEngine" || lib == "LoadCG" || lib == "AliceLogo" ||
+        lib == "AnteaterADVEngine") {
+        auto A = [&](int i) -> int { return i < (int)hargs.size() ? hint(i) : 0; };
+        if (fn == "Init") { ret_int(1); return true; }
+        if (fn == "Update") {
+            glk.unlock();
+            wait_frames(1);
+            ret_int(1);
+            return true;
+        }
+        if (fn == "GetScreenWidth") { ret_int(g ? g->width : 800); return true; }
+        if (fn == "GetScreenHeight") { ret_int(g ? g->height : 600); return true; }
+        if (fn == "GetMainSurfaceNumber") { ret_int(-1); return true; }
+        if (fn == "Error") { if (trace_hll) log_hll("SP Error: " + hutf8(0)); ret_int(0); return true; }
+        if (fn == "SetWP_Color" || fn == "ClearWP" || fn == "SetWP" || fn == "TRANS_Begin" || fn == "TRANS_Update" || fn == "TRANS_End" ||
+            fn == "VIEW_SetMode" || fn == "VIEW_SetOffsetPos") { ret_int(1); return true; }
+        if (fn == "VIEW_GetMode") { ret_int(0); return true; }
+        if (fn == "FPS_Get") { ret_float(60.0f); return true; }
+        if (fn == "SP_GetUnuseNum") {
+            int mn = std::max(0, A(0));
+            while (g && g->sprites.count(mn) && g->sprites[mn].exists) mn++;
+            ret_int(mn);
+            return true;
+        }
+        if (fn == "SP_Count") { int c = 0; if (g) for (auto& kv : g->sprites) if (kv.second.exists) c++; ret_int(c); return true; }
+        if (fn == "SP_Enum") {
+            int cnt = 0;
+            Page* arr = hpage(0);
+            if (g && arr) {
+                std::vector<int> ids;
+                for (auto& kv : g->sprites) if (kv.second.exists) ids.push_back(kv.first);
+                for (int id : ids) if (cnt < (int)arr->v.size()) arr->v[cnt++] = id;
+            }
+            ret_int(cnt);
+            return true;
+        }
+        if (fn == "SP_GetMaxZ") {
+            int mz = 0;
+            if (g) for (auto& kv : g->sprites) if (kv.second.exists && kv.second.z > mz) mz = kv.second.z;
+            ret_int(mz);
+            return true;
+        }
+        if (fn == "SP_SetCG") {
+            int sp = A(0), cg = A(1);
+            auto& spr = g->sprites[sp];
+            spr.id = sp; spr.exists = true; spr.cg_no = cg;
+            Image im;
+            std::string err;
+            if (load_cg_by_number(*this, cg, im)) {
+                spr.img = std::make_shared<Image>(std::move(im));
+                spr.w = spr.img->width;
+                spr.h = spr.img->height;
+                ret_int(1);
+            } else {
+                log_hll("SP_SetCG failed: sp=" + std::to_string(sp) + " cg=" + std::to_string(cg));
+                ret_int(0);
+            }
+            return true;
+        }
+        if (fn == "SP_SetCGFromFile") {
+            int sp = A(0);
+            std::string nm = hutf8(1);
+            std::vector<uint8_t> d;
+            Image im;
+            auto& spr = g->sprites[sp];
+            spr.id = sp; spr.exists = true;
+            if (ars.read_file(nm, d) && decode_sys4_image(d, im)) {
+                spr.img = std::make_shared<Image>(std::move(im));
+                spr.w = spr.img->width; spr.h = spr.img->height;
+                ret_int(1);
+            } else ret_int(0);
+            return true;
+        }
+        if (fn == "SP_Create" || fn == "SP_CreatePixelOnly" || fn == "SP_CreateCustom") {
+            int sp = A(0), w = fn == "SP_CreateCustom" ? 0 : A(1), h = fn == "SP_CreateCustom" ? 0 : A(2);
+            auto& spr = g->sprites[sp];
+            spr.id = sp; spr.exists = true; spr.show = true; spr.blend_rate = 255; spr.alpha = 255;
+            if (w > 0 && h > 0) {
+                spr.img = std::make_shared<Image>();
+                ensure_image(*spr.img, w, h);
+                if (fn == "SP_Create") {
+                    int r = A(3), gg = A(4), b = A(5), a = A(6);
+                    for (size_t i = 0; i < (size_t)w * h; i++) {
+                        spr.img->bgra[i * 4 + 0] = (uint8_t)b;
+                        spr.img->bgra[i * 4 + 1] = (uint8_t)gg;
+                        spr.img->bgra[i * 4 + 2] = (uint8_t)r;
+                        spr.img->bgra[i * 4 + 3] = (uint8_t)(a < 0 ? 255 : a);
+                    }
+                    spr.img->has_alpha = true;
+                }
+                spr.w = w; spr.h = h;
+            }
+            ret_int(1);
+            return true;
+        }
+        if (fn == "SP_Delete") { int sp = A(0); if (g) g->sprites.erase(sp); ret_int(1); return true; }
+        if (fn == "SP_DeleteAll") { if (g) g->sprites.clear(); ret_int(1); return true; }
+        if (fn == "SP_IsUsing") { ret_int(g && g->sprites.count(A(0)) && g->sprites[A(0)].exists ? 1 : 0); return true; }
+        if (fn == "SP_SetPos") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.x = A(1); sp.y = A(2); ret_int(1); return true; }
+        if (fn == "SP_SetX") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.x = A(1); ret_int(1); return true; }
+        if (fn == "SP_SetY") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.y = A(1); ret_int(1); return true; }
+        if (fn == "SP_SetZ") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.z = A(1); ret_int(1); return true; }
+        if (fn == "SP_SetShow") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.show = A(1) != 0; ret_int(1); return true; }
+        if (fn == "SP_SetBlendRate") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.blend_rate = std::clamp(A(1), 0, 255); sp.alpha = sp.blend_rate; ret_int(1); return true; }
+        if (fn == "SP_SetAlpha") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.alpha = std::clamp(A(1), 0, 255); ret_int(1); return true; }
+        if (fn == "SP_SetBrightness") { auto& sp = g->sprites[A(0)]; sp.exists = true; sp.bright = A(1); ret_int(1); return true; }
+        if (fn == "SP_GetPosX") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].x : 0); return true; }
+        if (fn == "SP_GetPosY") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].y : 0); return true; }
+        if (fn == "SP_GetWidth") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].w : 0); return true; }
+        if (fn == "SP_GetHeight") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].h : 0); return true; }
+        if (fn == "SP_GetZ") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].z : 0); return true; }
+        if (fn == "SP_GetShow") { ret_int(g && g->sprites.count(A(0)) && g->sprites[A(0)].show ? 1 : 0); return true; }
+        if (fn == "SP_GetBlendRate") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].blend_rate : 0); return true; }
+        if (fn == "SP_GetBrightness") { ret_int(g && g->sprites.count(A(0)) ? g->sprites[A(0)].bright : 0); return true; }
+        if (fn == "SP_ExistAlpha") { auto it = g ? g->sprites.find(A(0)) : std::map<int, SpriteState>::iterator(); ret_int((g && it != g->sprites.end() && it->second.img && it->second.img->has_alpha) ? 1 : 0); return true; }
+        if (fn == "SP_GetPos") { if (hargs.size() >= 3) { href_i(1) = g && g->sprites.count(A(0)) ? g->sprites[A(0)].x : 0; href_i(2) = g && g->sprites.count(A(0)) ? g->sprites[A(0)].y : 0; } ret_int(1); return true; }
+        if (fn == "SP_IsPtIn" || fn == "SP_IsPtInRect") {
+            int sp = A(0), x = A(1), y = A(2);
+            bool in = false;
+            if (g && g->sprites.count(sp)) {
+                auto& spr = g->sprites[sp];
+                int ox = spr.origin_x ? spr.x - spr.origin_x : spr.x, oy = spr.origin_y ? spr.y - spr.origin_y : spr.y;
+                in = x >= ox && y >= oy && x < ox + spr.w && y < oy + spr.h;
+            }
+            ret_int(in ? 1 : 0);
+            return true;
+        }
+        if (fn == "Mouse_GetPos") { if (hargs.size() >= 2) { href_i(0) = mouse_x; href_i(1) = mouse_y; } ret_int(1); return true; }
+        if (fn == "Mouse_ClearWheel") { ret_void(); return true; }
+        if (fn == "Mouse_GetWheel") { if (hargs.size() >= 2) { href_i(0) = 0; href_i(1) = 0; } ret_void(); return true; }
+        if (fn == "Key_ClearFlag") { ret_int(1); return true; }
+        if (fn == "Key_ClearFlagNoCtrl" || fn == "Key_ClearFlagOne") { ret_void(); return true; }
+        if (fn == "Key_IsDown") {
+            int kc = A(0);
+            bool down = (kc >= 0 && kc < 256) ? key_state[kc] != 0 : false;
+            ret_int((down || (auto_mode && (kc == 0x1c || kc == 0x0d || kc == 0x20))) ? 1 : 0);
+            return true;
+        }
+        if (fn == "KEY_GetState") {
+            int kc = A(0);
+            bool down = (kc >= 0 && kc < 256) ? key_state[kc] != 0 : false;
+            ret_bool(down);
+            return true;
+        }
+        if (fn == "Timer_Get") { ret_int((int32_t)(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() & 0x7fffffff)); return true; }
+        if (fn == "CG_IsExist") { Image im; ret_int(load_cg_by_number(*this, A(0), im) ? 1 : 0); return true; }
+        if (fn == "CG_GetMetrics") { Image im; bool ok = load_cg_by_number(*this, A(0), im); Page* pg = hpage(1); if (pg && pg->v.size() >= 2) { pg->v[0] = ok ? im.width : 0; pg->v[1] = ok ? im.height : 0; } ret_int(ok ? 1 : 0); return true; }
+        if (fn == "System_GetDate" || fn == "System_GetTime") {
+            if (hargs.size() >= 3) { for (size_t i = 0; i < hargs.size(); i++) href_i((int)i) = 0; }
+            ret_void();
+            return true;
+        }
+        if (fn == "SP_SetTextSprite" || fn == "SP_SetTextSpriteType" || fn == "SP_SetTextSpriteSize" || fn == "SP_SetTextSpriteColor" ||
+            fn == "SP_SetTextSpriteBoldWeight" || fn == "SP_SetTextSpriteEdgeWeight" || fn == "SP_SetTextSpriteEdgeColor") {
+            ret_bool(true);
+            return true;
+        }
+        // MultiSprite (Stoat engine): (type, n) pairs rendered as sprites
+        {
+            auto msp = [&](int type, int n) -> SpriteState& {
+                int id = 100000 + type * 1000 + n;
+                auto& sp = g->sprites[id];
+                if (!sp.exists) {
+                    sp.id = id;
+                    sp.exists = true;
+                    sp.show = true;
+                    sp.z = 1;
+                    sp.alpha = 255;
+                    sp.blend_rate = 255;
+                    sp.x = 0;
+                    sp.y = (type == 0) ? 300 : 0;
+                }
+                return sp;
+            };
+            if (fn == "MultiSprite_SetCG") {
+                int type = A(0), n = A(1), cg = A(2);
+                if (type == 5) { ret_bool(true); return true; }
+                SpriteState& sp = msp(type, n);
+                if (cg != 0) {
+                    Image im;
+                    if (!load_cg_by_number(*this, cg, im)) {
+                        log_hll("MultiSprite_SetCG: CG not found " + std::to_string(cg));
+                        ret_bool(false);
+                        return true;
+                    }
+                    sp.img = std::make_shared<Image>(std::move(im));
+                    sp.w = sp.img->width;
+                    sp.h = sp.img->height;
+                    sp.cg_no = cg;
+                } else {
+                    auto im = std::make_shared<Image>();
+                    im->width = 1; im->height = 1; im->has_alpha = true; im->bgra.assign(4, 0);
+                    sp.img = im;
+                    sp.w = 1; sp.h = 1;
+                    sp.cg_no = 0;
+                }
+                ret_bool(true);
+                return true;
+            }
+            if (fn == "MultiSprite_SetPos") {
+                SpriteState& sp = msp(A(0), A(1));
+                sp.x = A(2); sp.y = A(3);
+                ret_bool(true);
+                return true;
+            }
+            if (fn == "MultiSprite_SetDefaultPos") { ret_bool(true); return true; }
+            if (fn == "MultiSprite_SetZ") { msp(A(0), A(1)).z = A(2); ret_bool(true); return true; }
+            if (fn == "MultiSprite_SetAlpha") {
+                SpriteState& sp = msp(A(0), A(1));
+                sp.alpha = std::clamp(A(2), 0, 255);
+                sp.blend_rate = sp.alpha;
+                ret_bool(true);
+                return true;
+            }
+            if (fn == "MultiSprite_GetCG") { ret_int(msp(A(0), A(1)).cg_no); return true; }
+            if (fn == "MultiSprite_GetPos") {
+                SpriteState& sp = msp(A(0), A(1));
+                if (hargs.size() >= 4) { href_i(2) = sp.x; href_i(3) = sp.y; }
+                ret_bool(true);
+                return true;
+            }
+            if (fn == "MultiSprite_GetAlpha") { if (hargs.size() >= 3) href_i(2) = msp(A(0), A(1)).alpha; ret_bool(true); return true; }
+            if (fn == "MultiSprite_GetTransitionInfo") { if (hargs.size() >= 4) { href_i(2) = 0; href_i(3) = 0; } ret_bool(true); return true; }
+            if (fn == "MultiSprite_ResetAllCG") {
+                int type = A(0);
+                for (auto& kv : g->sprites) {
+                    if (kv.first >= 100000 && (kv.first - 100000) / 1000 == type) {
+                        kv.second.cg_no = 0;
+                        auto im = std::make_shared<Image>();
+                        im->width = 1; im->height = 1; im->has_alpha = true; im->bgra.assign(4, 0);
+                        kv.second.img = im;
+                        kv.second.w = 1; kv.second.h = 1;
+                    }
+                }
+                ret_void();
+                return true;
+            }
+            if (fn == "MultiSprite_SetText") {
+                SpriteState& sp = msp(A(0), A(1));
+                sp.text = hutf8(2);
+                ret_bool(true);
+                return true;
+            }
+            if (fn.rfind("MultiSprite_", 0) == 0) { ret_bool(true); return true; }
+        }
+        if (fn.rfind("Music_", 0) == 0 || fn.rfind("Sound_", 0) == 0) {
+            int ch = A(0);
+            if (fn == "Sound_GetUnuseChannel") {
+                for (int c = 1; c < 256; c++) {
+                    auto it = s.sound_until.find(c);
+                    if (it == s.sound_until.end() || it->second <= tick_counter) { ret_int(c); return true; }
+                }
+                ret_int(0);
+                return true;
+            }
+            if (fn == "Sound_Prepare" || fn == "Sound_PrepareFromFile") { ret_int(1); return true; }
+            if (fn == "Sound_Play") { s.sound_until[ch] = tick_counter + 12; ret_int(1); return true; }
+            if (fn == "Sound_Stop" || fn == "Sound_Unprepare") { s.sound_until.erase(ch); ret_int(1); return true; }
+            if (fn == "Sound_IsPlay") {
+                auto it = s.sound_until.find(ch);
+                ret_int(it != s.sound_until.end() && it->second > tick_counter ? 1 : 0);
+                return true;
+            }
+            if (fn == "Music_Play") { s.music_playing[ch] = true; ret_int(1); return true; }
+            if (fn == "Music_Stop") { s.music_playing[ch] = false; ret_int(1); return true; }
+            if (fn == "Music_Fade") { if (hargs.size() >= 4 && A(3)) s.music_playing[ch] = false; ret_int(1); return true; }
+            if (fn == "Music_IsPlay") { ret_int(s.music_playing[ch] ? 1 : 0); return true; }
+            if (fn.find("IsFade") != std::string::npos || fn.find("IsPause") != std::string::npos) { ret_int(0); return true; }
+            if (fn.find("IsExist") != std::string::npos) { ret_int(1); return true; }
+            if (fn == "Music_GetLoopCount") { ret_int(1); return true; }
+            if (fn == "Sound_GetGroupNum" || fn == "Sound_GetGroupNumFromDataNum" || fn == "Sound_GetTimeLength") { ret_int(0); return true; }
+            ret_int(1);
+            return true;
+        }
+        if (fn.rfind("SYSTEM_", 0) == 0 || fn.rfind("FPS_", 0) == 0 || fn.rfind("DX_", 0) == 0 || fn.rfind("KeepPreviousView_", 0) == 0) {
+            ret_int(0);
+            return true;
+        }
+        if (fn == "SYSTEM_GetConfigOverFrameRateSleep" || fn == "SYSTEM_GetConfigSleepByInactiveWindow" || fn == "SYSTEM_GetReadMessageSkipping" ||
+            fn == "SYSTEM_GetConfigFrameSkipWhileMessageSkip" || fn == "SYSTEM_GetInvalidateFrameSkipWhileMessageSkip" || fn == "SYSTEM_IsResetOnce")
+            { ret_bool(false); return true; }
+        if (fn == "Debug_GetCurrentAllocatedMemorySize" || fn == "Debug_GetMaxAllocatedMemorySize" || fn == "Debug_GetFillRate") { ret_int(0); return true; }
+        if (fn == "Debug_Pause" || fn == "Debug_GetFuncStack") { ret_void(); return true; }
+        return false;
+    }
+
+    if (lib == "DrawMovie2" || lib == "DrawMovie3" || lib == "PlayMovie") {
+        // Movies are not decoded here; report "finished" immediately so the
+        // script continues and clears its black overlay surface.
+        if (fn == "IsEnd") { ret_bool(true); return true; }
+        if (fn == "Run" || fn == "Draw" || fn == "Load" || fn == "Play" || fn == "Release" || fn == "Stop") { ret_int(1); return true; }
+        ret_int(0);
+        return true;
+    }
+    (void)libno;
+    return false;
+}
+
+}  // namespace sys4
+}  // namespace vgemu

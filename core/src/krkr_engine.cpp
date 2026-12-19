@@ -187,7 +187,11 @@ bool KrkrEngine::step(Frame& frame, AudioChunk& audio) {
         return false;
     }
     try {
-        if (!exited()) host_->tick(elapsed_ms_ += 16);
+        if (!exited()) {
+            constexpr unsigned step_ms = 16;
+            host_->tick(elapsed_ms_ += step_ms);
+            if (!exited()) host_->mix_audio(step_ms, audio);
+        }
         host_->render(frame);
         // iOS 在成功取帧后查询退出标志，保留终帧。
         if (exited()) running_ = false;
@@ -220,10 +224,12 @@ void KrkrEngine::input(int action, bool down) {
     switch (action) {
         case 2: vk = 0x26; break;  // Up
         case 3: vk = 0x28; break;  // Down
-        case 8: vk = 0x11; break;  // Ctrl
+        case 8: vk = 0x41; break;  // A (KAG toggle auto mode)
         default:
-            if (action < 0x70 || action > 0x7b) return;
-            vk = action;  // F1..F12
+            // Raw virtual-key codes for letter keys allow history etc. in tests/UI.
+            if (action >= 0x41 && action <= 0x5a) vk = action;
+            else if (action >= 0x70 && action <= 0x7b) vk = action;
+            else return;
     }
     if (down) host_->key_down(vk);
     else host_->key_up(vk);

@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "vgemu/audio.h"
 #include "vgemu/engine.h"
 #include "vgemu/pb3.h"
 #include "vgemu/tjs2_vm.h"
@@ -66,6 +67,7 @@ public:
     bool run_startup(std::string* err);
     void tick(uint64_t now_ms);
     void render(Frame& frame);
+    void mix_audio(unsigned elapsed_ms, AudioChunk& audio);
     void shutdown();
 
     void mouse_move(int x, int y);
@@ -149,6 +151,21 @@ private:
     std::map<int, uint64_t> timer_next_;       // timer id → 下次触发时间
     std::map<int, bool> timer_prev_enabled_;   // timer id → 上一帧 enabled（检测上升沿）
     int next_timer_id_ = 1;
+    struct WaveBuffer { public:
+        std::weak_ptr<tjs2::Object> owner;
+        OggPcm pcm;
+        uint64_t cursor = 0;  // 源采样帧位置，单位为 1 / 44100 帧
+        uint64_t fade_start = 0, fade_end = 0;
+        int fade_from = 0, fade_to = 0;
+        bool playing = false, fading = false;
+        enum class FadeAction { None, Stop, Pause } fade_action = FadeAction::None;
+    };
+    std::map<const tjs2::Object*, WaveBuffer> wave_buffers_;
+    unsigned audio_remainder_ = 0;
+    void wave_status(const std::shared_ptr<tjs2::Object>& owner, const char* status);
+
+public:
+    // Native sound-buffer class registration and audio mixing share this state.
     bool debug_window_ = false;
     KrkrGlyphRaster glyph_raster_;
     std::unordered_map<std::string, KrkrGlyph> glyph_cache_;

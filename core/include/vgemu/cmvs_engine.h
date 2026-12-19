@@ -26,6 +26,9 @@ public:
     bool start(const GameSource& src, std::string* err) override;
     bool step(Frame& frame, AudioChunk& audio) override;
     void input(int key, bool down) override;
+    // 指针（玩家/触屏坐标，输出帧 1280x720 坐标系）：CMVS 原样传入；CVNS 脚本（PSS0）命中测试用 800x600
+    // 原生坐标，这里按比例换算后再交给 VM。
+    void set_pointer(int x, int y) override;
     std::string last_error() const override { return err_; }
 
     CpzArchive* pack(const std::string& name);

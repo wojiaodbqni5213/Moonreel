@@ -87,7 +87,132 @@ std::string basename_of(const std::string& s) {
     return p == std::string::npos ? s : s.substr(p + 1);
 }
 
+constexpr unsigned krkr_audio_rate = 44100;
+
+// KAG sound effects may use RIFF PCM as well as Vorbis.
+bool decode_wave_pcm(const std::vector<uint8_t>& raw, OggPcm& out) {
+    if (raw.size() < 12 || std::memcmp(raw.data(), "RIFF", 4) ||
+        std::memcmp(raw.data() + 8, "WAVE", 4)) return false;
+    auto u16 = [](const uint8_t* p) { return unsigned(p[0]) | (unsigned(p[1]) << 8); };
+    auto u32 = [&](const uint8_t* p) { return uint32_t(u16(p)) | (uint32_t(u16(p + 2)) << 16); };
+    unsigned channels = 0, rate = 0, bits = 0;
+    const uint8_t* data = nullptr;
+    size_t bytes = 0;
+    for (size_t at = 12; at + 8 <= raw.size();) {
+        const uint8_t* tag = raw.data() + at;
+        size_t len = u32(tag + 4);
+        at += 8;
+        if (len > raw.size() - at) return false;
+        if (!std::memcmp(tag, "fmt ", 4)) {
+            if (len < 16 || u16(tag + 8) != 1) return false;
+            channels = u16(tag + 10);
+            rate = u32(tag + 12);
+            bits = u16(tag + 22);
+        } else if (!std::memcmp(tag, "data", 4) && !data) {
+            data = tag + 8;
+            bytes = len;
+        }
+        at += len;
+        if (at < raw.size()) at += len & 1;
+    }
+    if (!data || channels < 1 || channels > 2 || rate < 1 || rate > 384000 ||
+        (bits != 8 && bits != 16)) return false;
+    const size_t stride = bits / 8;
+    const size_t samples = bytes / (stride * channels) * channels;
+    if (!samples) return false;
+    out.pcm.resize(samples);
+    for (size_t i = 0; i < samples; ++i) {
+        int s = bits == 8 ? (int(data[i]) - 128) * 256 : int(u16(data + i * stride));
+        out.pcm[i] = static_cast<int16_t>(s < 32768 ? s : s - 65536);
+    }
+    out.sample_rate = rate;
+    out.channels = channels;
+    return true;
+}
+
 }  // namespace
+
+void KrkrHost::wave_status(const std::shared_ptr<Object>& owner, const char* status) {
+    if (prop_str(owner, "_wave_status") == status) return;
+    set_prop(owner.get(), "_wave_status", S(status));
+    fire_event(owner, "onStatusChanged", {S(status)});
+}
+
+void KrkrHost::mix_audio(unsigned elapsed_ms, AudioChunk& audio) {
+    const unsigned scaled = elapsed_ms * krkr_audio_rate + audio_remainder_;
+    const unsigned frames = scaled / 1000;
+    audio_remainder_ = scaled % 1000;
+    std::vector<int64_t> mix;
+    struct Event { std::shared_ptr<Object> owner; const char* method; std::vector<Value> args; };
+    std::vector<Event> events;
+    auto stop = [&](WaveBuffer& wave, const std::shared_ptr<Object>& owner) {
+        wave.playing = false;
+        wave.cursor = 0;
+        if (prop_str(owner, "_wave_status") != "stop") {
+            set_prop(owner.get(), "_wave_status", S("stop"));
+            events.push_back({owner, "onStatusChanged", {S("stop")}});
+        }
+    };
+    const auto volume = [](const auto& owner, const char* key) {
+        return std::clamp(prop_num(owner, key, 100000), 0.0, 100000.0);
+    };
+    for (auto it = wave_buffers_.begin(); it != wave_buffers_.end();) {
+        auto owner = it->second.owner.lock();
+        if (!owner) { it = wave_buffers_.erase(it); continue; }
+        auto& wave = (it++)->second;
+        if (wave.fading && now_ms_ >= wave.fade_start) {
+            const uint64_t span = wave.fade_end - wave.fade_start;
+            const uint64_t dt = std::min(now_ms_ - wave.fade_start, span);
+            const int v = span ? wave.fade_from + int(int64_t(wave.fade_to - wave.fade_from) * int64_t(dt) / int64_t(span))
+                               : wave.fade_to;
+            set_prop(owner.get(), "_wave_volume", I(v));
+            if (dt == span) {
+                wave.fading = false;
+                if (wave.fade_action == WaveBuffer::FadeAction::Stop) stop(wave, owner);
+                if (wave.fade_action == WaveBuffer::FadeAction::Pause) set_prop(owner.get(), "paused", I(1));
+                events.push_back({owner, "onFadeCompleted", {}});
+            }
+        }
+        if (!wave.playing || prop_num(owner, "paused", 0) != 0) continue;
+        const size_t count = wave.pcm.frames();
+        if (!count) { stop(wave, owner); continue; }
+        const bool loop = prop_num(owner, "looping", 0) != 0;
+        const double gain = volume(owner, "_wave_volume") * volume(owner, "volume2") / 1e10;
+        const double pan = std::clamp(prop_num(owner, "pan", 0), -100000.0, 100000.0) / 100000.0;
+        const double left = gain * (1.0 - std::max(0.0, pan));
+        const double right = gain * (1.0 + std::min(0.0, pan));
+        const size_t channels = static_cast<size_t>(wave.pcm.channels);
+        const uint64_t end = uint64_t(count) * krkr_audio_rate;
+        if (mix.empty()) mix.assign(size_t(frames) * 2, 0);
+        for (unsigned i = 0; i < frames; ++i) {
+            if (wave.cursor >= end) {
+                if (!loop) { stop(wave, owner); break; }
+                wave.cursor %= end;
+            }
+            const size_t pos = size_t(wave.cursor / krkr_audio_rate);
+            const size_t next = pos + 1 < count ? pos + 1 : (loop ? 0 : pos);
+            const double fraction = (wave.cursor % krkr_audio_rate) / double(krkr_audio_rate);
+            auto sample = [&](size_t c) {
+                const int a = wave.pcm.pcm[pos * channels + c];
+                const int b = wave.pcm.pcm[next * channels + c];
+                return a + (b - a) * fraction;
+            };
+            mix[i * 2] += static_cast<int64_t>(sample(0) * left);
+            mix[i * 2 + 1] += static_cast<int64_t>(sample(channels - 1) * right);
+            wave.cursor += wave.pcm.sample_rate;
+        }
+    }
+    // Script callbacks may open/close buffers; do not call them during iteration.
+    for (auto& ev : events) fire_event(ev.owner, ev.method, std::move(ev.args));
+    if (!mix.empty()) {
+        audio.sample_rate = krkr_audio_rate;
+        audio.channels = 2;
+        audio.pcm.resize(mix.size());
+        std::transform(mix.begin(), mix.end(), audio.pcm.begin(), [](int64_t sample) {
+            return static_cast<int16_t>(std::clamp<int64_t>(sample, -32768, 32767));
+        });
+    }
+}
 
 // ============================================================ 宿主生命周期
 
@@ -196,7 +321,17 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
         return false;
     }
     auto cands = storage_candidates(inner);
-    // 1) autoPath 逆序（后添加优先）
+    // Exact storage names (including root-level localization patches) take precedence
+    // over fallback autoPath directories.
+    for (const auto& ci : cands) {
+        std::string lp = resolve_loose(ci);
+        if (!lp.empty() && read_file_utf8(lp, out)) return true;
+        for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
+            int idx = mit->arc->find(ci);
+            if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
+        }
+    }
+    // Then search KiriKiri autoPath directories (newest first).
     for (auto it = auto_paths_.rbegin(); it != auto_paths_.rend(); ++it) {
         std::string aarc, apref;
         bool ahas = false;
@@ -223,15 +358,6 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
             }
         }
     }
-    // 2) 原样查找（含扩展名候选）
-    for (const auto& ci : cands) {
-        std::string lp = resolve_loose(ci);
-        if (!lp.empty() && read_file_utf8(lp, out)) return true;
-        for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
-            int idx = mit->arc->find(ci);
-            if (idx >= 0) return mit->arc->read((size_t)idx, out, nullptr);
-        }
-    }
     return false;
 }
 
@@ -251,6 +377,11 @@ bool KrkrHost::storage_exists(const std::string& name) {
         return false;
     }
     auto cands = storage_candidates(inner);
+    for (const auto& ci : cands) {
+        if (!resolve_loose(ci).empty()) return true;
+        for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit)
+            if (mit->arc->find(ci) >= 0) return true;
+    }
     for (auto it = auto_paths_.rbegin(); it != auto_paths_.rend(); ++it) {
         std::string aarc, apref;
         bool ahas = false;
@@ -272,11 +403,6 @@ bool KrkrHost::storage_exists(const std::string& name) {
                     if (mit->arc->find(cand) >= 0) return true;
             }
         }
-    }
-    for (const auto& ci : cands) {
-        if (!resolve_loose(ci).empty()) return true;
-        for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit)
-            if (mit->arc->find(ci) >= 0) return true;
     }
     return false;
 }
@@ -387,6 +513,14 @@ void KrkrHost::register_constants() {
     vm_.set_global("VK_DOWN", I(40));
     vm_.set_global("VK_CONTROL", I(17));
     vm_.set_global("VK_SHIFT", I(16));
+    for (int i = 0; i < 26; ++i) {
+        char name[8] = {'V', 'K', '_', char('A' + i), 0};
+        vm_.set_global(name, I(0x41 + i));
+    }
+    for (int i = 0; i < 12; ++i) {
+        std::string name = "VK_F" + std::to_string(i + 1);
+        vm_.set_global(name, I(0x70 + i));
+    }
 }
 
 // 事件回调：obj 的 name 属性若为 TJS 函数则调用（需沿类继承链查找，KAGLayer 子类的事件都在类上）

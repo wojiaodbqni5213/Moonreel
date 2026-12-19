@@ -199,6 +199,7 @@ python tools/unpack_all.py "D:\幸福噩梦\ハピメア\data\pack" out --only=b
   - 魔数：`PB3B` 11528，`OggS` 13853，`PS2A` 242，`bin` 13（ps.cpz 的 3 个 .o2 + video.cpz 的 10 个 .cmv）
   - `out/unpacked_export.log` 有完整日志
 
+
 ### 9.3 PB3 解码全部打通（§7 第 2 项 ✅ Python 原型 + C++）
 
 新工具 `tools/pb3_decode.py`（GARbro `ImagePB3.cs` 移植，无第三方依赖，自带 PNG 写出）：  
@@ -225,7 +226,6 @@ python tools/unpack_all.py "D:\幸福噩梦\ハピメア\data\pack" out --only=b
 - T5：4 通道偏移表在 0x34 起 8 个 dword，基址 0x54；每个通道独立 `LzssReset`（frame 全 0、frame_offset=0x7DE）
 
 批量转 PNG：`python tools/pb3_batch.py out/unpacked out/png --workers=8`（多进程，T6 底图进程内缓存）→ `out/png/...` **11528 张全部完成，0 失败**（1514 秒，7.6GB，日志 `out/png_batch.log`；按包：balloon 4978 / bg 173 / chip 288 / event 616 / stand 2580 / up 2580 / update 313）。
-
 
 ### 9.4 C++17 core 已落地（§7 最终架构的第一步）
 
@@ -344,7 +344,14 @@ core/
   每帧 16ms @44100Hz 立体声 706 帧 → `AudioChunk`）。
 - 实测：`vgtest ogg-info <file>` → `bgm01.ogg 44100Hz 2ch 54.28s`；`cmvs-run --frames=120` 输出 `audio_pcm=169440 nonzero=127062`。
 
+
 ### 10.4 vgtest 新命令
+
+|   |   |
+| - | - |
+
+|   |   |
+| - | - |
 
 |   |   |
 | - | - |
@@ -402,7 +409,6 @@ vgtest zip-extract <archive.zip> <out_dir>
 vgtest import <archive.zip> <library_dir>   # 打印 title/engine/score/path
 vgtest library-scan <library_dir>
 ```
-
 
 ### 11.3 验证结果
 
@@ -516,6 +522,7 @@ vgtest library-scan <library_dir>
 
 ## 14. 后续进展（2026-12-15 20:50，窗口按钮 0x190..0x197 / 0x15f 命中 / 0x194 输入）
 
+
 ### 14.1 实现内容（对应 cmvs-rs MessageHost::button / button_state / handle_window_pointer / handle_window_buttons）
 
 - `MessageWindow` 增加 `WindowButton buttons[32]`（`enabled`、`states[5][6]` 每状态源 x,y,w,h+原点 x,y、`hit[4]` 相对窗口位置、  
@@ -573,7 +580,6 @@ vgtest library-scan <library_dir>
   窗口按钮/指针命中链路在实时循环里工作正常。
 - 再点击后进入另一菜单界面（网格按钮页面），UI 与指针高亮均能渲染；`exited=False` 全程无崩溃。
 
-
 ### 15.3 下一步
 
 1. 转场/擦除特效（strip wipe 0x22a/0x22b/0x233、fade、quake、mask、change）：目前过场帧常是空白/纯色/黑条
@@ -587,10 +593,10 @@ vgtest library-scan <library_dir>
 ### 16.1 颜色不对（红/蓝通道互换）
 
 - 现象：vgplayer 窗口里标题画面花瓣是蓝色，正确应为红色（vgtest 导出的 PNG 一直正常，只有播放器错）。
-- 根因：`player_win32.cpp` 里 RGBA→GDI DIB 的转换写反了：GDI 32bpp BI_RGB 内存字节序是 **B,G,R,A**（uint32 小端低字节是 B），  
-  |  |  |  |  |  
-  | --- | --- | --- | --- |  
-  旧代码写成 `R | G<<8 | B<<16 | A<<24`，导致红蓝互换。
+- 根因：`player_win32.cpp` 里 RGBA→GDI DIB 的转换写反了：GDI 32bpp BI_RGB 内存字节序是 **B,G,R,A**（uint32 小端低字节是 B），
+  |           |      |       |                 |
+  | --------- | ---- | ----- | --------------- |
+  | 旧代码写成 \`R | G<<8 | B<<16 | A<<24\`，导致红蓝互换。 |
 - 修复：`bgra[i] = s[2] | s[1]<<8 | s[0]<<16 | s[3]<<24`（B 放低字节、R 放高字节）。重新截图 `out/frames/player_color.png` 与参考图一致（红色花瓣）。
 
 ### 16.2 声音卡顿
@@ -685,6 +691,7 @@ vgtest library-scan <library_dir>
   对应 cmvs-rs 的 clear_edges；避免点击边沿残留导致「点一次触发多次/点了没反应」。vgtest 的 `--sys` 循环直接调 `pump_one` 不受影响。
 - 播放器已改 GUI 子系统（无控制台黑框抢焦点）。
 
+
 ### 20.3 音频断层（改为独立线程 + 环形缓冲）
 
 - `player_win32.cpp` 的 `AudioOut` 重写：主线程 `push(chunk)` 只把 PCM 追加进队列（临界区保护）并 SetEvent；  
@@ -735,7 +742,6 @@ vgtest library-scan <library_dir>
 - `0x150` 每句移动窗口到不同位置（实测 `(262,574) (402,616) (262,532) (66,282) (304,616) (346,616) (514,616) (388,616)…`），  
   对应「对话框随人物和句子变化位置」。
 
-
 ### 22.2 修复内容
 
 - `ps2a_vm.cpp`：
@@ -748,9 +754,9 @@ vgtest library-scan <library_dir>
   - 转义 `\n \c \t \w?`、Shift-JIS 禁则（0x8141/0x8142/0x8176/0x8178）、`{base/ruby}` 注音组解析与绘制（ruby_size/ruby_spacing）。
   - 行高：`y += glyph_size + spacing[1] + (ruby 行 ? ruby_size : 0)`，行距 40（28+12）；首行仅当首行含 ruby 组才预留 ruby_size  
     （按参考截图实测：无 ruby 组时首行 y=cursor=28）。
-  - 8 邻域 1px 黑色描边（先描边后填充）；`decoration 1..3` 竖向渐变 `color→decoration_color`（粉色句 `0xFF5AE3→白`，与参考截图采样吻合）。  
-    |  |  |  
-    | --- | --- |
+  - 8 邻域 1px 黑色描边（先描边后填充）；`decoration 1..3` 竖向渐变 `color→decoration_color`（粉色句 `0xFF5AE3→白`，与参考截图采样吻合）。
+    |   |   |
+    | - | - |
   - glyph 缓存 key = `(size<<32)|code`（支持 ruby 小字号）。
 - `test_core.cpp`：新增 `VG_HOLD_WAIT=<sys>`（达到该 sys 后停止自动点击并停在等待帧，用于观察等待光标）。
 
@@ -781,9 +787,9 @@ vgtest library-scan <library_dir>
 ### 23.2 修复
 
 - `cmvs_render.cpp`：
-  - KProjected 改为 16.16 定点双线性（整数权重、行指针预取）；KImage 增加不透明 Replace 行直拷与按混合模式特化的内循环；KSolid 同样特化；清屏改为 uint32 一次写 0xFF000000。  
-    |  |  |  
-    | --- | --- |
+  - KProjected 改为 16.16 定点双线性（整数权重、行指针预取）；KImage 增加不透明 Replace 行直拷与按混合模式特化的内循环；KSolid 同样特化；清屏改为 uint32 一次写 0xFF000000。
+    |   |   |
+    | - | - |
   - 字形位图缓存改为跨帧 static（`(size<<32)|code`，上限 8192 清空），不再每帧重复 GDI TextOut。
   - 新增 `VG_PROF_RENDER=1` 分段计时（build/proj/entries/draw/text）。
 - `cmvs_engine.h/.cpp`：
@@ -866,6 +872,7 @@ vgtest library-scan <library_dir>
 - 平台钩子：`Ps2aVm::font_dialog_cb` → 播放器用 `ChooseFontW`；`0x99 cursor_id` → 播放器加载 `data/icon/0X.cur`；`Makefile` 增加 `-lcomdlg32`。
 - `reset_runtime()` 保留用户设置（字体/音量/文本/ducking），只重置运行期状态。
 
+
 ### 25.3 验证
 
 - 配置页（その他設定/config02）完整显示：字体名「MS ゴシック」、预览文字、自動送り 600/50/500 ms（cmvs.cfg 默认）、BGM 压低 20/600/1200、音量滑块位置 32/160/192/224/224、カーソル消去 10 秒。
@@ -915,7 +922,6 @@ vgtest library-scan <library_dir>
 - 验证：
   - 蔷薇场景 `mv03.cmv`（CMV8 640×360 15fps 带 alpha）在对象 15 上播放：截帧可见粉色雾气叠在餐厅场景上（原缺失的动态效果）。
   - 开场黑屏渐变后 `0xc0` 打开 `op.cmv`（CMV6 1280×720 24fps 3241 帧）：截帧可见全屏开场视频帧；脚本 0xc2 轮询等待、点击可跳过（0x1a0→0x1a1→0xc1）。
-
 
 ### 27.2 仍缺（下一步继续第 2 步）
 
@@ -1020,6 +1026,7 @@ vgtest library-scan <library_dir>
   - 点击时输出 `held=1` 后 `clicked=1`，工具栏按钮点击生效；
   - 截帧消息窗口左上角绿色羽毛笔（child 9）与文本末尾红白棋盘格等待光标（child 2/3）同时可见。
 
+
 ## 35. 修复：左下角「オートセーブしました」文字错位/被裁切（2026-12-16 04:30）
 
 - 根因：自动存档提示是场景对象 69 的子对象 2（`music_auto_chip.pb3` src=(0,0,256,40)），脚本先 `0x45` 设位置 (-32,680)，再用 `0x1f4/0x1f5/0x1f6` 位置关键帧动画把它滑到 (0,680)。此前 VM 未实现 `0x1f4..0x1f8` 位置运动，子对象停在 x=-32，左侧 32px 被屏幕裁掉（「オー」缺字）。
@@ -1039,7 +1046,6 @@ vgtest library-scan <library_dir>
   - 补充命令：0x35c/0x35d 查询 action0/1 按下沿、0xca 指针闭区间矩形命中、0x19a 清输入边沿。
 - 播放器（player_win32.cpp）：右键同时发 action 1 与 6；滚轮上发 10/16/23、下发 17/24/20（对齐 key.cfg 绑定）。
 - 验证（frames 模式）：按住左键静置 700ms 后向左拖 50px 松开 → 手势在松手帧输出 flick=3，脚本触发自动模式动作（对象/音量命令变化）；按住右键+滚轮上 → 0x359 返回 f76=1 f80=1，脚本执行对应快捷动作。
-
 
 ## 37. 实现：对白逐字显示（0x152 yield + 0x147 字间延迟 + 0x2e1/0x2e2/0x2e3 reveal）（2026-12-16 05:20）
 
@@ -1196,9 +1202,9 @@ vgtest library-scan <library_dir>
 
 ## 48. 汉化字体日文字形修复 + 碎片效果验证（2026-12-16 10:50）
 
-- 真机截图显示中文被画成日文字形（宽→寛、广→広、结→結、实→実）：解码用的是汉化表（Unicode 正确），但 iOS 字形光栅仍用 Hiragino（PingFangSC-Regular 查找失败/回退），且字形缓存 key 未区分汉化模式。  
-  |  |  |  |  
-  | --- | --- | --- |
+- 真机截图显示中文被画成日文字形（宽→寛、广→広、结→結、实→実）：解码用的是汉化表（Unicode 正确），但 iOS 字形光栅仍用 Hiragino（PingFangSC-Regular 查找失败/回退），且字形缓存 key 未区分汉化模式。
+  |   |   |   |
+  | - | - | - |
 - 修复：`GlyphRaster.mm` 汉化模式优先 `CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, CFSTR("zh-Hans"))`（系统简体中文字体 PingFang SC）；`cmvs_render.cpp` 字形缓存 key 增加 cn 模式位（`size<<33 | cn<<32 | code`）；Windows `player_win32.cpp`/`test_core.cpp` 汉化模式改用 Microsoft YaHei/SimSun。
 - 碎片效果：把 0x2a8 创建逻辑提取为 `Ps2aVm::create_fragment_effect(slot, source, edge, param)`；用桌面测试程序验证：捕获当前帧（capture_valid=1 1280x720）→ 写入对象 29 → `create_fragment_effect(0,29,20,1000)` 生成 2304 块碎片 → 渲染帧可见标题画面碎裂成小方块下落旋转（frag2_25/40.png）。屏幕捕获命令（0x304/0x306/0x3c 等）在正常流程中已被调用且返回有效图。
 - 构建：Codemagic buildId `6b21fb942264dc4e1359285f`，IPA 375,995 字节，桌面已更新。
@@ -1225,6 +1231,7 @@ vgtest library-scan <library_dir>
   - `ps2a_vm.cpp`：`0x3b` 成功时写入滤镜键（不支持的 mode 退回未过滤图并打日志）；`0x2c4` 图像替换继承旧图滤镜（cmvs-rs `change.rs` 语义：`if let Some(filter) = old_image.filter`）。
   - 验证：`tools/test_image_filter.py`（按 Rust 源码独立实现的 Python 参考版，逐像素比对）——mode 2(0x404040)@st-ma_d150、mode 17@bg401a1、mode 512(extra 0x20010)@message01/bg400h、mode 256(extra 0x20010 与 0x10008)@message01 **全部逐字节一致**；`vgtest cmvs-img-png <game> <pack> <name> <out.png> <mode> <color> <extra>` 支持带滤镜导出。
   - 实机流程：默认流程 sys=34014 `st-ma_d150.pb3 mode=2`（餐厅变暗/剪影）；sir0200 sys=60909 `bg400h.pb3 mode=512 extra=0x20010`（梦境横向模糊，前后截帧 `out/frames` 对照明显）；快进流程里 `up-al_d321.pb3 mode=256`、`black.pb3 mode=512` 均正常。
+
 - **碎片转场（0x2a8）复核**（§50 的“女孩坐床上 CG 转场”）：
   - 自动点击（VG_FASTCLICK）会立刻跳过碎片：intproc 转场等待循环（pc 0x28430..0x284fc）里 `0x1a0/0x1a2/0x1a3` 检测到点击→跳 0x284f0→`0x2a0` 释放效果槽，所以之前的自动流程只看到“黑色 0x2a8”（§50 的判断过时：捕获帧并不黑，是点击后立刻释放了）。
   - 新增 `VG_FASTCLICK_UNTIL=N`（只在前 N 帧自动点击）：`VG_FASTCLICK=1 VG_FASTCLICK_UNTIL=4221 --frames=4300` 可见捕获帧 4220（餐厅）在 frame 4221 建 2304 块碎片后**正常旋转/缩小/下落**（碎片内容是捕获的餐厅画面）。
@@ -1278,9 +1285,9 @@ vgtest library-scan <library_dir>
   - KR 版：`data.xp3`(2287 项, 426MB, jpg 937/png 1091/ogg 84/ks 135/tjs 33/wav/mpg/asd) + `patch.xp3`(203 项, 含 system/*.tjs 新版、AfterInit.tjs、MainWindow.tjs 264KB 等 33 个 tjs + 135 个 ks) + `sys/voice01..07.xp3`（7 个语音包）。
   - PC 版：`data.xp3`(2288 项, 1.9GB) + `patch.xp3`(170 项) + `sys/voice01..07.xp3`，另有 `冥契的牧神节_chs.exe`（汉化版 exe）、`汉化补丁/`、`全cg存档.7z` 等。
   - krkr 引擎实测（`vgtest probe`）：两版均挂载 9 个包，KR 12830 文件（.tjs 65/.ks 270/图 2062/音 10426）、PC 12798 文件（.tjs 65/.ks 270/图 2028/音 10426）；startup.tjs 识别为 UTF-16LE 文本。**仅能识别/挂载/读条目，还不能运行**。
-- **krkr2（<https://github.com/2468785842/krkr2，MIT，C++17，64MB）\*\*：完整的吉里吉里运行时（cpp/core> 下 tjs2 81 文件、visual 140、sound 46、movie 88、environ 78、kag、archive xp3/zip/tar、imageops 等 + plugins psbfile/psdfile/motionplayer/json/…）。官方平台：Windows / Linux / macOS(arm64, SDL3+Metal) / Android(SDL3)；**&#x69;OS 上游目前显式禁用\*\*（CMakeLists.txt:19-21 `message(FATAL_ERROR "iOS is temporarily disabled")`，仓库里没有任何 platforms/ios 或 environ/sdl3/ios 文件，dev 分支同样；notes 里写「当前仅拒绝 iOS」= 其余平台都已恢复 SDL3 宿主）。宿主结构：`cpp/core/environ/sdl3/SdlHost.{h,cpp}` + 各平台 `NativeHost`/`HostServices`（android/linux/macos/windows）+ `cpp/core/environ/platform/Platform_macos.mm` + `platforms/<os>/main.cpp`；依赖用 vcpkg manifest（sdl3、freetype、libjpeg-turbo、libpng、libvorbis、libwebp、opusfile、openal-soft、ffmpeg、blend2d、7zip、libarchive、unrar、zstd、xxhash、uchardet、jxrlib、nlohmann-json、lz4、zlib、boost-locale、fmt、oniguruma、spdlog、frozen、utf8proc）。
+- **krkr2（<https://github.com/2468785842/krkr2，MIT，C++17，64MB）\\\\\\\*\\\\\\\*：完整的吉里吉里运行时（cpp/core> 下 tjs2 81 文件、visual 140、sound 46、movie 88、environ 78、kag、archive xp3/zip/tar、imageops 等 + plugins psbfile/psdfile/motionplayer/json/…）。官方平台：Windows / Linux / macOS(arm64, SDL3+Metal) / Android(SDL3)；**&#x69;OS 上游目前显式禁用\*\*（CMakeLists.txt:19-21 `message(FATAL_ERROR "iOS is temporarily disabled")`，仓库里没有任何 platforms/ios 或 environ/sdl3/ios 文件，dev 分支同样；notes 里写「当前仅拒绝 iOS」= 其余平台都已恢复 SDL3 宿主）。宿主结构：`cpp/core/environ/sdl3/SdlHost.{h,cpp}` + 各平台 `NativeHost`/`HostServices`（android/linux/macos/windows）+ `cpp/core/environ/platform/Platform_macos.mm` + `platforms/<os>/main.cpp`；依赖用 vcpkg manifest（sdl3、freetype、libjpeg-turbo、libpng、libvorbis、libwebp、opusfile、openal-soft、ffmpeg、blend2d、7zip、libarchive、unrar、zstd、xxhash、uchardet、jxrlib、nlohmann-json、lz4、zlib、boost-locale、fmt、oniguruma、spdlog、frozen、utf8proc）。
   - 已 `git clone --depth 1` 到 `G:/VGEmu/third_party/krkr2`（已加入 .gitignore，仅本地参考）。
-- \*\*XP3Launcher（<https://github.com/whaleboss/XP3Launcher，MIT，ObjC，27KB）\*\*：不是引擎，是给> iOS 闭源 App **XP3Player（Kirikiroid2 内核）** 用的注入 dylib（配合 LiveContainer），用 `xp3player://launch?game=` 自动启动指定游戏并隔离存档（dyld 回调 swizzle NSDocumentDirectory/UITouch）。引擎代码不在这个仓库里，不能直接复用；只说明 iOS 上 KiriKiri 游戏是靠 Kirikiroid2 内核跑的，以及「每游戏存档隔离 + 一键启动」的思路。
+- \*\*XP3Launcher（<https://github.com/whaleboss/XP3Launcher，MIT，ObjC，27KB）\\\\\\\*\\\\\\\*：不是引擎，是给> iOS 闭源 App **XP3Player（Kirikiroid2 内核）** 用的注入 dylib（配合 LiveContainer），用 `xp3player://launch?game=` 自动启动指定游戏并隔离存档（dyld 回调 swizzle NSDocumentDirectory/UITouch）。引擎代码不在这个仓库里，不能直接复用；只说明 iOS 上 KiriKiri 游戏是靠 Kirikiroid2 内核跑的，以及「每游戏存档隔离 + 一键启动」的思路。
 - **决定**：放弃自研 TJS2/KAG3（本轮写的 `core/include/vgemu/tjs2.h` + `core/src/tjs2.cpp` 词法/语法分析器只通过 5/33 个真实脚本，已搁置，不再投入），改为**把 krkr2 移植到 iOS 并接入 VGEmu**，作为 krkr 引擎后端；我们自己的 `krkr_engine.cpp` 保留做识别/探测/统计（以及 krkr2 不可用时的占位提示）。
 - 下一步（iOS 移植计划）：
   1. Codemagic 新增 krkr2 构建：vcpkg arm64-ios 装依赖（重点风险：blend2d/ffmpeg/openal-soft/SDL3 的 iOS triplet）；解除 CMake 的 iOS 禁用、加 `IOS` 分支与 `platforms/ios`。
@@ -1316,9 +1323,9 @@ vgtest library-scan <library_dir>
 
 - 用户实测反馈（第一章刚出森林、卧室 CG 画面「给我戴上眼镜的女孩子坐在床上看着我」）：① 进该画面的过场马赛克效果没有；② 点加速后多次点击也停不下来；③ 手势控制有问题（建议加模拟鼠标）。
 - 该 CG 在 `sky01.ps3`（文本偏移 0x250f「俺に眼鏡をかけてくれた女の子が、ベッドの上に座ってこっちを見下ろしていた。」），过场是 `0x22a` 遮罩转场（`mask002a.pb3` 等方块网格 mask，dur=1500 put=1）——与 §38 的 0x2a8 碎片效果无关。
-- **根因 1：`0xfc`（format string，cmvs-rs vm/text.rs `sprintf`）未实现**。脚本在 `0x2a3f8..0x2a416` 调用 `0xfc(str[49], "mask%z3a.pb3", value)`（`%z3` 零填充 3 位；另有 `mask%z3b.pb3`）生成 mask 名；未实现 → `str[49]` 为空 → `0x22a` 的 name 解析为空、mask 图取不到 → 遮罩转场无效果（画面直接切换）。修复：在 ps2a_vm.cpp 实现 `case 0xfc`（dest/pattern/value；支持 `%%`、`%z[+/-][w<=2]` 零填充、`%d/%u/%x`；写回 strings[off]）。实测：修复前 `[mask 0x22a] name='' img=0x0`；修复后 `mask012a/013a/018a/019a/001a/002a.pb3` 全部 1280x720 加载，frame 216 起 `[render mask] slot=29 put=1 elapsed=16..` 正常渲染，截帧可见方块网格渐显（马赛克过场恢复）。  
-  |  |  |  |  |  |  
-  | --- | --- | --- | --- | --- |
+- **根因 1：`0xfc`（format string，cmvs-rs vm/text.rs `sprintf`）未实现**。脚本在 `0x2a3f8..0x2a416` 调用 `0xfc(str[49], "mask%z3a.pb3", value)`（`%z3` 零填充 3 位；另有 `mask%z3b.pb3`）生成 mask 名；未实现 → `str[49]` 为空 → `0x22a` 的 name 解析为空、mask 图取不到 → 遮罩转场无效果（画面直接切换）。修复：在 ps2a_vm.cpp 实现 `case 0xfc`（dest/pattern/value；支持 `%%`、`%z[+/-][w<=2]` 零填充、`%d/%u/%x`；写回 strings[off]）。实测：修复前 `[mask 0x22a] name='' img=0x0`；修复后 `mask012a/013a/018a/019a/001a/002a.pb3` 全部 1280x720 加载，frame 216 起 `[render mask] slot=29 put=1 elapsed=16..` 正常渲染，截帧可见方块网格渐显（马赛克过场恢复）。
+  |   |   |   |   |   |
+  | - | - | - | - | - |
 - **根因 2：`0x2ef`（query skipping，cmvs-rs host/input.rs handle_skipping）是占位 `return 0`**。sky01/sky021 等的点击等待循环（如 sky01 0x29dd4：`0x2ef != 0 → 跳出循环`）依赖它判断快进；恒 0 → skip 开着时循环不退出，点击走 `0x1a0/0x1a1` 被消费但不清 `message_skip` → 停不下来。修复：`0x2ef = (message_skip || input_held(7) || input_held(8)) ? 1 : 0`（0x153 等待里点击仍会清 message_skip）。
 - 其它：`0xfc`/`0x22a`/`0x22b`/`finish_mask`/renderer mask 调试输出（VG_TRACE_FLAGS / VG_TRACE_MASK）；test_core 加 `VG_AUTOCLICK_UNTIL=N`（第 N 帧起关 auto_click，配合 VG_FASTCLICK_UNTIL 做真实输入测试）。
 - 注意测试陷阱：fast-click / auto_click 的点击会让 `0x22b` mask 等待（skippable=1）和 0x2a8 循环被点击立刻跳过——验证过场效果必须停掉点击。
@@ -1363,9 +1370,9 @@ vgtest library-scan <library_dir>
 - **① 错字根因**：错字正是汉化 SJIS 码位的 **CP932 解码**（0x929E 软→寵、0x89D0 发→禍、0x934B 铺→適、0x8B4F 备→軌），即字形光栅时 cn 模式丢了。读档（0x2b5 快照恢复）时：`vm_save.cpp` 重载脚本镜像没设 `text_mode`（`im->cn_text` 丢失→之后新文本全按 CP932 解）；且 `TextObject.cn` 不在快照里 → 恢复的文字 `t.cn=false` → 光栅成 CP932 同码位错字（只有码位相同的字看着正常 → 表现为「概率错字」）。
   - 修复：`vm_save.cpp` 快照尾部新增可选段 `CNT1`（12 个文本对象的解码模式字节），旧存档回退按 `current_text_mode()` 推断；重载镜像 `im->text_mode = load_text_mode`。vgtest 实测：F2 存档 → 新进程 F3 读档（点 No.001 → 确认「是」）→ 恢复的对白「……怎么了吗」字形正确；读档后新行 `mode=1` 解码正确。
 - **② 天津罪汉化**：汉化补丁（绿茶汉化组）替换了 `Pk/Scripts.pk`（7.1MB，**PKP 容器**）、`Pk/Graphic.pk`（68.7MB，汉化 UI 图 PNG，如 dialog_chip.png）、`Pk/Mosic.pk`（805MB，501 张 CG PB3B）；`cmvs32_CHS.exe`/`amatsu.dll` 从 `Pk/Scripts.pk` 读脚本。
-  - **PKP 格式**（逆向）：头 12 字节 `PKP\0` + 0 + count；记录 0xB0 字节/条：+0x0C offset、+0x10 usize、+0x14 csize（=下一记录 offset 增量）、+0x3C UTF-16LE 名字；数据 = **raw deflate**（miniz `mz_inflateInit2(-15)`）；解压出的 PS2A 仍是「头 + LZSS 压缩流」→ 先直接 `unpack_lzss_ps2`（失败再 `decrypt_ps2` 后解包）；PB3B 条目走 `decrypt_pb3`。实现 `PkpArchive`（cpz.h/cpz.cpp），vgtest 加 `pkp-info <pk> [-v]` / `pkp-extract <pk> <name> <out>`。  
-    |  |  |  |  
-    | --- | --- | --- |
+  - **PKP 格式**（逆向）：头 12 字节 `PKP\0` + 0 + count；记录 0xB0 字节/条：+0x0C offset、+0x10 usize、+0x14 csize（=下一记录 offset 增量）、+0x3C UTF-16LE 名字；数据 = **raw deflate**（miniz `mz_inflateInit2(-15)`）；解压出的 PS2A 仍是「头 + LZSS 压缩流」→ 先直接 `unpack_lzss_ps2`（失败再 `decrypt_ps2` 后解包）；PB3B 条目走 `decrypt_pb3`。实现 `PkpArchive`（cpz.h/cpz.cpp），vgtest 加 `pkp-info <pk> [-v]` / `pkp-extract <pk> <name> <out>`。
+    |   |   |   |
+    | - | - | - |
   - **汉化脚本文本 = GBK**（文本段前 86679 字节仍是日文 SJIS 原版，之后追加 GBK 中文，如「烈日炙烤之下，地面十分灼热。」）。原 `decode_text_bytes(cn)` 只支持ハピメア的 SJIS 映射表 → 引入**文本模式 0/1/2**：`Ps2aImage.text_mode` / `TextObject.cn`（uint8）/ `load_text_mode` / `current_text_mode()` / `set_glyph_mode()/glyph_mode()`；0=CP932、1=汉化映射表（ハピメア mai/sc）、2=GBK（`gbk_to_utf8`：Win CP936 / Apple GB_18030_2000 / iconv GBK）。字形缓存 key 改 `size<<34 | (mode&3)<<32 | code`。**文本管线所有双字节首字节判断改 `text_lead(b, mode)`**（GBK 模式 0x81-0xFE 都是首字节；原来 0xA1-0xDF 被当 SJIS 单字节→字形切分错→全是 ?）：compute_text_pen / append_text_glyphs / message_glyph_count / 0x119 / 0xf3 / 0x11f / render `sjis_lead`（读 `glyph_mode()`）。
   - `CmvsEngine`：`pkp_scripts_/pkp_graphic_/pkp_mosic_`；cn_patch 时 start.ps3 优先 PKP；`load_script_cb`：mai/sc→模式1，否则 PKP 脚本→模式2，否则 cpz→0；`fetch_image`/`image_exists`：cn_patch 时先查 `Pk/Graphic.pk`（名字原样或 `.pb3`→`.png`，PNG→png_decode）与 `Pk/Mosic.pk`（PB3B→decrypt_pb3→pb3_decode）。
   - 验证：天津罪 CN `--sys=30000` 文本「「……鸡蛋」/烈日炙烤之下，地面十分灼热。」等 mode=2 正确；frames=102 截帧对白「又或者说，一个蛋又可以孵出另一个蛋……」字形正确、CN 对话框（Graphic.pk dialog_chip.png）生效；`--sys=80000` 跑通（texts=56）。ハピメア回归：sky01 `--sys=60000` mode=1 正确（texts=77），默认 `--sys=150000` 正常（texts=95）。
@@ -1377,9 +1384,9 @@ vgtest library-scan <library_dir>
 - **① 错字根因**：错字正是汉化 SJIS 码位的 **CP932 解码**（0x929E 软→寵、0x89D0 发→禍、0x934B 铺→適、0x8B4F 备→軌），即字形光栅时 cn 模式丢了。读档（0x2b5 快照恢复）时：`vm_save.cpp` 重载脚本镜像没设 `text_mode`（`im->cn_text` 丢失→之后新文本全按 CP932 解）；且 `TextObject.cn` 不在快照里 → 恢复的文字 `t.cn=false` → 光栅成 CP932 同码位错字（只有码位相同的字看着正常 → 表现为「概率错字」）。
   - 修复：`vm_save.cpp` 快照尾部新增可选段 `CNT1`（12 个文本对象的解码模式字节），旧存档回退按 `current_text_mode()` 推断；重载镜像 `im->text_mode = load_text_mode`。vgtest 实测：F2 存档 → 新进程 F3 读档（点 No.001 → 确认「是」）→ 恢复的对白「……怎么了吗」字形正确；读档后新行 `mode=1` 解码正确。
 - **② 天津罪汉化**：汉化补丁（绿茶汉化组）替换了 `Pk/Scripts.pk`（7.1MB，**PKP 容器**）、`Pk/Graphic.pk`（68.7MB，汉化 UI 图 PNG，如 dialog_chip.png）、`Pk/Mosic.pk`（805MB，501 张 CG PB3B）；`cmvs32_CHS.exe`/`amatsu.dll` 从 `Pk/Scripts.pk` 读脚本。
-  - **PKP 格式**（逆向）：头 12 字节 `PKP\0` + 0 + count；记录 0xB0 字节/条：+0x0C offset、+0x10 usize、+0x14 csize（=下一记录 offset 增量）、+0x3C UTF-16LE 名字；数据 = **raw deflate**（miniz `mz_inflateInit2(-15)`）；解压出的 PS2A 仍是「头 + LZSS 压缩流」→ 先直接 `unpack_lzss_ps2`（失败再 `decrypt_ps2` 后解包）；PB3B 条目走 `decrypt_pb3`。实现 `PkpArchive`（cpz.h/cpz.cpp），vgtest 加 `pkp-info <pk> [-v]` / `pkp-extract <pk> <name> <out>`。  
-    |  |  |  |  
-    | --- | --- | --- |
+  - **PKP 格式**（逆向）：头 12 字节 `PKP\0` + 0 + count；记录 0xB0 字节/条：+0x0C offset、+0x10 usize、+0x14 csize（=下一记录 offset 增量）、+0x3C UTF-16LE 名字；数据 = **raw deflate**（miniz `mz_inflateInit2(-15)`）；解压出的 PS2A 仍是「头 + LZSS 压缩流」→ 先直接 `unpack_lzss_ps2`（失败再 `decrypt_ps2` 后解包）；PB3B 条目走 `decrypt_pb3`。实现 `PkpArchive`（cpz.h/cpz.cpp），vgtest 加 `pkp-info <pk> [-v]` / `pkp-extract <pk> <name> <out>`。
+    |   |   |   |
+    | - | - | - |
   - **汉化脚本文本 = GBK**（文本段前 86679 字节仍是日文 SJIS 原版，之后追加 GBK 中文，如「烈日炙烤之下，地面十分灼热。」）。原 `decode_text_bytes(cn)` 只支持ハピメア的 SJIS 映射表 → 引入**文本模式 0/1/2**：`Ps2aImage.text_mode` / `TextObject.cn`（uint8）/ `load_text_mode` / `current_text_mode()` / `set_glyph_mode()/glyph_mode()`；0=CP932、1=汉化映射表（ハピメア mai/sc）、2=GBK（`gbk_to_utf8`：Win CP936 / Apple GB_18030_2000 / iconv GBK）。字形缓存 key 改 `size<<34 | (mode&3)<<32 | code`。**文本管线所有双字节首字节判断改 `text_lead(b, mode)`**（GBK 模式 0x81-0xFE 都是首字节；原来 0xA1-0xDF 被当 SJIS 单字节→字形切分错→全是 ?）：compute_text_pen / append_text_glyphs / message_glyph_count / 0x119 / 0xf3 / 0x11f / render `sjis_lead`（读 `glyph_mode()`）。
   - `CmvsEngine`：`pkp_scripts_/pkp_graphic_/pkp_mosic_`；cn_patch 时 start.ps3 优先 PKP；`load_script_cb`：mai/sc→模式1，否则 PKP 脚本→模式2，否则 cpz→0；`fetch_image`/`image_exists`：cn_patch 时先查 `Pk/Graphic.pk`（名字原样或 `.pb3`→`.png`，PNG→png_decode）与 `Pk/Mosic.pk`（PB3B→decrypt_pb3→pb3_decode）。
   - 验证：天津罪 CN `--sys=30000` 文本「「……鸡蛋」/烈日炙烤之下，地面十分灼热。」等 mode=2 正确；frames=102 截帧对白「又或者说，一个蛋又可以孵出另一个蛋……」字形正确、CN 对话框（Graphic.pk dialog_chip.png）生效；`--sys=80000` 跑通（texts=56）。ハピメア回归：sky01 `--sys=60000` mode=1 正确（texts=77），默认 `--sys=150000` 正常（texts=95）。
@@ -1488,9 +1495,9 @@ vgtest library-scan <library_dir>
 ## 67. krkr 引擎：TJS2 解释器 + KiriKiri 宿主，KAG3 启动脚本全流程跑通（2026-12-17 08:45）
 
 - 用户按推荐开始 krkr（自研路线，PocketKrKr 已放弃、不移植 krkr2 全家桶）。本轮完成 TJS2 运行时与 Kirikiri 宿主雏形，**冥契的牧神节（KR/PC 两版）能完整执行 startup.tjs → system/Initialize.tjs → KAGWindow 构造 → first.ks 开始处理**（日志：`OS : iOS`、`KAG : 3.28 stable rev. 3`、`Kirikiri : 2.32.2.426`、`KAGMainWindow のコンストラクタで 91ms`、`処理を開始します`、`STARTUP OK`）。
-- **TJS2 解析器补全**（`core/src/tjs2.cpp`、`core/include/vgemu/tjs2.h`）：真实 KAG3 的 33 个 .tjs（KR/PC 两版 patch.xp3 与 data.xp3）全部解析通过（33/33）。补的语法：相邻字符串字面量拼接、`1.`/`.5` 浮点、正则字面量 `/pat/flags`（按前 token 区分除号）、`...` 独立表达式（omit 实参）、`isvalid` 后缀、后缀 `!`（eval）、`<->` swap、`int/real/string` 类型转换（含 `(int)` 形式）、关键字成员名（`elm.for`）、字典 `%[ ident: v ]` 标识符键字面量化、尾逗号、空实参/空数组元素、`class extends A, B` 多继承、class 体内普通语句、`function { }` 省略参数表、函数参数默认值表达式保存（`param_defaults`）、后缀 if 判定移到分号前（修 `a=1; if(...) ... else` 被误吃成后缀 if 的 bug）。  
-  |  |  |  
-  | --- | --- |
+- **TJS2 解析器补全**（`core/src/tjs2.cpp`、`core/include/vgemu/tjs2.h`）：真实 KAG3 的 33 个 .tjs（KR/PC 两版 patch.xp3 与 data.xp3）全部解析通过（33/33）。补的语法：相邻字符串字面量拼接、`1.`/`.5` 浮点、正则字面量 `/pat/flags`（按前 token 区分除号）、`...` 独立表达式（omit 实参）、`isvalid` 后缀、后缀 `!`（eval）、`<->` swap、`int/real/string` 类型转换（含 `(int)` 形式）、关键字成员名（`elm.for`）、字典 `%[ ident: v ]` 标识符键字面量化、尾逗号、空实参/空数组元素、`class extends A, B` 多继承、class 体内普通语句、`function { }` 省略参数表、函数参数默认值表达式保存（`param_defaults`）、后缀 if 判定移到分号前（修 `a=1; if(...) ... else` 被误吃成后缀 if 的 bug）。
+  |   |   |
+  | - | - |
 - **TJS2 解释器**（新 `core/include/vgemu/tjs2_vm.h` + `core/src/tjs2_vm.cpp` + `core/src/tjs2_builtins.inc`，`vgtest tjs-run <file> | --eval "code"`）：
   - 值模型 Void/Int/Real/String/Octet/Object（`/` 实数除、`\` 整除、void 转字符串为 ""、bool(string)=AsInteger!=0 等按 krkr2 tjsVariant 核对）；
   - 对象/类/多继承/属性访问器(getter/setter)/静态成员/构造函数（与类同名方法，`super.Base(...)` 调基类构造）/`instanceof`（支持类名字符串）/`typeof`（缺失成员→"undefined"，void→"void"，其余 Object/String/Integer/Real/Octet）；
@@ -1498,6 +1505,7 @@ vgtest library-scan <library_dir>
   - **TJS2 函数成员绑定 this 语义**：从对象/实例/this 取出的函数成员会克隆并绑定 bound_this（KAG3 把方法塞进数组/回调后裸调仍保持实例上下文，如 `handlers[i]()`）；
   - 无 setter 的属性访问器赋值 → 覆盖为普通数据属性（KAG3 懒加载 `property ButtonLayer { getter(){KAGLoadScript(...); return global.ButtonLayer;} }` 依赖此行为）；顶层脚本 var/function 定义到全局对象（execStorage 脚本共享全局）；逗号表达式；
   - 内建：Array（add/insert/erase/remove/clear/reverse/sort/find/join/split(pattern 字符集或 RegExp, purgeempty)/each/map/assign(数组复制、字典展开为 k,v 对)/assignStruct 深拷贝/saveStruct/loadStruct）、Dictionary（count/clear/erase/assign/assignStruct/静态 clear/assign/assignStruct/saveStruct/loadStruct）、String（length/substring/substr/charAt/indexOf/lastIndexOf/toLowerCase/toUpperCase/trim/replace(字符串、RegExp 含 $1 与回调)/split/sprintf/match）、Math、Date、RegExp（std::regex 近似 ECMAScript，g/i/m）、Exception、全局 int/real/string/isNaN/eval；结构化数据读写用私有格式 `VGD1`（存档与真 KiriKiri 不互通，后续可换真 TJS2 二进制格式）。
+
 - **图像解码**：新增基线 JPEG 解码器 `core/src/jpeg.cpp`（8bit SOF0/SOF1、YCbCr/灰度、4:4:4/4:2:2/4:2:0；与 PIL 对比自然图平均误差 1.14，合成 4:4:4 maxdiff 3）；**发现游戏 .jpg/.png 实际大量是 WebP**（抽样 12 张 11 张 WEBP），引入 **libwebp 1.3.2 解码子集**（`core/third_party/libwebp/src/{dec,dsp,utils,webp,enc 头}`，BSD；`core/src/webp.cpp` 封装 `WebPDecodeBGRA`，与 PIL 像素完全一致）；`KrkrHost::decode_image` 按魔数分派 PNG/JPEG/WebP。Makefile 加 libwebp 编译规则与 `-Ithird_party/libwebp/src`，`ios/project.yml` 加两个 libwebp 头路径（libwebp .c 会被 XcodeGen 自动编入）。
 - **KiriKiri 宿主**（新 `core/include/vgemu/krkr_host.h` + `core/src/krkr_host.cpp` + `core/src/krkr_natives.inc`，`vgtest krkr-boot <game_dir> [--frames=N] [--out=x.ppm]`）：
   - 存储：XP3 多包（后挂载优先）+ 松散文件 + `Storages.addAutoPath`（逆序优先、`arc>prefix` 语法）、`isExistentStorage/getLocalName/extract*/chopStorageExt/getPlacedPath`；
@@ -1516,15 +1524,13 @@ vgtest library-scan <library_dir>
 ## 68. krkr 引擎：《冥契的牧神节》KR/PC 两版进入标题画面（KAGParser 真实实现 + Timer/AsyncTrigger + Layer/Font 接口）（2026-12-17 11:10）
 
 - 起点：本地未提交改动（`VGEmu-交接补充-20261217.md`，KrkrEngine 接入 KrkrHost、iOS CoreBridge 输入、krkr-smoke 测试），加上 8fafdec（KAGParser/Timer 首版）。
-- **启动脚本「首帧前退出」根因**：`startup.tjs` 的 `set_cmdline_opts()` 用 `System.getArgument('-debugwin') != 'no'` 判断是否带参数启动，不带参数时 `shellExecute(自身, 参数) + System.exit()` 重开自己。模拟器无法重开进程 → 实现命令行参数（`System.getArgument/setArgument`）与「自重启模拟」：`shellExecute` 记录新参数并置 `relaunch_pending_`，紧随其后的 `System.exit()` 被抑制（保留进程继续运行）。同时 TJS 帧加函数名/行号与 `stack_trace()`（`VG_TRACE_TJS_THROW`/`VG_TRACE_KAG`/`VG_TRACE_KAG_TAGS`/`VG_TRACE_RENDER`/`VG_TRACE_CALLS` 调试开关）。  
-  |  |  |  
-  | --- | --- |
+- **启动脚本「首帧前退出」根因**：`startup.tjs` 的 `set_cmdline_opts()` 用 `System.getArgument('-debugwin') != 'no'` 判断是否带参数启动，不带参数时 `shellExecute(自身, 参数) + System.exit()` 重开自己。模拟器无法重开进程 → 实现命令行参数（`System.getArgument/setArgument`）与「自重启模拟」：`shellExecute` 记录新参数并置 `relaunch_pending_`，紧随其后的 `System.exit()` 被抑制（保留进程继续运行）。同时 TJS 帧加函数名/行号与 `stack_trace()`（`VG_TRACE_TJS_THROW`/`VG_TRACE_KAG`/`VG_TRACE_KAG_TAGS`/`VG_TRACE_RENDER`/`VG_TRACE_CALLS` 调试开关）。
+  |   |   |
+  | - | - |
 - **KAGParser 真实实现**（`core/include/vgemu/kag_parser.h` + `core/src/kag_parser.cpp`，移植 krkr2 `kag/KAGParserEx.cpp`）：场景按行切分（去行首 Tab）、标签缓存/重名 `:N`、逐字符 `ch`/行尾 `r(eol=true)`/行命令 `@tag`、属性解析（`&expr` 实体、`%macroarg|default`、`cond`、反引号转义、`*` 宏参数导入、多行标签）、控制标签 if/ignore/elsif/else/endif/endignore、emb、macro/endmacro/macropop/erasemacro/pmacro/erasepmacro、jump/call/return（onJump/onCall/onReturn/onLabel/onScript/onAfterReturn 回调）、iscript 块、Store/Restore（KAG 存档快照）、Assign；原生类 `KAGParser` 状态存 `kag_parsers_`，`curLine/curPos/curLineStr/curLabel/curStorage/callStackDepth/macroParams/mp/macros/ignoreCR/debugLevel/...` 经 kp_sync/kp_pull 与 TJS 属性同步。
   - 修复解析器关键 bug：`next_iter` 误用 `continue` 导致 dic 残留上一标签属性；dic 改为每个标签重建（对齐 krkr2 DicClear）。
 - **Timer / AsyncTrigger**：`Timer` 按 interval 周期触发（enabled/interval 读脚本当前属性，上升沿重置下次时间），`AsyncTrigger.trigger()` 改为排队到下一帧派发（Conductor.startProcess(false) 需要异步语义），`cancel()` 移除待派发项。
 - **TJS2 语义修复**（对照 krkr2 tjsVariant/tjsInterCodeExec）：`/` 恒为实数除法，除零返回 ±inf/NaN 不抛异常（`\` 才抛）；宽松比较 `void == 0/""/void` 为真、字符串与数字比较按字符串化；`Array.insert(index, value)` 参数顺序（原来反了导致 KAG `pendings.insert(0,obj)` 插入 0 → 空标签名异常）；`assignStruct/saveStruct/loadStruct` 补到 Array/Dictionary 实例方法表；原生类默认提供 `finalize` 空方法（脚本 `super.finalize(...)`）；`incontextof` 绑定的原生函数调用时使用 `bound_this`（`(Dictionary.assign incontextof waitUntil)(until)` 之前写到了错误的 this）；`new Exception` 的 `throw` 语句/异常栈追踪调试。
-
-
 - **Layer / Font / Window / System 补齐（KAG3 所需）**：
   - `Layer.loadImages(storage, key)` / `loadImages(elm)`：按存储名（自动补扩展名 .png/.jpg/.webp/...，`read_storage/storage_exists` 支持）解码并设置 `imageWidth/imageHeight/imageLeft/imageTop/hasImage`；`setImageSize/setSizeToImageSize/fillRect/colorRect/copyRect/operateRect/clearImage/freeImage` 用 `ensure_layer_bmp`（按 imageWidth/Height 懒分配并保留重叠区）；`assignImages/assign` 复制图像与尺寸（不复制 visible/opacity）；`beginTransition` 立即完成并回调 `onTransitionCompleted`；`window`/`parent`/`children`/`font` 等属性在构造时初始化。
   - 主图层语义：Window 构造即创建根图层（`Window.primaryLayer`）；`new Layer(win, null)` 作为额外根层（`root_layers_`，isPrimary=1）；`render()` 依次渲染全部根层；主图层渲染时忽略 visible=0/opacity（KiriKiri 主图层不可隐藏/半透明）。`Window.add` 改为 `call_method(primaryLayer,"add")`；`Window.mainWindow` 静态属性指向最近创建的窗口。
@@ -1647,10 +1653,12 @@ vgtest library-scan <library_dir>
 ## 75. 交接摘要：继续开发入口（2026-12-17 22:56）
 
 ### 目标
+
 - 继续完善 VGEmu（C++17 core + Windows 桌面原型 + iOS/Codemagic IPA）。
 - 主线：①《秋色恋華》CVNS/PSS0 完整可玩；②修 `krkr` 回归；③新增 ONS、TyranoScript、AliceSoft System4（`D:/ls/兰斯全集`）；④出包：重建 `vgplayer.exe`、重打 Source/Windows zip、Codemagic 出 IPA 覆盖 `C:/Users/我叫对不起你/Desktop/VGEmu-unsigned.ipa`。
 
 ### 已完成修改（远端 main = `d950d6a`，本地 HEAD `e2ea74b`，树内容一致）
+
 - **CVNS 命令映射**：`tools/gen_cvns_map.py` → `core/src/cvns_map.inc`（560 条：255 mapped / 232 noop→0x7fe / 73 unreviewed→0x7ff）；`ps2a_vm.cpp::cvns_runtime_command()`；`cpz.cpp::unpack_pss0_script()`、`Ps2aScript::is_pss0`。
 - **PB2 解码**：`core/include/vgemu/pb2.h`、`core/src/pb2.cpp`（PB2A codec 1–6、JBP1、RLE alpha，输出 BGRA）；`cmvs_engine.cpp::fetch_image` 按 `PB2A` 分流；`kPackNames/kSearchOrder` 补 `etc`。
 - **CVNS 场景**：`core/include/vgemu/cvns_scene.h`、`core/src/cvns_scene.cpp`：`CvnsScene`（`images[128]` 16 层+合成、`sprites[1536]`、`cv_win[8]`、`cv_msg[4]`、fade）；`Ps2aVm::handle_cvns()`（`handle_system` 前置调用）；`cvns_advance()`（`advance_clock` 内推进动画/补间/渐变）；`cvns_render_scene()`、`cvns_render_messages()`、`cvns_msg_show()`、`cvns_msg_set_cursor()`。
@@ -1665,6 +1673,7 @@ vgtest library-scan <library_dir>
 - **扫描脚本**（workspace，非仓库）：`C:/Users/我叫对不起你/WorkBuddy/2026-12-17-21-14-39/tools/rance_scan.py`。
 
 ### 关键环境与决策
+
 - 构建：`export PATH="/g/dev/w64devkit/bin:$PATH"; cd G:/VGEmu/core && make -j4 all` → `build/vgtest.exe`、`build/vgplayer.exe`。
 - 秋色恋華：`E:/新建文件夹 (16)/6720S6/6/2026S720S6/2026S720S6/6  秋色恋華/game`。
 - 调试 env：`VG_TRACE_ALL/VG_TRACE_IMG/VG_TRACE_AUDIO/VG_TRACE_CVNS`、`VG_FASTCLICK=1`、`VG_FRAME_INPUT="500:m:600:360"`、`VG_POINTER=x,y`；标题按钮命中约 (600,360)，消息框文本区约 (400,500)。
@@ -1672,6 +1681,13 @@ vgtest library-scan <library_dir>
 - Codemagic：`appId=6b21cf8e8cb3e895e2c9b5dd`，`workflowId=ios-unsigned`，`POST https://api.codemagic.io/builds`（header `x-auth-token`），`GET /builds/{id}` 查状态/artefacts（用 curl，Python urllib 本机 SSL EOF）。上次成功 `6b23f3cf86d85898dfedffbc`（commit `b444988`）→ IPA 1,155,670 字节已下载替换桌面；后续需按最新提交重触发并下载。
 
 ### 已知问题
+
+|   |   |   |   |   |
+| - | - | - | - | - |
+
+|   |   |   |   |   |
+| - | - | - | - | - |
+
 1. **`vgtest krkr-smoke tests/krkr_smoke` 失败（exit 1）**：打印 `STARTUP OK …`、`pixel=16,0,0`、`pixel=32,0,0`、`pixel=48,16,9` 后在 `core/tests/test_core.cpp:1298` 条件 `!krkr->exited() || engine->step(f, audio) || !engine->last_error().empty()` 失败（action 0/1/6/0x70 之后），无 `KRKR SMOKE OK`。需查 `KrkrEngine::exited()/step()`、`KrkrHost` 退出/重启状态。
 2. CVNS 未实现/近似：滤镜单色/HSL/RGB 乘 `0x45e/45f/461/618`、截屏捕获 `0x45a/589`、遮罩/幕布转场 `0x588–58e`、震屏、旋转/缩放绘制（现按未变换 tile）、ruby 注音（只跳过）、`0x4fb` 格式化字符串、`0x60f` 行数（占位）。
 3. KR 未做：渐进 JPEG（SOF2）、`WaveSoundBuffer` 音频、转场/移动中间帧、ruby/竖排。
@@ -1680,6 +1696,7 @@ vgtest library-scan <library_dir>
 6. 本地工作区除未跟踪 `.vscode` 外干净；本地 git 历史与远端快照提交不一致。
 
 ### 兰斯全集格式验证（`D:/ls/兰斯全集`）
+
 - Rance01/02/03/08/09/10：`.ain` 头 `AI2\0…` + `.afa`（`AFAH`）+ `.ald` + `.bgi/.ex/.asd/.vsf/.qnt/.acx` → System4（AI2，带汉化补丁）。
 - Rance4：`System39.ain`（`AINI`）+ `.ald`（**旧 3 字节小端偏移表**：`RANCE4SA.ALD` 偏移 `2,4,54,114,130,166,…`，3 字节 0 结束）→ System39。
 - Rance6/07：`.ain` 头 `~õ…`（加密/压缩）+ `.ald`；Rance7 为 `System40.exe` + `AliceCN.ain`。
@@ -1688,12 +1705,14 @@ vgtest library-scan <library_dir>
 - 无 ONS/Tyrano 样本。
 
 ### 测试结果
+
 - `vgtest cvns-map-test`：exit 0。
 - 标题：`vgtest cmvs-run <game> --sys=2000` → `steps=11061 texts=0 pc=0x51b8a [menu.pss]`，帧 md5 `3cbcbb1c…` 稳定。
 - 对白：`VG_FASTCLICK=1 VG_FRAME_INPUT="500:m:600:360" vgtest cmvs-run <game> --frames=4000` → `steps=404636 sys=42444`，音频非零，消息框底图/姓名牌/按钮/日文对白可见（`out_cvns/loc4000.png`、`chk_4000.png`）。
 - `krkr-smoke` 失败（见已知问题 1）。
 
 ### 下一步顺序
+
 1. 修 `krkr-smoke` 回归（exit 0 + `KRKR SMOKE OK`）。
 2. System4 归档层（旧 3 字节 ALD、新 32 位 ALD、AFA `AFAH`），挂 `vgtest` 子命令，用 Rance01/Rance4 实测列举/提取。
 3. 附属格式（BGI/QNT/EX/ASD/WAI）→ AI2 字节码 VM → Rance01 标题/对白 → 扩 02/03/08/09/10 → 加密 AIN（06/07）与 System39、System35。
@@ -1704,25 +1723,33 @@ vgtest library-scan <library_dir>
 ## 76. ONS / TyranoScript 引擎骨架（2026-12-17 23:35）
 
 ### 参考源与样本（自行网络检索，未等用户提供）
+
 - ONS：GitHub `ogapee/onscripter`（`NsaReader.cpp` / `SarReader.cpp` / `DirectReader.cpp` / `ScriptHandler.cpp` / `ScriptParser.cpp` / `BaseReader.h` 等，经 `gh-proxy.com` 拉 `raw.githubusercontent.com`），参考副本在 `G:/VGEmu/ref/ons_ref/`。样本：`THMprod/Onscripter-EN-Template-Game` → `G:/VGEmu/out/samples/ons_template/`（`0.utf..3.utf`、`menu/*.png`、`fgimage/`、`bgimage/01..31.jpg`、`ons.cfg`）。
 - Tyrano：GitHub `ShikemokuMK/tyranoscript`（官方 Ver 6.00；`api.github.com` contents API base64 下载 / `codeload.github.com` 分块恢复），样本：`G:/VGEmu/out/samples/tyrano_official/data/`（`scenario/first,title,scene1,tyrano,config,cg,make,replay.ks`、`system/Config.tjs`、`bgimage/`、`fgimage/chara/`、`image/`、`bgm/music.mp3`）+ `index.html` + 探针占位 `tyrano/tyrano.js`、`tyrano/plugins/kag/kag.js`。网络情况：`github.com`/`raw.githubusercontent.com` 仍不通，`api.github.com` 与 `gh-proxy.com` 可用。
 - 样本均在 `out/`（被 `.gitignore` 忽略，不入库）。
 
 ### 新增代码
+
 - 公共层：
   - `core/include/vgemu/image_io.h` + `src/image_io.cpp`：`decode_image_auto`（PNG/JPEG/WebP/BMP，按魔数）、`load_image_file_utf8`。
+    |   |   |
+    | - | - |
   - `core/include/vgemu/soft_surface.h` + `src/soft_surface.cpp`：RGBA8 软件画布（`fill_rect`、`blit_bgra[_rect|_scaled]`、`draw_glyph`、`to_frame`）、UTF-8 换行排版 `soft_draw_text` / `soft_wrap_text`、`SoftGlyphRaster(codepoint,size,SoftGlyph)`。
   - `core/include/vgemu/nsa.h` + `src/nsa.cpp`：NSA 归档（大端 u16 count + u32 base；compression 0=raw / 1=SPB→BMP / 2=LZSS；NBZ 与加密 `arc.___` 明确报错）。
   - `core/src/png.cpp`：补 **Adam7 交错 PNG** 解码（官方 Tyrano 立绘是 interlaced RGBA；非交错行为不变）。
 - ONS：`core/include/vgemu/ons_engine.h` + `src/ons_engine.cpp`，`REGISTER_ENGINE(OnsEngine,"ons","ONScripter (NScripter)")`。
   - 探针：`0.txt/00.txt/0.utf/...`(+38)、`nscript.dat/nscr_sec.dat/pscript.dat/nscript.___`(+50)、`arc.nsa/arc.___/arc.sar/arc1.nsa` 等(+30)、`default.ttf`(+10)、`onscripter*.exe`(+10)、`ons.cfg`(+5)。
   - 脚本读取顺序：`0.txt/00.txt`(+1..99 拼接) → `0.utf`(+1..99) → `nscr_sec.dat`(循环密钥异或) → `nscript.dat/pscript.dat`(^0x84，后者强制 UTF-8)；编码自动判 UTF-8 / CP932 / GBK；从 `$V-1G200S800,600...` 或 `mode800` 解析分辨率。
+    |   |   |   |
+    | - | - | - |
   - 最小 VM：文本行（行首 `` ` ``，行内/行尾 `` ` `` `@` `\` 为点击等待/换页，已支持行内 `@` 拆分）、`setwindow[2/3/4]`、`textcolor/br/textclear/print/click/wait`、`goto/jump/gosub/return/if/eval_condition(lchk/fchk/比较/&&/||/!)/mov/add/sub/inc/dec、bg/ld/ldh/cl/lsp/lsph/csp/vsp/msp/amsp、btndef/btn/btnwait(2)、bgm(OGG)/stop`、`defsub/numalias/stralias`；其余命令去重计入 `stats.unsupported`。
   - 修复：命令名在 `"` 处截断（`btndef""`）；文本行结束符解析。
 - Tyrano：`core/include/vgemu/tyrano_engine.h` + `src/tyrano_engine.cpp`，`REGISTER_ENGINE(TyranoEngine,"tyrano","TyranoScript")`。
   - 探针：`index.html`(+15)`tyrano/tyrano.js`(+15)`tyrano/plugins/kag/kag.js`(+15)`data/system/Config.tjs`(+25)`data/scenario/first.ks`(+25)，<50 归零。
   - `Config.tjs`：解析 `;键 = 值;`（`scWidth/scHeight/System.title/defaultFontSize/chSpeed`）。
   - `.ks` 词法：`;` 注释、`*label`、`#name` 说话人（`#?` 保持）、`[tag k=v ...]` / `@tag ...`（参数支持引号/空格/无引号）、`[iscript]…[endscript]` 原文跳过（含 JS 内 `[ ]`）。
+    |   |   |
+    | - | - |
   - 最小 KAG：`jump/call/return`、`if/elsif/else/endif`（基础 `exp`：`f.x` 数值比较/字符串/布尔）、`macro/endmacro`（宏体存为独立 token 序列，调用时 `%param|default` 替换）、`bg/image/freeimage/position/layopt`、`ptext/free/chara_config/chara_new/chara_face/chara_show/chara_mod/chara_hide`、`font/resetfont/deffont/delay`、`button/glink/showmenubutton/hidemenubutton`、`wait/cm/ct/er/r/br/p/l/s`、`clearfix/clearstack`、`bgm/stopbgm/playbgm`（OGG）；`iscript` 不执行。
   - 渲染：base（拉伸铺满）→ 立绘层（未指定 position 时居中贴底）→ message* 层（`frame=` 拉伸，否则半透明黑盒）→ 文本（说话人 ptext + 按层宽自动换行 + Unicode 字形光栅）→ 按钮/glink → 右下 MENU。默认 `message0`=(40, h-210, w-80, 200)。
   - 点击：按钮命中优先（`storage`/`target` 跳转，`role` 记录未实现），否则释放 `[s]/[l]/[p]` 等待；`set_auto_click(true)` 每 `200+chSpeed*4` ms 自动点击（无指针时点首个按钮中心）。
@@ -1730,6 +1757,7 @@ vgtest library-scan <library_dir>
 - iOS：`ios/VGEmu/GlyphRaster.h/.mm` 新增 `make_ios_soft_glyph_raster()`（CoreText Unicode）；`CoreBridge.mm` 接 `OnsEngine`/`TyranoEngine`（probe 自动选最佳、glyph、pointer、input、exited）；`LibraryView.swift` 增 `ons`/`tyrano` 显示名与颜色；`ios/project.yml` 按目录收 `core/src`，新文件自动纳入。
 
 ### 验证结果（桌面 w64devkit）
+
 - `vgtest engines` → `tyrano TyranoScript` / `ons ONScripter (NScripter)` / `krkr` / `cmvs`（顺序按静态注册，反序初始化）。
 - `vgtest probe G:/VGEmu/out/samples/ons_template`：ons=43（缺 arc.nsa/font），start OK，800×600；`probe .../tyrano_official`：tyrano=95，start OK，1280×720。
 - ONS 标题帧（`out/ons_title.png`）：`menu/main_menu.png` 800×600 + `titlebutton.png` 3 按钮，正确；`--auto` 200 帧 distinct=10（标题→Scene1F→选项闪烁→回标题），日志含 `title -> menu/main_menu.png`、`未实现命令: select`、缺 `KSMbackground41/35/62`。
@@ -1739,25 +1767,29 @@ vgtest library-scan <library_dir>
 - 回归：`tjs-run --eval`、`cvns-map-test`、`krkr-boot` 正常；`krkr-smoke` 仍 exit 1（§75 已知问题 1，与本次无关，未修）。
 
 ### 已知问题 / 未实现（骨架范围）
+
 - **渐进式 JPEG（SOF2）仍不支持**（`src/jpeg.cpp`）：Tyrano 官方样本 `bgimage/room.jpg`、`rouka.jpg` 为渐进式，解码失败后清空 base（黑底），仅 `title.jpg`（基线）正常。这是 Tyrano/其它引擎通用缺口，建议优先补。
 - 样本缺失（非引擎问题）：ONS 模板 `bgm/gara238.ogg`、部分 `KSMbackground*.jpg`（场景 2/3 背景）、无 `arc.nsa`（NSA 读取仅按参考实现编译，未用真实包端到端验证）；Tyrano `data/bgm/music.mp3` 非 OGG（core 仅 stb_vorbis），脚本中未触发。
-- ONS 未实现：`select`/`selnum`/`savenum`/`load`/`save`/`ld` 变体细节、右键菜单、`%` 动画/转场/effect、`dwave`、chara 三人以上合成（只有 standing_[3]）、文本自动换行/字体度量近似、加密 `arc.___`/`nscript.___`/NBZ。
+- ONS 未实现：`select`/`selnum`/`savenum`/`load`/`save`/`ld` 变体细节、右键菜单、`%` 动画/转场/effect、`dwave`、chara 三人以上合成（只有 standing\_[3]）、文本自动换行/字体度量近似、加密 `arc.___`/`nscript.___`/NBZ。
 - Tyrano 未实现：`iscript` 执行、完整 TJS 表达式/变量（`f.` 仅数值、`sf./tf.` 空）、`ruby` 注音显示（跳过）、竖排（`vertical` 只记录）、转场 `trans`/`wt`/`quake`/`free_layermode`/`reset_camera`（noop）、`se/wave`/mp3、存读档/设置/CG/回想等系统按钮（`role` 只记录）、`glink` 的 hover/enterimg 状态、`[p]` 打字机速度（一次性显示）。
 - 通用：Glyph 光栅在无 `set_glyph_raster` 时文本只排不画（测试/播放器需注入 GDI 光栅；iOS 已注入 CoreText）。
 
 ### 下一步
+
 1. `src/jpeg.cpp` 补渐进式 JPEG（SOF2：DC/AC 扫描、光谱选择、逐次逼近）。
 2. 用真实 ONS（含 `arc.nsa`/`nscript.dat`/CP932）与 Tyrano 游戏验证；补 ONS `select` 与存档/读档最小实现。
 3. 重打 `vgplayer.exe` / Source+Windows zip；`tools/git_push_api.py` 同步；Codemagic 重出 IPA（新 core 文件已自动纳入 `project.yml`）。
 
-
 ## 76.1 后续修复与验证（2026-12-17 23:55）
 
 ### 渐进式 JPEG（SOF2）已实现（`core/src/jpeg.cpp` 重写）
+
 - 帧头：`SOF0/SOF1` 走原基线路径；`SOF2` 进渐进路径（1/3 分量、8bit、采样因子 1..4）。
 - 扫描解码 `decode_progressive_scan`：
   - 参数 `Ss/Se/Ah/Al`；单分量扫描按 `width_in_blocks×height_in_blocks` 非交织遍历，多分量（DC 首扫/细化）按 MCU 交织遍历（含 padding 块）；系数缓冲 `Component::coef`（zigzag 序 int16，按 MCU 对齐分块）。
   - DC 首扫（`Ah=0`）：`diff=extend(get_bits(t))` + 预测器，`coef[0]=(pred)<<Al`。
+    |   |   |
+    | - | - |
   - DC 细化（`Ah>0`）：读 1 bit，`coef[0] |= bit<<Al`。
   - AC 首扫（`Ah=0`）：`k=Ss..Se`；`rs=r<<4|s`；`s==0 && r!=15` 为 **EOBr**（`eobrun=(1<<r)-1+get_bits(r)`，EOB 运行内的后续块不再耗码流——首版漏掉此规则导致码流错位，已修）；`r==15` 为 ZRL（`k+=16`）；`k=Ss+..` 写 `extend<<Al`。
   - AC 细化（`Ah>0`）：`EOBRUN` 细化位、ZRL 跳 16 个零（途中非零系数各读 1 bit 细化）、新系数 ±`1<<Al`、已存在非零系数 `(c&p1)==0` 时按符号 ±p1 修正。
@@ -1770,36 +1802,42 @@ vgtest library-scan <library_dir>
 - 仍未做：渐进式里 `Al>13` 及多帧 JPEG 不支持；色度上采样仍为最近邻（非 fancy）。
 
 ### ONS 修复
+
 - **未声明 `numalias` 的 `%命名变量`**：新增 `named_vars_`（名字→负数索引，与数字编号变量区分）+ `var_index(name, create)`；`resolve_num` / `set_var` / `btnwait` 统一走它（此前所有未声明名字都落到索引 0）。
 - **`wait_var_` 哨兵**：命名变量索引用负数后，原 `do_click` 的 `wait_var_ >= 0` 判断失效（`btnwait %buttonresult` 结果从未写回）。改为 `kNoWaitVar = INT_MIN` 哨兵（`include/vgemu/ons_engine.h` + `reset_state`/`btnwait`/`do_click`）。
 - 验证脚本 `out/samples/ons_archive_test/0.txt` 故意不写 `numalias buttonresult`，点击/自动点击均可正确进入 `*scene`。
 
 ### NSA 归档端到端验证（合成包）
+
 - `out/net/nsa_pack.py`：按 `ref/ons_ref` 规范生成 `out/samples/ons_archive_test/arc.nsa`（6 条目：`menu/main_menu.png`、`fgimage/image.png`、`bgimage/01.jpg`、`bgimage/02.jpg` 为 raw(type 0)；`menu/titlebutton.png`、`menu/optionbutton.png` 为 LZSS(type 2)，编码器带环形缓冲重叠匹配模拟，并自带 Python 解码 roundtrip 校验）；同目录仅 `0.txt`（utf-8）+ `arc.nsa`，**无散文件**。
 - `vgtest ons-run G:/VGEmu/out/samples/ons_archive_test --frames=80 --click=20:400:287` → `probe=68`，`archives=1 files=6`，`images=4 failed=0`，4 张图全部经归档读出（含 LZSS 的 `menu/titlebutton.png` 作为 `btndef` 按钮）；标题帧 → 点击 (400,287) → `bgimage/02.jpg` + `fgimage/image.png` 立绘正确叠加（`out/ons_arc_title.png`、`out/ons_arc_scene.png`），`stats unsupported=0`。
 - 仍未端到端验证：SPB(type 1) 仅有按参考抄写的解码器、无真实 SPB 流；NBZ(bzip2) 与加密归档 `arc.___`/`nscript.___`（需 exe key_table）明确报错不支持；`arc1.nsa..arc9.nsa`/`patch/arc.nsa` 只做了打开逻辑。
 - 另：`out/samples/ons_archive_test/` 可作为回归样本（`vgtest ons-run out/samples/ons_archive_test --frames=80 --click=20:400:287`）；生成脚本 `out/net/nsa_pack.py`。
 
 ### ONS `select` 选项（最小实现）
+
 - `ons_engine.h/.cpp`：`Wait::Select`、`Choice{text,target(row),rect}`、`choices_/select_active_`、`layout_choices()`。
-  - `select \`text1\`,*label1,\`text2\`,*label2,...`：解析文本（`strip_quotes` 支持 `` ` ``/`'`/`"`）与 `*label`（`find_label`），清空当前文本，`wait_=Wait::Select`。
+  - `select \`text1\`,\*label1,\`text2\`,\*label2,...`：解析文本（`strip_quotes` 支持 `` ` \`\`/`'`/`"`）与 `*label`（`find_label`），清空当前文本，`wait_=Wait::Select`。
   - 渲染：在窗口矩形（`setwindow4` 的 box；无 box 用全屏）内垂直居中，半透明黑底板 + 白字居中；不依赖 `texton`。
   - 点击命中选项矩形 → 清 select、`pc_=target` 跳转；点空白/右键忽略；`auto_click` 时点第一项中心。
 - 验证：`vgtest ons-run out/samples/ons_template --frames=260 --auto` → `images=12 failed=0 unsupported=0`（原 unsupported=1 的 `select` 已消掉），`distinct=11`；截图 `out/ons_s1.png`（标题后进入 Scene1F 森林背景 + 选项框「Enter in the forest / Back to look the moon」）、`out/ons_s2.png`（点第一项 → Scene2F「I arrive at the center of the forest.」）；`bgm/gara238.ogg` 解码正常（`[bgm] bgm/gara238.ogg rate=44100 ch=2`）。
 
 ### 样本补充（`out/` 忽略，不入库）
+
 - `out/samples/ons_template/bgm/gara238.ogg` 已补齐完整（6,877,562 字节；`gh-proxy` 很慢，改用 `https://fastly.jsdelivr.net/gh/THMprod/Onscripter-EN-Template-Game@master/...` 可下、支持 `curl -C -` 续传；`cdn.jsdelivr.net` 返回 301 无 `-L` 会拿到空文件）。
 - `out/samples/ons_template/bgimage/` 现有 `01..48.jpg` 全部通过 JPEG 头/尾校验（`FFD8..FFD9`）；`49..64.jpg` 未下载（模板脚本未引用）；此前经 `gh-proxy` 下到的 `37/39/48.jpg` 曾被截断，已重下替换。
 - 经验：本机网络下 `gh-proxy.com` 对小文件稳定、对 1MB+ 文件极慢且易截断；`fastly.jsdelivr.net` 大文件可续传；GitHub `search` API 未认证易 429（本次查 ONS 仓库时触发）。
 - Tyrano 官方 `data/` 不变；`room.jpg` 已可解码。
 
 ### 其它
+
 - 之前用 Python 补丁写过的 3 个 CRLF 文件（`core/tests/test_core.cpp`、`ios/VGEmu/CoreBridge.mm`、`ios/VGEmu/GlyphRaster.mm`）已恢复 CRLF，`git diff` 只含真实改动。
 - 回归（重建后）：`vgtest engines` = `tyrano/ons/krkr/cmvs`；`ons-smoke` OK；`tyrano-smoke` OK；`tjs-run --eval`、`cvns-map-test`、`krkr-boot` 正常。
 - **`krkr-smoke` 已修（原 §75 已知问题 1）**：`src/krkr_natives.inc` 的 `KrkrHost::key_down/key_up` 原来只把 `onKeyDown/onKeyUp` 发给 `main_window_`，脚本里挂在主图层（`new Layer(win, null)` 的 primaryLayer）上的处理器收不到按键（调试脚本编码像素测得 `tick=48` 时 `buttons=33` 但 `keys=0`）。现同时 `fire_layer_event(primary_layer_, "onKeyDown"/"onKeyUp", {vk, 0})`；`vgtest krkr-smoke tests/krkr_smoke` → `KRKR SMOKE OK`，exit 0。
 - 修改文件清单（新增 10 / 修改 11）：新增 `image_io/soft_surface/nsa/ons_engine/tyrano_engine` 的 `.h/.cpp`；修改 `core/Makefile`、`core/src/jpeg.cpp`(+`.h` 注释)、`core/src/png.cpp`（Adam7）、`core/src/krkr_natives.inc`（按键派发到主图层）、`core/tests/test_core.cpp`、`ios/VGEmu/{CoreBridge.mm,GlyphRaster.h,GlyphRaster.mm,LibraryView.swift}`、`HANDOFF_给WorkBuddy.md`。未执行 git commit/push。
 
 ### 下一步（更新）
+
 1. 真实 ONS 游戏（`arc.nsa`/`nscript.dat`/CP932/加密包）端到端验证；`select`/存读档最小实现；SPB 真实样本验证。
 2. Tyrano：`iscript`/完整 TJS 表达式、mp3（或改脚本引擎解码 OGG/Vorbis 外的格式）、存读档按钮；KiriKiri 焦点层（`Layer.focus`/`focusable`）完整语义。
 3. 重打 `vgplayer.exe` / Source+Windows zip；`tools/git_push_api.py` 同步；Codemagic 重出 IPA。
@@ -1807,6 +1845,7 @@ vgtest library-scan <library_dir>
 ## 76.2 KrkrZ / Hxv4（CxdecV2）加密游戏诊断 —— 目标游戏「何度目かのはじめまして」目前不可运行
 
 ### 结论
+
 - `E:/新建文件夹 (16)/【PC】何度目かのはじめまして/何度目かのはじめまして/`（Wamsoft/Laplacian，KrkrZ 引擎，`lapla.exe`）**当前 krkr 引擎不能运行**，原因三块叠加，缺一不可：
   1. **Hxv4/CxdecV2 加密归档**：7 个内容包（data/patch/bgimage/fgimage/evimage/voice/video）为 Hxv4 容器。XP3 索引里条目名一律被替换为占位名（U+5000+i），文件内容为「zlib 解压后再过流式 XOR 过滤器」的密文；解索引/解过滤器需要从 `lapla.exe` 派生的 `HXV4_KEY / nonce0 / nonce1 / hash_key / holder(6×u32) / DRIP 1024 项查表 + 128 条 lane / 盐`，以及每个逻辑文件的 `file_hash / domain_hash` 映射表（也加密在 Hxv4 负载里）。当前引擎只能读明文 XP3（`lapla-ai.xp3` 这种未加密包可读），**不会解密任何 Hxv4 内容**。
   2. **脚本是 TJS2 字节码**：`data.xp3` 的 `startup.tjs` 解压后以 `TJS2100` 开头（TJS2 编译字节码，316 字节，内容 `global(startup failed: corrupted exe...)`）；现有 `KrkrHost::run_startup` 仅支持文本 TJS 脚本，遇到 `TJS2100` 直接报错（本轮已改为给出明确诊断）。
@@ -1814,12 +1853,14 @@ vgtest library-scan <library_dir>
 - 附带：`lapla.cf` 指定 `datapath="$(exepath)/savedata"`；`version.dll` 是 KirikiriTools 的 KirikiriUnencryptedArchive 扩展（`plugin/extract-unencrypted.txt` 空文件触发提取），并不能替代 Hxv4 解密（Hxv4 逻辑在 `lapla.exe` 内部，`"Hxv"` 字符串在 RVA 0x2b0180）；`lapla-ai.exe`/`lapla-ai.dll` 为 AI（本地对话）模块。
 
 ### 本轮代码改动（诊断能力，不涉及解密）
+
 - `core/include/vgemu/xp3.h`：新增 `Xp3Hxv4Info { present, payload_offset, payload_size, flags }`；`Xp3Archive` 增 `is_hxv4() / hxv4() / hxv4_entry_base()`。
 - `core/src/xp3.cpp`：`Impl` 增 `hxv4`、`hxv4_entry_base`（`close()` 重置）；chunk 解析循环新增 `"Hxv4"` 分支（4 字节 tag + u64 负载偏移 + u32 负载大小 + u16 flags）；打开结束时若 `entries[1].name == "startup.tjs"` 则 `entry_base=1`，否则 0。
 - `core/include/vgemu/krkr_engine.h` / `core/src/krkr_engine.cpp`：`Stats.hxv4`、`hxv4_protected()`/`hxv4_protected_`（`start()` 重置，挂载后对 `is_hxv4()` 的包计数）；`run_startup` 失败且错误为「字节码」时改写为 `Hxv4/CxdecV2（KrkrZ）加密游戏：脚本为 TJS2 字节码，归档为 Hxv4 加密，当前 krkr 引擎不支持`；`status_` 追加 `, Hxv4/CxdecV2 protected (N packs)`。
 - `core/tests/test_core.cpp`（CRLF 保持）：`xp3-info` 在 `OK entries=%zu` 后输出 `Hxv4: payload_offset=… payload_size=… flags=… entry_base=…`；`krkr-boot` 在 STARTUP FAIL 时追加 `STATUS: <status_text>`。
 
 ### 实测输出（构建 `make -j4 all` 后）
+
 - `xp3-info`：
   - `data.xp3` → `OK entries=1038` / `Hxv4: payload_offset=246855512 payload_size=47780 flags=0 entry_base=1`（entry 1 为 `startup.tjs`）
   - `patch.xp3` → `OK entries=129` / `Hxv4: payload_offset=331371884 payload_size=5670 flags=1 entry_base=0`
@@ -1832,7 +1873,9 @@ vgtest library-scan <library_dir>
 - 回归：`engines`=`tyrano/ons/krkr/cmvs`；`krkr-smoke` OK；`ons-smoke` OK；`tyrano-smoke` OK；`tjs-run --eval` 正常；`out/net/make_plain_xp3.py` 生成的 `out/net/plain.xp3`（3 条目明文）`xp3-info` 无 Hxv4 行、`xp3-extract` 正常（确认新分支不影响普通 XP3）。
 
 ### Hxv4 格式要点（调研资料在 `out/net/hxv4docs/`，忽略入库）
+
 参考：`Kinotern/KrkrExtractForCxdecV2Extra`（docs/hxv4/*.md）、`Echo-cute/Hxv4-FromScratch`、`lunaswd/hxv4_deobf_tools`。
+
 - XP3 头 40 字节：0x0B 处的 u64=`0x17` 是诱饵；**0x20 处 u64 才是索引偏移**。现有 `xp3.cpp` 走 dir_off@0x0B → tag 0x80 块 → 读 +9（恰为 0x20 的值），因此仍能正确解析索引；索引块本体：`u8 flag(=1) + u64 压缩长 + u64 原始长 + zlib(chunk 树)`。
 - chunk：`Hxv4`（内含 14 字节：u64 payload_offset + u32 payload_size + u16 flags=open_flag）后跟 `File` 块（adlr→segm→info）；`segm` 每段 28 字节 `{u32 flags(bit0=zlib), u64 offset, u64 原始大小, u64 存储大小}`；`info` `{u32 flags(0x80000000), u64 原始大小, u64 打包大小, u16 名长度, UTF-16LE 名}`。条目 0 恒为 1×1 警告 PNG（明文不过滤器）。
 - Hxv4 负载 = `XChaCha20-Poly1305` 密文（16 字节 tag + 密文），nonce 由 flags bit0 在 nonce0/nonce1 间选择。明文 = `u32 长度 + zlib(TJS binary Variant 数据)`，记录表每条：`domain_hash[8] + file_hash[32] + packed u32(高16=archive_slot 恒0，低16=filter_flag=条目序号-entry_base) + key u64`。
@@ -1842,11 +1885,13 @@ vgtest library-scan <library_dir>
 - 本轮实测：7 个包解压后除条目 0 警告图外全部非明文；用单字节密钥试探 PNG 头，异或后呈 dword 重复模式，符合「旋转 dword 密钥流 XOR」描述，密钥按文件变化。
 
 ### 要真正运行还缺的三块（均为大工程，本轮未开始）
+
 1. **Hxv4 密钥/映射表解密**：从 `lapla.exe` 提取或派生 HXV4_KEY / nonce / hash_key / holder / DRIP 表+lanes / 盐（即 CxdecKeyStatic 的活）；解析加密的映射表得到 `file_hash/domain_hash → 逻辑文件名 + filter_flag + key`；按 `BuildFilterState` 实现 DRIP VM 与过滤流，封装成 `Xp3Archive` 的可选解密层。
 2. **TJS2 字节码（`TJS2100`）执行**：解析 TJS2 VM 字节码（或实现反编译器转回文本脚本），至少覆盖该游戏 `startup.tjs` 及 data.xp3 内脚本所需指令集。
 3. **PSB（FreeMote）场景**：解析 `*.txt.scn` 的 PSB 结构并转换为可播放场景（或抽成 KAG 风格指令流），含资源/表情/分支引用解映射。
 
 ### 下一步（更新）
+
 1. 真实 ONS 游戏（`arc.nsa`/`nscript.dat`/CP932/加密包）端到端验证；`select`/存读档最小实现；SPB 真实样本验证。
 2. Tyrano：`iscript`/完整 TJS 表达式、mp3、存读档按钮；KiriKiri 焦点层完整语义。
 3. KrkrZ/Hxv4 路线：先做 `lapla.exe` 静态分析取密钥/映射表与过滤器（可用 `out/net/hxv4docs/` 的格式文档 + `Hxv4-FromScratch` 对照），再攻 TJS2 字节码与 PSB。
@@ -1855,16 +1900,18 @@ vgtest library-scan <library_dir>
 ## 76.3 答案：网上有现成解密工具，已在本机对本游戏跑通（7/7 包全部解密通过）
 
 ### 调研结论（无需自研解密）
-| 工具 | 能做什么 | 本机状态 |
-|---|---|---|
-| `hktkqj/cxdec-hxv4-static-analysis` | 纯静态恢复：EXE PE 资源（`RCDATA/STARTUP.TJS`、`BOOTSTRAP`、`TEXT/127`）→ bres salt → SHA3-384+ChaCha8 解 `STARTUP.TJS`/`BOOTSTRAP` → 解出 `bootstrap.dll` → `FilterManagerDerive`（.NET 8 x86）派生 `drip_program.json`；`xp3_inspect.py` 解密/校验/提取；附带 `tools/tjs2-decompiler`（TJS2 字节码反编译器）、`tools/psb_parser.py`（PSB） | **已跑通**，源码在 `out/net/hxv4sa/repo/` |
-| `Echo-cute/Hxv4-FromScratch` | 档名还原（从游戏数据抽候选名 → BLAKE2s 比对 Hxv4 表）、GARbro 插件 `ArcHxv4.dll`（C# 参考实现 `out/net/hxv4src/ArcHxv4.cs`：XChaCha20-Poly1305、TJS Variant、DRIP VM、FilterState、XP3 解析） | 已取源码参考，未跑 |
-| `lunaswd/hxv4_deobf_tools` / `lifegpc/msg-tool`（Rust CLI）/ `YeLikesss/KrkrExtractForCxdecV2` / GARbro2 | 提取 + 还原档名 + 翻译辅助；msg-tool 带 `kirikiri-tjs2` 编译脚本与 PSB 导出 | 仅记录（msg-tool 下载太慢未完成） |
+
+| 工具                                                                                                     | 能做什么                                                                                                                                                                                                                                                                                                | 本机状态                               |
+| ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| `hktkqj/cxdec-hxv4-static-analysis`                                                                    | 纯静态恢复：EXE PE 资源（`RCDATA/STARTUP.TJS`、`BOOTSTRAP`、`TEXT/127`）→ bres salt → SHA3-384+ChaCha8 解 `STARTUP.TJS`/`BOOTSTRAP` → 解出 `bootstrap.dll` → `FilterManagerDerive`（.NET 8 x86）派生 `drip_program.json`；`xp3_inspect.py` 解密/校验/提取；附带 `tools/tjs2-decompiler`（TJS2 字节码反编译器）、`tools/psb_parser.py`（PSB） | **已跑通**，源码在 `out/net/hxv4sa/repo/` |
+| `Echo-cute/Hxv4-FromScratch`                                                                           | 档名还原（从游戏数据抽候选名 → BLAKE2s 比对 Hxv4 表）、GARbro 插件 `ArcHxv4.dll`（C# 参考实现 `out/net/hxv4src/ArcHxv4.cs`：XChaCha20-Poly1305、TJS Variant、DRIP VM、FilterState、XP3 解析）                                                                                                                                         | 已取源码参考，未跑                          |
+| `lunaswd/hxv4_deobf_tools` / `lifegpc/msg-tool`（Rust CLI）/ `YeLikesss/KrkrExtractForCxdecV2` / GARbro2 | 提取 + 还原档名 + 翻译辅助；msg-tool 带 `kirikiri-tjs2` 编译脚本与 PSB 导出                                                                                                                                                                                                                                            | 仅记录（msg-tool 下载太慢未完成）              |
 
 - 注：`raw.githubusercontent.com` 在本机不通；用 `api.github.com/repos/.../contents/...`（base64）拉源码可行（未认证 60 次/时）。`gh-proxy.com` 下载 release 极慢（~5KB/s）。
 - 环境：Python 3.13（`pip install pycryptodome` 4.8.0 成功）；.NET 8.0.20 x86 运行时在 `C:\Program Files (x86)\dotnet\dotnet.exe`（已有），`FilterManagerDerive.csproj`（net8.0/x86）用 SDK 10.0.401 `dotnet build` 一次通过。
 
 ### 对本游戏实测结果（`何度目かのはじめまして`，lapla.exe）
+
 - `python src/static_extract/static_xp3_recover.py --exe <lapla.exe> --work-dir G:/VGEmu/out/net/hxv4work --debug`：
   - PE 6 节，73 资源；`STARTUP.TJS` 7112B → 解 `TJS2100\0` → `tjs2-decompiler` 反编译出 6862B 源码（`_bootStrap("何度目かのはじめまして/Copyright_Purple_software_All_Rights_Reserved.", "")`；末尾 `Plugins.linkZ("bres://./jvmyz325w2iw6rpvqxxrvf2x7s/bootstrap")`）
   - `BOOTSTRAP` 327645B → 8 字节头 + zlib → `bootstrap.dll` 763392B（与作者样本同规格）；配置表 labels=`PARAMS,PUBKEY,UNIQUE,WARNING`；`UNIQUE={KrSzkNnHbnMtrMmRn}`；WARNING=`Warning! Extracting this game data may infringe on author's rights.`
@@ -1877,11 +1924,13 @@ vgtest library-scan <library_dir>
 - 实现要点（C# 参考 `ArcHxv4.cs`，写 C++ 时照抄）：Hxv4 负载 `XChaCha20-Poly1305` 解密（nonce 按 flags bit0 选 nonce0/1）→ `u32 长度 + zlib` → 大端 TJS binary Variant（tag 0/1 null、2 字符串、3 bytes、4 i64、5 f64、-127 array、-63 dict）→ 记录 `(fileHash 32B, [packed u32, key u64])`，packed 低16=entry 序号−entryBase；条目内容 = 各 segm zlib 解压后拼接 → `FilterState(BuildFilterState(key, openFlag))`：前 16B bulk key 逐字节 XOR；按 `split_offset=(u64@seed+16)` 切两段，段内按字节位置 `((offset)&3)*8` 取 `Key` 字节 XOR（`Key=keyByte*0x01010101`，keyByte=0 时 0xA5 或 nullMode 下 0），`Pos0/Pos1` 偏移处各 XOR 1 字节；`Init(value)`: Pos0=value>>48、Pos1=(value>>32)&0xFFFF（相等则 Pos1+1）、keyByte=value&0xFF、Byte0=(value>>8)&0xFF、Byte1=(value>>16)&0xFF；`BuildFilterState`：open_flag==0 时 keyLo^=holder[2]、keyHi^=holder[3]，state[0:8]=drip(keyLo)、state[8:16]=drip(keyHi)、state[16:20]=holder[5]+(holder[4] & (key64>>16))、state[24:40]=迭代 `~drip(~cur)` 8 字节、state[44]=1；`drip_get64(v)`：lane=v&0x7F，seed=v>>7，lo=Eval(lane,seed)，hi=Eval(lane,~seed)。
 
 ### 意义与仍缺的
+
 - **解密已不是障碍**：密钥材料与算法参考齐全，Hxv4 包可任意 `xp3_inspect.py extract-all` 提取（100% adler 校验通过）。
 - 仍未解决：① 归档内逻辑文件名是占位名（data.xp3 只有 entry1 `startup.tjs` 为真名），还原需 HxNames 候选哈希推导（`Hxv4-FromScratch` 管线或自算 `BLAKE2s(UTF16LE(名+盐))`）；② **VGEmu 仍不能“运行”此游戏**：缺 TJS2 字节码 VM（反编译器可参考/移植，执行仍要 VM）、PSB 场景解释、AlphaMovie/ASF 视频、TLG 图像、整套 KrkrZ/KAG 运行时。
 - 建议路线：先把 Hxv4 读取层做进 VGEmu（`xp3.cpp` 可选加载 `drip_program.json`，照 ArcHxv4.cs 实现 XChaCha20-Poly1305 + DRIP VM + FilterState），让引擎至少能读加密包；再评估 TJS2 VM 与 PSB（工作量巨大，非短期）。
 
 ### 下一步（更新）
+
 1. 真实 ONS 游戏验证；`select`/存读档；SPB 样本。
 2. Tyrano：`iscript`/mp3/存读档按钮；KiriKiri 焦点层。
 3. KrkrZ/Hxv4：`xp3.cpp` 加 Hxv4 解密层（sidecar `drip_program.json`）；研究 `tjs2-decompiler` 与 `psb_parser.py` 是否能直接用于 KrkrHost/kag_parser 的输入转换。
@@ -1892,6 +1941,7 @@ vgtest library-scan <library_dir>
 > 经验记录（用户要求）：遇到困难/缺失的技术（引擎规格、二进制格式、加密方案）**先上网找现成开源方案**，找到后把工具/文档/关键参数记进 HANDOFF（如 §76.3 的 `hktkqj/cxdec-hxv4-static-analysis` 与 `Echo-cute/Hxv4-FromScratch`），再落到代码。
 
 ### 新增/修改
+
 - 新增 `core/include/vgemu/hxv4.h`、`core/src/hxv4.cpp`（并加入 `core/Makefile` 的 `SRC`）：
   - `xchacha20_poly1305_decrypt`：HChaCha20 + ChaCha20 + Poly1305（按 `ArcHxv4.cs` 移植：payload=tag[16]+ct，MAC 数据=ct+pad+u64(0)+u64(len)）。
   - `Hxv4Program`：`load_json(drip_program.json)`（内置最小 JSON 解析：hxv4_key / hxv4_nonce0 / hxv4_nonce1 / holder_words / context_u32 / lanes[].records）；`decrypt_table`（XChaCha20-Poly1305 → u32 长度 + zlib(miniz) → 大端 TJS binary Variant：tag 0/1 null、2 string(UTF-16BE)、3 bytes、4 i64、5 f64、-127 array、-63 dict → 记录 `flag/slot/key/file_hash`）；`build_filter_state`（DRIP VM：1024 表 `context_u32` + 128 lane `(param,op)`，21 个操作码按 C# 常量 0x17C50…0x51D90，`get64_from_u32(v)` = lane `v&0x7F`、seed `v>>7`，`lo=Eval(lane,seed)`、`hi=Eval(lane,~seed)`；open_flag==0 时 keyLo^=holder[2]、keyHi^=holder[3]；state[16:20]=holder[5]+(holder[4]&(key64>>16)); state[24:40]=8 字节 `~Eval(~cur)` 链；state[44]=1）；`apply_seed`（前 16B bulk XOR + 按 split 切两段，段内 `(offset&3)*8` 旋转字节 XOR + Pos0/Pos1 单字节 XOR）。
@@ -1899,9 +1949,12 @@ vgtest library-scan <library_dir>
 - `core/include/vgemu/xp3.h`：`Xp3Entry` 增 `hxv4_protected / hxv4_key / hxv4_hash`；`Xp3Archive` 增 `load_hxv4_keys(drip_json, err)`、`load_hxv4_names(names_lst)`（每行 `64hex:name`，\ 转 /）、`hxv4_decrypted()`、`hxv4_protected_count()`。
 - `core/src/xp3.cpp`：`Impl` 增 `hxv4_prog/hxv4_decrypted/hxv4_protected/hxv4_names`（`close()` 重置）；`load_hxv4_keys` 读负载→解密映射表→按 `idx=flag+entry_base`（跳过 idx<=0 的警告图与 slot!=0）给条目填字段并套用已加载的档名表；`read()` 在 segm 解压拼接后，对 `hxv4_protected` 条目调用 `apply_filter(hxv4_key, hxv4.flags)`（先解压后 XOR，与参考一致）。
 - `core/include/vgemu/krkr_engine.h` / `core/src/krkr_engine.cpp`：`Stats.hxv4_decrypted`；`start()` 检测到 Hxv4 包且 `src.root/drip_program.json` 存在时对每个 Hxv4 包 `load_hxv4_keys` + `load_hxv4_names(src.root/hxnames.lst)`；`status_` 追加 `, Hxv4 decrypted (N packs)`。**游戏目录放 `drip_program.json`（可选 `hxnames.lst`）即自动启用，无需改代码。**
+  |   |   |
+  | - | - |
 - `core/tests/test_core.cpp`（保持 CRLF）：`xp3-info <file> [-v] [--hxv4-keys=<drip_program.json>] [--hxv4-names=<lst>]`，加载成功输出 `Hxv4 decrypted: protected=N entries`（有 names 时 `Hxv4 names: renamed=N`），条目行尾加 ` [hxv4]`；`xp3-extract <file> <name|#index> <out> [--hxv4-keys=] [--hxv4-names=]`（`#N` 按条目序号提取）。
 
 ### 验证（构建后）
+
 - `vgtest xp3-info <packs> --hxv4-keys=G:/VGEmu/out/net/hxv4work/drip_program.json`：data `protected=1037/1038`、patch `128/129`、bgimage `125/126`、fgimage `716/717`、evimage `645/646`、voice `5112/5113`、video `4/5`（差 1 = 条目 0 警告图；全部与映射表一致）。
 - 内容正确性（C++ 提取 vs Python `xp3_inspect.py` 参考提取）：
   - `video.xp3 #1..#4`（flags=0）：4 个文件逐字节相同（v1 6,834,184B / v2 24,049,217B / v3 140,456,606B / v4 217,812,765B，adler32 相同）。
@@ -1911,23 +1964,26 @@ vgtest library-scan <library_dir>
 - 产物（忽略入库）：`out/net/xext_c/`（C++ 提取对照）、`out/net/hxv4work/drip_program.json`、`out/net/hxv4sa/repo/`、`out/net/hxv4src/ArcHxv4.cs`。
 
 ### 仍未解决 / 下一步
+
 1. Hxv4 归档层已在 VGEmu 打通，但**游戏仍不能运行**：缺 TJS2 字节码 VM、PSB 场景、AlphaMovie/ASF 视频、TLG 图像、KrkrZ 运行时；且条目真实名需 HxNames（`Hxv4-FromScratch` 候选哈希流程，本游戏尚无公开清单）。
 2. 可选后续：用 `tools/descramble_files.py`/`psb_parser.py`/`tjs2-decompiler` 做离线内容整理；评估把 `tjs2-decompiler` 输出喂给 `kag_parser` 的可行性；KrkrHost 增加 `TJS2100` 反编译前端（绕过执行 VM 的最短路径仍是编译成文本 TJS 子集）。
 3. 原队列不变：真实 ONS 验证；Tyrano `iscript`/mp3/存读档；重打 `vgplayer.exe`/zip/IPA。
 
-
 ## 76.5 真实汉化 ONS 游戏端到端验证 —— `【ONS】罚抄`（Rewrite）现在可运行
 
 ### 结论
+
 `E:/新建文件夹 (16)/【ONS】罚抄/罚抄_ONS/CrySirror.Data/`（Key《Rewrite》的 ONScripter 中文移植版，800×450，`ons.wide`）**已经能在 VGEmu 的 ons 引擎里跑起来**：识别、拼接 78 个脚本、挂载 5 个 NSA 归档（41676 条目）、加载 519 张图片、自动点击标题菜单（exbtn 精灵按钮）进入正文、中文对话正常显示、defsub 子程序与 for/itoa/表达式正常执行。
 
 实测（`vgtest ons-run <目录> --frames=6000 --auto`）：
+
 ```
 engine=ons probe=78
 STARTUP OK ONS: script=00.txt+78 enc=gbk+utf-8+cp932 800x450 lines=503603 labels=3339 archives=5 files=41676
 frames=2344 size=800x450 exited=1 distinct=107 max_nonblack=1.000
 stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 enc=gbk+utf-8+cp932 script=00.txt+78 title=Rewrite
 ```
+
 - `failed=1` 只有 `copyright/war2.png`（移植版版权画面资源未随包提供，游戏自身也缺，ONScripter 忽略即可继续）。
 - `unsupported=2`：`mpegplay`（OP/ED 的 mp4 视频播放，骨架未实现）、`musicplayed`（BGM 状态查询）。
 - 中文文本示例（截图 `out/ons_rw/e1200.png`）：「真是遗憾啊，吉野…我可不想和亲密的伙伴发生争执。」白字 + 深色半透明窗口，横排正常。
@@ -1935,25 +1991,34 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - 长跑中出现 `statement budget exhausted`（pc≈503262，脚本尾部 defsub 区）触发每帧 4000 条语句预算保护置 `Wait::Click`，属已知骨架限制。
 
 ### 汉化版能跑依赖的关键修复（本轮）
+
 汉化/ONScripter 移植版与标准 NScripter 模板差异大，逐项补齐：
+
 1. **无 `` ` `` 前缀的纯文本行**（最重要）：`parse_script` 现在把「首 token 含非 ASCII 字节（中文/日文）」或「行尾为 `\`/`@`/`` ` ``」的行当文本行（`emit_text_line` 公共切分），否则会被当成未实现命令（此前 72 条中文对话全部丢失）。
 2. **文本行隐式恢复窗口**：`textoff` 之后汉化脚本直接输出文本而不写 `texton`，`exec_line` 的 Text 分支自动 `text_mode_=win_.visible=true`。
 3. **`setwindow` 参数语义**：第 3 个参数是「每行字符数」而非像素宽，改为 `cols * max(font_x, font_y)`；`#RRGGBB` 作为文字颜色，窗口底改为深色半透明（alpha 全屏 110 / 其它 150），否则中文挤成竖排窄条、白框盖住立绘。
 4. **defsub 传参 `getparam`**：新增 `ParamFrame` 参数栈；`gosub *label, args`、`defsub` 命令式调用把 `split_csv(args)` 压栈，`return` 弹栈，`getparam $str,%num,...` 依次取值。
 5. **`exbtn` 精灵图片按钮**：`btndef clear` 特判（不是图片名）、`do_click` 精灵矩形命中、`--auto` 自动点击 id 最小的可见 exbtn 精灵（即「开始游戏」），从而能离开标题画面进正文。
+   |   |   |   |
+   | - | - | - |
 6. **表达式/流程命令**（`out/net/patch_ons_expr.py`）：`eval_condition` 重写为带原始偏移的 token 化（支持 `%x==1`、`$str=="..."`、lchk/fchk、`&&`/`||`、`!`），`if` 条件后 `:` 分隔多命令；`eval_num_expr`/`eval_str_expr`（`%`/`$` 变量、numalias、`+-*/%`、括号、字符串 `+` 拼接）；`mov/add $字符串`、`itoa/atoi`、`for/next/break`、`print/delay/resettimer/gettimer`、`wait` 表达式；图片路径前缀 `:c;` / `:a/1,0,3;` 剥离；`bg`/`btndef` 名称走表达式；`csp2`；扩展 noop 列表（`erasetextwindow/saveoff/saveon/dwave/...`）。
 7. **`btn/lsp/vsp/msp` 参数用 `eval_num_expr`**（支持 `%变量` 与 numalias）；此前脚本里 `Csp 2`、`for %300` 等都无法生效。
 8. `core/tests/test_core.cpp`（CRLF 保持）：`run_shell_engine` 在 `!ok && exited()` 时 break，不再把脚本正常结束误报 `STEP FAIL`。
 
 ### 回归（全部通过）
+
 `engines` = tyrano/ons/krkr/cmvs；`krkr-smoke` OK；`ons-smoke out/samples/ons_template` OK (distinct=11)；`tyrano-smoke out/samples/tyrano_official` OK (distinct=10)；`xp3-info data.xp3 --hxv4-keys=...` → `Hxv4 decrypted: protected=1037 entries`；`plain.xp3` 非 Hxv4 路径正常；`tjs-run --eval` 正常。
 
 ### 产物与备忘
+
 - 分析/补丁脚本：`out/net/patch_ons_expr.py`、`patch_ons_exbtn.py`、`patch_ons_cntext.py`、`nsa_list.py`、`ons_engine.cpp.bak_expr`（补丁前备份）；截图与日志 `out/ons_rw/`（run2..run10、a/b/c/d/e/f/g*.png）。
 - 环境：ONS 脚本编码为 GBK / UTF-8(BOM) / CP932 混合，按文件各自解码后拼接（`enc=gbk+utf-8+cp932`）；NSA 归档名全 ASCII（反斜杠分隔，`norm_name` 归一化）。
 - 编码检测、脚本起点（`game` 之后 / `*start`）、`game` 命令 noop 化在前一轮已改好，本轮沿用。
 
+
+
 ### 下一步（更新）
+
 1. ONS 剩余：`mpegplay`（mp4/ASF 视频）、`musicplayed`、`select`/存读档最小实现、SPB 真实样本验证；把 `out/ons_rw/` 的中文截图整理成回归基准。
 2. Tyrano：`iscript` / 完整 TJS 表达式、mp3、存读档按钮；KiriKiri 焦点层完整语义。
 3. KrkrZ/Hxv4：TJS2 字节码 VM 或反编译前端、PSB 场景、AlphaMovie/ASF/TLG；HxNames 清单。
@@ -1962,11 +2027,13 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 ## 76.6 Artemis Engine（PF8 加密 PFS + .ast）引擎骨架 —— 汉化游戏 `世界末日陨落之星` 可运行
 
 ### 结论与引擎识别
+
 - 目标：`E:/新建文件夹 (16)/【Ty】世界末日陨落之星/【Ty】世界末日陨落之星/`，3.4GB，只有 `root.pfs`(3400205877B)、`system.ini`(3396B)、`movie/*.dat`(4 个)。**不是 TyranoScript**（无 `data/scenario/*.ks`、无 `tyrano/`），而是 **Artemis Engine**（`system.ini` 注释 "Artemis 起動設定ファイル"；`system/*.lua` 为引擎系统脚本）。目录标签 `【Ty】` 不代表引擎。
 - 按 §76.4 记下的原则「遇阻先上网找现成开源方案」：**网上已有完整 PF8 格式/解密工具** —— `frelixir/pfs_rs`（pf8 crate，格式文档最全）、`liulifox233/pfs_unpacker`、`jhq223/pfs_rs`（支持 v2/v6/v8、SHA1 XOR key、多卷补丁）。源码已拉到 `out/net/pfs_src/`（忽略入库），本轮 C++ 实现按 `pf8/src/{format,crypto,entry,reader}.rs` 移植。
 - **本轮已直接做进 VGEmu 核心**，新增第 5 个引擎 `artemis`；汉化版（中文对话、中文说话人名）可实际渲染运行，截图 `out/artemis_rw/e090.png`（背景 + 立绘 + 说话人「公辉」+ 中文对话）。
 
 ### PF6/PF8 格式要点（记重点）
+
 - 头：`magic "pf6"/"pf8"`(3B) + `index_size u32 @0x03`（从 faddr 0x07 起算）+ `index_count u32 @0x07`；entries 从 `0x0B` 开始，每条 `name_len u32 + name(带 \0) + 4 个 0 + offset u32 + size u32`；索引尾部还有 filesize 表（`filesize_count`、u64 偏移数组、count_offset）。
 - **PF8 密钥**：`key = SHA1(data[0x07 .. 0x07+index_size])`（20 字节）；文件数据 `XOR key[i % 20]`（i 为**文件内**偏移，不是归档绝对偏移）；文件名含 `mp4`/`flv` 的条目不加密。PF6 无加密。
 - 本游戏实测：`index_size=1430754`、`count=28563`、数据起点 `0x15d4e9`、`key=6779a838f66287fc44af2aacae93b6f2263c7c7a`；目录分布 `sound 23350 / image 4736 / script 263 / pc 136 / system 70 / font 4 / movie 4`。
@@ -1974,27 +2041,31 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - 脚本 `script/*.ast` 是**明文 Lua 表**：`ast = { <页>{ <命令>{ "cmd", key=value } }..., label={}, text={ { ja={ {"..."}, name={"name",text="中文名"} }, vo={...} }, ... } }`；`{"text"}` 命令按顺序消费 `text[i].ja`，汉化后 `ja` 即中文文本，`name.text` 为中文显示名。`system/first.iet`/`system/*.lua` 是 Artemis 的 Lua 启动/系统逻辑（本轮未执行）。
 
 ### 本轮代码改动
+
 - 新增 `core/include/vgemu/pfs.h` + `core/src/pfs.cpp`：`PfsArchive`（PF6/PF8 索引解析、大小写/斜杠归一化查找、流式解密读取）、精简 SHA1 `pfs_sha1()`。**Windows 关键点**：3.4GB 归档后段偏移 >2GB，`fseek` 的 32 位 `long` 会失败，必须用 `_fseeki64`（第一版 fg 全部 `failed` 即因此，已修）。
 - 新增 `core/include/vgemu/artemis_engine.h` + `core/src/artemis_engine.cpp`：`ArtemisEngine`（`REGISTER_ENGINE(..., "artemis", ...)`）、极简 Lua 值解析器 `artemis_parse_lua()`（表/字符串/数字/布尔/键值/注释）、`probe`（root.pfs + system.ini = 95）、`start`（打开 PFS、读 list_windows.tbl 取标题/尺寸、加载 `script/0001.ast`）、命令流执行（`text`/`bg`/`fg`/`cgdel`/`ntclear`/`savetitle`，其余计 `unsupported`）、`bg` 一次性缩放到画面、`SoftSurface` 消息框 + Unicode 中文/人名渲染。
 - `core/Makefile` 加入 `src/pfs.cpp src/artemis_engine.cpp`；`core/tests/test_core.cpp`（CRLF 保持）新增 `artemis-run <dir> [--frames= --out= --shot= --auto --maxw=]`、`pfs-info <file> [-v]`、`pfs-extract <file> <name> <out>` 与独立 `run_artemis_engine()`（不走绑定 ONS/Tyrano 的 `run_shell_engine` smoke 逻辑）。补丁脚本 `out/net/patch_artemis_test.py`。
 
 ### 实测输出（构建 `make -j4 all` 后）
+
 - `pfs-info <root.pfs>` → `OK entries=28563 format=pf8 index_size=1430754 key=6779a838f66287fc44af2aacae93b6f2263c7c7a`；`pfs-extract` 的 `script\0001.ast`(77306B)、`system\init.lua`(15047B) 与 Python 参考解包 `out/net/pfs_x.py` **逐字节相同**（`init.lua` 解出为明文 Lua：`---- 初期化 ... function system_loadinglua()`）。
 - `probe <游戏目录>` → `engine=artemis probe=95`（其余引擎 0）、`best=artemis start=OK`、`step1=frame 1920x1080`。
-- `artemis-run <dir> --frames=200 --auto --maxw=960`：
-  `STARTUP OK Artemis (PFS): 28563 files, script/0001.ast, 499 cmds, 200 texts, PF8 decrypted`；
-  `frames=200 size=1920x1080 exited=0 distinct=200 max_nonblack=1.000`；
-  `stats: cmds=499 texts=200 images=129 failed=0 unsupported=12 title=『sorceress-alive!』 script=script/0001.ast`。
+- `artemis-run <dir> --frames=200 --auto --maxw=960`：  
+  `STARTUP OK Artemis (PFS): 28563 files, script/0001.ast, 499 cmds, 200 texts, PF8 decrypted`；  
+  `frames=200 size=1920x1080 exited=0 distinct=200 max_nonblack=1.000`；  
+  `stats: cmds=499 texts=200 images=129 failed=0 unsupported=12 title=『sorceress-alive!』 script=script/0001.ast`。  
   即 54 张背景 + 75 张立绘全部解密成功、200 条中文文本逐帧推进、说话人中文名正确显示（`ja` 表内嵌 `name.text`，不是 text 条目的键值）。
 - 回归全通过：`engines`=`artemis/tyrano/ons/krkr/cmvs`；`krkr-smoke` OK；`ons-smoke` OK (distinct=11)；`tyrano-smoke` OK (distinct=10)；Hxv4 `xp3-info data.xp3 --hxv4-keys=…` → `Hxv4 decrypted: protected=1037 entries`；`plain.xp3` 正常；`tjs-run` 正常；ONS 罚抄 600 帧复验正常。
 
 ### 剩余限制（骨架近似）
+
 - 12 种未实现命令：`ex`（wait 等）、`se`/`bgm`/`vo`/`vostop`（音频）、`quake`、`extrans`、`fgact`、`movie`、`msgoff` 等按计数跳过；`system/*.lua` 系统逻辑、`first.iet` 启动流程、Lua VM 未实现（直接加载 `0001.ast`）。
 - 立绘 `face` 差分（表情）未叠加，故立绘无脸；无存档/选择支/跳帧/多脚本切换（`excall`）、视频（ogv/mp4）、语音。
 - 每帧固定推进一条 `text`（`--auto`），不做真实点击/等待、过渡动画与计时。
 - 归档内 `movie/*.dat` 与散落 `movie/` 目录关系未处理（Artemis 视频补丁机制）。
 
 ### 下一步（更新）
+
 1. 原队列：ONS `mpegplay`/`musicplayed`/`select`、Tyrano `iscript`/mp3、KrkrZ TJS2 VM/PSB、重打 vgplayer/zip/Codemagic IPA。
 2. Artemis 路线：Lua 系统脚本（可直接读 `system/adv/*.lua` 的语义做更准的命令映射）、`ex` wait/计时器、`face` 差分叠加、多 `.ast` 脚本切换与选择支、ogg/ogv 媒体、`root.pfs.000` 补丁卷优先级。
 3. 把 `out/artemis_rw/` 中文截图整理成回归基准；`pfs-info -v` 全量条目清单可用于生成资源索引。
@@ -2003,14 +2074,17 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 
 > 用户「剩余也跑了」：把 §76.5 / §76.6 结尾的剩余项按「一轮内完成多个目标」继续推进，全部构建 + 回归 + 三汉化游戏复验通过；不 commit/push。
 
+
 ### 1. ONS：`mpegplay` / `musicplayed`（罚抄长跑 unsupported 2 → 0）
+
 - 先查现成资料：NScripter 命令表（`nscripter.insani.org/reference/meirei`）确认 `mpegplay` 属 Movie Playback；ONScripter 官方源码 `ONScripter_sound.cpp` 的 `playMPEG()` 走 `cBR->getFileLength/getFile` 读归档后交给 SMPEG。结合罚抄脚本上下文 `bgm "bgm/bgm013.ogg"` + `musicplayed 13`，确认 `musicplayed <n>` 是「登记已播放 BGM 编号」（音乐鉴赏/回想），不是流程控制。
 - `ons_engine.h/.cpp`：新增 `OnsStats.videos / musics_played`、`video_seen_` / `music_played_`；`exec_line` 音频段后新增两分支：`mpegplay "mov/...mp4"[,flag]` 用 `read_asset()`（松散文件 + NSA 归档）校验资源并去重记日志，视频播放骨架跳过；`musicplayed <n>` 登记编号。此前这两条是长跑仅剩的 2 个 unsupported。
 - `test_core.cpp`（CRLF 保持，`out/net/patch_stats_s767.py` / `patch_stats2_s767.py`）：ONS stats 行加 `videos=%d musics=%d`。
-- 复验（`ons-run <罚抄> --frames=6000 --auto`）：
+- 复验（`ons-run <罚抄> --frames=6000 --auto`）：  
   `frames=2344 size=800x450 exited=1 distinct=107 images=519 failed=1 unsupported=0 videos=2 musics=2`（与 §76.5 的 2344 帧 / 107 张画面 / 519 图完全一致，仅 unsupported 归零）；600 帧短跑同样 `unsupported=0`。
 
 ### 2. Artemis：39 种 `.ast` 命令全覆盖 + 立绘脸部差分 + 多脚本连续
+
 - 查漏方式（沿用「遇阻先找现成方案」）：`out/net/scan_ast_cmds.py` 直接读 `root.pfs` 遍历全部 **263 个 `script/*.ast`**，统计出 **39 种命令**；`out/net/ast_cmd_samples.py` 抽各命令参数样本与 `excall` 目标分布。
 - **脸部差分（本轮最大画面提升）**：`system/table/list_windows.tbl`（318KB）内有 `fgpos` 表：`fgpos[head][face]={x,y}`（如 `tat_noa` 的 `a0001={x=886,y=48}`）与基础立绘 `fgpos[head][file]`（`tat_noa0000={x=686,y=-126}`，画面绝对坐标）。新增 `parse_fgpos()` 花括号平衡扫描出 `fgpos_`；`load_fg()` 改用 fgpos 基础坐标（原来居中 + 底部对齐）+ `mx/my`，并把同目录 `<face>.png`（如 `image/fg/at/no/a0001.png`，158×135 调色板 PNG）按 fgpos 绝对坐标叠到立绘上（`faces_` 按 id 存，`cgdel` 同步清），render 中立绘之后 blit。**此前「立绘无脸」已修复**：`out/artemis_rw/s767_e090.png` 可见完整脸部、中文说话人「公辉」、中文对话、走廊背景。
 - **命令语义**（`step()` 由 6 种扩展到 39 种全覆盖，`unsupported` 12 → 0）：
@@ -2021,7 +2095,8 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - `ArtemisStats` 新增 `faces/waits/audios/scripts/selects/events` 并在 vgtest stats 行输出；`parse_fgpos`、`append_script` 为新增私有方法。
 
 ### 3. 实测数字
-- `artemis-run <世界末日陨落之星> --frames=200 --auto --maxw=960`：
+
+- `artemis-run <世界末日陨落之星> --frames=200 --auto --maxw=960`：  
   `cmds=499 texts=200 images=204 failed=0 unsupported=0 faces=75 waits=14 audios=31 scripts=0 selects=0 events=0`（§76.6 基线：`images=129 unsupported=12`）。
 - `--frames=260`：`excall -> script/0002.ast`，`cmds=1080 texts=460 images=251 scripts=1 faces=84`。
 - `--frames=1200 --auto`：连续切到 `script/0006.ast`，`cmds=3037 texts=1268 images=1130 failed=12 unsupported=0 faces=407 waits=57 audios=200 scripts=5 selects=3`，`frames=1200 distinct=1197 max_nonblack=1.000`。
@@ -2029,12 +2104,14 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - ONS 罚抄 6000 帧、Artemis 200/260/1200 帧均无退化；中文对话/说话人在两引擎正常。
 
 ### 4. 交付产物（本地重打，仍未 commit/push）
+
 - `core/build/vgtest.exe`、`core/build/vgplayer.exe`（03:05 重建，含本轮全部改动）。
 - `out/VGEmu-Source-2026-12-18.zip`（485 文件，3.73MB：core 源码含 artemis_engine/pfs/hxv4/ons_engine、ios、tools、HANDOFF/README/codemagic.yaml）。
 - `out/VGEmu-Windows-2026-12-18.zip`（2.70MB：`vgplayer.exe` + `使用说明.txt` + `示例截图_中文对话与立绘.png`）。
 - 脚本：`out/net/patch_stats_s767.py`、`patch_stats2_s767.py`、`scan_ast_cmds.py`、`ast_cmd_samples.py`、`make_delivery_zip_s767.py`、`regress_s767.sh`；截图/日志 `out/artemis_rw/s767_*`、`out/ons_rw/s767_*`。
 
 ### 下一步（更新）
+
 1. **ONS**：`mpegplay` 仅校验资源不解码视频（需 SMPEG/ffmpeg 级支持）；`select`/存读档完整语义、SPB 真实样本。
 2. **Tyrano**：`iscript` 完整 JS/TJS 表达式、mp3（需 minimp3 之类单头解码库）、存读档按钮与存档流程（官方示例已 `unsupported=0`，需真实汉化 Tyrano 游戏做验证样本）。
 3. **Artemis**：`system/*.lua` 系统脚本与 `first.iet` 启动流程、`select` 的 label 跳转与存档、`ex` 真实计时；`failed=12`（1200 帧长跑中少量图片名/扩展名匹配差异）逐项定位；`face` 差分在不同 `game_scale` 下的缩放；ogg/ogv 媒体、`root.pfs.000` 补丁卷优先级。
@@ -2046,10 +2123,12 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 > 用户「一轮内完成多个目标，注意检查游戏内有没有 ui 错误或者不显示」：本轮逐帧截图检查两个汉化游戏的实际画面，定位并修掉 5 个 UI 问题，全部构建 + 回归 + 长跑复验通过；不 commit/push。
 
 ### 检查方法
+
 - 多帧截图逐张人工核对：`out/ui_check/`（Artemis `art_010/200/500/800/1100`、`art2_800`、`art3_950/1050/1150/1199`；ONS `ons_030/150/250/399`、`ons2_*`、`ons3_560/700/900/999`、`ons_menu_noauto`、`ons4_700/1500/2999`、`ons_menu_fixed.png`）。
 - 定位手段：临时加 `[spr]`/`[csp]`/`[render]` 调试日志（`[render]` 定位完已移除，`[spr]`/`[csp]` 保留为常规日志），并用 `out/net/nsa_get.py` 从 NSA 归档取出 `image/start.png`、`image\mov\mn_tt_klogo00\000100.png` 核对资源本身（RGBA、alpha 正常、非资源问题）。
 
 ### 发现的问题与修复
+
 1. **ONS 精灵按编号绘制 → 标题 logo、菜单按钮、正文系统按钮全被先加载的大背景盖住（根因）**
    - 现象：日志显示 `lsp 101 start.png @160,400 57x26 vis` 加载成功、`[render]` 采样源像素 `239,194,98,255` 正常，但目标像素仍是背景色；标题画面只剩背景。
    - 根因：`sprites_` 是 `std::map<int,Texture>`，渲染按编号升序；菜单脚本先 `lsp 130`（856×803 标题背景）后 `lsp 101..104/106..110`（按钮/图标），编号大的 130 最后绘制，把按钮和 logo 全盖住。
@@ -2068,12 +2147,14 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
    - 结果：`out/ui_check/art2_800.png`、`art3_1050.png`、`art3_1199.png` 均只有单张立绘，脸部差分、背景、中文说话人/对话正常。
 
 ### 复验数字
+
 - ONS 罚抄 `--frames=12000 --auto`：`frames=5484 exited=1 distinct=1403 images=519 failed=1 unsupported=0 videos=2 musics=2`（脚本正常走完；修复前基线 frames=2344/distinct=107，帧数增加是 print 让帧 + 菜单/动画逐帧播放的预期结果，图片数与失败数不变）。
 - ONS `--frames=3000 --auto`：`frames=3000 exited=0 distinct=785 images=382 unsupported=0 videos=2 musics=1`；`--frames=1500`（不加 auto）：停在 `btnwait`，菜单完整可见。
 - Artemis `--frames=1200 --auto`：`cmds=3037 texts=1268 images=1130 failed=12 unsupported=0 faces=407 waits=57 audios=200 scripts=5 selects=3`（与 §76.7 一致，无退化）。
 - 全套回归（`out/net/regress_s768.txt`）：5 引擎注册、`krkr-smoke` OK、`ons-smoke` OK（distinct 11 → 12，print 让帧所致）、`tyrano-smoke` OK、Hxv4 `xp3-info`（protected=1037）+ `xp3-extract`、`plain.xp3`、`tjs-run`、`pfs-info`、两汉化目录 `probe` 全通过。
 
 ### 仍存在的 UI 限制（下一步）
+
 1. ONS 文本窗按字符宽度硬切，英文单词会被拆行（如「Net a … nsters」）；应改为按词换行 + 标点避头尾。
 2. ONS 开头 `copyright/war2.png` 缺失（游戏自身缺资源）导致开头黑屏阶段；`mpegplay` 视频只校验资源不解码。
 3. ONS 菜单 `btnwait` 的自动点击仍是 12 帧（`--auto` 测试用途），真实手动点击不受影响。
@@ -2081,7 +2162,8 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 5. Tyrano `iscript`/mp3/存读档、KrkrZ TJS2 VM/PSB/AlphaMovie/TLG/HxNames 仍在队列（未变）。
 
 ### 产物
-- 代码：`core/src/ons_engine.cpp`、`core/include/vgemu/ons_engine.h`（order/visual_dirty_/yield_frame_/strip_inline_comment/is_visual_command/bg #RRGGBB）、`core/src/artemis_engine.cpp`、`core/include/vgemu/artemis_engine.h`（fg mode + Sprite.ch）。
+
+- 代码：`core/src/ons_engine.cpp`、`core/include/vgemu/ons_engine.h`（order/visual_dirty\_/yield_frame\_/strip_inline_comment/is_visual_command/bg #RRGGBB）、`core/src/artemis_engine.cpp`、`core/include/vgemu/artemis_engine.h`（fg mode + Sprite.ch）。
 - 脚本：`out/net/nsa_get.py`（NSA 单条目提取）；截图/日志 `out/ui_check/*`；回归 `out/net/regress_s768.txt`。
 
 ## 76.9 Artemis UI 按真实游戏还原（消息窗 / 名字板 / 按钮条 / 系统面板 / 选择支）
@@ -2089,6 +2171,7 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 > 用户提供真实运行截图（`C:/Temp/QQ_1797534705779.png`，sorceress-alive! Ver1.00）作为正确 UI 参考：消息窗是**带装饰的图集贴图**（白色纹理 + 蓝色水晶 + 名字板 + 右侧菱形系统面板 + 底部 Q.SAVE/Q.LOAD/SAVE/LOAD/CONFIG/LOG/AUTO/SKIP 按钮条），名字与正文是**白色描边文字**；此前骨架画的是自绘深色半透明矩形 + 橙名白字，UI 完全对不上。
 
 ### UI 数据来源（全部来自游戏自带文件，未硬编码坐标）
+
 - `system/table/list_windows.tbl`（318KB，Lua 表）里的三张表：
   - `mw={...}`：`bg01={id="mw.0",file="mw/mw01",x=0,y=799,w=1920,h=282,clip="0,0,1920,280"}`、`name01={...,x=496,y=788,clip="1020,282,600,68"}`、`glyph01={file="mw/glyph",x=1557,y=935,w=74,h=92,loop=10}`、`selectbg={file="mw/uibg"}`、`select={file="mw/select",x=0,y=360,h=132,clip="0,0,1920,132"}`（另有 bg02/03/04、name02/03/04 等变体）。
   - `ui_adv01={...}`（按钮与面板）：`bt_qsave`(x=989,y=1035,clip 0,282,90,45) … `bt_skip`(x=1647)、`help`(x=530,y=1034)、`bt_obj1`(底部装饰条 x=23,y=941,clip 0,460,1824,140)、`bt_obj2`(右侧菱形面板 x=1667,y=841,clip 1712,282,208,178)、`bt_lock/bt_close/bt_voice/bt_favo/bt_selback/bt_selnext`。
@@ -2096,8 +2179,11 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - 资源（`game.path.ui` = `pc/ui/`，由 `lang={ja="ui/"}` + `s.ui_path` 得到）：`pc/ui/mw/mw01.png`（1920×600 图集）、`mw02/03/04.png`、`mw/glyph.png`（740×92，10 帧）、`mw/select.png`（1920×396，3 状态）、`mw/uibg.png`（1920×1080）、`mw/ma01.png`、`mw/tablet.png`（平板 UI，默认不画）。
 
 ### 代码改动（`artemis_engine.h/.cpp`）
+
 - 新增结构 `UiPart{name,file,id,x,y,w,h,cx,cy,cw,ch,has_clip}` 与 `UiFont{left,top,size,width,height,align,color,outline,shadow,outline_on,shadow_on,spacemiddle,spacebottom}`；成员 `mw_parts_ / adv_parts_ / fonts_ / ui_images_ / ui_variant_("01") / ui_loaded_ / select_texts_`。
 - 新增方法：
+  |   |   |   |
+  | - | - | - |
   - `parse_tbl_table(tbl, "mw"|"font"|"ui_adv01", out)`：通用 Lua 表条目解析（花括号平衡 + `k=v` / `k="v"` / 嵌套表值 / `[n]=` 键跳过）。
   - `load_ui(tbl)`：解析三表 → 构建 `UiPart`/`UiFont`（`clip="x,y,w,h"` 或 `cx/cy/cw/ch`）；`glyph*` 无 clip 时按 w/h 取第一帧；按需加载 `pc/ui/<file>.png`；成功记 `ui loaded: mw_parts=14 adv_parts=36 fonts=32 images=9`。
   - `ui_part()` / `draw_ui_part()`：按 file+clip 贴图，坐标与尺寸按 `width_/1920`、`height_/1080` 缩放（需要缩放时先裁剪成临时 Image 再 `blit_bgra_scaled`）。
@@ -2107,12 +2193,14 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - `select` 命令改为累积 `select_texts_`（不再塞进正文），`text` 命令清空；`msgoff` 隐藏整套 UI。
 
 ### 复验
+
 - `--frames=120 --auto --maxw=960`：`ui loaded: mw_parts=14 adv_parts=36 fonts=32 images=9`，`images=135 failed=0 unsupported=0`；截图 `out/ui_check/art7_090.png` 与用户提供的正确 UI 对齐：mw01 消息窗、名字板 + 「公辉」、右侧菱形面板（锁/关闭/音量/收藏/翻页）、底部 Q.SAVE…SKIP 按钮条、左下菱形与进度条、白色描边中文正文。
 - 修掉两个排版问题：① 行高按 `size+spacemiddle+spacebottom`(=30) 导致多行压叠 → 改为按实际字形高度；② `soft_draw_text` 二次折行与自行分行冲突 → 逐行绘制时传 `max_width=0`。
 - `--frames=1200 --auto`：`cmds=3037 texts=1268 images=1130 failed=12 unsupported=0 faces=407 waits=57 audios=200 scripts=5 selects=3`、`distinct=1200`，UI 全程稳定（`art8_600/1000/1100/1199.png`）。
 - 全套回归（`out/net/regress_s769.txt`）：5 引擎、`krkr-smoke` OK、`ons-smoke` OK(distinct=12)、`tyrano-smoke` OK、Hxv4 `xp3-info`/`xp3-extract`、`plain.xp3`、`tjs-run`、`pfs-info`、两游戏 `probe` 全通过。
 
 ### 仍存在的 UI 差异（下一步）
+
 1. mw 变体固定 `01`（`config_window` 未解析），真实截图的名字位置更靠左，可能是 `name02`（left=508）；同理 `mw02/03/04`、平板 UI（`mw/tablet`）未按配置切换。
 2. 按钮只有静态贴图，没有 hover/按下态（`clip_a`/`clip_c`/`clip_d`）与点击行为（`exec="adv_qsave"` 等未实现）；`help` 提示气泡（`uihelp_*`）未实现。
 3. 等待光标 `glyph` 只画第一帧（`loop=10` 动画未推进）；`select` 仍不做 label 跳转。
@@ -2124,47 +2212,54 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 > 用户「注意还有游戏里带有的过场动画和过场效果，还有动态效果之类的，还有触屏要做好」：本轮把 Artemis 的转场、立绘动作、等待光标动画、触屏输入全部做进引擎，并把过场动画（视频）的播放框架搭好；全部构建 + 回归 + 长跑复验通过，不 commit/push。
 
 ### 1. 过场效果（转场）
+
 - 数据：`.ast` 里 `bg` 带 `time`(25 次)/`rule`(20)/`vague`(20)/`sync`，`extrans` 带 `time`(25)/`rule`(1)，`fg` 带 `time`；归档内有 48 张 `image/rule/*.png`（规则遮罩）。
 - 新增 `start_transition(ms, rule, vague)` + `advance_effects(16)`：`bg`/`extrans` 先存旧背景快照 `bg_prev_`，加载新背景后进入过渡；渲染时逐像素混合——无 rule 时交叉淡化，有 rule 时按遮罩灰度阈值显现（`w = clamp((p*(1+vague) - mask)/vague)`，vague 由 `vague=40 → 0.4`），坐标按 `rule` 图尺寸映射到画面。
 - `fg time=ms` → 立绘淡入（`Sprite.alpha` 0→255）。
 
 ### 2. 动态效果
+
 - `fgact`（`.ast` 实测 act：`おじぎ`×6、`うなづく`×3、`びっくり`×1、`いいえ`×1，lv 3~4）→ `start_sprite_anim()` 36 帧补间：点头下移 14px、鞠躬下移 46px、惊讶上移 22px、摇头左右摆动（幅度按 `lv/3` 缩放）；脸部差分同步跟随立绘的 alpha 与动作偏移。
 - 等待光标 `glyph01`（`mw/glyph`，740×92 = 10 帧，`time=250ms`）→ `glyph_frame_` 每 250ms 前进一帧，render 时按帧裁剪绘制（原来只画第一帧）。
 - 已有 `quake/cgact` 抖动、`flash` 白闪、`colortone` 色调继续保留。
 
 ### 3. 触屏 / 指针输入
+
 - `IEngine` 新增虚接口 `virtual void set_pointer(int x, int y)`（鼠标与触摸共用：先更新坐标再 `input()`）；`artemis/ons/tyrano/krkr` 全部标记 `override`（否则通过 `IEngine*` 调用不生效）。
 - Artemis `input(action, down)`：action 0 且命中 `ui_adv01` 表的按钮（`UiPart.exec`）→ `on_ui_exec()`：`adv_auto` 切换自动、`adv_skip` 切换快进、`adv_msgoff` 显隐消息窗；`adv_selback/selnext/dock/replay/favo/qsave/qload/save/load/config/backlog` 未实现，只记日志不阻塞。**未命中按钮则推进文本**；过场动画播放时点击 = 跳过。
 - 测试器 `artemis-run` 新增 `--click=N:x:y`（`out/net/patch_artemis_click_s7610.py`，CRLF 保持）：帧 N 时 `set_pointer` + `input(0,true/false)`。
-- 实测（不加 `--auto`，300 帧，每 12 帧点一次窗口 + 特定帧点按钮）：
+- 实测（不加 `--auto`，300 帧，每 12 帧点一次窗口 + 特定帧点按钮）：  
   `ui exec: adv_auto` / `ui exec: adv_skip` / `ui exec: adv_msgoff`、`movie skipped by input`、`texts=460 scripts=1`（点击能推进文本并跨脚本）。
 
 ### 4. 过场动画（视频）——框架已就绪，解码器未接入
+
 - 资源确认：`movie/*.dat` 4 个（23.6MB/15.6MB/53.2MB/59.8MB）魔数 `ftypisom … avc1` = **MP4/H.264**（PF8 中 mp4/flv 不加密，可直接读出）；`image/anime/*.ogv` 数十个 = **Ogg Theora**（立绘动画/过场）。
 - `movie` 命令：读 `movie/<file>.dat` → 记日志（名称 + 字节数 + 格式）→ 进入播放态（脚本暂停、UI 隐藏）；`cancel` 参数决定是否可点击跳过；`--auto` 下直接跳过（`movie auto-skipped`）；无解码器时画黑底占位提示「过场动画：<name>（点击跳过）」，3 秒后自动结束。
 - **解码器缺失原因**：现成单文件库 `lieff/minih264` 只有编码器（`minih264e.h`），无可用 H.264 解码；w64devkit 也无 Media Foundation 头/库。下一步需引入 OpenH264 / h264bsd（+ 最小 MP4 demux）做 H.264，libtheora+libogg 做 `.ogv`。
 
 ### 5. 顺带修掉的两个 UI 错误
+
 - `flatten_text()` 遇到 ruby 标记片段（`{ "rt2" }` / `rt` / `ruby`）直接拼接，导致正文里出现「rt2」字样 → 现在跳过标记。
 - 多行正文行高不足（`size+spacemiddle+spacebottom`=30）导致压叠 → 行高改为 `max(1.6×字号, 实际字形高度+15%, 紧凑行距)`；用 `out/net/png_crop.py` 裁剪放大核对（`C:/Temp/crop_text.png`）确认两行清晰不重叠。
 
 ### 6. 复验
+
 - `artemis-run --frames=1200 --auto`：`cmds=3037 texts=1268 images=1126 failed=12 unsupported=0 faces=405 waits=57 audios=200 scripts=5 selects=3`、`distinct=1200`（每帧不同：转场/动作/光标动画生效）；`movie: m89w56ve (23623240 bytes, MP4/H.264)` + `movie auto-skipped`。
 - 触屏点击测试通过（见 §3）；全套回归（`out/net/regress_s7610b.txt`）：5 引擎、`krkr-smoke`、`ons-smoke`(distinct=12)、`tyrano-smoke`、Hxv4 `xp3-info/extract`、`plain.xp3`、`tjs-run`、`pfs-info`、两游戏 `probe` 全通过。
 
 ### 7. 下一步
+
 1. **视频解码**：接入 H.264 解码（OpenH264/h264bsd + 最小 MP4 demux：`ftyp/moov/trak/stbl`、`avcC`、`stsz`、`stco/stsc`、`stts`）与 Ogg/Theora（`image/anime/*.ogv`），让 `movie` 与立绘动画真正播放。
 2. **播放器触屏落地**：`tools/player_win32.cpp` 目前只驱动 CMVS（`Player.cmvs/vm`），需加通用引擎模式（按 probe 选引擎 + `set_pointer/input` 转发 + 按帧尺寸渲染 + `SoftGlyphRaster`），才能在 `vgplayer.exe` 里用鼠标/触摸玩 Artemis/ONS/Tyrano。
 3. UI 交互补全：按钮 hover/按下态（`clip_a/clip_c/clip_d`）、`help` 提示气泡、存档/读档/履历/设置界面、`selback/selnext` 选择支历史、平板 UI（`mw/tablet`）。
 4. 遗留：mw 变体按 `config_window` 切换；ONS 英文单词被硬拆行；Artemis `failed=12` 定位。
-
 
 ## 76.11 过场动画真实解码：edge264(H.264) + MP4 demux 接入 Artemis/ONS
 
 > 承接 §76.10 的「视频解码」：把 mp4_video 从 h264bsd 换成 edge264（支持 High profile），Artemis `movie` 与 ONS `mpegplay` 从「占位/跳过」改为真实解码播放；本轮不 commit/push。
 
 ### 1. 解码后端重写（core/src/mp4_video.cpp）
+
 - 原因：h264bsd 只支持 Baseline，实测游戏过场视频为 High profile（profile_idc=100）解码失败。
 - 方案：`third_party/edge264`（unity build 仅编 `src/edge264.c`，Makefile 增加 `H264_OBJ` 规则：`-O2 -w -flax-vector-conversions -march=x86-64-v2`，链接进 vgtest/vgplayer）。
 - **GitHub 出处：<https://github.com/tvlabs/edge264>**（开源 H.264/AVC 软解，C 向量扩展、无手写汇编；README 明确支持 Progressive High 至 6.2 级，正好覆盖游戏里的 High profile_idc=100；旧 h264bsd 只有 Baseline）。找方案结论：先在 GitHub/网络搜「H.264 decoder single-file / High profile」，选中它而不是接整套 FFmpeg/libavcodec（体积与交叉编译成本太高）。
@@ -2176,16 +2271,19 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - 修复漏帧边界：样本取完 `finished()` 即变真，但解码器/pending 中仍有缓冲帧 → Artemis/ONS 播放推进与 `video-decode` 测试循环均去掉 `finished()` 前置判断，改为以 `decode_next()` 失败作为结束。实测全片 `terra01 356/356`、`prologue 7423/7423`（30s，约 247fps）、`y485tcj2 1934/1934`（18s）。
 
 ### 2. Artemis `movie` 命令（core/src/artemis_engine.cpp）
+
 - 读 PFS 取 `movie/<name>.dat` → `Mp4VideoFile::open/decode_next`，按 fps 计算 `movie_frame_ms_`。
 - `advance_effects(ms)` 中按节拍解码，`grab_movie_frame()` 拷 BGRA 到 `movie_img_`；`draw_movie()` 用 `surf_.blit_bgra_scaled` 全屏缩放绘制；非 auto 下可点击跳过；`--auto` 下记 `movie auto-skipped`。
 - 实测：`artemis-run --frames=200` 日志 `movie: m89w56ve (23623240 bytes, MP4/H.264 1920x1080 @60fps, 3216 samples)`；截图 0/30/60/150/199 哈希各不相同，帧 0 黑场渐入、199 帧为 Floárite 标题动画（降采样核对内容正确）。
 
 ### 3. ONS `mpegplay` 命令（core/src/ons_engine.cpp）
+
 - 新增 `Wait::Video`：`tick_wait()` 每 16ms 累加时间，按 `video_frame_ms_` 解码并 `grab_video_frame()`；`render()` 在视频播放时全屏 `blit_bgra_scaled` 后直接输出；点击可跳过（`video_cancel_`）；`--auto` 下记 `auto-skipped` 不阻塞。
 - 实测：非 auto 点击至 1125 帧后停止，`prologue.mp4` 被点击跳过后 `op00.mp4` 正常播放，1300/1400/1499 帧哈希各不相同，1499 帧为 op00 白底 logo 真实画面（800x450 渲染）。
 - 6000 帧 auto 回归：`frames=5484 size=800x450 exited=1 distinct=1403 images=519 failed=1 unsupported=0 videos=2 musics=2`（与历史基线一致；`failed=1` 为游戏自身缺 `copyright/war2.png`）。
 
 ### 4. 测试工具与复验
+
 - `vgtest video-decode <file> [--frames=N] [--shot=N:path] [--down=N]`：新增 `--down` 盒式下采样截图（1080p PNG 过大时用于人工核对）。
 - 性能：1080p60 约 600 帧 / 6.1s（~98fps，超过实时）；720p30 prologue ~247fps。
 - 全套回归 `bash out/net/regress_s767.sh` 通过：5 引擎、`krkr-smoke OK`、`ons-smoke OK(distinct=11)`、`tyrano-smoke OK`、Hxv4 `xp3-info/extract`、`plain.xp3`、`tjs-run`、`pfs-info`、两游戏 `probe`（artemis 95 / ons 78）。
@@ -2193,26 +2291,29 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - `make -j4 all` 重建：`build/vgtest.exe`、`build/vgplayer.exe`（08:07 版，已含 edge264 与新引擎改动）。
 
 ### 5. 遗留 / 下一步
+
 - 视频方面：`.ogv`（Ogg Theora）尚未解码；本轮在 `E:/BKM/BKM/Data/Movies/*.ogv` 找到 9 个样本（Ren'Py 游戏，非当前 5 引擎目标），后续若引擎需要立绘 `.ogv` 动画可从这里取样接 libtheora/libogg。
 - 既有遗留不变：ONS 英文单词硬拆行；Artemis `failed=12` 未定位、`select` 不跳 label、mw 变体固定 01、按钮 hover/按下态与存档/履历/设置界面；KrkrZ/Hxv4 完整运行时（TJS2 VM/PSB/AlphaMovie/TLG）仍不可运行。
-
 
 ## 76.12 动画过场 .ogv（Ogg Theora）真实解码 + ex wait 真实计时
 
 > 承接 §76.11：Artemis 的「动画过场」不是 `movie` 命令，而是 `bg` 带 `movie=1, path=":ani/"` 的 `.ogv`（归档 45 个，其中 `ct_00xx` 是特效动画、`008_学園長` 一类是角色演出）。本轮接入 Theora 解码并让它们真正播放；不 commit/push。
 
 ### 1. 资源与命令语义（实测 .ast）
+
 - `bg { file="ct_0004", path=":ani/", movie=1, loop=0, bx=960, by=540, lv=5, time=0 }` → 播放 `image/anime/ct_0004.ogv`（脚本里写 `:ani/`，归档实际目录是 `image/anime/`，加载时做一次路径映射）。
 - 40 个脚本中共 101 处 `movie = 1`；`loop` 多为 0（播完停在末帧，等后续 `bg` 切换），个别为 1（循环；本轮按循环处理）。
 - 尺寸：`.ogv` 全部 1920x1080 @30fps（`008_学園長` 179 帧、`ct_0004` 121 帧、`ct_0018` 19 帧），每段 1~5MB。
 
 ### 2. 解码后端：libogg + libtheora 解码子集（vendored，纯 C、无汇编）
+
 - 源码：`third_party/ogg`（`ogg.h/os_types.h/config_types.h` + `bitwise.c/framing.c`）、`third_party/theora`（`include/theora` + 解码器 13 个 .c：`apiwrapper/bitpack/decapiwrapper/decinfo/decode/dequant/fragment/huffdec/idct/info/internal/quant/state`），BSD 许可（COPYING 一并放入）。
 - **GitHub 出处：<https://github.com/xiph/ogg>、<https://github.com/xiph/theora>**（theora 仓库是 <https://gitlab.xiph.org/xiph/theora> 的镜像）；发布包 `https://downloads.xiph.org/releases/ogg/libogg-1.3.5.tar.gz` 与 `https://downloads.xiph.org/releases/theora/libtheora-1.1.1.tar.gz`。另参考 **<https://github.com/icculus/theoraplay>** 的 `theoraplay.c`（`th_decode_packetin`/`th_decode_ycbcr_out` 的调用顺序与 `TH_DUPP` 重复帧处理），用于校验自写 Ogg 页解析与解码循环；本机 `raw.githubusercontent.com` 不通时用 `api.github.com` contents API 或 `gh-proxy.com` 取源码。
 - Makefile 新增 `OGG_OBJ`/`THEORA_OBJ` 规则（`-O2 -w`，关掉 asm，避免 mingw 汇编器问题），并给全局 `CXXFLAGS` 加 `-Ithird_party/ogg/include -Ithird_party/theora/include`。
 - 未用 configure（`./configure` 在 Git-Bash 下会卡 6 分钟且报 `cannot guess build type`），直接编解码器子集即可，省掉 autotools 依赖。
 
 ### 3. 新增 `ogv_video.h/.cpp`（`OgvVideoFile`）
+
 - 容器：手写 Ogg 页解析（`OggS`/lacing/续包重组），自动识别 `theora` BOS 找逻辑流 serial；只取该流的包。
 - 解码：`th_decode_headerin` 三个头包 → `th_decode_alloc` → 逐包 `th_decode_packetin`（`<0` 即 EAGAIN/坏包跳过）→ `th_decode_ycbcr_out`。
 - 输出：Y'CbCr(BT.601 limited) → BGRA，支持 4:2:0/4:2:2/4:4:4，按 `pic_x/pic_y/pic_width/pic_height` 裁剪。
@@ -2220,12 +2321,14 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - 实测吞吐：`008_学園長.ogv` 179 帧约 1.9s（含进程启动），远超 30fps 实时要求。
 
 ### 4. Artemis 接入（`artemis_engine.cpp`）
+
 - `load_bg()` 先判 `movie=1` → 读 `image/anime/<file>.ogv` → `OgvVideoFile::open/decode_next`，进入 `anime_active_` 状态，日志 `anime: ct_0004.ogv (2466184 bytes, Ogg/Theora 1920x1080 @30fps, 121 frames, frame 230)`（带触发帧号便于定位）。
 - `advance_effects()` 按 `anime_frame_ms_` 节拍推进；`loop=1` 时播完 `rewind()` 重解，`loop=0` 停在末帧并记 `anime end: <name> frame N`；随后 `bg` 命令（非 movie）会清掉动画状态。
 - `render()` 优先整屏 `blit_bgra_scaled(anime_img_, …)`；立绘/消息窗照常叠加在上面（实测 `008_学園長` 段是「动画当背景 + 角色立绘 + 对话」三层同时正确）。
 - 顺带把 `ex func="wait" time=ms` 从「只计数」改成**真实计时等待**（`wait_ms_`，期间转场/淡入/动画继续推进；点击可跳过，`VG_ARTEMIS_KEEP_WAIT=1` 下不可跳过，便于测试采样）。这个改动让过场动画不会被瞬间冲过去。
 
 ### 5. 复验
+
 - `vgtest ogv-decode <file.ogv> [--frames=N] [--down=N] [--shot=N:path]`（新命令）：`ct_0004` 121/121、`008_学園長` 179/179 帧全解；抽查帧内容正确（火焰特效动画、银发学园长立绘）。
 - `artemis-run --frames=1200 --auto`：`distinct=1200`，日志命中 8 段 anime（`ct_0004@230, 008_学園長@326, ct_0007@584, ct_0011@974, ct_0015@1174, ct_0008@1177, ct_0018@1180, ct_0029@1181`）；`images=1134 failed=4`（较上轮 `failed=12` 下降，`.ogv` 不再被当图片而失败）。
 - 非 auto + `VG_ARTEMIS_KEEP_WAIT=1` 采样第 1438~1688 帧：`ct_0004` 播放期间画面逐帧变化（哈希各不相同），末帧后 `anime end`，随后正常回正文。
@@ -2234,27 +2337,29 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - `make -j4 all` 重建：`build/vgtest.exe`、`build/vgplayer.exe`（09:28）。
 
 ### 6. 遗留 / 下一步
+
 - `.ogv` 音频（Vorbis 音轨）未播：这些动画多数无音轨，但 `movie/*.dat` 的 MP4 音轨（AAC）也没解，需要接 AAC 解码 + 与视频同步（当前 BGM/SE 亦未出声，属长期项）。
 - 仍缺：Artemis `select` 不跳 label、`failed=4` 剩余定位、mw 变体按 `config_window` 切换、按钮 hover/按下态、存档/履历/设置界面；KrkrZ/Hxv4 完整运行时；ONS 英文单词硬拆行。
-
 
 ## 76.13 补记 GitHub 出处 + `.ipt` 帧序列动画（failed 归零）
 
 > 用户提醒「记得补上 github」：把 §76.11/§76.12 用到的现成方案来源补记到重点，并在两节内各加一行仓库链接（已完成）。本节汇总出处、记录本轮 `.ipt` 动画落地与复验；仍不 commit/push。
 
 ### 1. 现成方案 GitHub 出处（重点，找方案优先去 GitHub/网络搜）
-| 用途 | 仓库/来源 | 许可与选择理由 |
-| --- | --- | --- |
-| H.264/AVC 软解（High profile） | **<https://github.com/tvlabs/edge264>** | 开源、C 向量扩展无手写汇编，支持 Progressive High 至 6.2 级；替代只支持 Baseline 的 h264bsd，解决游戏 `movie/*.dat`、`mov/*.mp4` 的 `profile_idc=100` 解码失败 |
-| Ogg 容器 | **<https://github.com/xiph/ogg>** | BSD；只取 `bitwise.c/framing.c` 两个文件即可，vendored 到 `third_party/ogg` |
-| Theora 解码 | **<https://github.com/xiph/theora>**（<https://gitlab.xiph.org/xiph/theora> 的镜像） | BSD；发布包 `downloads.xiph.org/releases/theora/libtheora-1.1.1.tar.gz`；只编解码器 13 个 .c，避开 autotools/汇编 |
-| 解码循环参考 | **<https://github.com/icculus/theoraplay>** | `theoraplay.c` 用于校验 `th_decode_packetin` → `th_decode_ycbcr_out` 顺序与重复帧处理，未直接链接 |
-| 早期参考（已弃用） | h264bsd | 仅 Baseline，遇到 High profile 失败后换 edge264 |
+
+| 用途                         | 仓库/来源                                                                           | 许可与选择理由                                                                                                                     |
+| -------------------------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| H.264/AVC 软解（High profile） | **<https://github.com/tvlabs/edge264>**                                         | 开源、C 向量扩展无手写汇编，支持 Progressive High 至 6.2 级；替代只支持 Baseline 的 h264bsd，解决游戏 `movie/*.dat`、`mov/*.mp4` 的 `profile_idc=100` 解码失败 |
+| Ogg 容器                     | **<https://github.com/xiph/ogg>**                                               | BSD；只取 `bitwise.c/framing.c` 两个文件即可，vendored 到 `third_party/ogg`                                                            |
+| Theora 解码                  | **<https://github.com/xiph/theora>**（<https://gitlab.xiph.org/xiph/theora> 的镜像） | BSD；发布包 `downloads.xiph.org/releases/theora/libtheora-1.1.1.tar.gz`；只编解码器 13 个 .c，避开 autotools/汇编                           |
+| 解码循环参考                     | **<https://github.com/icculus/theoraplay>**                                     | `theoraplay.c` 用于校验 `th_decode_packetin` → `th_decode_ycbcr_out` 顺序与重复帧处理，未直接链接                                             |
+| 早期参考（已弃用）                  | h264bsd                                                                         | 仅 Baseline，遇到 High profile 失败后换 edge264                                                                                     |
 
 - 本机取源码经验（沿用 §76/§76.2 结论）：`github.com`、`raw.githubusercontent.com` 直连不稳定；用 `api.github.com/repos/.../contents/...`（base64）、`codeload.github.com` 分块、`gh-proxy.com`（小文件）、`fastly.jsdelivr.net/gh/...`（大文件可 `-C -` 续传）；`downloads.xiph.org` 可直连。
 - 结论：**遇到困难先搜 GitHub / 网络找现成方案并记到重点**，比自造轮子快；本轮两个解码后端都是这样落地的。
 
 ### 2. `.ipt` 帧序列动画（Artemis 第二类动态背景）
+
 - 起因：日志里 `bg missing` 集中在 `line1/line2/kira01`，归档里没有 `.ogv`/图片，只有 131~158 字节的 `.ipt`；`pfs-info -v` 显示 `image/anime/` 下同时存在 `.ogv`、`.ipt` 与帧图 `.png`。
 - 格式（Lua 表）：`ipt = { mode="anime_full", base={x,y,w,h,ax,ay,time=100,max,loop=-1}, {"line11"}, {"line12"}, ... }`；`time` 为每帧毫秒、`loop=-1` 无限循环、`loop=0` 播一次停在末帧，数组项是帧图名。
 - 实现（`artemis_engine.cpp`）：`load_ipt(stem)` 用已有的 `artemis_parse_lua` 解析，取 `base.time/base.loop`，按同目录 `<name>.png` 逐帧 `try_image` 载入 `ipt_frames_`；`advance_effects()` 按 `ipt_frame_ms_` 推进 `ipt_index_`（有限循环计数归零后停末帧）；`render()` 优先整屏 `blit_bgra_scaled` 当前帧，立绘/消息窗照常叠加。
@@ -2262,6 +2367,7 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - 路径映射同 `.ogv`：脚本写 `path=":ani/"`，归档实际是 `image/anime/`，`load_bg()` 里替换 `image/ani/` → `image/anime/`。
 
 ### 3. 复验（全部通过）
+
 - `artemis-run --frames=1200 --auto`：`cmds=3037 texts=1268 images=1138 failed=0 unsupported=0 faces=405 waits=57 audios=200 scripts=5 selects=3 distinct=1200`；命中 8 段 `.ogv` anime + 4 次 `.ipt`（`line2@723, kira01@731, line1@889, line1@949`）。**`failed` 从 §76.10 的 12 → §76.12 的 4 → 本轮 0**。
 - 截图核对：`art_ipt/720.png`（`008_学園長` 演出段）银发立绘与消息窗正常，无 UI 缺失/错层；`.ipt` 播放期间 `720/730/740/890/910` 哈希逐帧变化。
 - 全套回归 `bash out/net/regress_s767.sh` 通过（5 引擎 / krkr-smoke / ons-smoke / tyrano-smoke / hxv4 xp3-info+extract / plain.xp3 / tjs-run / pfs-info / 两游戏 probe artemis 95、ons 78）。
@@ -2269,16 +2375,17 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - ONS 6000 帧 auto 与 §76.12 一致：`frames=5484 distinct=1403 videos=2 musics=2 failed=1`（游戏自身缺 `copyright/war2.png`）。
 
 ### 4. 遗留 / 下一步
+
 - 音频：`.ogv` 的 Vorbis 与 `movie/*.dat` 的 AAC 音轨未解，BGM/SE 仍未出声（需 AAC/Vorbis 解码 + 音视频同步）。
 - 仍缺：Artemis `select` 不跳 label、mw 变体按 `config_window` 切换、按钮 hover/按下态、存档/履历/设置界面；ONS 英文单词硬拆行；KrkrZ/Hxv4 完整运行时（TJS2 VM/PSB/AlphaMovie/TLG）。
 - GitHub 侧：按长期约定**不 commit/push**；如需同步远端，可用 `tools/git_push_api.py`（`GH_TOKEN` 环境变量，GitHub Actions 仍被账号禁用），Codemagic `ios-unsigned` 出 IPA。
-
 
 ## 76.14 对话框人物头像（mw face / 说话人头像）
 
 > 用户附《世界末日陨落之星》截图提问「有些对话框旁边是有人物头像的」：本轮补齐 Artemis 对话框左侧的说话人头像（`mw face`）。仍不 commit/push。
 
 ### 1. 逆向结论（来自归档内 `system/image/image_fg.lua`、`system/image/cache.lua`、`system/msg/message.lua`、`system/adv/*.lua`、`system/table/list_windows.tbl`）
+
 - 层与开关：`list_windows.tbl` 里有 `mwface="on"`、`config_mw_face=1`、`face=400`、`face_fade=150`，以及 `face={ id="mw.1.fa", x=64, y=646 }`；`mw.0`(mw01 底图) < `mw.1.fa`(头像) < `mw.1.fb`(名字板 name01) < `mw.glyph`/按钮/正文。`blogface/favoface` 是履历/收藏界面的同类头像（未做）。
 - 数据来源：`fg` 命令带 `ch` 时引擎记 `scr.face[ch] = { path, file, face, head, mode }`；`mode==1 or 3` 显示、`2 / -1 / -2` 清除（1 同时删同角色旧立绘，3 同 id 更新，-1 删该立绘，-2 全清）。说话时 `message.lua` 的 `mw_text → faceview(t)` 取 `scr.faceflag` 或 `p.vo[1].ch`，经 `csv.voice` 得角色 `ch` 查 `scr.face[ch]`；`scr.faceflag=="del"` 时 `mw_facedel()`。点击推进（`clickEnd`）与 `msgoff` 也会清头像。
 - 文件名规则 `getMWFaceFile(p)`：
@@ -2290,24 +2397,28 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - `.ast` 里说话人：`text[].ja.name = { name="コウキ"/"篤志"(日文原名，对应 fg 的 ch), text="公辉"/"笃志"(显示名) }`；`name=3732, text=3732`，共 43 个角色名。公辉（コウキ）没有 fg → 不显示头像，符合预期。
 
 ### 2. 实现（`include/vgemu/artemis_engine.h`、`src/artemis_engine.cpp`，`tests/test_core.cpp`）
+
 - 统计/状态：`ArtemisStats::mw_faces`（`artemis-run` 的 stats 增 `mwfaces=%d`）；`MwFaceParam{ch,path,file,face,head,mode}`；`TextLine::name_jp` 保存 `name.name`；成员 `mw_faces_`(ch→参数)、`mw_face_img_`、`mw_face_mask_`、`mw_face_cur_`、`mw_face_key_`、`mw_face_x_/y_`。
 - `load_fg()`：mode 1/3 记录 `mw_faces_[ch]`，mode 2 / -1 / -2 清除（-2 全清）；`load_ui()` 解析 `mw.face` 的 x/y；`append_script()` 文本解析取 `nm->get("name")` 存 `name_jp`。
 - `build_mw_face(p)`：按上面规则定位 `image/fa/<code>/` 的主图与表情、`fgpos_[head_fa]` 坐标；**逐层 alpha-over**（尊重 fa PNG 调色板 tRNS 的 alpha），最后 `out.a = out.a * mask.gray / 255`。
   - 踩坑（已修）：首版用 `out.a = mask.gray` 直接覆盖、且把源透明像素写成 `d[3]=255`，结果头像外围是「黑色圆角矩形」底框；改成 over 合成 + mask 相乘后，透明处正确透出对话窗玻璃/场景（见 `art_face2/final15s.png`、`art_face2/av15.png`）。
+    |   |   |   |
+    | - | - | - |
 - `step()` text 分支：取到 `texts_[text_index_]` 后按 `name_jp` 查 `mw_faces_`（回落 `cur_name_`），mode 1/3 才显示；用 `ch|file|face` 作缓存键，变化才重建；否则清空；`msgoff` 清空。
 - `render()`：顺序改为 `bg01` → 头像 → `name01`（对齐 layer id `mw.0 < mw.1.fa < mw.1.fb`）→ 按钮 → 文字；头像按 1920x1080 设计坐标 `mw.face` 缩放贴图。
 - 诊断日志：`mwface: <ch> <file>[ +<face>] frame <N>`（`frame_no_` 比测试的 `ran` 大 1：`--shot=N` 看到的是第 N 帧 step 后的画面）。
 
 ### 3. 复验（全部通过）
+
 - `artemis-run --frames=1200 --auto`：`stats: cmds=3037 texts=1268 images=1138 failed=0 unsupported=0 faces=405 mwfaces=338 waits=57 audios=200 scripts=5 selects=3 events=0 title=『sorceress-alive!』 script=script/0006.ast`（其余计数与 §76.13 一致，仅新增 `mwfaces`）。
 - 截图核对：`art_face2/final15s.png`（篤志 教室场景，头像盖在玻璃窗上、透明轮廓处透出窗饰/课桌）、`art_face2/av15.png`（480x420 原始区域）、`art_face2/t27c.png`（ユズリハ `tyz_z1c0000 +c0001`，走 `image/fa/yz/` 与 `tyz_fac` 坐标）、`art_face2/s8.png`（黑场）；黑底圆角框已消失。
 - 构建：`make -j4 all` → `build/vgtest.exe`、`build/vgplayer.exe`（均 17:59，含 mwface）。
 - 回归 `bash out/net/regress_s767.sh` 全通过（退出码 0；krkr/ons/tyrano smoke、hxv4、plain xp3、tjs-run、pfs-info entries=28563、probe artemis 95 / ons 78；完整日志 `G:/VGEmuTmp/regress_7614.log`）。
 
 ### 4. 遗留 / 下一步
+
 - 头像未做 `face_fade=150` 淡入淡出与 `zoom` 缩放、`config_mw_face` 开关、`scr.faceflag=="del"` 立即清除（当前靠换句/msgoff 清除）；`blogface/favoface`（履历/收藏）头像待做。
 - 其余长期项不变：音频（AAC/Vorbis）、Artemis `select` 跳 label、mw 变体切换、按钮 hover/按下态、存档/履历/设置界面、ONS 英文硬拆行、KrkrZ/Hxv4 运行时。
-
 
 ## 76.15 同步到 GitHub（2026-12-18）
 
@@ -2318,23 +2429,32 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
   - `github.com` 用 `curl --resolve github.com:443:20.27.177.113` 可通；写了本地 CONNECT 代理 `G:/VGEmuTmp/connect_proxy_github.py`（127.0.0.1:18444 → 20.27.177.113:443），随后 `git -c http.proxy=http://127.0.0.1:18444 push origin main` 成功；
   - 已在 `.git/config` 添加 `origin = https://github.com/wojiaodbqni5213/VGEmu.git`；凭据沿用 Windows 凭据管理器里的 `git:https://github.com`（wojiaodbqni5213）。
 
-
 ## 76.16 通用引擎（Generic 兜底播放模式 + 视频场景，2026-12-18）
 
 - 背景：用户提出「加通用引擎模式」，在 AI 推荐的两个方案里选了 ①「未知/不支持格式的兜底通用引擎（按目录结构自动探测图片/文本/音频来播放，保证能跑起来）」。目标是：任何目录只要里面有能看/能听的内容，VGEmu 都能退到通用模式播放，不再因为引擎不认识而直接失败；同时绝不抢专用引擎。
 
 ### 1. 设计
+
 - 注册：`core/src/generic_engine.cpp` 末尾 `REGISTER_ENGINE(GenericEngine, "generic", "通用引擎 (Generic)")`，编译期静态注册自动生效；`vgtest engines`、`library.cpp` 的 `probe_dir`、iOS `CoreBridge.mm` 的 `initWithRoot` 遍历 `EngineRegistry::ids()` 都会自动包含。
 - probe（永远 <=20，专用引擎优先）：无内容 0；否则 10 +（图片>=4 再加 5）+（有文本/音频/视频再加 5），`std::min(score, 20)`。实测：`generic_smoke` 15；`ons_template` generic 20 vs ons 43；`tyrano_official` generic 15 vs tyrano 95；真实「罚抄」generic 15 vs ons 78；Artemis「世界末日陨落之星」generic 0 vs artemis 95。均选专用引擎。
 - 扫描：`fsutil.h/.cpp` 新增跨平台 `DirEntry{name,is_dir}` 与 `list_dir_utf8(dir, out)`（Windows `FindFirstFileW` + UTF-8 转换，POSIX `opendir/readdir + stat`）。`GenericEngine::scan_dir` 递归深度<=5，跳过 `__macosx/node_modules/.git/save/core/build/win32/...` 与 `.` 开头项，按名排序；分类：图片 png/jpg/jpeg/bmp/webp（上限 400）、视频 mp4/m4v/ogv（上限 16）、文本 txt/md（上限 16，取前 4 个生成场景）、音频 ogg（上限 16）；总场景上限 520；probe 模式只探浅层/少量文件。
 - 画布：按首张可解码图片的尺寸，超过 1920x1080 等比缩小，小于 640x360 回退 1280x720；`font_size = clamp(height/25, 18, 44)`；`surface_.reset(width_, height_)`。
+  |   |   |
+  | - | - |
 - 场景：图片场景在前（按相对路径排序），视频场景其次，文本页在后。视频场景 `is_video=true`，首次进入时 `ensure_video` 读文件：`.mp4/.m4v` 走 `Mp4VideoFile`、`.ogv` 走 `OgvVideoFile`，解码首帧后保存尺寸/fps/首帧，日志 `video: <rel> WxH @Nfps mp4|ogv`（失败 `video fail: <rel>`）；`pump_video` 按 60fps 固定步进累加时间，每到 `1000/fps` ms 解一帧（一次最多追一帧防卡顿）；播完/解码失败时 `advance_scene(1)` 自动进入下一场景（单场景目录停在最后一帧）；切场景 `advance_scene` 会释放解码器（`video_.reset()`）。文本解码 `decode_text`：UTF-8 BOM、UTF-16LE/BE（含代理对）、其余按 UTF-8 校验并清洗非法字节（GBK/Shift-JIS 至少保留 ASCII 与换行）；512KB 截断；`soft_wrap_text` 自动换行、合并连续空行、去行尾 `\r`/空白；每页行数 `(height-160)/line_h`。
+  |   |   |   |   |
+  | - | - | - | - |
+
+|   |   |   |   |
+| - | - | - | - |
+
 - 渲染：背景 `(13,14,20)`；图片场景 `ensure_image` 解码（LRU 缓存 3 张，失败记 `images_failed` 并显示「无法解码图片: rel」），contain 等比缩放居中，14 帧淡入（`opacity=255*fade_/14`）；视频场景把当前解码帧按同样 contain 缩放居中直接满不透明输出（不淡入），打不开显示「无法解码视频: rel」；文本页 margin 96/64、顶部 76、行高 `max(size+8, size*1.5)`；顶部信息条 44px（alpha 185）「通用模式 | 标题 | i/N | 文件名」；底部操作提示条 + 最底部 4px 进度条。
   - 踩坑（已修）：首版底部提示 `hint.size=18`、x=`width-470`、max_lines=1，在 800x600 画布上文本右侧被裁成「… 返回 · Ctrl」且贴到最底边；改为按宽度选文案/字号（<1000 用短文案 15 号，>=1200 18 号），加半透明底条，估算文本宽度后水平居中，排在进度条上方。
 - 输入/交互：`input` 收到 down 时：action 0（确认/点击）与 3（下/滚轮下）→ 下一场景；action 1（取消/右键）与 2（上/滚轮上）→ 上一场景；首尾循环；`set_auto_click(true)`（player 里按住 Ctrl → action 8）自动推进（图片 150 帧、文本 240 帧；视频场景按自身 fps 播完自动切换，不受 auto 计时影响）；视频播放中任意点击/方向键直接切场景（跳过）；鼠标/触屏点击经 player `pointer_button` → `input(0)` 切换，`set_pointer` 记录坐标（当前未做热点）。
 - 音频：`start` 里选第一个名字含 bgm/title/theme/main 的 ogg（否则第一个）`decode_ogg`；`pump_audio` 每帧 16ms、2ch 交错、到结尾循环（单声道复制到左右）。
 
 ### 2. 接入改动
+
 - `core/Makefile`：`SRC` 追加 `src/generic_engine.cpp`。
 - `core/tests/test_core.cpp`：新增 `generic-run <dir> [--frames= --auto --out= --shot= --click= --maxw=]` 与 `generic-smoke <dir>`（360 帧自动推进；断言跑满帧数、图片至少解码 1 张、失败 0、场景>=2、max_nonblack>=0.2、distinct>=2，否则 SMOKE FAIL），usage 增两行。
 - `core/tools/player_win32.cpp`：include `vgemu/generic_engine.h`；自动选择 `order[] = {"cmvs","artemis","ons","tyrano","krkr","generic"}`（generic 垫底），`best<=0` 回退从 `cmvs` 改 `generic`；`generic->set_glyph_raster(make_unicode_glyph_raster())`；Ctrl(action 8) 分支加 `set_auto_click(down)`；`exited` 链加 generic。
@@ -2342,7 +2462,10 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - 样例：新增 `core/tests/generic_smoke/`（`images/01..03.jpg` 800x600 来自 ONS 开源 Demo Game 背景、`text/story.txt` 1693B 中文多段、`audio/bgm_title.ogg` 4295B 来自 TyranoScript 开源素材）；`out/net/regress_s767.sh` 追加 `generic-smoke` / `generic-run` 两项。视频功能用本地素材单独验证（`G:/VGEmuTmp/gen_video/clip.mp4` 取自 Artemis 过场 `movie/y485tcj2.dat` 15.6MB；`G:/VGEmuTmp/gen_ogv/clip2.ogv` 取自 Artemis 的 `image/anime/*.ogv` 2.4MB），因体积大未入库。
 
 ### 3. 验证（全部通过）
+
 - `vgtest generic-smoke core/tests/generic_smoke`：`engine=generic probe=15`、`STARTUP OK generic scenes=6 images=3 text_pages=3 texts=1`、`frames=360 size=800x600 exited=0 distinct=45 max_nonblack=0.998`、`stats: images_found=3 images_loaded=3 images_failed=0 videos_found=0 videos_played=0 text_files=1 text_pages=3 audio_files=1 scenes=6 title=generic_smoke first=images/01.jpg`、`SMOKE OK`。
+  |   |   |   |   |
+  | - | - | - | - |
 - `vgtest generic-run … --frames=760 --auto`：`distinct=47 max_nonblack=0.998`；截图核对 `G:/VGEmuTmp/art_gen/`：`v_img1.png`（图片完整居中、顶部信息条「通用模式 | generic_smoke | 1/6 | 01.jpg」、底部提示条居中「点击/确认切换 · 滚轮/取消返回 · Ctrl 自动」+ 进度条）、`v_text1.png`/`v_text2.png`（中文正文自动换行分页、页码 4/6、5/6，第三页含 ASCII/符号混排）、`v_img2.png`。
 - `vgplayer.exe G:/VGEmu/core/tests/generic_smoke --seconds=2`：日志 `[auto] pick engine=generic (probe=15)`、`player exit: engine=generic frames=125 … elapsed=2.00s`、退出码 0；`--engine=generic` 同样 0。
 - 视频场景验证（本地素材，`--auto`）：
@@ -2353,9 +2476,9 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - 同步：本次提交 `d8d38a0 feat(generic): fallback generic engine + cross-platform list_dir_utf8 + smoke (section 76.16)` 已直接 `git push origin main` 到 `wojiaodbqni5213/VGEmu`（d8d38a00634411b952ff361585eb624133828eaa	refs/heads/main 校验为 d8d38a0）；本次 DNS 解析恢复正常，未再使用 18444 CONNECT 代理（旧 IP 20.27.177.113 已不可达，`nslookup github.com` 给出 20.247.166.64）。
 
 ### 4. 遗留 / 下一步
+
 - 通用模式暂不支持：视频音轨（mp4 的 AAC / ogv 的 Vorbis 均静音播放，仅有 ogg 背景音；也不支持 mkv/webm/avi/rmvb）、docx/pdf/zip/字幕（srt/ass）、更多图片格式（avif/tga/gif 动图）、GBK/Shift-JIS 中文/日文文本自动转码（目前只保留 ASCII 并清洗）、点击热点/缩放/旋转/多图拼贴、手动播放列表/目录切换、按脚本或文件名识别标题（当前标题=目录名）。
 - 其余长期项不变：音频（AAC/Vorbis 音轨）、Artemis `select` 跳 label、mw 头像淡入淡出/config 开关、按钮 hover/按下态、存档/履历/设置界面、ONS 英文硬拆行、KrkrZ/Hxv4 运行时、Codemagic IPA。
-
 
 ## 76.17 修复 Codemagic iOS 构建失败（xcodebuild exit 65，2026-12-18）
 
@@ -2374,3 +2497,87 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
   - 环境变量设 `CM_TOKEN` 后 `python C:/Temp/cm_build.py build ios-unsigned` → `python C:/Temp/cm_build.py status <buildId>` → `python C:/Temp/cm_build.py log <buildId>`（失败日志写 `C:/Temp/cm_failed.log`）。
   - 若仍有新报错，按 `log` 输出的 `error:` 行逐个补齐（优先怀疑 iOS clang/libc++ 对新增大文件的细节挑剔）。
 - 提醒：任何新增 `core/third_party` 的 C 库如果也是 unity build 或带测试/示例文件，必须在 `ios/project.yml` 的 excludes 中排除后再按单文件加入，并补对应 `HEADER_SEARCH_PATHS` 与编译选项，否则桌面 `make` 通过但 iOS 会挂。
+
+## 76.18 并行开发（Agent Team）：Artemis 选择支/label 跳转与头像淡变/按钮态、ONS 按词换行、Generic 文本编码转码（2026-12-19）
+
+> 用户「继续开发」；用 Agent Team 并行推进三条线：artemis-dev（t-artemis-select / t-artemis-ui）、ons-dev（t-ons-wrap）、generic-dev（t-generic-encoding），verifier 独立验收（私有 build_qa 全量重编 + 全量回归 + 针对性截图/分支复验 + git diff 卫生检查）全部通过；lead 最终构建 `core/build` 并复跑回归。未 commit/push。
+
+### 1. Artemis：select 选择支真实交互 + label 跳转（core/src/artemis_engine.cpp/.h）
+
+- ast 语义（多份真实 ast 核对）：顶层 `label = { sel_xxxx = { block=N, label=M } }` 中 **block 为 1-based 页号、label 为块内 1-based 命令序号**；解析进 `labels_`（`LabelTarget{cmd,text,block,label}`，cmd/text 为 cmds\_/texts_ 绝对下标），每个脚本加载时重建；`cmd_text_idx_` 与 cmds_ 平行记录每条命令执行时的 text 下标。LuaParser 补 `["key"]=`/`[数字]=` 键。
+- 选择支：连续的 `{ "select", label=..., text=... }` 视为同一组（取代旧 `select_texts_`）：`select_options_`（`SelectOption{label,text,x,y,w,h}`）+ `layout_select_options()`（每个选项一条 `mw.select` 条带 h=132：y=360/492/624，宽=画面宽）+ `select_hit()` + `choose_select()`：选定后 `pc_ = labels_[label].cmd`、`text_index_ = target.text`。`--auto`：呈现后等 12 帧自动选第 1 项；非 auto：`set_pointer/input` 点击选项、上下键/悬停移动高亮（`select_highlight_` + `clip_a` 高亮态）、确认键选中；同组重复呈现有循环保护（`select_group_visits_`，≥17 次跳过）。`draw_select_ui()` 按选项绘制高亮底条/文字。
+- 顺带：`eval_cond()`/`exec_eval()` 支持 `excall cond=` 的 f./g. 变量数值比较（>= <= == != > < 与 &&）和 `eval exp=` 的 f.fav_xxx 赋值（覆盖实机 ast 中出现的形态）。
+- `stats.selects` 语义改为「选择支组数」（1200 帧 auto：3 → 1）。
+- 分支实测（`script/0004.ast`，`select group 1 at pc=2009 options=3`：选项 [0] 坚持说自己没看见 sel_0101 y=360 / [1] 老老实实道歉 sel_0102 y=492 / [2] 反而试着去夸奖她 sel_0103 y=624）：
+  - 选项 0（auto 默认）→ `block=125 label=1 pc=2013`；选项 1（`--click=903:960:558`）→ `block=128 label=3 pc=2020`；选项 2（`--click=903:960:690`）→ `block=132 label=2 pc=2032`；
+  - 三者随后都 `jump label sel_01_join -> block=137 label=3 pc=2044` 再 `excall` 到 0005/0006；汇合前画面/文本不同（`opt2_903.png` 公辉「…抱歉！」/ `opt3_903.png` 公辉「不、那个……因为太漂亮了，一不小心看入神了！」）。
+- 复验 `artemis-run … --frames=1200 --auto --maxw=960`：`frames=1200 size=1920x1080 exited=0 distinct=1198 max_nonblack=1.000`；`stats: cmds=3037 texts=1268 images=1133 failed=0 unsupported=0 faces=404 mwfaces=341 waits=57 audios=201 scripts=5 selects=1 events=0 title=『sorceress-alive!』 script=script/0006.ast`（对比 §76.14 基线 images=1138 faces=405 mwfaces=338 audios=200 selects=3：差异来自选第 1 项走不同分支 + 淡变中间帧）。
+
+### 2. Artemis：头像淡入淡出 + 按钮 hover/按下态
+
+- 头像（list_windows.tbl `config_mw_face=1`、`face_fade=150`ms）：`load_config()` 解析这两个值；`mw_face_alpha_` 新头像出现时在 `advance_effects()` 中 150ms 线性升到 255，`draw_mw_face()` 用 `blit_bgra_scaled(..., alpha)` 绘制；换句无头像/`msgoff` 时 `fade_out_mw_face()` 保留旧头像图并降到 0 再清空（淡出期间继续画旧头像）；`config_mw_face=0` 关闭。
+- 按钮：`UiPart` 增 `state_a/state_c/state_d`（`clip_a` 高亮/悬停、`clip_c` 按下、`clip_d` 切换/禁用，缺省回退普通态）；`draw_ui_part_clip()` 按任意 `ClipRect` 贴图；`set_pointer` 命中 → `hover_part_` + 日志 `ui hover: <name>`；`input` down 命中 → `press_part_` + `ui press: <name> exec=<exec>` + 仍走原 `on_ui_exec()`（adv_auto/adv_skip/adv_msgoff 保持，其它只记日志不崩溃）；松开 `ui release:`；`press_show_frames_` 让同帧 down/up 的测试也能看到按下态；诊断日志带 `ui press end:` / `ui hover out:`。
+- 验证（30 帧 `--click`）：日志 `ui hover: bt_auto frame 3` → `ui press: bt_auto exec=adv_auto` → `ui exec: adv_auto` → `ui release: bt_auto` → `ui hover: bt_qsave frame 20` → `ui press: bt_qsave exec=adv_qsave`…；裁剪截图 `crop_auto_{hover,press,nohover}_auto.png` 的 AUTO 按钮三态像素级不同（`G:/VGEmuTmp/art_s7618/ui_*.png` / `zoom_ui_*.png` / `crop_*.png`）。
+
+### 3. ONS：文本窗按词换行 + 标点避头尾（core/src/ons_engine.cpp，+219/-5）
+
+- 原因：`render()` 此前对每个逻辑行调用 `soft_draw_text(..., max_width=win_.width, max_lines=1)`，`soft_surface` 按字符硬折行且在首个断点 break——英文单词被拆开、超宽行后半截被丢弃。
+- 实现：ons_engine.cpp 匿名命名空间新增 helper（约 L215-444）：`OnsWrapUnit / ons_wrap_lines(line,size,spacing,max_width)` 等。规则：ASCII 连续非空白可打印串作为不可拆 Word（整词下移，只有宽于整行才逐码点硬拆）；空白 Space（折行处丢弃行尾/下一行行首空格，逻辑行首个视觉行前导空白保留）；其余单码点 Char（CJK 逐字折）。宽度模型与 `soft_draw_text` 一致（ASCII w=max(1,size/2)、非 ASCII w=size、步进 w+spacing）。避头尾：行首禁则 `、。，．！？：；）］｝」』》〉】〕…‥ー・小假名/小片假名 及 ASCII , . ! ? : ; ) ] }`；行尾禁则 `［｛「『《〈（【〔“ ‘ 及 [ { (`；触发时把当前位置单元回拉（连续标点继续回拉，极窄行放不下时悬挂本行兜底）。
+- `render()`（约 L2482-2491）改为：每个逻辑行先 `ons_wrap_lines` 折成视觉行，逐视觉行以 `max_width=0` 调 `soft_draw_text`（5x5 描边循环同视觉行同坐标），`y += st.line_height`；空逻辑行分支不变；`is_speaker_line` 仍按逻辑行判断、紫色应用于首逻辑行的所有视觉行；select/按钮/视频分支未动。
+- 验证：`ons-smoke` → `ONS SMOKE OK (distinct=11 restart_nonblack=0.987)` 不变；罚抄 6000 帧 before/after 日志逐行一致：`frames=5484 size=800x450 exited=1 distinct=1403 images=519 failed=1 unsupported=0 videos=2 musics=2 enc=gbk+utf-8+cp932`；真实游戏 frame1200/1400 截图 PNG md5 与基线一致（纯中文零像素差异）。英文/避头尾样例（`G:/VGEmuTmp/ons_s7618/` `before_*`/`after_*`）：英文长句由 "runnin…" 截断改为整词换行 "…keeps / running through the forest."；`十。` 句号不落行首；`「内容」` 开引号不落行尾；`八…？！` 连续标点连前一字下移；空行 before/after md5 相同。
+
+### 4. Generic：文本编码自动识别与 GBK/Shift-JIS 转码（core/src/generic_engine.cpp/.h）
+
+- `GenericEngine::decode_text(raw, out, enc, tie)` 判定顺序：① UTF-8 BOM → 剥 BOM 后清洗为 UTF-8（utf8-bom）；② UTF-16LE/BE BOM → 转 UTF-8（保留代理对）；③ 无 BOM 且 n≥8 偶数长度时探查明显交替 0x00 的 UTF-16LE/BE（奇数位 0x00 占比≥0.30 且偶数位≤0.02 判 LE，反向判 BE）；④ 严格 UTF-8 校验（复用 zip.h `is_valid_utf8`，拒绝非法/overlong/代理区/>0x10FFFF）→ 原样（utf8，纯 ASCII 同）；⑤ 否则调 zip.h `gbk_to_utf8(&ok)`、`cp932_to_utf8(&ok)`：单一成功用成功者；都成功按启发式评分（gbk：3*cjk+2*punct−4*halfwidth_kana−3*fullwidth_kana + raw_gbk_common；sjis：4*kana+3*cjk+2*punct−4*halfwidth_kana + raw_sjis），高分胜、平手默认 GBK（日志标注 tie）；⑥ 都失败回退旧非法字节清洗（enc=fallback，空则写 U+FFFD）。
+- 日志/统计：每个文本文件 `text enc: <enc> file=<rel>`；start 末尾 `text enc summary: utf8=.. utf16=.. gbk=.. sjis=.. fallback=..`；`GenericStats` 增 `enc_utf8/enc_utf16/enc_gbk/enc_sjis/enc_fallback/last_encoding`（未改已有字段）。
+- 验证：`generic-smoke` 与基线完全一致（probe=15 scenes=6 images=3 text_pages=3 texts=1 frames=360 distinct=45 max_nonblack=0.998 SMOKE OK；`text enc: utf8`）；`generic-run` 760 帧 distinct=47；自造样例（`G:/VGEmuTmp/gen_s7618/`、`qa_s7618/`）`gbk_dir`→`text enc: gbk`（「中文测试」及中文标点正常）、`sjis_dir`→`text enc: sjis`（假名/日文汉字正常）、`utf8_dir`→`text enc: utf8`；UTF-16 BOM（含代理对）/无 BOM UTF-16LE/非法字节 fallback 均不崩溃不空输出；generic probe 仍 ≤20（artemis 0 vs 95、罚抄 15 vs 78）。
+- 限制：Big5/EUC-KR 未支持；无 BOM 纯 CJK UTF-16 不探测；极短/异常二进制可能误判编码；平手默认 GBK。
+
+### 5. 验收与产物
+
+- verifier 独立验收：私有 `core/build_qa` 全量重编 vgtest/vgplayer（error=0；改动文件 0 新 warning，ons_engine 2 条 unused-function 为 HEAD 既有）；`regress_qa_s7618` exit 0（engines 6 个含 generic / krkr-smoke OK / ons-smoke OK distinct=11 / tyrano-smoke OK distinct=10 / hxv4 xp3-info protected=1037 + xp3-extract / plain.xp3 / tjs-run / pfs-info entries=28563 / probe artemis 95、ons 78 / generic-smoke OK / generic-run）；Artemis auto 1200 与选项 2/3 独立复跑（日志、截图 md5 与开发参考一致）；ONS 6000 帧与截图；Generic 自造三编码样例（`qa_s7618/`）截图目检；`git diff --stat` 与新增行卫生检查通过。
+- lead 最终构建（默认 `core/build`）：`make -j8 all` → `core/build/vgtest.exe`、`core/build/vgplayer.exe`（12-19 02:36）；`bash out/net/regress_s767.sh` → exit 0（日志 `G:/VGEmuTmp/regress_lead_7618.log`）；临时目录 `core/build_{art,gen,ons,qa}` 已清理。
+- 证据目录：`G:/VGEmuTmp/art_s7618/`、`ons_s7618/`、`gen_s7618/`、`qa_s7618/`（`art/`、`ons/`、截图）、`G:/VGEmuTmp/regress_qa_s7618.log`、`G:/VGEmuTmp/regress_lead_7618.log`。
+- 已知非阻塞项：artemis `layout_select_options` 在无 `mw.select` UI 资源时的纯文字兜底分支把 `sy` 乘了两次（实机走 UI 分支不受影响）；`eval_cond` 仅支持已出现形式、其它表达式形态保守处理；ONS 极窄行悬挂标点/超长词硬拆为设计兜底；临时构建目录未被 .gitignore 覆盖（已删）。
+- 下一步不变：视频音轨（AAC/Vorbis）、存档/履历/设置界面、`select` 后的选项历史(selback/selnext)、Tyrano iscript/mp3/存读档、KrkrZ/Hxv4 运行时、Codemagic 重跑确认 IPA；按长期约定本轮未 commit/push。
+
+## 77. 第二轮 Agent Team（vgemu-squad2）：Siglus / CatSystem2 / System35 / System4 / KrkrZ 新引擎 + 现有引擎修复 + 兰斯适配（2026-12-19）
+
+> 用户要求：`E:\新建文件夹 (16)` 每个游戏真正可运行（启动→正常游玩）、【PC】罚抄_PLUS 换字体真实生效、`D:\ls\兰斯全集` 全部适配；完成后推送 GitHub → Codemagic `ios-unsigned` → 替换桌面 IPA。本轮新建团队 `vgemu-squad2`（8 成员：siglus-dev、cs2-dev、sys4-dev、sys35-dev、krkrz-dev、krkr-play-dev、existing-dev、verifier），在上一轮（`vgemu-squad` 暂停时磁盘上的半成品）基础上继续；lead 负责全部集成、构建、验收与发布。
+
+### 1. 新引擎（core/src 与 core/include/vgemu）
+
+| 引擎 id / display | 文件 | probe | 到达阶段（如实） |
+|---|---|---|---|
+| `siglus` / SiglusEngine | `siglus_engine.h/.cpp`、`siglus_format.h/.cpp`、`tests/harness_siglus.cpp` | 98 | 【PC】罚抄_PLUS：start OK → 真实标题素材 → `seen01001`→`seen01003` 共 **72 句真实中文对白**、8 次背景变化、9 次立绘变化、4 首 BGM 真实 OGG PCM；**换字体真实生效**（同一句对白 Microsoft YaHei→SimHei→SimSun→KaiTi，像素差 16048/11124/11495，日志 `font switch ... (GDI face=黑体/宋体/楷体)`）。限制：标题为真实素材按 trace 位置合成的 adapter（未逐指令执行 sys10_tt01）；Scene 解释器为线性子集（`sys20_adv00` 仅转发背景/立绘）；选择支/存读档/菜单/转场动画/语音 `.nwa`/mov 未实现。证据 `G:/VGEmuTmp/siglus/v2_*`。 |
+| `cs2` / CatSystem2 (cs2) | `cs2_format.h/.cpp`、`cs2_engine.h/.cpp`、`tests/harness_cs2.cpp` | 99 | 【PC】突然之间发现我已恋上你（KIF/Blowfish + HG-3 图像 + CatScene .cst 解释器）：start OK → 中文标题菜单 → 点击进入正文；harness `--max-messages 80`：**80 条中文对白**、`bg_switches=11`、`cg_switches=15`、`images_decoded=14`、`images_failed=0`、`distinct=448`、`HARNESS OK`。lead 接管后修复：`fsutil.h` include、`CstScene/CstLine` 命名空间、私有 `Frame`→`CallFrame` 命名冲突、**KIF 条目名两套移位合并**（vcode 派生只对 shift=0 子集有效，其余按内容魔数恢复；合并后 35349 名）。证据 `G:/VGEmuTmp/cs2/lead_run2/`。限制：CatScene 只实现常用子集，无音频。 |
+| `sys35` / AliceSoft System35/39 | `sys35.h`、`sys35_impl.h`、`sys35_{engine,vm,vm2,vm3,ain,ald,cg}.cpp`、`tests/harness_sys35.cpp` | Rance4=97、Rance5D=92、4.1/4.2=93 | S380 VM（独立线程）+ 8bpp indexed 图形 + VSP/PMS/QNT CG。**Rance4（教团的遗产）端到端可玩**：auto 400 帧 `cmds=936833 texts=273 cg_loads=186 cg_fail=0 unknown=0 distinct=274`，手动点击 420 帧 23 句对白；标题/主界面/选择支/状态栏/头像窗/对白窗可渲染。Rance5D_Chs：probe+start OK，但 SACT DLL 渲染为按签名清参桩（黑屏、无文本，**未达可玩**）。兰斯 4.1 / 4.2（旧 System 3.0 全 .dat）：probe/start OK，仅归档统计，**无 VM/渲染**。无音频。证据 `G:/VGEmuTmp/sys35/`。 |
+| `sys4` / System4 (AI2) | `sys4.h`、`sys4_internal.h`、`sys4_opcodes.h`、`sys4_{ain,archive,vm,hll,engine}.cpp`、`tests/harness_sys4.cpp` | 8 目录全识别：Rance01=100、02=72、03=80、06=76、07=79、08=100、09=86、10=75 | AI2 v4-v6 容器解密/解析、AFA/ALD/QNT、栈式 VM（堆/结构体/数组/委托/GC）、HLL 子集。**Rance02_Chs：标题画面已渲染**（`G:/VGEmuTmp/sys4/r02_title_f240.png`，未验证点选进正文）；**Rance6_Chs：开篇窗口/背景/图标画面已渲染**（文字 sprite 未实现）；Rance01 进到 `SYS_Init` GUI 构建阶段后缺 MainEXFile/GUIEngine 无画面；Rance03 初始化期偶发 SIGSEGV（未定位）；Rance07/08/09 VM 活但缺 GUI 框架无画面；Rance10_CN start 失败（System4.2 AIN v14/ENUM 解析不完整，已捕获）。**Rance01 端到端目标未达成，如实记录**。证据 `G:/VGEmuTmp/sys4/`。 |
+| `krkrz` / KrkrZ (TJS2 bytecode / Hxv4) | `krkrz_engine.h/.cpp`、`krkrz_psb.h/.cpp`、`krkrz_names.h/.cpp`（file_hash→真实名表）、`tests/harness_krkrz.cpp` | 99（krkr=96，优先胜出） | 【PC】何度目かのはじめまして：Hxv4 全量解密（8 packs / 6684 files / renamed 5388 / hxv4_dec=7）、`.ks`（`FE FE 01 FF FE` + bit-swap 的 UTF-16LE）解扰、PSB 场景解释（`*.txt.scn`，绕开 TJS2 字节码 VM）。lead 侧用其源码重建 harness 实测：`START OK` → 标题后进入 `パー・プロローグ・01a.txt`（lines=748）→ 120 帧 auto `texts_shown=21`、`bg_changes=1`、1280x720 正文对白+背景渲染（`G:/VGEmuTmp/lead/krkrzchk/shots/`；成员截图 `G:/VGEmuTmp/krkrz/shots/krkrz_*.png`）。限制：立绘 `.stand` 部件与事件图 `ev` 未渲染（日志标注）；不执行 TJS2 VM（startup.tjs 逻辑由引擎内部驱动）；无音频/选择支/存档。 |
+
+### 2. 现有引擎修复与验收（existing-dev；仅改其名下文件）
+
+- **【ONS】突然之间发现我已恋上你**（`ons_engine.cpp/.h`）：`[csp]` 调试日志默认关闭（`VG_ONS_DBG_CSP` 才输出）；`!sd` no-op；`getspsize`；`lsp2/amsp2`（中心+百分比缩放+alpha）；`lsp` 可选 alpha / 省略精灵编号（修 `miss 0`）；`exbtn_d/exbtn` 真实现（`C<n>/P<n>` 显隐精灵，标题按钮可点）；文本标签 `[1|名|语音]` 剥离 + 说话人行；新增 `OnsStats::texts`。900 帧 auto：`distinct=59 images=38 failed=1 unsupported=0 texts=44`（`failed=1` 为包内 `image/bgm007.png` 确实缺图）；点击脚本：标题→正文 44 行对白、背景 `image/bg1000dx0y96.png` + 立绘 `image/yo0000x328y530.png`。
+- **【PC】色恋華（CVNS）/ CMVS 指针**（`cmvs_engine.cpp/.h`）：新增 `CmvsEngine::set_pointer` override（CVNS 1280x720→800x600 换算，CMVS 原样直传），修复 player 经 `IEngine::set_pointer` 无法把鼠标/触屏坐标传入的问题；点击脚本：标题(はじめから)→`sx01.pss` 正文→日文对白+CG，6000 帧 `distinct=2779`。限制：`--auto` 不移动指针，CVNS 标题菜单需点击/真实鼠标。
+- **【PC】世界末日陨落之星（Artemis）**（`artemis_engine.cpp/.h`）：① 多卷 PFS（自动打开 `root.pfs.NNN` 附加卷 .011>.010>…>.000，先查附加卷再 root.pfs，共 29126 条）；② 原版 `.ast` 数字键文本表 `text={[1]={ja=...}}` 解析 + name 无 text 时显示 name；③ 16bit PNG 回退解码（内置 miniz）；④ `movie/<name>.dat` 散文件回退。改前 `images=0 failed=729 texts=0` → 改后 1200 帧 auto：`distinct=1198 texts=1268 images=1133 failed=0 unsupported=0 faces=404 mwfaces=341`。限制：PC 过场 `movie/*.dat` 为 ASF/WMV 无解码（3 秒占位跳过）；日文原版。
+- **复验通过、无修改**：罚抄 ONS（6000 帧 `frames=5484 exited=1 distinct=1264 images=519 failed=1(copyright/war2.png 游戏包缺图) unsupported=0 videos=2 musics=2 texts=88`）、天津罪（3600 帧 `texts=77 distinct=2011`）、青鸟 Longinus 汉化（3600 帧 `texts=111 distinct=2208`）、【Ty】世界末日陨落之星（1200 帧与 §76.18 一致：`texts=1268 images=1133 failed=0`，MP4 过场正常）。
+- 证据：`G:/VGEmuTmp/existing/v2/SUMMARY.md` 及同目录日志/截图。
+
+### 3. krkr 引擎：冥契的牧神节 KR / PC 可玩（krkr-play-dev；改 `krkr_engine.cpp`、`krkr_host.h/.cpp`、`krkr_natives.inc`、`tjs2_vm.cpp`）
+
+- **PC 原版**：标题→日文正文，真实 Vorbis BGM PCM 正常。**PC 汉化**（目录内 7z 解出的 `patch2.xp3`，仅复制到临时 staging，原目录未改）：真实简体中文、立绘/姓名框/背景转场/BGM 正常，action 8 自动连续推进。**KR**：修复 storage 优先级后加载自带根目录 `patch.xp3` 汉化脚本，标题/正文/图片/点击/自动均正常（简体中文）。
+- 回归：私有构建 `krkr-smoke`、`tjs-run` exit 0。
+- 限制：KR 音频资产为 **Opus**，现有 stb_vorbis 不支持（KR PCM=0，PC 正常）；历史/回退热键无可见历史层、未走到真实选择分支。证据 `G:/VGEmuTmp/krkrplay/`（`pc_chs6*`、`pc_orig.log`、`kr3*`）。
+
+### 4. lead 集成改动
+
+- `core/Makefile`：`SRC` 追加 `cs2_format.cpp cs2_engine.cpp siglus_format.cpp siglus_engine.cpp sys35_ain.cpp sys35_ald.cpp sys35_cg.cpp sys35_engine.cpp sys35_vm.cpp sys35_vm2.cpp sys35_vm3.cpp sys4_ain.cpp sys4_archive.cpp sys4_vm.cpp sys4_hll.cpp sys4_engine.cpp krkrz_names.cpp krkrz_psb.cpp krkrz_engine.cpp`（共 19 个新 cpp）。
+- `core/tools/player_win32.cpp`：自动选择顺序 `cmvs, artemis, ons, tyrano, krkr, krkrz, siglus, cs2, sys4, sys35, generic`（generic 仍垫底）；注入 `Cs2Engine/Sys35Engine/Sys4Engine` 的 `set_glyph_raster(make_unicode_glyph_raster())`，`KrkrzEngine::set_glyph_raster(make_krkrz_engine_glyph_raster())`（GDI glyph outline，Yu Gothic UI）；siglus 在 Windows 用引擎内置按字体名的 GDI 光栅（不覆盖，保证换字体生效）；Ctrl(action 8) 自动 → siglus/cs2/sys35/sys4 `set_auto_click`；`exited()` 链加入 5 个新引擎；键盘 **F9 → action 9**（Siglus 循环字体）。
+- iOS：`ios/VGEmu/GlyphRaster.h/.mm` 新增 `make_ios_siglus_font_raster()`（CoreText，按 face 选 PingFangSC-Regular / PingFangSC-Medium / SongtiSC-Regular / KaitiSC-Regular 等真实字体，保证换字体可见）；`CoreBridge.mm` 加入 `_cs2/_siglus/_sys35/_sys4/_krkrz` 分支（glyph 注入、auto off、exited、setPointer、pressAction；krkrz 用 `make_ios_soft_glyph_raster()` 适配 `KrkrzEngine::GlyphRaster`；pressFunctionKey 9 → siglus input(9)）；`LibraryView.swift` 增 `siglus/cs2/krkrz/sys4/sys35` 显示名与配色。
+- 各引擎独立 harness：`core/tests/harness_{siglus,cs2,sys35,sys4,krkrz,krkrplay,existing}.cpp`（不加入 vgtest/vgplayer；用 `G:/VGEmuTmp/build_<id>/` 自建）。
+
+### 5. 验证与发布
+
+- verifier 基线审计 `G:/VGEmuTmp/verify/base_report.md`（12 游戏目录+兰斯全集+`regress_s767.sh` exit 0）；阶段独立复核 `G:/VGEmuTmp/verify/interim_report.md`（私有 `make -C core BUILD=build_verify -j8 all` exit 0；siglus/cs2/krkr/sys35/existing PASS、sys4 PARTIAL；lead 集成 diff 与 iOS 兼容性检查通过，无裸 Windows API）。最终验收见 §77.1。
+- lead 全量构建：`cd core && make -j8 all` exit 0（`build/vgtest.exe` 9,353,584B、`build/vgplayer.exe` 9,215,373B）；`vgtest engines` 列出 11 个引擎；`vgtest probe` 选择：罚抄_PLUS→siglus(98)、突然之间发现我已恋上你→cs2(99)、何度目かのはじめまして→krkrz(99>krkr 96)、Rance4→sys35(97)、Rance02→sys4(72)、冥契的牧神节→krkr(96) 均 `start=OK`；`vgplayer --seconds=2` 冒烟 5 个新引擎自动选择正确、exit 0；`bash out/net/regress_s767.sh` exit 0（`G:/VGEmuTmp/lead/regress_lead_squad2.log`）。
+- 同步与出包：待 §77.1 补记（GitHub push commit、Codemagic build id、桌面 IPA 替换）。

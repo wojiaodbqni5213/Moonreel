@@ -17,6 +17,11 @@ struct LibraryItem: Identifiable, Hashable {
         case "ons": return "ONScripter"
         case "tyrano": return "TyranoScript"
         case "generic": return "通用模式"
+        case "siglus": return "SiglusEngine"
+        case "cs2": return "CatSystem2"
+        case "krkrz": return "KiriKiri Z"
+        case "sys4": return "System4"
+        case "sys35": return "System35"
         case "": return "未识别引擎"
         default: return engine.uppercased()
         }
@@ -29,6 +34,11 @@ struct LibraryItem: Identifiable, Hashable {
         case "ons": return Color(red: 0.93, green: 0.60, blue: 0.20)
         case "tyrano": return Color(red: 0.18, green: 0.70, blue: 0.62)
         case "generic": return Color(red: 0.45, green: 0.50, blue: 0.62)
+        case "siglus": return Color(red: 0.78, green: 0.36, blue: 0.30)
+        case "cs2": return Color(red: 0.72, green: 0.45, blue: 0.85)
+        case "krkrz": return Color(red: 0.25, green: 0.45, blue: 0.80)
+        case "sys4": return Color(red: 0.85, green: 0.55, blue: 0.20)
+        case "sys35": return Color(red: 0.55, green: 0.62, blue: 0.25)
         default: return Color(red: 0.55, green: 0.55, blue: 0.60)
         }
     }
