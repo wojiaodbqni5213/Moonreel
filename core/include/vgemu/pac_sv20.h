@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "vgemu/overlay.h"
+#include "vgemu/soft_surface.h"
 
 namespace vgemu {
 
@@ -36,8 +37,14 @@ struct Sv20Stats {
     int distinct_invokes = 0;
     int halts = 0;
     std::string halt_reason;
+    int text_calls = 0;
+    int text_shown = 0;
+    int wait_clicks = 0;
+    int dialogue_lines = 0;
     bool halted = false;
     uint32_t pc = 0;
+    uint32_t text_record = 0;   // last raw `text` record value (offset incl. 0x10 table header)
+    uint32_t name_record = 0;
     std::string script_layer;
     std::string text_layer;
     int text_changed_vs_loose = 0;
@@ -54,8 +61,12 @@ public:
     // layered overlay (loose patch > patch.pac > originals) and decrypts the tables.
     bool load(const OverlaySource& ov);
     void reset(uint32_t entry_pc = 0x31c);
+    void reset_to_point(uint32_t point_id);   // direct entry: pc = 12 + Point.dat[count - point_id]
     bool step();
     void run(int max_steps);
+    // Renders the current ADV line (name + body from the game's TEXT.DAT, UTF-8) onto a surface.
+    // Returns false when no dialogue is visible.
+    bool render_dialogue(SoftSurface& surface, const SoftGlyphRaster& glyph, int width, int height) const;
 
     std::string text(uint32_t id) const;
     bool text_is_gbk(uint32_t id) const;
@@ -65,6 +76,13 @@ public:
     std::vector<std::string> printf_log;    // 0x120009 formatted story/system messages
     std::vector<std::string> event_log;     // text_show / wait_click / etc.
     std::vector<uint32_t> text_shown_ids;   // text ids passed to text_show (when resolvable)
+
+    // Current ADV dialogue (set by builtin 0x020002 `text`; shown by 0x020004 `text_show`).
+    std::string cur_name, cur_text;
+    bool text_visible = false;
+    std::vector<std::string> dialogue_log;  // one entry per text_show: "NAME	TEXT"
+    std::vector<std::string> scene_lines;   // one entry per `text` (0x020002) with non-empty body: "NAME	TEXT"
+    bool wait_click_pending = false;        // a wait_click(-1) was reached while a text was visible
 
     // Raw decrypted tables (for coverage reports).
     std::vector<uint8_t> script_plain;

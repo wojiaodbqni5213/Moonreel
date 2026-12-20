@@ -3,6 +3,7 @@
 // start the games and draw their title / ADV screens. Unimplemented functions
 // fall through to a logged default stub (see Vm::hll_call / note_missing).
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -453,6 +454,13 @@ bool Vm::hll_impl(int libno, int fno) {
     if (lib == "OutputLog") {
         if (fn == "Create") { ret_int(1); return true; }
         if (fn == "Output" || fn == "EnableAutoSave" || fn == "DisableAutoSave" || fn == "Clear" || fn == "Save") { ret_int(1); return true; }
+        return false;
+    }
+    if (lib == "MsgLogManager") {
+        // Message-log bookkeeping (Rance6/Rance7): no persistent log needed.
+        if (fn == "AddInt" || fn == "AddString" || fn == "SetLineMax") { ret_void(); return true; }
+        if (fn == "GetString") { if (hargs.size() > 1) set_str(hargs[1].raw, ""); ret_void(); return true; }
+        if (fn == "Numof" || fn == "GetType" || fn == "GetInt" || fn == "Save" || fn == "Load" || fn == "GetInterface") { ret_int(0); return true; }
         return false;
     }
     if (lib == "DrawPluginManager") {
@@ -2114,6 +2122,129 @@ bool Vm::hll_impl_v11(int libno, int fno) {
                 return false;
         }
         return true;
+    }
+    // ------------------------------------------------------------ AIN v11+ runtime glue
+    if (lib == "system") {
+        if (fn == "GetTime") {
+            static const auto t0 = std::chrono::steady_clock::now();
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            ret_int((int32_t)(ms & 0x7fffffff));
+            return true;
+        }
+        if (fn == "ExistSaveFile" || fn == "DeleteSaveFile" || fn == "CopySaveFile") { ret_bool(false); return true; }
+        if (fn == "GetSaveFolderName") { ret_string("SaveData"); return true; }
+        if (fn == "GetGameName") { ret_string(game_name); return true; }
+        if (fn == "Output") { hret_type = T_STRING; hret_str = hargs.empty() ? std::string() : hraw(0); hret_set = true; return true; }
+        if (fn == "GetFuncStackName") { ret_string(""); return true; }
+        if (fn == "ExistFunc") { ret_bool(ain.func_index.count(hutf8(0)) != 0); return true; }
+        if (fn == "IsDebugMode") { ret_bool(false); return true; }
+        if (fn == "Sleep" || fn == "Peek" || fn == "Reset") { ret_void(); return true; }
+        return false;
+    }
+    if (lib == "Delegate") {
+        // self:67 = delegate variable slot; Func:95 = (aux=object/env page, raw=function index)
+        if (fn == "Numof") { Page* p = page(A(0)); ret_int(p && p->kind == 4 ? (int)(p->v.size() / 3) : 0); return true; }
+        if (fn == "Empty") { Page* p = page(A(0)); ret_bool(!p || p->kind != 4 || p->v.empty()); return true; }
+        if (fn == "Exist") {
+            Page* p = page(A(0)); int fno = A(1), obj = Aaux(1); bool found = false;
+            if (p && p->kind == 4) for (size_t k = 0; k + 2 < p->v.size(); k += 3) if (p->v[k] == obj && p->v[k + 1] == fno) { found = true; break; }
+            ret_bool(found); return true;
+        }
+        if (fn == "Clear") {
+            int32_t s = A(0);
+            if (vs(s)) { heap[s].page = std::make_shared<Page>(); heap[s].page->kind = 4; }
+            ret_void(); return true;
+        }
+        if (fn == "Set" || fn == "Add") {
+            int32_t self = A(0); int fno = A(1), obj = Aaux(1);
+            Page* pg = page(self);
+            if (!pg && vs(self)) { heap[self].page = std::make_shared<Page>(); heap[self].page->kind = 4; pg = heap[self].page.get(); }
+            if (pg) {
+                if (pg->kind != 4) pg->kind = 4;
+                if (fn == "Set") pg->v.clear();
+                bool dup = false;
+                for (size_t k = 0; k + 2 < pg->v.size(); k += 3) if (pg->v[k] == obj && pg->v[k + 1] == fno) dup = true;
+                if (!dup) pg->v.insert(pg->v.end(), {obj, fno, 0});
+            }
+            ret_void(); return true;
+        }
+        if (fn == "Erase") {
+            Page* pg = page(A(0)); int fno = A(1), obj = Aaux(1);
+            if (pg && pg->kind == 4) for (size_t k = 0; k + 2 < pg->v.size(); k += 3) if (pg->v[k] == obj && pg->v[k + 1] == fno) { pg->v.erase(pg->v.begin() + (long)k, pg->v.begin() + (long)k + 3); break; }
+            ret_void(); return true;
+        }
+        return false;
+    }
+    if (lib == "CrayfishLogViewer") {
+        if (fn == "OpenViewer" || fn == "IsOpenedViewer" || fn == "AddText" || fn == "ClearText") { ret_bool(false); return true; }
+        if (fn == "CloseViewer") { ret_bool(true); return true; }
+        ret_void(); return true;
+    }
+    if (lib == "SystemService") {
+        if (fn == "GetGameVersionByText") {
+            // Rance10's main() validates the returned version text by slicing fixed
+            // character positions (2..4/10..14/22..26 = "sdf"/"f29fo"/"sdhf1", and
+            // matching digits at 6/29 and 18/31). Serve a text satisfying that format.
+            ret_raw_string("Vesdf 1   f29fo   0   sdhf1  1 0");
+            return true;
+        }
+        if (fn == "GetGameViewScaleRate") { ret_float(1.0f); return true; }
+        if (fn == "GetViewWidth") { ret_int(gfx ? gfx->width : 800); return true; }
+        if (fn == "GetViewHeight") { ret_int(gfx ? gfx->height : 600); return true; }
+        if (fn == "ShowWaitMessage") { ret_void(); return true; }
+        return false;
+    }
+    if (lib == "Sys43VM") {
+        if (fn == "GetFunctionNameList" || fn == "WriteGroupSaveComment" || fn == "ReadGroupSaveComment") { ret_bool(false); return true; }
+        if (fn == "BeginProfiler" || fn == "EndProfiler") { ret_bool(true); return true; }
+        if (fn == "GetActualNumofPage") { ret_int(1); return true; }
+        if (fn == "GetActualMemorySize") { ret_int(64 * 1024 * 1024); return true; }
+        return false;
+    }
+    // ------------------------------------------------------------ PartsEngine (partial, Rance10 GUI)
+    if (lib == "PartsEngine") {
+        // Message queue: empty by default so the AIN message pump exits its loop.
+        if (fn == "PopMessage" || fn == "ReleaseMessage") { ret_void(); return true; }
+        if (fn == "GetMessageType") { ret_int(-1); return true; }
+        if (fn == "GetMessagePartsNumber") { ret_int(0); return true; }
+        if (fn == "GetMessageDelegateIndex" || fn == "GetDelegateIndex") { ret_int(-1); return true; }
+        if (fn == "GetMessageVariableCount") { ret_int(0); return true; }
+        if (fn == "GetMessageVariableType" || fn == "GetMessageVariableInt" || fn == "GetMessageVariableBool") { ret_int(0); return true; }
+        if (fn == "GetMessageVariableFloat") { ret_float(0.0f); return true; }
+        if (fn == "GetMessageVariableString") { ret_string(""); return true; }
+        if (fn == "GetFreeNumber") { static int32_t next_num = 1; ret_int(next_num++); return true; }
+        if (fn == "IsExist") { ret_bool(false); return true; }
+        if (fn == "GetActiveController" || fn == "GetActiveParts") { ret_int(0); return true; }
+        if (fn == "GetControllerLength") { ret_int(1); return true; }
+        if (fn == "GetControllerID") { ret_int(hint(0) == 0 ? 0 : -1); return true; }
+        if (fn == "GetControllerIndex") { ret_int(hint(0) == 0 ? 0 : -1); return true; }
+        if (fn == "AddController") { ret_int(0); return true; }
+        if (fn == "SetActiveController") { ret_void(); return true; }
+        if (fn == "Parts_BuildPartsConstructionProcess") { ret_bool(true); return true; }
+        if (fn == "Parts_ClearPartsConstructionProcess") { ret_bool(true); return true; }
+        if (fn == "AddPartsConstructionProcess") { ret_bool(true); return true; }
+        if (fn == "GetComponentType") { ret_int(0); return true; }
+        if (fn == "GetComponentPosX" || fn == "GetComponentPosY") { ret_float(0.0f); return true; }
+        if (fn == "GetComponentPosZ") { ret_int(0); return true; }
+        if (fn == "Parts_GetPartsWidth" || fn == "Parts_GetPartsHeight") { ret_int(0); return true; }
+        if (fn == "Parts_GetPartsSize") { return true; }
+        if (fn == "GetComponentAlpha") { ret_int(255); return true; }
+        if (fn == "IsComponentShow") { ret_bool(true); return true; }
+        if (fn == "GetComponentMulColorR" || fn == "GetComponentMulColorG" || fn == "GetComponentMulColorB") { ret_int(255); return true; }
+        if (fn == "GetComponentAddColorR" || fn == "GetComponentAddColorG" || fn == "GetComponentAddColorB") { ret_int(0); return true; }
+        if (fn == "GetButtonText" || fn == "GetCheckBoxText" || fn == "GetTextBoxText" || fn == "GetComboBoxText" || fn == "GetMultiTextBoxText" || fn == "GetMessageWindowText") { ret_string(""); return true; }
+        if (fn == "GetComment") { ret_string(""); return true; }
+        if (fn == "GetPartsComment") { ret_string(""); return true; }
+        if (fn == "GetNodeNameCount" || fn == "GetEXNameCount" || fn == "NumofActivityParts") { ret_int(0); return true; }
+        if (fn == "IsExistActivity") { ret_bool(false); return true; }
+        if (fn == "GetActivityPartsNumber" || fn == "GetActivityEXID") { ret_int(-1); return true; }
+        if (fn == "ReadActivityFile" || fn == "WriteActivityFile" || fn == "IsExistActivityFile") { ret_bool(false); return true; }
+        if (fn == "UpdateComponent" || fn == "UpdateMatrix" || fn == "BeginInput" || fn == "EndInput") { ret_void(); return true; }
+        if (fn == "GetClickNumber") { ret_int(0); return true; }
+        if (fn == "GetClickMissSoundName") { ret_string(""); return true; }
+        // Unknown PartsEngine entry: return a zero/false default rather than relying
+        // on the generic fallback (keeps HLL-miss list meaningful for the report).
+        return false;
     }
     (void)Aaux;
     (void)fn;

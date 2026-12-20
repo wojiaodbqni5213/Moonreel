@@ -23,6 +23,10 @@ final class GameController: NSObject, ObservableObject {
     private var rightHeld = false
     private var lastInteraction: CFTimeInterval = 0
     private var assistAccum: Double = 0
+    private var assistEnvPrepared = false
+    private var playSessionStartedAt: Double?
+    private var playElapsedSeconds: Double = 0
+    private var lastPlayProgressCheckpoint: Double = 0
     var settingsOpen = false   // 游戏内设置 sheet 打开时暂停外置文字速度辅助
 
     @Published var failed = false
@@ -76,14 +80,20 @@ final class GameController: NSObject, ObservableObject {
         guard session == nil, !ended else { return }
         VGLog.write("game.start.begin root=\(root) useCn=\(useCn)")
         VGLog.write("controller.start root=\(root)")
+        // R6-10：启动前应用每游戏外置辅助——env 通道（R6-01 约定）与 iOS 字形回退字体；游戏内/配置显式优先
+        _ = VGPerGameAssist.prepareEnvironment(for: root)
+        assistEnvPrepared = true
         guard let s = VGGameSession(root: root, useCnPatch: useCn) else {
             VGLog.write("controller.start: session init failed")
             VGLog.write("game.error phase=session root=\(root) reason=无法创建游戏引擎（未识别的游戏目录）")
             VGLog.write("game.start.fail root=\(root) stage=session")
             failed = true
             errorText = "无法创建游戏引擎（未识别的游戏目录？）"
+            clearAssistEnvironmentIfNeeded()
             return
         }
+        // VGGameSession init 内部会先应用全局 VGApplyFontSettings()；在 startGame 前按当前游戏重新应用有效字形字体
+        VGApplyFontSettingsForRoot(root)
         var err: NSString?
         VGLog.write("controller.start: calling startGame")
         let started = s.startGame(&err)
@@ -95,9 +105,15 @@ final class GameController: NSObject, ObservableObject {
             VGLog.write("game.start.fail root=\(root) stage=start")
             failed = true
             errorText = mapped
+            clearAssistEnvironmentIfNeeded()
             return
         }
         VGLog.write("game.start.ok root=\(root) useCn=\(useCn)")
+        let playRecord = VGPlayStats.beginSession(root: root)
+        playSessionStartedAt = playRecord.startedAt
+        playElapsedSeconds = 0
+        lastPlayProgressCheckpoint = 0
+        VGLog.write("stats.session.begin root=\(root)")
         session = s
         renderer?.session = s
         // 外置总输出增益（只衰减 / 静音，默认 100%）：在音频渲染回调内实时生效
@@ -133,7 +149,12 @@ final class GameController: NSObject, ObservableObject {
         displayLink = nil
         audio.stop()
         session = nil
+        checkpointPlayDuration()
+        playSessionStartedAt = nil
+        playElapsedSeconds = 0
+        lastPlayProgressCheckpoint = 0
         assistAccum = 0
+        clearAssistEnvironmentIfNeeded()
     }
 
     @objc private func tick(_ link: CADisplayLink) {
@@ -142,6 +163,14 @@ final class GameController: NSObject, ObservableObject {
         var dt = now - lastTime
         lastTime = now
         if dt > 0.25 { dt = 0.25 }
+        // 游玩时长只累计 App 前台运行时间（DisplayLink 暂停时不计入），每 15 秒写一次检查点
+        if playSessionStartedAt != nil {
+            playElapsedSeconds += dt
+            if playElapsedSeconds - lastPlayProgressCheckpoint >= 15.0 {
+                lastPlayProgressCheckpoint = playElapsedSeconds
+                checkpointPlayDuration()
+            }
+        }
         acc += dt
         var ran = 0
         while acc >= frameSec && ran < 4 {
@@ -202,7 +231,7 @@ final class GameController: NSObject, ObservableObject {
     }
 
     private func applySettings() {
-        VGApplyFontSettings()
+        VGApplyFontSettingsForRoot(root)
         audio.setGain(VGSettings.outputGain)
         let quality = VGSettings.renderQuality
         gameView?.applyRenderScale(currentDisplayScale())
@@ -212,6 +241,17 @@ final class GameController: NSObject, ObservableObject {
             let fps = quality.maxFramesPerSecond
             link.preferredFrameRateRange = CAFrameRateRange(minimum: max(Float(15), fps / 2), maximum: fps, preferred: fps)
         }
+    }
+
+    private func checkpointPlayDuration() {
+        guard let startedAt = playSessionStartedAt else { return }
+        VGPlayStats.updateSessionDuration(root: root, startedAt: startedAt, seconds: playElapsedSeconds)
+    }
+
+    private func clearAssistEnvironmentIfNeeded() {
+        guard assistEnvPrepared else { return }
+        assistEnvPrepared = false
+        VGPerGameAssist.clearEnvironment(for: root)
     }
 
     /// 外置文字速度 / 自动推进辅助（默认关闭，跟随游戏）：

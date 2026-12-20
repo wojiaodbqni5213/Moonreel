@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -1000,8 +1001,8 @@ struct Sv20Vm::Impl {
     Impl() {
         vars.assign(65536, 0);
         mem.assign(1u << 20, 0);
-        a1.assign(1u << 16, 0);
-        a2.assign(1u << 16, 0);
+        a1.assign(1u << 20, 0);
+        a2.assign(1u << 20, 0);
     }
     uint32_t pt(uint32_t idx) const {
         if (idx == 0) return 0;
@@ -1018,8 +1019,7 @@ struct Sv20Vm::Impl {
             case 0x90000000u: return mbase;
             case 0x80000000u: { const uint32_t k = midx - lo; return k < mem.size() ? mem[k] : 0; }
             case 0x50000000u: { const uint32_t k = vars[lo] + ((t >> 16) & 0xfffu) + mbase; return k < mem.size() ? mem[k] : 0; }
-            case 0x10000000u: return lo < a1.size() ? a1[lo] : 0;
-            case 0x20000000u: return lo < a2.size() ? a2[lo] : 0;
+            case 0x10000000u: case 0x20000000u: return t;  // auxiliary banks: allocation extcalls not modelled, behave as literal (harness preview approximation)
             case 0x60000000u: {
                 const uint32_t idx = vars[lo] + ((t >> 16) & 0xfffu);
                 const size_t off = 0x10u + 4u * (size_t)idx;
@@ -1036,8 +1036,7 @@ struct Sv20Vm::Impl {
             case 0x90000000u: mbase = v; break;
             case 0x80000000u: { const uint32_t k = midx - lo; if (k < mem.size()) mem[k] = v; break; }
             case 0x50000000u: { const uint32_t k = vars[lo] + ((t >> 16) & 0xfffu) + mbase; if (k < mem.size()) mem[k] = v; break; }
-            case 0x10000000u: if (lo < a1.size()) a1[lo] = v; break;
-            case 0x20000000u: if (lo < a2.size()) a2[lo] = v; break;
+            case 0x10000000u: case 0x20000000u: break;  // see get(): auxiliary banks approximated
             default: temp = v; break;
         }
     }
@@ -1050,8 +1049,32 @@ struct Sv20Vm::Impl {
     void logf(const std::string& s) { if (printf_log_) printf_log_->push_back(s); }
     std::vector<std::string>* printf_log_ = nullptr;
     std::vector<std::string>* event_log_ = nullptr;
+    std::vector<std::string>* dialogue_log_ = nullptr;
+    std::vector<std::string>* scene_lines_ = nullptr;
+    bool* wait_click_pending_ = nullptr;
+    std::string* cur_name_ = nullptr; std::string* cur_text_ = nullptr; bool* text_visible_ = nullptr;
+    const std::vector<uint8_t>* text_dec_ = nullptr;
+    uint32_t last_text_value = 0, last_name_value = 0;
+    int n_text_calls = 0, n_text_shown = 0, n_wait_clicks = 0, n_dialogue_lines = 0;
     std::vector<uint32_t>* text_shown_ids_ = nullptr;
     const std::vector<std::string>* texts_ = nullptr;
+
+    // TEXT values passed to the `text` extcall (0x020002) are byte offsets into the live
+    // Text.dat buffer, which still carries its 16-byte header: the record starts at
+    // value - 0x10 in the decrypted payload. 0x0FFFFFFF means "no value".
+    std::string resolve_text_value(uint32_t v) const {
+        if (v == 0x0fffffffu) return std::string();
+        if (!texts_ || !text_dec_) return std::string();
+        if (v >= 16) {
+            const uint32_t off = v - 16;
+            if ((size_t)off + 4 <= text_dec_->size()) {
+                const uint32_t id = sv20_rd32(*text_dec_, off);
+                if (id < texts_->size()) return (*texts_)[id];
+            }
+        }
+        if (v < texts_->size()) return (*texts_)[v];
+        return std::string();
+    }
 
     std::string format_text(const std::string& fmt, const std::vector<uint32_t>& args, size_t first) {
         std::string out; size_t ai = first;
@@ -1112,11 +1135,45 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             logf(format_text(fmt, va, 0));
             return;
         }
+        // ---- text pipeline (behavior facts only; independently written) ----
+        // text(mode, text_value, name_value, voice_value): 4 args pushed in source order.
+        case 0x020002: {
+            const uint32_t a3 = pop(); const uint32_t a2 = pop(); const uint32_t a1 = pop(); const uint32_t a0 = pop();
+            (void)a0; (void)a3;
+            ++n_text_calls;
+            last_text_value = a1; last_name_value = a2;
+            if (cur_text_) *cur_text_ = resolve_text_value(a1);
+            if (cur_name_) *cur_name_ = resolve_text_value(a2);
+            if (text_visible_) *text_visible_ = true;
+            if (event_log_) { char b[96]; std::snprintf(b, sizeof b, "text value=0x%x(%u) name=0x%x(%u)", a1, a1, a2, a2); event_log_->push_back(b); }
+            if (scene_lines_ && cur_text_ && !cur_text_->empty()) scene_lines_->push_back((cur_name_ ? *cur_name_ : std::string()) + "\t" + *cur_text_);
+            return;
+        }
+        case 0x020003: { (void)pop(); if (text_visible_) *text_visible_ = false; return; }                               // text_hide
         case 0x020004: {                                                                                              // text_show
-            uint32_t a = pop();
-            char buf[64]; std::snprintf(buf, sizeof buf, "text_show arg=%u", a);
-            if (event_log_) event_log_->push_back(buf);
-            (void)text_shown_ids_;
+            const uint32_t a = pop();
+            if (event_log_) { char buf[64]; std::snprintf(buf, sizeof buf, "text_show arg=%u", a); event_log_->push_back(buf); }
+            if (last_text_value != 0 && cur_text_ && !cur_text_->empty()) {
+                if (text_visible_) *text_visible_ = true;
+                ++n_text_shown; ++n_dialogue_lines;
+                if (text_shown_ids_) text_shown_ids_->push_back(last_text_value);
+                if (dialogue_log_) dialogue_log_->push_back((cur_name_ ? *cur_name_ : std::string()) + "\t" + *cur_text_);
+            }
+            return;
+        }
+        case 0x020008: { last_text_value = 0; last_name_value = 0; if (cur_text_) cur_text_->clear(); if (cur_name_) cur_name_->clear(); return; }  // text_clear
+        // ---- wait family (auto-advance preview mode: time passes, never blocks) ----
+        case 0x070000: {                                                                                              // wait(duration_ms, skip_cancel)
+            const uint32_t d = pop(); (void)pop();
+            const int32_t sd = (int32_t)d;
+            tick += (sd > 0 && sd < 3600000) ? (uint32_t)sd : 1u;
+            return;
+        }
+        case 0x070001: {                                                                                              // wait_click(duration_ms)
+            const uint32_t d = pop(); ++n_wait_clicks;
+            const int32_t sd = (int32_t)d;
+            if (sd == -1 && wait_click_pending_) *wait_click_pending_ = true;
+            tick += (sd > 0 && sd < 3600000) ? (uint32_t)sd : 16u;
             return;
         }
         default: break;
@@ -1159,13 +1216,20 @@ bool Sv20Vm::load(const OverlaySource& ov) {
             const size_t len = pos - start;
             std::string utf8; TextEncoding enc = text_loose ? TextEncoding::Gbk : TextEncoding::Cp932;
             auto try_dec = [&](TextEncoding e) -> bool { std::string t; if (!decode_text_strict(text_decrypted.data() + start, len, e, t, nullptr)) return false; utf8 = t; enc = e; return true; };
+            auto has_kana = [](const std::string& u8) { for (uint32_t c : utf8_codepoints(u8)) if (c >= 0x3040u && c <= 0x30FFu) return true; return false; };
             if (text_loose) {
-                std::string jp; const bool jp_ok = decode_text_strict(text_decrypted.data() + start, len, TextEncoding::Cp932, jp, nullptr);
-                const bool jp_kana = jp_ok && (jp.find("ã") != std::string::npos || jp.find("ã") != std::string::npos || jp.find("ã") != std::string::npos);
-                if (!(len && try_dec(TextEncoding::Utf8))) {
-                    if (jp_kana) { utf8 = jp; enc = TextEncoding::Cp932; }
-                    else if (!try_dec(TextEncoding::Gbk)) { if (!try_dec(TextEncoding::Cp932)) { utf8.assign((const char*)text_decrypted.data() + start, len); enc = TextEncoding::Gbk; ++stats_.text_decode_failed; } }
-                }
+                // The loose CN table rewrites most records as GBK but keeps untouched records
+                // byte-identical CP932. Decide per string: CP932 kana => CP932, otherwise a
+                // strict GBK decode wins, then CP932, then UTF-8. (Strict decoders only.)
+                std::string jp, cn;
+                const bool jp_ok = decode_text_strict(text_decrypted.data() + start, len, TextEncoding::Cp932, jp, nullptr);
+                const bool gb_ok = decode_text_strict(text_decrypted.data() + start, len, TextEncoding::Gbk, cn, nullptr);
+                if (!len) { utf8.clear(); enc = TextEncoding::Gbk; }
+                else if (jp_ok && has_kana(jp)) { utf8 = jp; enc = TextEncoding::Cp932; }
+                else if (gb_ok) { utf8 = cn; enc = TextEncoding::Gbk; }
+                else if (jp_ok) { utf8 = jp; enc = TextEncoding::Cp932; }
+                else if (try_dec(TextEncoding::Utf8)) { /* utf8 */ }
+                else { utf8.assign((const char*)text_decrypted.data() + start, len); enc = TextEncoding::Gbk; ++stats_.text_decode_failed; }
             } else {
                 if (!try_dec(TextEncoding::Cp932)) { if (!try_dec(TextEncoding::Gbk)) { utf8.assign((const char*)text_decrypted.data() + start, len); enc = TextEncoding::Cp932; ++stats_.text_decode_failed; } }
             }
@@ -1215,6 +1279,18 @@ void Sv20Vm::reset(uint32_t entry_pc) {
     std::fill(impl_->a2.begin(), impl_->a2.end(), 0);
     impl_->halted = false; impl_->halt_reason.clear(); impl_->tick = 0; impl_->invokes.clear();
     impl_->printf_log_ = &printf_log; impl_->event_log_ = &event_log; impl_->text_shown_ids_ = &text_shown_ids; impl_->texts_ = &texts;
+    impl_->dialogue_log_ = &dialogue_log; impl_->scene_lines_ = &scene_lines; impl_->wait_click_pending_ = &wait_click_pending;
+    impl_->cur_name_ = &cur_name; impl_->cur_text_ = &cur_text; impl_->text_visible_ = &text_visible;
+    impl_->text_dec_ = &text_decrypted;
+    impl_->last_text_value = impl_->last_name_value = 0;
+    impl_->n_text_calls = impl_->n_text_shown = impl_->n_wait_clicks = impl_->n_dialogue_lines = 0;
+    cur_name.clear(); cur_text.clear(); text_visible = false; dialogue_log.clear(); scene_lines.clear(); wait_click_pending = false;
+}
+void Sv20Vm::reset_to_point(uint32_t point_id) {
+    uint32_t off = 0;
+    const uint32_t pc_count = impl_->point_count;
+    if (point_id > 0 && point_id < pc_count && pc_count > 0) off = impl_->point_values[pc_count - point_id];
+    reset(12u + off);
 }
 
 bool Sv20Vm::step() {
@@ -1224,6 +1300,14 @@ bool Sv20Vm::step() {
     if (m.pc + 4 > N) { m.halted = true; m.halt_reason = "pc out of range"; stats_.halted = true; stats_.halt_reason = m.halt_reason; return false; }
     const uint32_t pc0 = m.pc; const uint32_t cmd = m.rd();
     const uint32_t g = cmd >> 16, lo = cmd & 0xffffu;
+    if (const char* tfp = std::getenv("VG_PAC_TRACE")) {
+        if (stats_.steps < 3000) {
+            if (FILE* tf = std::fopen(tfp, stats_.steps == 0 ? "w" : "a")) {
+                std::fprintf(tf, "%x\n", pc0);
+                std::fclose(tf);
+            }
+        }
+    }
     ++stats_.steps;
     if (g != 1) { m.halted = true; m.halt_reason = "bad top-level command"; stats_.halted = true; stats_.halt_reason = m.halt_reason; return false; }
     auto jmp_pt = [&](uint32_t idx) { m.pc = 12u + m.pt(idx); };
@@ -1272,6 +1356,46 @@ void Sv20Vm::run(int max_steps) {
     stats_.pc = impl_->pc;
     stats_.distinct_invokes = (int)impl_->invokes.size();
     stats_.halted = impl_->halted; stats_.halt_reason = impl_->halt_reason;
+    stats_.text_calls = impl_->n_text_calls; stats_.text_shown = impl_->n_text_shown; stats_.wait_clicks = impl_->n_wait_clicks;
+    stats_.dialogue_lines = impl_->n_dialogue_lines; stats_.text_record = impl_->last_text_value; stats_.name_record = impl_->last_name_value;
+}
+
+namespace {
+std::string sv20_plain_text(const std::string& in) {
+    std::string o; o.reserve(in.size());
+    for (size_t i = 0; i < in.size();) {
+        if (in[i] == '<') {
+            const size_t e = in.find('>', i);
+            if (e != std::string::npos && e - i <= 24) {
+                const std::string tag = in.substr(i, e - i + 1);
+                if (tag == "<br>" || tag == "<BR>") o += '\n';
+                i = e + 1; continue;
+            }
+        }
+        o += in[i++];
+    }
+    return o;
+}
+}  // namespace
+
+bool Sv20Vm::render_dialogue(SoftSurface& surface, const SoftGlyphRaster& glyph, int width, int height) const {
+    if (!text_visible || cur_text.empty() || width <= 0 || height <= 0) return false;
+    const int box_x = 48, box_w = width - 96;
+    const int box_h = std::min(height - 60, 236);
+    const int box_y = height - box_h - 30;
+    surface.fill_rect(box_x, box_y, box_w, box_h, 10, 18, 44, 196);
+    surface.fill_rect(box_x, box_y, box_w, 2, 196, 206, 240, 220);
+    surface.fill_rect(box_x, box_y + box_h - 2, box_w, 2, 196, 206, 240, 220);
+    int ty = box_y + 14;
+    if (!cur_name.empty() && glyph) {
+        SoftTextStyle ns; ns.size = 28; ns.r = 255; ns.g = 224; ns.b = 132; ns.a = 255; ns.shadow = true;
+        soft_draw_text(surface, glyph, sv20_plain_text(cur_name), box_x + 28, ty, box_w - 56, ns, 1);
+        ty += 42;
+    }
+    if (!glyph) return false;
+    SoftTextStyle ts; ts.size = 28; ts.r = 246; ts.g = 246; ts.b = 255; ts.a = 255; ts.shadow = true; ts.line_height = 38;
+    soft_draw_text(surface, glyph, sv20_plain_text(cur_text), box_x + 28, ty, box_w - 56, ts, 5);
+    return true;
 }
 
 std::string Sv20Vm::text(uint32_t id) const { return id < texts.size() ? texts[id] : std::string(); }

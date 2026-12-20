@@ -155,6 +155,28 @@ var boundAction = (function() { this.hits += 2000; } incontextof callbackContext
 var boundTimer = new Timer(boundAction);
 boundTimer.setInterval(16);
 boundTimer.start();
+
+// R6 regressions: deferred per-instance member initializers; Timer subclass onTimer() dispatch.
+class LateMemberInit {
+    var value = lateInitHelper();
+    var list = [];
+    function LateMemberInit() { value += 1; list.add("ctor"); }
+}
+function lateInitHelper() { return 41; }
+var lateA = new LateMemberInit();
+var lateB = new LateMemberInit();
+lateA.value += 5;
+check("member init deferred to construction", lateA.value + lateB.value, 89);
+check("member init fresh array per instance", lateA.list.count + lateA.list[0].length, 5);
+
+class SyntheticOnceTimer extends Timer {
+    var fired = 0;
+    function SyntheticOnceTimer() { super.Timer(function(){}, ""); }
+    function onTimer() { enabled = false; fired += 1; }
+}
+var onceTimer = new SyntheticOnceTimer();
+onceTimer.interval = 16;
+onceTimer.enabled = true;
 )TJS";
 
     try {
@@ -231,6 +253,14 @@ boundTimer.start();
         if (vm.get_property(callback_context, "hits").asInt() != 2000) {
             std::fprintf(stderr, "FAIL deferred callback bound incontextof context: got=%s\n%s",
                          vm.get_property(callback_context, "hits").asString().c_str(), host.log_text().c_str());
+            return 1;
+        }
+        ++passed;
+        Value once_timer = vm.get_global("onceTimer");
+        if (vm.get_property(once_timer, "fired").asInt() != 1 || vm.get_property(once_timer, "enabled").truthy()) {
+            std::fprintf(stderr, "FAIL Timer subclass onTimer dispatch/one-shot cancel: fired=%s enabled=%s\n%s",
+                         vm.get_property(once_timer, "fired").asString().c_str(),
+                         vm.get_property(once_timer, "enabled").asString().c_str(), host.log_text().c_str());
             return 1;
         }
         ++passed;

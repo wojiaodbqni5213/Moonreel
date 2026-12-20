@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <set>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -196,9 +197,38 @@ std::vector<uint8_t> build_synthetic_evb(const std::string& raw_name, const std:
     return out;
 }
 
+int set_process_env(const char* name, const char* value) {
+#ifdef _WIN32
+    return _putenv_s(name, value ? value : "");
+#else
+    if (!value || !*value) return unsetenv(name);
+    return setenv(name, value, 1);
+#endif
+}
+
+std::vector<std::string> split_names(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == ',') { if (!cur.empty()) out.push_back(cur); cur.clear(); }
+        else cur.push_back(c);
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+std::string join_names(const std::vector<std::string>& v) {
+    std::string out;
+    for (size_t i = 0; i < v.size(); ++i) { if (i) out.push_back(','); out += v[i]; }
+    return out;
+}
+
 int self_test() {
     using namespace vgemu;
-    const std::string root = "G:/VGEmuTmp/build_patch5/selftest";
+    // 自测须与外部环境隔离：先清空外置辅助 env（R6-01），再用显式注入/临时 setenv 验证
+    set_process_env("VGEMU_TEXT_ENCODING", "");
+    set_process_env("VGEMU_FONT_FILE", "");
+    const std::string root = "G:/VGEmuTmp/build_patch6/selftest";
     const std::string base = root + "/base";
     const std::string patch = root + "/patch";
     const std::string private_root = root + "/private";
@@ -400,6 +430,169 @@ int self_test() {
         if (cfa.open(fake_path, &err)) { std::cerr << "unrecognized ChihanaPacker layout must not open\n"; return 34; }
     }
 
+    // ---- 35..40: R6-01 外置辅助 env 通道（VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE，最低优先级）----
+    {
+        const std::string env_none = root + "/env_none";
+        const std::string env_empty = root + "/env_empty";
+        const std::string env_cfg = root + "/env_cfg";
+        if (!ensure_dir_utf8(env_none) || !ensure_dir_utf8(env_empty) || !ensure_dir_utf8(env_cfg) || !ensure_dir_utf8(env_cfg + "/fonts")) return 35;
+        if (!ensure_dir_utf8(env_none + "/fonts")) return 35;
+        const uint8_t font_hdr2[] = {'O', 'T', 'T', 'O', 0, 1, 0, 0};
+        if (!write_file_utf8(env_cfg + "/fonts/envdemo.otf", font_hdr2, sizeof(font_hdr2))) return 35;
+        if (!write_file_utf8(env_none + "/fonts/envdemo.otf", font_hdr2, sizeof(font_hdr2))) return 35;
+        const std::string empty_json = "{}";
+        if (!write_file_utf8(env_empty + "/vgemu_config.json", empty_json.data(), empty_json.size())) return 35;
+        const std::string cfg_json = "{\"text\":{\"encoding\":\"GBK\",\"font_file\":\"fonts/envdemo.otf\"}}";
+        if (!write_file_utf8(env_cfg + "/vgemu_config.json", cfg_json.data(), cfg_json.size())) return 35;
+
+        // 35: 无 json + 显式 env → 生效；编码/字体来源=env；解码 GBK、字体解析成功
+        VgemuConfig c;
+        GameConfigEnv e;
+        e.text_encoding = "gbk";
+        e.font_file = "fonts/envdemo.otf";
+        if (!load_vgemu_config(env_none, c, &e) || c.present || !c.valid) return 35;
+        if (!c.text.has_encoding || c.text.encoding != TextEncoding::Gbk || c.text.encoding_name != "GBK" || c.text.encoding_source != "env") { std::cerr << "env encoding not applied\n"; return 35; }
+        if (!c.text.has_font_file || c.text.font_source != "env" || c.text.font_path != env_none + "/fonts/envdemo.otf") { std::cerr << "env font not applied: path=" << c.text.font_path << "\n"; return 35; }
+        if (!game_config_decode_text(c, gbk_cn, sizeof(gbk_cn), s, &enc, &err) || s != "中文" || enc != TextEncoding::Gbk) { std::cerr << "env GBK decode failed: " << err << "\n"; return 35; }
+        std::string fpath2;
+        if (!game_config_resolve_font(c, env_none, fpath2, &err) || fpath2 != env_none + "/fonts/envdemo.otf") { std::cerr << "env font resolve failed: " << err << "\n"; return 35; }
+        if (c.notes.empty()) return 35;
+
+        // 36: 无 env → 仍为自动；json 显式字段优先于 env（env 被忽略并记 note）
+        VgemuConfig c0;
+        GameConfigEnv e0;
+        if (!load_vgemu_config(env_none, c0, &e0) || c0.text.has_encoding || c0.text.encoding_source != "auto" || c0.text.has_font_file || c0.text.font_source != "none") { std::cerr << "no env should leave auto\n"; return 36; }
+        VgemuConfig cc;
+        GameConfigEnv ec;
+        ec.text_encoding = "CP932";
+        ec.font_file = env_cfg + "/fonts/envdemo.otf";
+        if (!load_vgemu_config(env_cfg, cc, &ec) || !cc.present || !cc.valid) return 36;
+        if (cc.text.encoding != TextEncoding::Gbk || cc.text.encoding_source != "config" || cc.text.font_source != "config" || cc.text.font_path != env_cfg + "/fonts/envdemo.otf") { std::cerr << "json must take precedence over env\n"; return 36; }
+        bool saw_enc_note = false, saw_font_note = false;
+        for (const auto& n : cc.notes) {
+            if (n.find("VGEMU_TEXT_ENCODING") != std::string::npos && n.find("takes precedence") != std::string::npos) saw_enc_note = true;
+            if (n.find("VGEMU_FONT_FILE") != std::string::npos && n.find("takes precedence") != std::string::npos) saw_font_note = true;
+        }
+        if (!saw_enc_note || !saw_font_note) { std::cerr << "expected precedence notes missing\n"; return 36; }
+
+        // 37: json 存在但未显式设置字段（{}）→ env 兜底生效（含绝对路径字体）
+        VgemuConfig ce;
+        GameConfigEnv e2;
+        e2.text_encoding = "GB18030";
+        e2.font_file = env_cfg + "/fonts/envdemo.otf";
+        if (!load_vgemu_config(env_empty, ce, &e2) || !ce.present || !ce.text.has_encoding || ce.text.encoding != TextEncoding::Gb18030 || ce.text.encoding_source != "env") { std::cerr << "env fallback with empty json failed\n"; return 37; }
+        if (!ce.text.has_font_file || ce.text.font_source != "env" || ce.text.font_path != env_cfg + "/fonts/envdemo.otf") { std::cerr << "absolute env font failed: " << ce.text.font_path << "\n"; return 37; }
+
+        // 38: 无效 env 值被忽略 + 记日志；自动检测仍工作（自定义 log sink 可接管）
+        VgemuConfig cb;
+        GameConfigEnv eb;
+        eb.text_encoding = "wat";
+        eb.font_file = "fonts/missing.otf";
+        game_config_set_log_sink([](const std::string&) {});
+        bool okb = load_vgemu_config(env_none, cb, &eb);
+        game_config_set_log_sink(nullptr);
+        if (!okb || !cb.valid || cb.text.has_encoding || cb.text.encoding_source != "auto" || cb.text.has_font_file || cb.text.font_source != "none") { std::cerr << "invalid env must be ignored\n"; return 38; }
+        int ignored_notes = 0;
+        for (const auto& n : cb.notes) if (n.find("ignored") != std::string::npos) ++ignored_notes;
+        if (ignored_notes < 2) { std::cerr << "invalid env notes missing\n"; return 38; }
+        if (!game_config_decode_text(cb, gbk_cn, sizeof(gbk_cn), s, &enc, &err) || s != "中文" || enc != TextEncoding::Gbk) { std::cerr << "auto must still work after invalid env\n"; return 38; }
+        // 非法字体 env：非字体文件 / 越界相对路径 / 不存在绝对路径 / 缺失相对路径 → 忽略（json {} 无优先字段，确保 env 真正被尝试）
+        const char* bad_fonts[] = {"vgemu_config.json", "../escape.otf", "/abs/nonexistent.otf", "fonts/nope.otf"};
+        for (const char* bf : bad_fonts) {
+            VgemuConfig bf_cfg;
+            GameConfigEnv bf_env;
+            bf_env.font_file = bf;
+            if (!load_vgemu_config(env_empty, bf_cfg, &bf_env) || bf_cfg.text.has_font_file || bf_cfg.text.font_source != "none") { std::cerr << "bad env font accepted: " << bf << "\n"; return 39; }
+        }
+        // 空/"auto" env 编码与空白字体 → 静默忽略（无 note）
+        VgemuConfig ca;
+        GameConfigEnv ea;
+        ea.text_encoding = "auto";
+        ea.font_file = "  ";
+        if (!load_vgemu_config(env_none, ca, &ea) || ca.text.has_encoding || ca.text.encoding_source != "auto" || ca.text.has_font_file || !ca.notes.empty()) { std::cerr << "auto/empty env should be ignored silently\n"; return 39; }
+
+        // 40: 进程环境通道（env==nullptr → 实时 getenv）：setenv → 生效；json 优先；unsetenv → 恢复 auto
+        set_process_env("VGEMU_TEXT_ENCODING", "CP932");
+        set_process_env("VGEMU_FONT_FILE", "fonts/envdemo.otf");
+        {
+            VgemuConfig cp;
+            if (!load_vgemu_config(env_none, cp) || cp.text.encoding != TextEncoding::Cp932 || cp.text.encoding_source != "env" || cp.text.font_path != env_none + "/fonts/envdemo.otf") { std::cerr << "process env channel failed\n"; return 40; }
+            VgemuConfig cpf;
+            if (!load_vgemu_config(env_cfg, cpf) || cpf.text.encoding != TextEncoding::Gbk || cpf.text.encoding_source != "config") { std::cerr << "json must beat process env\n"; return 40; }
+        }
+        set_process_env("VGEMU_TEXT_ENCODING", "");
+        set_process_env("VGEMU_FONT_FILE", "");
+        {
+            VgemuConfig cr;
+            if (!load_vgemu_config(env_none, cr) || cr.text.has_encoding || cr.text.encoding_source != "auto" || cr.text.has_font_file) { std::cerr << "unsetenv did not restore auto\n"; return 40; }
+        }
+    }
+
+    // ---- 41/42: 确定性模糊自检：合成 CHSPACK2 与合成 EVB 的变异体不得崩溃/越界（不宣称真实 ChihanaPacker 格式）----
+    size_t fuzz_chs_opened = 0, fuzz_chs_rejected = 0, fuzz_chs_reads = 0;
+    size_t fuzz_evb_opened = 0, fuzz_evb_rejected = 0, fuzz_evb_reads = 0;
+    {
+        std::vector<ChihanaPackBuildEntry> items(3);
+        items[0].name = "data/scenario/sample.ks"; items[0].view = ""; items[0].data.assign(64, 0x41);
+        items[1].name = "data/系统/中文名.tjs"; items[1].view = "AlwaysLoad"; items[1].data.assign(gbk_cn, gbk_cn + sizeof(gbk_cn));
+        items[2].name = "data/cg01.tlg"; items[2].view = "ImagesOptional"; items[2].data = {1, 2, 3, 4};
+        std::vector<uint8_t> base;
+        if (!chihanapack_build_synthetic(items, base, &err) || base.size() < 64) return 41;
+        const std::string fuzz_path = root + "/fuzz_chs.chs";
+        uint32_t rng = 0x12345678u;
+        auto next = [&rng]() { rng = rng * 1664525u + 1013904223u; return rng; };
+        for (int iter = 0; iter < 300; ++iter) {
+            std::vector<uint8_t> m = base;
+            int mode = iter % 5;
+            if (mode == 0 && !m.empty()) m[next() % m.size()] ^= (uint8_t)(1u << (next() % 8));
+            else if (mode == 1) m.resize(next() % (m.size() + 1));
+            else if (mode == 2 && m.size() > 64) m[64 + (next() % (m.size() - 64))] = (uint8_t)next();
+            else if (mode == 3) m[8 + (next() % 52)] = (uint8_t)next();  // 头字段
+            else if (m.size() > 40) m[32 + (next() % 8)] = (uint8_t)next();  // data_offset 附近
+            if (!write_file_utf8(fuzz_path, m.data(), m.size())) return 41;
+            ChihanaPackArchive f;
+            std::string fe;
+            if (f.open(fuzz_path, &fe)) {
+                ++fuzz_chs_opened;
+                std::vector<uint8_t> out;
+                for (size_t i = 0; i < f.size(); ++i) if (f.read(i, out, nullptr)) ++fuzz_chs_reads;
+            } else {
+                ++fuzz_chs_rejected;
+            }
+        }
+        if (fuzz_chs_opened + fuzz_chs_rejected != 300) return 41;
+
+        // 合成 EVB 变异（截断/翻转/改字段）同样不得崩溃
+        const std::vector<uint8_t> evb_base = build_synthetic_evb("hello.txt", "hello evb", "compressed.txt",
+            "The quick brown fox jumps over the lazy dog", std::vector<uint8_t>(ap, ap + sizeof(ap)));
+        const std::string evb_fuzz_path = root + "/fuzz_evb.chs";
+        rng = 0x9E3779B9u;
+        for (int iter = 0; iter < 300; ++iter) {
+            std::vector<uint8_t> m = evb_base;
+            int mode = iter % 5;
+            if (mode == 0 && !m.empty()) m[next() % m.size()] ^= (uint8_t)(1u << (next() % 8));
+            else if (mode == 1) m.resize(next() % (m.size() + 1));
+            else if (mode == 2 && m.size() > 79) m[79 + (next() % (m.size() - 79))] = (uint8_t)next();
+            else if (mode == 3) m[64 + (next() % 16)] = (uint8_t)next();
+            else if (m.size() > 40) m[4 + (next() % 12)] = (uint8_t)next();
+            if (!write_file_utf8(evb_fuzz_path, m.data(), m.size())) return 42;
+            EvbArchive f;
+            std::string fe;
+            if (f.open(evb_fuzz_path, &fe)) {
+                ++fuzz_evb_opened;
+                std::vector<uint8_t> out;
+                for (size_t i = 0; i < f.size(); ++i) if (f.read(i, out, nullptr)) ++fuzz_evb_reads;
+            } else {
+                ++fuzz_evb_rejected;
+            }
+        }
+        if (fuzz_evb_opened + fuzz_evb_rejected != 300) return 42;
+    }
+    std::cout << "FUZZ_CHS iterations=300 opened=" << fuzz_chs_opened << " rejected=" << fuzz_chs_rejected
+              << " reads_ok=" << fuzz_chs_reads << " (synthetic CHSPACK2; real ChihanaPacker format NOT verified)\n";
+    std::cout << "FUZZ_EVB iterations=300 opened=" << fuzz_evb_opened << " rejected=" << fuzz_evb_rejected
+              << " reads_ok=" << fuzz_evb_reads << " (synthetic EVB)\n";
+
     std::cout << "SELF_TEST=PASS\n" << overlay.audit_text();
     return 0;
 }
@@ -486,6 +679,8 @@ int run_main(int argc, char** argv) {
     std::string decode_file;
     bool read_all_winners = false;
     bool saw_layer = false;
+    std::vector<std::string> read_all_layers;
+    std::vector<std::string> enc_audit_layers;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--dir" && i + 3 < argc) {
@@ -586,6 +781,11 @@ int run_main(int argc, char** argv) {
             saw_layer = true;
         } else if (arg == "--read-all-winners") {
             read_all_winners = true;
+        } else if (arg == "--read-all-layers" && i + 1 < argc) {
+            for (auto& n : split_names(argv[++i])) read_all_layers.push_back(n);
+            read_all_winners = true;
+        } else if (arg == "--audit-encoding-layers" && i + 1 < argc) {
+            for (auto& n : split_names(argv[++i])) enc_audit_layers.push_back(n);
         } else if (arg == "--read" && i + 1 < argc) {
             reads.emplace_back(argv[++i]);
         } else if (arg == "--report" && i + 1 < argc) {
@@ -600,12 +800,18 @@ int run_main(int argc, char** argv) {
     // ---- 模式：--decode-file / --config（不构建 overlay 层）----
     if (!decode_file.empty() || !config_root.empty()) {
         vgemu::VgemuConfig cfg;
-        if (!config_root.empty()) {
-            std::string cerr_msg;
+        {
+            // 每次实时读取 vgemu_config.json + 进程环境 VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE（最低优先级）
             bool ok = vgemu::load_vgemu_config(config_root, cfg);
-            std::cout << "CONFIG path=" << cfg.path << " present=" << (cfg.present ? 1 : 0) << " valid=" << (cfg.valid ? 1 : 0)
-                      << " encoding=" << (cfg.text.has_encoding ? cfg.text.encoding_name : std::string("auto"))
-                      << " font_file=" << (cfg.text.has_font_file ? cfg.text.font_file : std::string()) << "\n";
+            if (!config_root.empty() || !cfg.notes.empty()) {
+                std::cout << "CONFIG path=" << cfg.path << " present=" << (cfg.present ? 1 : 0) << " valid=" << (cfg.valid ? 1 : 0)
+                          << " encoding=" << (cfg.text.has_encoding ? cfg.text.encoding_name : std::string("auto"))
+                          << " encoding_source=" << cfg.text.encoding_source
+                          << " font_file=" << (cfg.text.has_font_file ? cfg.text.font_file : std::string())
+                          << " font_source=" << cfg.text.font_source
+                          << " font_path=" << cfg.text.font_path << "\n";
+                for (const auto& note : cfg.notes) std::cout << "CONFIG_NOTE " << note << "\n";
+            }
             if (!ok || !cfg.valid) { std::cout << "CONFIG_ERROR " << cfg.error << "\n"; return 3; }
         }
         if (!decode_file.empty()) {
@@ -644,12 +850,14 @@ int run_main(int argc, char** argv) {
         else prefix << "READ_FAIL path=" << rel << " reason=" << err << "\n";
     }
     if (read_all_winners) {
-        size_t winners = 0, ok = 0, fail = 0;
+        size_t winners = 0, ok = 0, fail = 0, skipped = 0;
         uint64_t total = 0;
+        std::set<std::string> scope(read_all_layers.begin(), read_all_layers.end());
         auto before = overlay.audit();
         for (const auto& l : before) {
             for (const auto& e : l.detail) {
                 if (!e.winner) continue;
+                if (!scope.empty() && scope.count(l.name) == 0) { ++skipped; continue; }
                 ++winners;
                 std::vector<uint8_t> data;
                 std::string err;
@@ -662,7 +870,59 @@ int run_main(int argc, char** argv) {
                 }
             }
         }
+        if (!scope.empty()) prefix << "READ_ALL_SCOPE layers=" << join_names(read_all_layers) << " skipped_winners=" << skipped << "\n";
         prefix << "READ_ALL winners=" << winners << " ok=" << ok << " fail=" << fail << " bytes=" << total << "\n";
+    }
+    if (!enc_audit_layers.empty()) {
+        // 严格编码审计（仅指定层的 winners 中文本类扩展名条目）：读取并严格检测/解码，输出 ENC_AUDIT 行。
+        static const char* kTextExts[] = {"ks", "tjs", "txt", "csv", "ini", "asd", "lua", "json", "xml", "cfg", "toml", "s", "ams", "cnf", "ks.scn"};
+        auto is_text_ext = [](const std::string& path) {
+            size_t slash = path.find_last_of("/\\");
+            std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+            std::string low = name;
+            for (auto& c : low) c = (char)std::tolower((unsigned char)c);
+            size_t dot = low.rfind('.');
+            if (dot == std::string::npos || dot + 1 >= low.size()) return false;
+            std::string ext = low.substr(dot + 1);
+            for (const char* t : kTextExts) if (ext == t) return true;
+            if (low.size() >= 7 && low.compare(low.size() - 7, 7, ".ks.scn") == 0) return true;
+            return false;
+        };
+        std::set<std::string> scope(enc_audit_layers.begin(), enc_audit_layers.end());
+        auto before = overlay.audit();
+        for (const auto& l : before) {
+            if (scope.count(l.name) == 0) continue;
+            std::map<std::string, std::pair<size_t, uint64_t>> tally;  // encoding -> files, bytes
+            size_t text_files = 0, read_fails = 0, non_text = 0;
+            for (const auto& e : l.detail) {
+                if (!e.winner) continue;
+                if (!is_text_ext(e.path)) { ++non_text; continue; }
+                std::vector<uint8_t> data;
+                std::string err;
+                if (!overlay.read_file(e.path, data, nullptr, &err)) {
+                    ++read_fails;
+                    prefix << "ENC_AUDIT_READ_FAIL layer=" << l.name << " path=" << e.path << " reason=" << err << "\n";
+                    continue;
+                }
+                vgemu::TextEncoding te = vgemu::detect_text_encoding_strict(data.data(), data.size(), vgemu::TextEncoding::Unknown, nullptr);
+                std::string decoded;
+                bool text = te != vgemu::TextEncoding::Unknown && vgemu::decode_text_strict(data.data(), data.size(), te, decoded, nullptr);
+                if (text) {
+                    for (unsigned char c : decoded) {
+                        if (c < 0x20 && c != '\n' && c != '\r' && c != '\t' && c != '\f' && c != '\b') { text = false; break; }
+                    }
+                }
+                std::string key = text ? vgemu::text_encoding_name(te) : "binary-or-unknown";
+                tally[key].first += 1;
+                tally[key].second += data.size();
+                if (text) ++text_files;
+            }
+            for (const auto& kv : tally)
+                prefix << "ENC_AUDIT layer=" << l.name << " encoding=" << kv.first << " files=" << kv.second.first
+                       << " bytes=" << kv.second.second << "\n";
+            prefix << "ENC_AUDIT_TOTAL layer=" << l.name << " text_files=" << text_files << " non_text_skipped=" << non_text
+                   << " read_fails=" << read_fails << " winners=" << l.detail.size() << "\n";
+        }
     }
     std::string report = prefix.str() + overlay.audit_text();
     if (!text_report_path.empty()) {

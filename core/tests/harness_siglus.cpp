@@ -412,7 +412,7 @@ int main(int argc, char** argv) {
     int max_msgs = 40;
     int select_index = 0, saveload_at = -1, title_wait = 0;
     std::string saveload_path;
-    std::string title_test, movie_test;
+    std::string title_test, movie_test, scene_test, sfx_test;
     int movie_frames = 90;
     bool g01_selftest = false;
     std::vector<Shot> shots;
@@ -436,6 +436,8 @@ int main(int argc, char** argv) {
         else if (a.rfind("--title-test=", 0) == 0) title_test = a.substr(13);
         else if (a.rfind("--movie=", 0) == 0) movie_test = a.substr(8);
         else if (a.rfind("--movie-frames=", 0) == 0) movie_frames = std::atoi(a.substr(15).c_str());
+        else if (a.rfind("--start-scene=", 0) == 0) scene_test = a.substr(14);
+        else if (a.rfind("--sfx-test=", 0) == 0) sfx_test = a.substr(11);
         else if (a == "--g01-selftest") g01_selftest = true;
         else if (a == "--no-auto") auto_on = false;
         else if (a == "--no-tw") tw_off = true;
@@ -539,6 +541,60 @@ int main(int argc, char** argv) {
                     changes, fr.width, fr.height);
         return okp && changes > 0 ? 0 : 6;
     }
+    // ---- 专项自测：直接进入指定场景（真实字节码；观察 _00bgv/NWA/SE/电影等触发）----
+    if (!scene_test.empty()) {
+        Frame fr; AudioChunk au;
+        bool ok = engine.start_scene_direct(scene_test);
+        std::printf("scene_test: start [%s] ok=%d scene=%s\n", scene_test.c_str(), ok ? 1 : 0, engine.current_scene_name().c_str());
+        if (!ok) return 6;
+        if (tw_off) engine.set_typewriter(false);
+        engine.set_auto_click(true);
+        int texts = 0; std::string last_full;
+        int nframes = frames >= 0 ? frames : movie_frames;
+        for (int f = 0; f < nframes; ++f) {
+            if (!engine.step(fr, au)) break;
+            std::string full = engine.current_full_text();
+            if (!full.empty() && full != last_full) {
+                last_full = full; ++texts;
+                if (texts <= 6) std::printf("text %03d f=%d scene=%s text=[%s]\n", texts, f, engine.current_scene_name().c_str(), flat(full).c_str());
+            }
+            if (full.empty()) last_full.clear();
+            if (f == 10) write_png(out + "/scene_early.png", fr);
+        }
+        write_png(out + "/scene_final.png", fr);
+        std::printf("scene_test: summary scene=%s frames=%d texts=%d koe=%d se=%d pcm=%d nwa_decodes=%d koe_frames=%llu mixed_voice_samples=%llu voice_peak=%d mixed_sfx_samples=%llu sfx_peak=%d clipped=%llu exited=%d error=[%s]\n",
+                    engine.current_scene_name().c_str(), nframes, texts, engine.koe_event_count(), engine.se_event_count(), engine.pcm_event_count(),
+                    engine.nwa_decode_count(), (unsigned long long)engine.koe_decoded_frames(), (unsigned long long)engine.mix_voice_samples(),
+                    int(engine.mix_voice_peak()), (unsigned long long)engine.mix_sfx_samples(), int(engine.mix_sfx_peak()),
+                    (unsigned long long)engine.mix_clipped_samples(), engine.exited() ? 1 : 0, engine.last_error().c_str());
+        auto ov = engine.patch_overlay_files();
+        std::printf("patch: overlay_hits=%zu face=%s\n", ov.size(), engine.current_font_face().c_str());
+        for (const auto& l : ov) std::printf("patch_overlay: %s\n", l.c_str());
+        return 0;
+    }
+    // ---- 专项自测：按资源名播放 wav/ 下 SE（含 .nwa 解码；用于验证 NWA 真实文件解码/混音）----
+    if (!sfx_test.empty()) {
+        Frame fr; AudioChunk au;
+        size_t pos = 0;
+        int played = 0;
+        while (pos <= sfx_test.size()) {
+            size_t c = sfx_test.find(',', pos);
+            std::string nm = sfx_test.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+            if (!nm.empty()) {
+                bool ok = engine.play_sfx_by_name(nm);
+                std::printf("sfx_test: play [%s] ok=%d\n", nm.c_str(), ok ? 1 : 0);
+                if (ok) ++played;
+            }
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
+        int nframes = frames >= 0 ? frames : 20;
+        for (int f = 0; f < nframes; ++f) engine.step(fr, au);
+        std::printf("sfx_test: played=%d frames=%d nwa_decodes=%d se_events=%d mixed_sfx_samples=%llu sfx_peak=%d clipped=%llu\n",
+                    played, nframes, engine.nwa_decode_count(), engine.se_event_count(), (unsigned long long)engine.mix_sfx_samples(),
+                    int(engine.mix_sfx_peak()), (unsigned long long)engine.mix_clipped_samples());
+        return played > 0 ? 0 : 6;
+    }
     int rc = 6;
     if (frames >= 0) rc = run_frames(engine, out, frames, auto_on, tw_off, shots, max_msgs, select_index, saveload_at, saveload_path, title_wait);
     else rc = run_legacy(engine, out, max_confirms, shots);
@@ -573,6 +629,11 @@ int main(int argc, char** argv) {
         } else {
             std::printf("patch_evb: none\n");
         }
+        std::printf("audio_events: koe=%d se=%d pcm=%d nwa_decodes=%d koe_frames=%llu mixed_voice_samples=%llu voice_peak=%d mixed_sfx_samples=%llu sfx_peak=%d clipped=%llu current_voice=[%s]\n",
+                    engine.koe_event_count(), engine.se_event_count(), engine.pcm_event_count(), engine.nwa_decode_count(),
+                    (unsigned long long)engine.koe_decoded_frames(), (unsigned long long)engine.mix_voice_samples(),
+                    int(engine.mix_voice_peak()), (unsigned long long)engine.mix_sfx_samples(), int(engine.mix_sfx_peak()),
+                    (unsigned long long)engine.mix_clipped_samples(), engine.current_voice().c_str());
     }
     return rc;
 }

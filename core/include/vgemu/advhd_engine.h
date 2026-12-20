@@ -94,7 +94,14 @@ struct AdvhdProgram {
     std::vector<uint8_t> code;   // ROR2-decoded script bytes
     std::vector<AdvhdInstruction> ins;
     std::map<uint32_t, size_t> by_pc;
-    uint32_t trailer = 0;        // first dword of the 8-byte WS2 trailer
+    uint32_t trailer = 0;        // first dword of the 8-byte WS2 trailer (ROR2 of raw tail count)
+    uint32_t raw_tail_messages = 0;   // raw plaintext tail: 0x14 count
+    uint32_t raw_tail_choices = 0;    // raw plaintext tail: sum of 0x0F choice entries
+    int slot_count = 0;               // text slots in playback order = 0x14 count + sum(0x0F entries)
+    std::vector<int> ins_slot;        // per instruction: first lng slot index, or -1
+    bool has_lng = false;             // zh-CN .lng companion loaded and length-matched
+    uint8_t lng_key = 0;              // XOR key detected for the companion .lng
+    std::vector<std::string> lng_texts;  // decoded UTF-8 texts, slot order (0x14 / 0x0F entries)
     bool ok = false;
     std::string error;
 };
@@ -128,17 +135,27 @@ bool advhd_pna_parse(const uint8_t* data, size_t size, AdvhdPna& out, std::strin
 // ---------------------------------------------------------------------------
 // zh-CN language pack: .lng (translated scenario text container)
 // ---------------------------------------------------------------------------
+// AdvHD LNG text container (format facts from GalRev docs, no code copied):
+//   u32 count; u16 length[count] (byte length incl. trailing UTF-16 NUL pair);
+//   count UTF-16LE strings back-to-back; every payload byte XOR-ed with a
+//   per-game single-byte key (0xE4 for Nightmare x Sisters, found by scan).
 struct AdvhdLng {
     bool ok = false;
-    uint32_t header = 0;                     // equals the WS2 trailer dword
-    std::vector<uint16_t> keys;              // per-message header words
-    size_t payload_offset = 0;
-    std::vector<std::vector<uint16_t>> messages;  // 16-bit text codes, "%K%P" suffix stripped
-    size_t code_units = 0;
+    uint32_t count = 0;
+    std::vector<uint16_t> lengths;     // byte lengths incl. 2-byte NUL terminator
+    uint8_t xor_key = 0;
+    std::vector<std::string> texts;    // decoded UTF-8, NUL removed; size == count
+    size_t payload_bytes = 0;
     std::string error;
 };
 
 bool advhd_lng_parse(const uint8_t* raw, size_t size, AdvhdLng& out, std::string* err = nullptr);
+
+// PTF font container (Fonts.arc): [u32 unpacked size][LZSS stream]; the
+// unpacked bytes are XOR-ed with the same per-game key -> OpenType/TrueType.
+bool advhd_ptf_decode(const uint8_t* raw, size_t size, uint8_t xor_key, std::vector<uint8_t>& font_out,
+                      uint32_t* declared_size = nullptr, std::string* err = nullptr);
+std::string advhd_sfnt_family_name(const uint8_t* font, size_t size);
 
 // ---------------------------------------------------------------------------
 // Engine
@@ -168,6 +185,12 @@ struct AdvhdStats {
     int lng_files = 0;
     int lng_parsed = 0;
     int lng_messages_total = 0;
+    int lng_xor_key = 0;
+    int lng_loaded_scenes = 0;
+    int lng_applied = 0;
+    int lng_applied_choices = 0;
+    int ptf_decoded = 0;
+    int ptf_font_bytes = 0;
     int ptf_bytes = 0;
     int width = 1280;
     int height = 720;
@@ -220,6 +243,9 @@ public:
     void debug_set_auto_click(int frames) { auto_click_frames_ = frames; }
     void debug_dump_overlay_audit(const std::string& dir) const;  // writes audit.txt/.json
     bool debug_patch_report(std::string& out) const;              // text report
+    bool debug_decode_ptf(std::vector<uint8_t>& font_out, std::string* info = nullptr) const;  // decoded zh-CN font
+    bool debug_save_state(const std::string& path);   // VGEmu-owned VGADV1 snapshot at a text wait
+    bool debug_load_state(const std::string& path);
 
 private:
     enum class WaitKind { None, Until, Text, Select, Attention };
@@ -321,7 +347,7 @@ private:
     bool flag(int16_t index) const;
 
     // messages / choices
-    void show_message(int32_t id, const std::string& raw_cp932);
+    void show_message(int32_t id, const std::string& raw, bool already_utf8);
     void show_speaker(const std::string& raw_cp932);
     void close_message();
     std::string clean_message_text(const std::string& raw_utf8) const;
@@ -366,6 +392,9 @@ private:
     std::map<std::string, std::string> name_table_;  // raw key -> raw value
     std::string ptf_info_;
     std::string lng_report_;
+    uint8_t lng_key_ = 0;
+    bool lng_key_known_ = false;
+    std::string ptf_family_;
 
     // VM state
     Phase phase_ = Phase::None;

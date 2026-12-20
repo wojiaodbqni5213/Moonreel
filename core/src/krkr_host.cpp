@@ -587,7 +587,7 @@ struct TjsPreprocEval {
         double v = bor() != 0 ? 1 : 0;
         for (;;) {
             ws();
-            if (s.compare(p, 2, "&&") == 0) { ++p; bool r = bor() != 0; v = (v != 0 && r) ? 1 : 0; }
+            if (s.compare(p, 2, "&&") == 0) { p += 2; bool r = bor() != 0; v = (v != 0 && r) ? 1 : 0; }
             else break;
         }
         return v;
@@ -596,7 +596,7 @@ struct TjsPreprocEval {
         double v = land() != 0 ? 1 : 0;
         for (;;) {
             ws();
-            if (s.compare(p, 2, "||") == 0) { ++p; bool r = land() != 0; v = (v != 0 || r) ? 1 : 0; }
+            if (s.compare(p, 2, "||") == 0) { p += 2; bool r = land() != 0; v = (v != 0 || r) ? 1 : 0; }
             else break;
         }
         return v;
@@ -764,6 +764,11 @@ std::string krkr_preprocess_tjs(const std::string& src, std::map<std::string, do
             if (name == "if") {
                 bool par = active();
                 bool c = par && eval(paren_inner(rest));
+                if (std::getenv("VG_TRACE_PREPROC"))
+                    std::fprintf(stderr, "[preproc] if (%s) par=%d -> %d vars(TRIAL=%g TRIAL2=%g)\n",
+                                 paren_inner(rest).c_str(), (int)par, (int)c,
+                                 vars.count("__TRIAL__") ? vars["__TRIAL__"] : -999.0,
+                                 vars.count("__TRIAL2__") ? vars["__TRIAL2__"] : -999.0);
                 st.push_back(Frame{par, c, c});
                 handled = true;
             } else if (name == "elsif" || name == "elif") {
@@ -809,6 +814,8 @@ std::string krkr_preprocess_tjs(const std::string& src, std::map<std::string, do
                     } else if (!lhs.empty()) {
                         vars[lhs] = 1;
                     }
+                    if (std::getenv("VG_TRACE_PREPROC"))
+                        std::fprintf(stderr, "[preproc] set (%s) -> %g\n", inner.c_str(), vars.count(lhs) ? vars[lhs] : -999.0);
                 }
                 handled = true;
             }
@@ -852,6 +859,85 @@ std::string krkr_preprocess_tjs(const std::string& src, std::map<std::string, do
 
 void KrkrHost::set_pack_cipher(size_t idx, KrkrPackCipher cipher) {
     if (idx < mounts_.size()) mounts_[idx].cipher = std::move(cipher);
+}
+
+// ============================================================ EVB（Enigma Virtual Box）只读补丁层
+
+namespace {
+std::string evb_norm_key(const std::string& raw) {
+    std::string n = norm_slashes(raw);
+    while (!n.empty() && n[0] == '/') n.erase(0, 1);
+    while (n.size() >= 2 && n[0] == '.' && n[1] == '/') n.erase(0, 2);
+    return to_lower(n);
+}
+}  // namespace
+
+bool KrkrHost::add_evb_patch(const std::string& path, const std::string& rel, std::string* err) {
+    std::shared_ptr<EvbArchive> arc = evb_open_shared(path, err);
+    if (!arc) return false;
+    if (arc->size() == 0) {
+        if (err) *err = "EVB container has no file entries";
+        return false;
+    }
+    EvbMount m;
+    m.rel = rel;
+    m.arc = arc;
+    m.entry_reads.assign(arc->size(), 0);
+    const size_t mi = evb_mounts_.size();
+    for (size_t i = 0; i < arc->size(); ++i) {
+        std::string n = norm_slashes(arc->entries()[i].name);
+        if (n.empty()) continue;
+        evb_index_[evb_norm_key(n)] = {mi, i};
+        // EVB 外部补丁把游戏根目录放在 "data/" 虚拟文件夹；data.xp3 内条目无该前缀。
+        if (n.size() > 5 && evb_norm_key(n.substr(0, 5)) == "data/") {
+            std::string inner = n.substr(5);
+            if (!inner.empty()) evb_index_[evb_norm_key(inner)] = {mi, i};
+        }
+    }
+    evb_mounts_.push_back(std::move(m));
+    return true;
+}
+
+size_t KrkrHost::evb_entry_count() const {
+    size_t n = 0;
+    for (const auto& m : evb_mounts_) n += m.entry_reads.size();
+    return n;
+}
+
+bool KrkrHost::evb_lookup(const std::string& name, size_t* mi, size_t* ei) const {
+    if (evb_index_.empty() || name.empty()) return false;
+    std::string k = evb_norm_key(name);
+    auto it = evb_index_.find(k);
+    if (it == evb_index_.end() && k.rfind("data/", 0) != 0) it = evb_index_.find("data/" + k);
+    if (it == evb_index_.end()) return false;
+    if (mi) *mi = it->second.first;
+    if (ei) *ei = it->second.second;
+    return true;
+}
+
+bool KrkrHost::read_evb_entry(size_t mi, size_t ei, std::vector<uint8_t>& out) {
+    if (mi >= evb_mounts_.size() || ei >= evb_mounts_[mi].arc->size()) return false;
+    std::string err;
+    if (!evb_mounts_[mi].arc->read(ei, out, &err)) return false;
+    auto& m = evb_mounts_[mi];
+    if (m.entry_reads[ei]++ == 0) ++m.hit_entries;
+    ++m.hits;
+    return true;
+}
+
+std::string KrkrHost::evb_audit_text() const {
+    if (evb_mounts_.empty()) return {};
+    std::string out = "EVB overlay audit (read-only patch container layer, highest priority)\n";
+    for (const auto& m : evb_mounts_) {
+        out += "Layer evb:" + m.rel + " entries=" + std::to_string(m.entry_reads.size()) +
+               " hit_entries=" + std::to_string(m.hit_entries) + " reads=" + std::to_string(m.hits) +
+               " unused=" + std::to_string(m.entry_reads.size() - m.hit_entries) + "\n";
+        for (size_t i = 0; i < m.entry_reads.size(); ++i) {
+            if (m.entry_reads[i])
+                out += "  read " + m.arc->entries()[i].name + " x" + std::to_string(m.entry_reads[i]) + "\n";
+        }
+    }
+    return out;
 }
 
 bool KrkrHost::decrypt_pack_entry(KrkrPackCipher& cipher, const Xp3Entry& entry, std::vector<uint8_t>& data) {
@@ -953,6 +1039,19 @@ static std::vector<std::string> storage_candidates(const std::string& inner) {
 bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
     std::string arc, inner;
     bool has_arc = false;
+    // EVB 补丁容器为最高优先级存储层（只读）；同时支持绝对路径（System.exePath + 相对名）映射到容器内路径。
+    auto try_evb = [&](const std::string& nm) -> bool {
+        if (evb_index_.empty() || nm.empty()) return false;
+        size_t mi = 0, ei = 0;
+        if (evb_lookup(nm, &mi, &ei) && read_evb_entry(mi, ei, out)) return true;
+        std::string nn = norm_slashes(nm);
+        std::string rp = norm_slashes(root_) + "/";
+        if (nn.size() > rp.size() && to_lower(nn.substr(0, rp.size())) == to_lower(rp)) {
+            if (evb_lookup(nn.substr(rp.size()), &mi, &ei) && read_evb_entry(mi, ei, out)) return true;
+        }
+        return false;
+    };
+    if (!raw.empty() && try_evb(raw)) return true;
     // 绝对路径（System.exePath + 文件名 / 松散插件或脚本）：直接按真实文件读取。
     if (!raw.empty() && (raw[0] == '/' || raw.find('>') == std::string::npos) &&
         (raw[0] == '/' || (raw.size() > 2 && raw[1] == ':'))) {
@@ -964,6 +1063,7 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
     if (has_arc) {
         std::string abase = basename_of(arc);
         for (const auto& cand_inner : storage_candidates(inner)) {
+            if (try_evb(cand_inner)) return true;
             for (auto it = mounts_.rbegin(); it != mounts_.rend(); ++it) {
                 if (to_lower(basename_of(it->rel)) == to_lower(abase)) {
                     int idx = it->arc->find(cand_inner);
@@ -977,6 +1077,7 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
     // Exact storage names (including root-level localization patches) take precedence
     // over fallback autoPath directories.
     for (const auto& ci : cands) {
+        if (try_evb(ci)) return true;
         std::string lp = resolve_loose(ci);
         if (!lp.empty() && read_file_utf8(lp, out)) return true;
         for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
@@ -993,6 +1094,7 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
         if (!prefix.empty() && prefix.back() != '/') prefix += '/';
         for (const auto& ci : cands) {
             std::string cand = prefix + ci;
+            if (try_evb(cand)) return true;
             if (ahas) {
                 std::string abase = basename_of(aarc);
                 for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
@@ -1015,6 +1117,17 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
 }
 
 bool KrkrHost::storage_exists(const std::string& name) {
+    auto evb_exists = [&](const std::string& nm) -> bool {
+        if (evb_index_.empty() || nm.empty()) return false;
+        size_t mi = 0, ei = 0;
+        if (evb_lookup(nm, &mi, &ei)) return true;
+        std::string nn = norm_slashes(nm);
+        std::string rp = norm_slashes(root_) + "/";
+        if (nn.size() > rp.size() && to_lower(nn.substr(0, rp.size())) == to_lower(rp))
+            return evb_lookup(nn.substr(rp.size()), &mi, &ei);
+        return false;
+    };
+    if (!name.empty() && evb_exists(name)) return true;
     if (!name.empty() && name.find('>') == std::string::npos && (name[0] == '/' || (name.size() > 2 && name[1] == ':'))) {
         uint64_t sz = 0;
         if (file_size_utf8(norm_slashes(name), sz)) return true;
@@ -1025,6 +1138,7 @@ bool KrkrHost::storage_exists(const std::string& name) {
     if (has_arc) {
         std::string abase = basename_of(arc);
         for (const auto& ci : storage_candidates(inner)) {
+            if (evb_exists(ci)) return true;
             for (auto it = mounts_.rbegin(); it != mounts_.rend(); ++it) {
                 if (to_lower(basename_of(it->rel)) == to_lower(abase)) {
                     if (it->arc->find(ci) >= 0) return true;
@@ -1035,6 +1149,7 @@ bool KrkrHost::storage_exists(const std::string& name) {
     }
     auto cands = storage_candidates(inner);
     for (const auto& ci : cands) {
+        if (evb_exists(ci)) return true;
         if (!resolve_loose(ci).empty()) return true;
         for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit)
             if (mit->arc->find(ci) >= 0) return true;
@@ -1047,6 +1162,7 @@ bool KrkrHost::storage_exists(const std::string& name) {
         if (!prefix.empty() && prefix.back() != '/') prefix += '/';
         for (const auto& ci : cands) {
             std::string cand = prefix + ci;
+            if (evb_exists(cand)) return true;
             if (ahas) {
                 std::string abase = basename_of(aarc);
                 for (auto mit = mounts_.rbegin(); mit != mounts_.rend(); ++mit) {
@@ -1488,6 +1604,25 @@ void KrkrHost::register_natives() {
     });
     vm_.define_native_method(sys_obj, "removeContinuousHandler", [](Vm& v, const Value&, std::vector<Value>& a) {
         auto* h = host_of(v);
+        if (!a.empty() && a[0].isObj() && a[0].o->func) {
+            // 每次读取方法名都会生成新的 bound Function 拷贝（body 等容器被复制），因此按
+            // (name, 闭包, 所属类, bound_this, 首语句地址) 判定同一方法，而不是比较 Function 对象指针。
+            const auto& want = a[0].o->func;
+            auto same = [](const std::shared_ptr<tjs2::Function>& x, const std::shared_ptr<tjs2::Function>& y) {
+                if (!x || !y) return false;
+                if (x->bound_this != y->bound_this || x->closure != y->closure) return false;
+                if (x->owner_class != y->owner_class || x->name != y->name) return false;
+                if (x->body.size() != y->body.size()) return false;
+                if (!x->body.empty() && x->body.front().get() != y->body.front().get()) return false;
+                return true;
+            };
+            auto& vec = h->continuous_handlers_;
+            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const Value& x) {
+                if (!(x.isObj() && x.o->func)) return false;
+                return same(x.o->func, want);
+            }), vec.end());
+            return Value::void_();
+        }
         int id = a.empty() ? 0 : (int)a[0].asInt();
         (void)id;
         return Value::void_();

@@ -409,6 +409,24 @@ static int cmd_info(const std::string& dir) {
     return 0;
 }
 
+static int cmd_strs(const std::string& dir, int start, int count) {
+    Ain a;
+    std::string name, enc, err;
+    if (!load_ain_from_dir(dir, a, name, enc, &err)) {
+        std::printf("strs: %s\n", err.c_str());
+        return 1;
+    }
+    for (int k = start; k < start + count && k < (int)a.strings.size(); k++) {
+        if (k < 0) continue;
+        std::string u = sys4_to_utf8(a.strings[(size_t)k], enc);
+        std::string low = u;
+        for (char& c : low) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if (low.size() > 120) low = low.substr(0, 120) + "...";
+        std::printf("[%d] %s\n", k, low.c_str());
+    }
+    return 0;
+}
+
 static int cmd_list(const std::string& dir, const std::string& substr) {
     ArchiveSet ars;
     std::string serr;
@@ -601,6 +619,7 @@ int main(int argc, char** argv) {
     if (cmd == "structs") return cmd_structs(dir, argc > 3 ? argv[3] : "");
     if (cmd == "globals") return cmd_globals(dir, argc > 3 ? argv[3] : "");
     if (cmd == "funcs") return cmd_funcs(dir, argc > 3 ? argv[3] : "");
+    if (cmd == "strs") return cmd_strs(dir, argc > 3 ? std::atoi(argv[3]) : 0, argc > 4 ? std::atoi(argv[4]) : 20);
     if (cmd == "list") return cmd_list(dir, argc > 3 ? argv[3] : "");
     if (cmd == "extract") {
         if (argc < 5) return 1;

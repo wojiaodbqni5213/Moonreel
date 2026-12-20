@@ -28,9 +28,10 @@ enum VGSettingsKey {
     static let lastPlayedRoot = "vgemu.library.lastPlayedRoot"
     static let lastPlayedAt = "vgemu.library.lastPlayedAt"
     static let favoritePrefix = "vgemu.library.favorite."
-    // 每游戏外置辅助（仅记录偏好，默认跟随游戏；不覆盖游戏内编码/字体设置）
+    // 每游戏外置辅助（默认跟随游戏；启动前 env / 字形回退兜底，不覆盖游戏内编码/字体设置）
     static let gameEncodingPrefix = "vgemu.game.textEncoding."
     static let gameFontPrefix = "vgemu.game.fontAssist."
+    static let gameFontFilePrefix = "vgemu.game.fontFile."
 }
 
 /// 外置文字速度（仅用于外置自动推进辅助的点击节奏）
@@ -159,7 +160,7 @@ enum VGGlyphSmoothing: Int, CaseIterable, Identifiable {
     }
 }
 
-/// 每游戏文本编码外置辅助（默认跟随游戏；当前仅记录偏好，供后续 core 接入）
+/// 每游戏文本编码外置辅助（默认跟随游戏；启动前经 VGEMU_TEXT_ENCODING 作为最低优先级兜底）
 enum VGTextEncodingAssist: Int, CaseIterable, Identifiable, Hashable {
     case followGame = 0
     case utf8 = 1
@@ -193,15 +194,27 @@ enum VGTextEncodingAssist: Int, CaseIterable, Identifiable, Hashable {
         }
     }
 
+    /// 启动前写入 VGEMU_TEXT_ENCODING 的规范编码名；跟随游戏返回 nil（unset）
+    var envValue: String? {
+        switch self {
+        case .followGame: return nil
+        case .utf8: return "UTF-8"
+        case .gbk: return "GBK"
+        case .cp932: return "CP932"
+        case .big5: return "BIG5"
+        case .utf16le: return "UTF-16LE"
+        }
+    }
+
     var detail: String {
         if self == .followGame {
             return "由引擎按游戏自身规则自动检测编码，外置辅助不干预。"
         }
-        return "已记录为外置偏好；当前版本仅用于诊断记录，引擎自动检测与游戏内编码设置仍然优先。"
+        return "启动前经 VGEMU_TEXT_ENCODING 交给核心作为外置兜底；游戏内/配置显式编码（vgemu_config.json）始终优先，未接入该通道的引擎仅保留记录。"
     }
 }
 
-/// 每游戏字体外置辅助（默认跟随游戏；当前仅记录偏好，供后续 core 接入）
+/// 每游戏字体外置辅助（默认跟随游戏；作为 iOS 字形回退映射，游戏内显式字体仍优先）
 enum VGFontAssist: Int, CaseIterable, Identifiable, Hashable {
     case followGame = 0
     case followGlobal = 1
@@ -234,20 +247,134 @@ enum VGFontAssist: Int, CaseIterable, Identifiable, Hashable {
     var detail: String {
         switch self {
         case .followGame:
-            return "不干预字形，使用游戏自身指定或默认的字体。"
+            return "不设置单游戏覆盖：使用游戏自身指定或默认字体；全局字体方案若已启用则作为外置回退。"
         case .followGlobal:
-            return "参考「设置 → 字体 → 字体方案」的外置辅助；游戏内显式字体仍优先。"
+            return "跟随「设置 → 字体 → 字体方案」的全局外置回退；游戏内显式字体仍优先。"
         case .msGothic:
-            return "记录为日文黑体辅助偏好；当前版本仅用于诊断记录，不覆盖游戏内字体。"
+            return "作为 iOS 字形回退映射为日文黑体；游戏内显式字体仍优先，不修改游戏文件。"
         case .msMincho:
-            return "记录为日文明朝辅助偏好；当前版本仅用于诊断记录，不覆盖游戏内字体。"
+            return "作为 iOS 字形回退映射为日文明朝；游戏内显式字体仍优先，不修改游戏文件。"
         case .chinese:
-            return "记录为中文映射辅助偏好；当前版本仅用于诊断记录，不覆盖游戏内字体。"
+            return "作为 iOS 字形回退映射为中文字体；游戏内显式字体仍优先，不修改游戏文件。"
         }
     }
 }
 
-/// 每游戏外置辅助的持久化（UserDefaults）与日志记录
+/// 启动前外置辅助应用结果（供日志与诊断）
+struct VGAssistApplyInfo {
+    let encoding: VGTextEncodingAssist
+    let font: VGFontAssist
+    let encodingEnv: String?
+    let fontFilePath: String?
+    let envSetCount: Int
+}
+
+struct VGFontImportOutcome {
+    let path: String?
+    let error: String?
+}
+
+/// 外置字体文件存储：复制到 App 文档目录 FontAssist/，不写入游戏目录；供 VGEMU_FONT_FILE 兜底使用
+enum VGFontFileStore {
+    static let maxBytes = 32 * 1024 * 1024
+
+    private static var fontDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("FontAssist", isDirectory: true)
+    }
+
+    private static func fnv1a(_ text: String) -> String {
+        var value: UInt64 = 0xcbf29ce484222325
+        for byte in text.utf8 {
+            value ^= UInt64(byte)
+            value = value &* 0x100000001b3
+        }
+        return String(value, radix: 16)
+    }
+
+    /// 校验字体文件：普通文件、1 B..32 MiB、TTF/OTF/TTC/true/typ1 魔数（与 core game_config 一致）
+    static func isValidFontFile(path: String) -> Bool {
+        return isValidFontFile(url: URL(fileURLWithPath: path))
+    }
+
+    static func isValidFontFile(url: URL) -> Bool {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { return false }
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size >= 1, size <= maxBytes else { return false }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let head = handle.readData(ofLength: 4)
+        guard head.count == 4 else { return false }
+        let bytes = [UInt8](head)
+        if bytes == [0x00, 0x01, 0x00, 0x00] { return true } // TTF
+        if bytes == [0x4F, 0x54, 0x54, 0x4F] { return true } // OTTO
+        if bytes == [0x74, 0x74, 0x63, 0x66] { return true } // ttcf
+        if bytes == [0x74, 0x72, 0x75, 0x65] { return true } // true
+        if bytes == [0x74, 0x79, 0x70, 0x31] { return true } // typ1
+        return false
+    }
+
+    static func displayName(forPath path: String?) -> String {
+        guard let path, !path.isEmpty else { return "none" }
+        let last = URL(fileURLWithPath: path).lastPathComponent
+        if let dash = last.firstIndex(of: "-") {
+            let stripped = String(last[last.index(after: dash)...])
+            if !stripped.isEmpty { return stripped }
+        }
+        return last
+    }
+
+    /// 仅允许删除 App 自己 FontAssist 目录中的文件
+    static func removeFile(at path: String?) {
+        guard let path, !path.isEmpty else { return }
+        let fm = FileManager.default
+        let dirPath = fontDirectory.standardizedFileURL.path
+        let prefix = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
+        let target = URL(fileURLWithPath: path).standardizedFileURL
+        guard target.path.hasPrefix(prefix) else { return }
+        try? fm.removeItem(at: target)
+    }
+
+    /// 选择并复制字体文件到 App 文档目录（不写游戏根目录）
+    static func importFont(from source: URL, forRoot root: String) -> VGFontImportOutcome {
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        guard isValidFontFile(url: source) else {
+            return VGFontImportOutcome(path: nil, error: "不是受支持的字体文件（需 TTF / OTF / TTC，1 字节至 32 MB）")
+        }
+        let fm = FileManager.default
+        let dir = fontDirectory
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            return VGFontImportOutcome(path: nil, error: "无法创建字体目录：" + ChineseError.map(error))
+        }
+        let rawName = source.lastPathComponent
+        let pieces = rawName.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let joined = pieces.isEmpty ? "font" : pieces.joined(separator: "_")
+        let safeName = String(joined.prefix(80))
+        let dest = dir.appendingPathComponent(fnv1a(root) + "-" + safeName)
+        if source.standardizedFileURL.path == dest.standardizedFileURL.path {
+            return VGFontImportOutcome(path: dest.path, error: nil)
+        }
+        do {
+            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+            try fm.copyItem(at: source, to: dest)
+        } catch {
+            return VGFontImportOutcome(path: nil, error: "复制字体文件失败：" + ChineseError.map(error))
+        }
+        guard isValidFontFile(path: dest.path) else {
+            try? fm.removeItem(at: dest)
+            return VGFontImportOutcome(path: nil, error: "复制后的字体文件校验失败")
+        }
+        return VGFontImportOutcome(path: dest.path, error: nil)
+    }
+}
+
+/// 每游戏外置辅助的持久化（UserDefaults）、启动前环境变量通道与日志记录
 enum VGPerGameAssist {
     private static var defaults: UserDefaults { UserDefaults.standard }
 
@@ -281,19 +408,86 @@ enum VGPerGameAssist {
         }
     }
 
+    static func fontFilePath(for root: String) -> String? {
+        let key = VGSettingsKey.gameFontFilePrefix + root
+        guard let value = defaults.string(forKey: key), !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// 仅返回仍然通过校验的字体文件路径（缺失/损坏时当作未设置，不阻塞启动）
+    static func validFontFilePath(for root: String) -> String? {
+        guard let path = fontFilePath(for: root) else { return nil }
+        return VGFontFileStore.isValidFontFile(path: path) ? path : nil
+    }
+
+    static func setFontFilePath(_ path: String?, for root: String) {
+        let key = VGSettingsKey.gameFontFilePrefix + root
+        let old = defaults.string(forKey: key)
+        if let path, !path.isEmpty {
+            defaults.set(path, forKey: key)
+            if old != path { VGFontFileStore.removeFile(at: old) }
+        } else {
+            defaults.removeObject(forKey: key)
+            VGFontFileStore.removeFile(at: old)
+        }
+    }
+
+    static func fontFileDisplayName(for root: String) -> String {
+        return VGFontFileStore.displayName(forPath: validFontFilePath(for: root))
+    }
+
     /// 供 game.launch / 诊断日志使用的单行摘要
     static func summary(for root: String) -> String {
         let enc = encoding(for: root)
         let fnt = font(for: root)
-        return "assistEncoding=" + enc.logName + " assistFont=" + fnt.logName
+        let file = fontFileDisplayName(for: root)
+        return "assistEncoding=" + enc.logName + " assistFont=" + fnt.logName + " assistFontFile=" + file
+    }
+
+    /// 启动前设置/清理 R6-01 环境变量通道（VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE）并记录 game.assist.apply。
+    /// 仅当用户显式选择编码/字体文件时才设置对应 env；跟随游戏一律 unset。
+    static func prepareEnvironment(for root: String) -> VGAssistApplyInfo {
+        let enc = encoding(for: root)
+        let fnt = font(for: root)
+        let encEnv = enc.envValue
+        let rawFontFile = fontFilePath(for: root)
+        let validFontFile: String?
+        if let rawFontFile, !rawFontFile.isEmpty {
+            if VGFontFileStore.isValidFontFile(path: rawFontFile) {
+                validFontFile = rawFontFile
+            } else {
+                validFontFile = nil
+                VGLog.write("game.assist.apply root=\(root) fontFile=invalid ignored=yes")
+            }
+        } else {
+            validFontFile = nil
+        }
+        let count = VGApplyGameAssistEnvironment(encEnv, validFontFile)
+        let envSetCount = Int(count)
+        let encEnvText = encEnv ?? "none"
+        let encLog = enc.logName
+        let fontLog = fnt.logName
+        let fileText = VGFontFileStore.displayName(forPath: validFontFile)
+        VGLog.write("game.assist.apply root=\(root) encoding=\(encLog) encodingEnv=\(encEnvText) font=\(fontLog) fontFile=\(fileText) envSet=\(envSetCount) mode=assist-only game-first")
+        return VGAssistApplyInfo(encoding: enc, font: fnt, encodingEnv: encEnv, fontFilePath: validFontFile, envSetCount: envSetCount)
+    }
+
+    /// 清理启动前设置的两个 env，避免影响下一个游戏或其他逻辑
+    static func clearEnvironment(for root: String) {
+        _ = VGApplyGameAssistEnvironment(nil, nil)
+        VGLog.write("game.assist.clear root=\(root)")
     }
 
     static func clear(root: String) {
+        if let old = defaults.string(forKey: VGSettingsKey.gameFontFilePrefix + root) {
+            VGFontFileStore.removeFile(at: old)
+        }
         defaults.removeObject(forKey: VGSettingsKey.gameEncodingPrefix + root)
         defaults.removeObject(forKey: VGSettingsKey.gameFontPrefix + root)
+        defaults.removeObject(forKey: VGSettingsKey.gameFontFilePrefix + root)
     }
 
-    /// 诊断导出：列出当前已保存的每游戏外置偏好（仅记录，不影响引擎）
+    /// 诊断导出：列出当前已保存的每游戏外置偏好（启动前辅助，游戏内优先）
     static func overrideSummaryLines() -> [String] {
         let dict = defaults.dictionaryRepresentation()
         var roots = Set<String>()
@@ -302,6 +496,8 @@ enum VGPerGameAssist {
                 roots.insert(String(key.dropFirst(VGSettingsKey.gameEncodingPrefix.count)))
             } else if key.hasPrefix(VGSettingsKey.gameFontPrefix) {
                 roots.insert(String(key.dropFirst(VGSettingsKey.gameFontPrefix.count)))
+            } else if key.hasPrefix(VGSettingsKey.gameFontFilePrefix) {
+                roots.insert(String(key.dropFirst(VGSettingsKey.gameFontFilePrefix.count)))
             }
         }
         if roots.isEmpty { return ["未保存任何每游戏外置偏好，全部跟随游戏。"] }
@@ -311,7 +507,9 @@ enum VGPerGameAssist {
             let name = URL(fileURLWithPath: root).lastPathComponent
             let e = enc.title
             let f = fnt.title
-            return name + "：编码 " + e + "，字体 " + f + "（仅记录，游戏内优先）"
+            let file = fontFileDisplayName(for: root)
+            let filePart = file == "none" ? "" : "，字体文件 " + file
+            return name + "：编码 " + e + "，字体 " + f + filePart + "（启动前外置辅助；游戏内优先）"
         }
     }
 }
@@ -431,9 +629,13 @@ enum VGSettings {
     }
 
     static var lastPlayedRoot: String? { defaults.string(forKey: VGSettingsKey.lastPlayedRoot) }
+    static var lastPlayedAt: Double? {
+        guard defaults.object(forKey: VGSettingsKey.lastPlayedAt) != nil else { return nil }
+        return defaults.double(forKey: VGSettingsKey.lastPlayedAt)
+    }
     static var recentPlayedRoots: [String] { defaults.stringArray(forKey: "vgemu.library.recentRoots") ?? [] }
 
-    /// 删除游戏时清理收藏、最近游玩与每游戏外置偏好，避免残留失效路径
+    /// 删除游戏时清理收藏、最近游玩、游玩统计与每游戏外置偏好，避免残留失效路径
     static func forget(root: String) {
         defaults.removeObject(forKey: VGSettingsKey.favoritePrefix + root)
         if lastPlayedRoot == root {
@@ -443,6 +645,7 @@ enum VGSettings {
         let roots = recentPlayedRoots.filter { $0 != root }
         defaults.set(roots, forKey: "vgemu.library.recentRoots")
         VGPerGameAssist.clear(root: root)
+        VGPlayStats.remove(root: root)
     }
 
     /// 可选按住拖动（默认关闭：拖动只移动指针，不抢游戏内点击/手势）

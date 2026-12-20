@@ -270,7 +270,7 @@ struct DiagnosticsView: View {
     }
 
     private func assistCard(_ current: VGDiagnosticsSnapshot) -> some View {
-        card("每游戏外置辅助（仅记录）", systemImage: "slider.horizontal.3") {
+        card("每游戏外置辅助（启动前兜底）", systemImage: "slider.horizontal.3") {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(current.assistLines.indices, id: \.self) { index in
                     Text(current.assistLines[index])
@@ -279,7 +279,7 @@ struct DiagnosticsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
-                Text("编码与字体偏好只写入 UserDefaults 并记入日志，供后续 core 接入；不会修改游戏文件，也不会覆盖游戏内设置。")
+                Text("编码与字体文件在启动前经 VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE 作为最低优先级兜底，字体方案作用于 iOS 字形回退；仅已接入该通道的核心引擎会消费（未接入时保留记录）。不会修改游戏文件，游戏内显式设置优先，实际见 game.assist.apply 日志。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

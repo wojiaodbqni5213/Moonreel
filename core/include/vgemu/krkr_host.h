@@ -13,6 +13,7 @@
 
 #include "vgemu/audio.h"
 #include "vgemu/engine.h"
+#include "vgemu/evb.h"
 #include "vgemu/pb3.h"
 #include "vgemu/tjs2_vm.h"
 #include "vgemu/xp3.h"
@@ -112,6 +113,14 @@ public:
     }
     // 追加 KiriKiri 自动搜索路径（如 "chs.xp3>amakoi_cn/"）。
     void add_auto_path(const std::string& path) { auto_paths_.push_back(path); }
+    // 挂载 EVB（Enigma Virtual Box）只读补丁容器为最高优先级存储层：
+    // 条目 "data/xxx" 映射为虚拟路径 "xxx"（与 data.xp3 内条目同名），其它条目保持原名。
+    // 返回 false 时 err 给出原因（未找到 EVB 魔数/解析失败/空容器）。
+    bool add_evb_patch(const std::string& path, const std::string& rel, std::string* err = nullptr);
+    size_t evb_entry_count() const;
+    std::string evb_audit_text() const;
+    // 统计/审计：EVB 层命中并成功读取的条目数、条目总数
+    size_t evb_entry_count_public() const { return evb_entry_count(); }
     // 对已解压的归档条目应用内容解密（供存储读取内部使用）
     bool decrypt_pack_entry(KrkrPackCipher& cipher, const Xp3Entry& entry, std::vector<uint8_t>& data);
 
@@ -140,6 +149,18 @@ private:
     bool read_pack_entry(Mount& m, size_t idx, std::vector<uint8_t>& out);
     std::string root_;
     std::vector<Mount> mounts_;       // 挂载顺序（后者优先）
+    struct EvbMount {
+        std::string rel;
+        std::shared_ptr<EvbArchive> arc;
+        std::vector<uint32_t> entry_reads;
+        uint32_t hits = 0;
+        uint32_t hit_entries = 0;
+    };
+    std::vector<EvbMount> evb_mounts_;
+    // lower(normalized path) -> (evb mount index, entry index)
+    std::unordered_map<std::string, std::pair<size_t, size_t>> evb_index_;
+    bool evb_lookup(const std::string& name, size_t* mi, size_t* ei) const;
+    bool read_evb_entry(size_t mi, size_t ei, std::vector<uint8_t>& out);
     std::vector<std::string> auto_paths_;
     std::function<void(size_t, size_t)> pack_read_observer_;
 

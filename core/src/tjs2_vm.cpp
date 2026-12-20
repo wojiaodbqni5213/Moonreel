@@ -274,6 +274,9 @@ std::shared_ptr<Object> Vm::define_native_class(const std::string& name, NativeF
         Property p;
         p.kind = Property::Kind::Data;
         p.value = make_native_value(name, std::move(ctor));
+        // 记录原生构造器所属类对象：脚本经 with(obj) 解析到基类构造器函数时（如 WaveSoundBuffer），
+        // 仍可通过 `WaveSoundBuffer.StaticMember` 访问类上的静态成员/嵌套类。
+        if (p.value.isObj() && p.value.o->func) p.value.o->func->owner_class = cls;
         cls->props[name] = p;
     }
     // TJS2 根对象带 finalize（空操作）；原生类默认提供一个，供脚本 super.finalize(...) 调用
@@ -362,6 +365,8 @@ static bool object_get_var(Object* o, const std::string& name, Value* out) {
 }
 
 bool Vm::lookup_var(const std::string& name, Value* out) {
+    const char* lk = std::getenv("VG_TRACE_LOOKUP");
+    const bool tr = lk && name == lk;
     if (!frames_.empty()) {
         Frame& f = fr();
         for (auto sc = f.scope; sc; sc = sc->parent) {
@@ -726,6 +731,17 @@ Value Vm::get_member(const Value& base, const std::string& name, bool* missing) 
     if (o->type_tag == "Function") {
         auto it = function_methods_->props.find(name);
         if (it != function_methods_->props.end()) return it->second.value;
+        // 原生构造器函数（owner_class 指向其类对象）访问静态成员/嵌套类（如 WaveSoundBuffer.PhaseVocoder）。
+        if (o->func && o->func->owner_class) {
+            Property* p = nullptr;
+            if (find_class_prop(o->func->owner_class, name, &p, nullptr, true) && p) {
+                if (p->kind == Property::Kind::Accessor) {
+                    if (p->getter) return call(p->getter, base, {});
+                    return p->value;
+                }
+                return bind_member(p->value, base);
+            }
+        }
         if (missing) *missing = true;
         return Value::void_();
     }

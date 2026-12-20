@@ -68,9 +68,33 @@ static void append_utf8(std::string& out, uint32_t cp) {
     }
 }
 
+// 可选的每游戏借字映射表覆盖（见 ps2a_vm.h）。默认用从 ハピメア PC 汉化版内存导出的 kCnSjisMap；
+// 不同汉化补丁（如 FD）的借字码位分配不同，可由外部文件提供自己的 65536 项表。
+static uint16_t g_cn_map_override[65536];
+static bool g_cn_map_custom = false;
+
+bool ps2a_load_cn_map_file(const std::string& path, std::string* err) {
+    std::vector<uint8_t> raw;
+    if (!read_file_utf8(path, raw)) {
+        if (err) *err = "cannot read: " + path;
+        return false;
+    }
+    if (raw.size() != 65536u * 2u) {
+        if (err) *err = "bad size (expect 131072 bytes for 65536 uint16 LE): " + std::to_string(raw.size());
+        return false;
+    }
+    for (size_t i = 0; i < 65536; ++i)
+        g_cn_map_override[i] = (uint16_t)(raw[i * 2] | (raw[i * 2 + 1] << 8));
+    g_cn_map_custom = true;
+    return true;
+}
+
+void ps2a_reset_cn_map() { g_cn_map_custom = false; }
+bool ps2a_cn_map_is_custom() { return g_cn_map_custom; }
+
 std::string cn_code_to_utf8(uint32_t code) {
     if (code > 0xFFFF) return {};
-    uint16_t u = kCnSjisMap[code];
+    uint16_t u = g_cn_map_custom ? g_cn_map_override[code] : kCnSjisMap[code];
     if (u == 0) return {};
     std::string out;
     append_utf8(out, u);

@@ -553,6 +553,7 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
     }
     auto t1 = std::chrono::steady_clock::now();
     std::printf("STARTUP OK cmvs\n");
+    if (!cmvs->cn_map_note().empty()) std::printf("[cmvs] %s\n", cmvs->cn_map_note().c_str());
     Ps2aVm* vm = cmvs->vm();
     if (!vm) { std::printf("no vm\n"); return 1; }
     vm->auto_click = auto_click;
@@ -690,6 +691,11 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
                 saved_slot = vm->slot;
                 saved_texts = vm->text_log.size();
                 vm->captured_snapshot.clear();  // 直接 API 写档：用当前 VM 状态（脚本流程里由 0x2b2 预捕获）
+                if (std::getenv("VG_DBG_CB")) {
+                    std::printf("[cb] f=%d SAVE n=%zu enabled=%d susp=%d:", ran, vm->callbacks.size(), (int)vm->callbacks_enabled, (int)vm->callbacks_suspended);
+                    for (const auto& kv : vm->callbacks) std::printf(" %u{s=%d,t=%#x,en=%d,p=%u,%u,%u}", kv.first, kv.second.slot, kv.second.target, (int)kv.second.enabled, kv.second.params[0], kv.second.params[1], kv.second.params[2]);
+                    std::printf("\n");
+                }
                 bool wok = vm->write_save_slot(save_slot_id);
                 uint64_t fsz = 0;
                 std::string fpath = vm->save_dir + "/save" + (save_slot_id < 10 ? "00" : save_slot_id < 100 ? "0" : "") +
@@ -702,10 +708,26 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
             } else if (ran == save_frame + save_gap) {
                 std::string cur_state = vm->serialize_vm_state();
                 uint64_t cur_hash = fnv1a((const uint8_t*)cur_state.data(), cur_state.size());
+                if (std::getenv("VG_DBG_CB")) {
+                    std::printf("[cb] f=%d PRELOAD n=%zu enabled=%d susp=%d:", ran, vm->callbacks.size(), (int)vm->callbacks_enabled, (int)vm->callbacks_suspended);
+                    for (const auto& kv : vm->callbacks) std::printf(" %u{s=%d,t=%#x,en=%d,p=%u,%u,%u}", kv.first, kv.second.slot, kv.second.target, (int)kv.second.enabled, kv.second.params[0], kv.second.params[1], kv.second.params[2]);
+                    std::printf("\n");
+                }
                 bool lok = vm->load_save_slot(save_slot_id);
                 vm->snapshot_loaded = false;  // 非 0x2b5 路径调用：清掉给 run_system 的一次性标记
+                if (std::getenv("VG_DBG_CB")) {
+                    std::printf("[cb] f=%d POSTLOAD n=%zu enabled=%d susp=%d:", ran, vm->callbacks.size(), (int)vm->callbacks_enabled, (int)vm->callbacks_suspended);
+                    for (const auto& kv : vm->callbacks) std::printf(" %u{s=%d,t=%#x,en=%d,p=%u,%u,%u}", kv.first, kv.second.slot, kv.second.target, (int)kv.second.enabled, kv.second.params[0], kv.second.params[1], kv.second.params[2]);
+                    std::printf("\n");
+                }
                 std::string after = vm->serialize_vm_state();
                 uint64_t after_hash = fnv1a((const uint8_t*)after.data(), after.size());
+                if (std::getenv("VG_DBG_CB")) {
+                    // 调试：落盘往返前后的序列化状态，便于逐字节定位 first_diff
+                    std::string p1 = vm->save_dir + "/roundtrip_saved.bin", p2 = vm->save_dir + "/roundtrip_after.bin";
+                    write_file_utf8(p1, (const uint8_t*)saved_state.data(), saved_state.size());
+                    write_file_utf8(p2, (const uint8_t*)after.data(), after.size());
+                }
                 size_t doff = std::string::npos;
                 for (size_t k = 0; k < std::min(saved_state.size(), after.size()); ++k)
                     if (saved_state[k] != after[k]) { doff = k; break; }
@@ -750,6 +772,12 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
                 std::chrono::duration<double, std::milli>(t2 - t1).count());
     std::printf("vm: pc=%#x slot=%d waiting=%d img=%s\n", vm->pc, vm->slot, (int)vm->waiting,
                 vm->img() ? vm->img()->name.c_str() : "-");
+    {
+        const auto& ps = cmvs->patch_stats();
+        std::printf("patch: script mai=%d pkp=%d longinus=%d base=%d | img mai=%d pkp=%d longinus=%d base=%d\n",
+                    ps.script_mai, ps.script_pkp, ps.script_longinus, ps.script_base,
+                    ps.img_mai, ps.img_pkp, ps.img_longinus, ps.img_base);
+    }
     if (std::getenv("VG_DBG_TEXTS")) std::printf("[glyph] calls=%lld ok=%lld\n", glyph_calls, glyph_ok);
     if (std::getenv("VG_DUMP_RING")) ps2a_dump_ring(stderr);
     if (text_tail > 0) {

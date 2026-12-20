@@ -1,12 +1,20 @@
 // VGEmu iOS — Swift ↔ C++ core 桥接（ObjC++）
 #import <Foundation/Foundation.h>
+#include <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
 #ifdef __cplusplus
-extern "C" void VGApplyFontSettings(void);
-#else
+extern "C" {
+#endif
 void VGApplyFontSettings(void);
+// 每游戏外置字体辅助：按 root 计算有效的 iOS 字形回退字体（游戏内显式字体优先；不改游戏文件）
+void VGApplyFontSettingsForRoot(NSString *_Nullable root);
+// R6-01 外置辅助环境变量通道：启动前设置/清理 VGEMU_TEXT_ENCODING 与 VGEMU_FONT_FILE；
+// 参数为 nil 或空串时 unset；返回实际设置的环境变量个数（0/1/2）。
+int32_t VGApplyGameAssistEnvironment(NSString *_Nullable encoding, NSString *_Nullable fontFile);
+#ifdef __cplusplus
+}
 #endif
 
 // 单个游戏会话：持有 CmvsEngine，主线程调用 step，输入事件也由主线程调用

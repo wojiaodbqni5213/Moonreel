@@ -76,6 +76,21 @@ public:
     int movie_frames_shown() const;
     // g00 补丁覆盖自测：按引擎真实资源解析路径读取逻辑名并解码 cut0；返回 {"<used_path>\t<w>x<h>", ...}
     std::vector<std::string> g00_patch_selftest();
+    // 音频诊断（OVK 语音 / NWA 音效解码与混音证据）
+    int koe_event_count() const;
+    int se_event_count() const;
+    int pcm_event_count() const;
+    int nwa_decode_count() const;
+    uint64_t koe_decoded_frames() const;
+    uint64_t mix_voice_samples() const;
+    int32_t mix_voice_peak() const;
+    uint64_t mix_sfx_samples() const;
+    int32_t mix_sfx_peak() const;
+    std::string current_voice() const;
+    uint64_t mix_clipped_samples() const;
+    // 诊断/验收辅助：直接进入指定场景（跳过标题/自动续接启发式）；按资源名播放 wav/ 下 SE（含 .nwa 解码）
+    bool start_scene_direct(const std::string& name);
+    bool play_sfx_by_name(const std::string& name);
 
 private:
     struct Impl;

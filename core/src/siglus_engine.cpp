@@ -14,12 +14,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
+
+extern "C" {
+#include <ogg/ogg.h>
+#include <theora/codec.h>
+#include <theora/theoradec.h>
+}
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -403,41 +410,412 @@ std::vector<std::string>& evb_hit_list() {
     return v;
 }
 
-// Siglus OMV 过场/特效动画容器（mov/*.omv）→ 标准 Ogg Theora 页流。
-// 布局：0xa8 字节头 + 28 字节/条的 Ogg 页索引表 + 数据区。
-// 索引记录：u32 序号, u32 标志(0x100 普通页 / 0x101 末页), u32 页长, u32 相对数据区偏移, u32 序号, u32 4, u32 4*序号。
-// 数据区起点 D = 文件内首个 "OggS"（表后对齐位置）；按记录顺序拼接各页即得 Ogg Theora 流（无音轨；
-// 实测 在月/SSR 的 ef_*/SR_* 共 6 个样本 100% 页以 OggS 开头、拼接后恰好到文件尾）。
-bool omv_to_ogv(const Bytes& raw, Bytes& ogv, std::string& info) {
+// ---------------------------------------------------------------------------
+// Siglus OMV 过场/特效动画容器（mov/*.omv）→ 自带 libtheora 解码（含透明视频 alpha 还原）
+// 格式事实参考（仅阅读公开资料，未拷贝代码）：
+//   N0zoM1z0/siglusengine-reverse-engineering docs/RE_NOTES.md（MIT）；
+//   xmoezzz/omvdecoder src/main.rs（无许可，仅作布局事实）。
+// OMV 1.1 头（0xa8 字节）：
+//   0x00 u32 header_size=0xa8；0x04 u8 major/minor=1.1；0x28 u32 layout mode（1=透明视频，2=普通 YCbCr）；
+//   0x2c display width；0x30 display height；0x3c 帧周期(us，33333=30fps)；0x40 Ogg 逻辑流 serial；
+//   0x4c Ogg 页索引条数；0x50 帧/seek 记录条数；数据区起点 = 0xa8 + 28*page_count + 32*frame_count，
+//   其后即一条标准 Ogg Theora 逻辑流到文件尾（无音轨）。
+// mode 1（在月/SSR 的 ef_* 特效用）：Theora 4:4:4 编码高度 = ceil(4*display_h/3)；三个全分辨率平面
+//   直接作为 B/G/R（不做 YCbCr 变换），alpha 存在每个平面可见行之后的尾部：组大小 gs = coded_h - H，
+//   显示行 y 的 alpha 取 plane[g=min(2,y/gs)] 的第 H + (y - g*gs) 行。
+// mode 2（SR_* 等普通视频）：按 BT.601 limited YCbCr→BGRA 不透明输出。
+// ---------------------------------------------------------------------------
+struct OmvInfo {
+    uint32_t mode = 0, disp_w = 0, disp_h = 0, period_us = 0, serial = 0, page_count = 0, frame_count = 0;
+    size_t data_base = 0;
+};
+bool omv_prepare(const Bytes& raw, OmvInfo& h, Bytes& ogv, std::string& info) {
     if (raw.size() < 0xb0 || siglus::le32(raw.data()) != 0xa8) return false;
-    struct Rec { uint32_t size, off; };
-    std::vector<Rec> recs;
-    size_t pos = 0xa8;
-    while (pos + 28 <= raw.size() && recs.size() < 200000) {
-        const uint8_t* p = raw.data() + pos;
-        uint32_t idx = siglus::le32(p), size = siglus::le32(p + 8), off = siglus::le32(p + 12), idx2 = siglus::le32(p + 16);
-        if (idx != recs.size() || idx2 > idx) break;  // idx2 偶有回退（flags=0 的过渡页，如 ef_sun01 第 7 条）
-        recs.push_back({size, off});
-        pos += 28;
-    }
-    if (recs.empty()) return false;
+    h.mode = siglus::le32(raw.data() + 0x28);
+    h.disp_w = siglus::le32(raw.data() + 0x2c);
+    h.disp_h = siglus::le32(raw.data() + 0x30);
+    h.period_us = siglus::le32(raw.data() + 0x3c);
+    h.serial = siglus::le32(raw.data() + 0x40);
+    h.page_count = siglus::le32(raw.data() + 0x4c);
+    h.frame_count = siglus::le32(raw.data() + 0x50);
+    if (h.page_count > 200000 || h.frame_count > 200000) return false;
+    uint64_t d64 = 0xa8ull + 28ull * h.page_count + 32ull * h.frame_count;
     size_t d = 0;
-    for (size_t i = pos; i + 4 <= raw.size(); ++i)
-        if (raw[i] == 'O' && raw[i + 1] == 'g' && raw[i + 2] == 'g' && raw[i + 3] == 'S') { d = i; break; }
-    if (!d) return false;
-    size_t total = 0;
-    for (const auto& r : recs) {
-        if (r.size < 4 || uint64_t(d) + r.off + r.size > raw.size()) return false;
-        if (std::memcmp(raw.data() + d + r.off, "OggS", 4) != 0) return false;
-        total += r.size;
+    if (d64 + 4 <= raw.size() && std::memcmp(raw.data() + d64, "OggS", 4) == 0) d = size_t(d64);
+    else {
+        for (size_t i = 0xa8; i + 4 <= raw.size(); ++i)
+            if (raw[i] == 'O' && raw[i + 1] == 'g' && raw[i + 2] == 'g' && raw[i + 3] == 'S') { d = i; break; }
     }
-    ogv.clear();
-    ogv.reserve(total);
-    for (const auto& r : recs) ogv.insert(ogv.end(), raw.begin() + long(d + r.off), raw.begin() + long(d + r.off + r.size));
-    char buf[128];
-    std::snprintf(buf, sizeof buf, "pages=%zu ogv_bytes=%zu data_base=0x%zx", recs.size(), ogv.size(), d);
+    if (!d) return false;
+    h.data_base = d;
+    ogv.assign(raw.begin() + long(d), raw.end());
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "mode=%u disp=%ux%u pages=%u frames=%u ogv_bytes=%zu data_base=0x%zx",
+                  h.mode, h.disp_w, h.disp_h, h.page_count, h.frame_count, ogv.size(), d);
     info = buf;
     return true;
+}
+
+struct OmvPacket { std::vector<uint8_t> data; int64_t granule = -1; bool eos = false; };
+// 从 Ogg 页流抽取指定 serial 的完整包（lacing/续包重组；Ogg 封装方式与 core/src/ogv_video.cpp 相同）
+bool omv_ogg_packets(const Bytes& ogv, uint32_t want_serial, std::vector<OmvPacket>& out, uint32_t* serial_out) {
+    auto rd32 = [](const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24); };
+    auto rd64 = [](const uint8_t* p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = (v << 8) | p[i]; return int64_t(v); };
+    size_t pos = 0;
+    uint32_t serial = want_serial;
+    bool have = want_serial != 0;
+    std::vector<uint8_t> cur;
+    int pages = 0;
+    while (pos + 27 <= ogv.size()) {
+        if (std::memcmp(ogv.data() + pos, "OggS", 4) != 0) {
+            const uint8_t* q = (const uint8_t*)std::memchr(ogv.data() + pos + 1, 'O', ogv.size() - pos - 1);
+            if (!q) break;
+            pos = size_t(q - ogv.data());
+            continue;
+        }
+        uint8_t htype = ogv[pos + 5];
+        int64_t gran = rd64(ogv.data() + pos + 6);
+        uint32_t s = rd32(ogv.data() + pos + 14);
+        uint8_t nseg = ogv[pos + 26];
+        if (pos + 27 + size_t(nseg) > ogv.size()) break;
+        const uint8_t* lace = ogv.data() + pos + 27;
+        size_t payload = pos + 27 + nseg, total = 0;
+        for (int i = 0; i < nseg; ++i) total += lace[i];
+        if (payload + total > ogv.size()) break;
+        if (!have && (htype & 0x02) && nseg > 0 && lace[0] >= 7 && total >= 7 && ogv[payload] == 0x80 &&
+            std::memcmp(ogv.data() + payload + 1, "theora", 6) == 0) {
+            have = true;
+            serial = s;
+        }
+        if (have && s == serial) {
+            if (!(htype & 0x01)) cur.clear();
+            size_t off = 0;
+            for (int i = 0; i < nseg; ++i) {
+                size_t seg = lace[i];
+                cur.insert(cur.end(), ogv.data() + payload + off, ogv.data() + payload + off + seg);
+                off += seg;
+                if (seg < 255) {
+                    OmvPacket p;
+                    p.data.swap(cur);
+                    p.eos = (htype & 0x04) != 0 && i == nseg - 1;
+                    p.granule = (i == nseg - 1) ? gran : -1;
+                    out.push_back(std::move(p));
+                    cur.clear();
+                }
+            }
+        }
+        pos = payload + total;
+        ++pages;
+    }
+    if (!have) return false;
+    if (serial_out) *serial_out = serial;
+    return !out.empty();
+}
+
+// 自带 Theora 解码：输出原始平面（Y/Cb/Cr 各自连续存放），由调用方按 OMV mode 组装 BGRA。
+class OmvTheoraDecoder {
+public:
+    ~OmvTheoraDecoder() { clear(); }
+    void clear() {
+        if (dec) { th_decode_free(dec); dec = nullptr; }
+        if (setup) { th_setup_free(setup); setup = nullptr; }
+        th_comment_clear(&comment);
+        th_info_clear(&info);
+        packets.clear();
+        next_packet = 0;
+    }
+    bool open(const Bytes& ogv, uint32_t serial_hint, std::string* err) {
+        clear();
+        std::vector<OmvPacket> all;
+        uint32_t serial = 0;
+        if (!omv_ogg_packets(ogv, serial_hint, all, &serial)) { if (err) *err = "ogg: no theora stream"; return false; }
+        th_info_init(&info);
+        th_comment_init(&comment);
+        int ret = 1;
+        size_t i = 0;
+        for (; i < all.size() && ret != 0; ++i) {
+            ogg_packet op{};
+            op.packet = all[i].data.data();
+            op.bytes = long(all[i].data.size());
+            op.b_o_s = (i == 0) ? 1 : 0;
+            op.e_o_s = all[i].eos ? 1 : 0;
+            op.granulepos = all[i].granule;
+            op.packetno = ogg_int64_t(i);
+            ret = th_decode_headerin(&info, &comment, &setup, &op);
+            if (ret < 0) { if (err) *err = "theora: bad header"; return false; }
+        }
+        if (!setup || info.frame_width == 0 || info.frame_height == 0) { if (err) *err = "theora: missing headers"; return false; }
+        dec = th_decode_alloc(&info, setup);
+        if (!dec) { if (err) *err = "theora: decode alloc failed"; return false; }
+        for (; i < all.size(); ++i) packets.push_back(std::move(all[i]));
+        fps = (info.fps_numerator > 0 && info.fps_denominator > 0) ? double(info.fps_numerator) / double(info.fps_denominator) : 30.0;
+        return true;
+    }
+    bool decode_next() {
+        if (!dec) return false;
+        while (next_packet < packets.size()) {
+            const OmvPacket& pk = packets[next_packet++];
+            ogg_packet op{};
+            op.packet = const_cast<unsigned char*>(pk.data.data());
+            op.bytes = long(pk.data.size());
+            op.e_o_s = pk.eos ? 1 : 0;
+            op.granulepos = pk.granule;
+            op.packetno = ogg_int64_t(next_packet + 3);
+            ogg_int64_t gp = -1;
+            int r = th_decode_packetin(dec, &op, &gp);
+            if (r < 0) continue;
+            th_ycbcr_buffer buf;
+            std::memset(buf, 0, sizeof buf);
+            if (th_decode_ycbcr_out(dec, buf) != 0) continue;
+            for (int pl = 0; pl < 3; ++pl) {
+                int w = buf[pl].width, h = buf[pl].height;
+                plane[pl].assign(size_t(w) * size_t(h), 0);
+                pw[pl] = w; ph[pl] = h;
+                for (int y = 0; y < h; ++y)
+                    std::memcpy(plane[pl].data() + size_t(y) * w, buf[pl].data + size_t(y) * buf[pl].stride, size_t(w));
+            }
+            ++decoded_count;
+            return true;
+        }
+        return false;
+    }
+    void rewind() {
+        if (!dec) return;
+        th_decode_free(dec);
+        dec = th_decode_alloc(&info, setup);
+        next_packet = 0;
+        decoded_count = 0;
+    }
+    th_info info{};
+    double fps = 30.0;
+    int decoded_count = 0;
+    std::vector<uint8_t> plane[3];
+    int pw[3] = {0, 0, 0}, ph[3] = {0, 0, 0};
+private:
+    th_comment comment{};
+    th_setup_info* setup = nullptr;
+    th_dec_ctx* dec = nullptr;
+    std::vector<OmvPacket> packets;
+    size_t next_packet = 0;
+};
+
+// 把一帧 Theora 平面按 OMV mode 组装为 BGRA Image（mode1：直通平面 + 尾部 alpha；其余：BT.601 YCbCr→不透明 BGRA）
+bool omv_frame_to_image(const OmvTheoraDecoder& dec, const OmvInfo& h, Image& out, bool* has_alpha) {
+    const int fw = int(dec.info.frame_width), fh = int(dec.info.frame_height);
+    if (!fw || !fh || dec.plane[0].empty()) return false;
+    const bool mode1 = h.mode == 1 && dec.info.pixel_fmt == TH_PF_444 && h.disp_w == uint32_t(fw) && h.disp_h > 0 && uint32_t(fh) > h.disp_h;
+    if (mode1) {
+        const int W = int(h.disp_w), H = int(h.disp_h), gs = fh - H;  // gs = 每平面尾部 alpha 行数
+        if (gs <= 0 || 3 * gs < H) return false;
+        out.width = W; out.height = H; out.has_alpha = true;
+        out.bgra.assign(size_t(W) * size_t(H) * 4, 0);
+        for (int y = 0; y < H; ++y) {
+            const int g = std::min(2, y / gs);
+            const int tail = H + (y - g * gs);
+            const uint8_t* pb = dec.plane[0].data() + size_t(y) * fw;        // B
+            const uint8_t* pg = dec.plane[1].data() + size_t(y) * fw;        // G
+            const uint8_t* pr = dec.plane[2].data() + size_t(y) * fw;        // R
+            const uint8_t* pa = (tail < dec.ph[g]) ? dec.plane[g].data() + size_t(tail) * dec.pw[g] : nullptr;
+            uint8_t* o = out.bgra.data() + size_t(y) * W * 4;
+            for (int x = 0; x < W; ++x) {
+                o[x * 4 + 0] = pb[x]; o[x * 4 + 1] = pg[x]; o[x * 4 + 2] = pr[x];
+                o[x * 4 + 3] = pa ? pa[x] : 255;
+            }
+        }
+        if (has_alpha) *has_alpha = true;
+        return true;
+    }
+    // 普通视频：pic 区域（pic_width x pic_height）YCbCr → BGRA，不透明
+    const int W = int(dec.info.pic_width > 0 ? dec.info.pic_width : fw);
+    const int H = int(dec.info.pic_height > 0 ? dec.info.pic_height : fh);
+    const int pic_x = int(dec.info.pic_x), pic_y = int(dec.info.pic_y);
+    const int fmt = dec.info.pixel_fmt;
+    const int sx = (fmt == TH_PF_422 || fmt == TH_PF_420) ? 1 : 0;  // 色度水平/垂直子采样
+    const int sy = (fmt == TH_PF_420) ? 1 : 0;
+    out.width = W; out.height = H; out.has_alpha = false;
+    out.bgra.assign(size_t(W) * size_t(H) * 4, 0);
+    for (int y = 0; y < H; ++y) {
+        int yy = std::clamp(pic_y + y, 0, dec.ph[0] - 1);
+        int cy = std::clamp(sy ? ((pic_y + y) >> 1) : (pic_y + y), 0, dec.ph[1] - 1);
+        const uint8_t* yrow = dec.plane[0].data() + size_t(yy) * dec.pw[0];
+        const uint8_t* cbrow = dec.plane[1].data() + size_t(cy) * dec.pw[1];
+        const uint8_t* crrow = dec.plane[2].data() + size_t(cy) * dec.pw[2];
+        uint8_t* o = out.bgra.data() + size_t(y) * W * 4;
+        for (int x = 0; x < W; ++x) {
+            int xx = std::clamp(pic_x + x, 0, dec.pw[0] - 1);
+            int cx = std::clamp(sx ? ((pic_x + x) >> 1) : (pic_x + x), 0, dec.pw[1] - 1);
+            int Yv = std::max(0, int(yrow[xx]) - 16);
+            int cb = int(cbrow[cx]) - 128, cr = int(crrow[cx]) - 128;
+            int r = (298 * Yv + 409 * cr + 128) >> 8;
+            int g = (298 * Yv - 100 * cb - 208 * cr + 128) >> 8;
+            int b = (298 * Yv + 516 * cb + 128) >> 8;
+            o[x * 4 + 0] = uint8_t(std::clamp(b, 0, 255));
+            o[x * 4 + 1] = uint8_t(std::clamp(g, 0, 255));
+            o[x * 4 + 2] = uint8_t(std::clamp(r, 0, 255));
+            o[x * 4 + 3] = 255;
+        }
+    }
+    if (has_alpha) *has_alpha = false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// NWA 音频解码（wav/*.nwa：BGV_* 语音与 se_*.nwa 音效）与 Ogg Vorbis 语音包 OVK（koe/zNNNN.ovk）
+// 格式事实参考：
+//   N0zoM1z0/siglusengine-reverse-engineering nwa_decoder.c（MIT，Copyright (c) 2026）；
+//   Yamato6/VNTools siglus-engine/siglus_audio.py（MIT；其 NWA 源自 GARbro AudioNWA.cs）。
+// 下列 C++ 实现按公开格式独立编写并保留来源声明（见 siglus6/SUMMARY.md 许可清单）。
+// NWA：44 字节头 + block_offsets[]；每块前导为各通道起始预测样本（8/16bit），其后为 LSB-first 位流：
+//   3bit 命令 e；e==7：1bit 为 1→预测值清零，否则大 delta；e∈1..6：小 delta；e==0 且 rle：重复计数。
+// OVK：u32 n + n×{u32 压缩长, u32 文件偏移, u32 local_voice_id, u32 解码长度/时长}；每项是一段完整 Ogg Vorbis。
+// ---------------------------------------------------------------------------
+int nwa_decode_block_ref(const uint8_t* packed, size_t packed_size, uint32_t sample_count, int channels,
+                         int bits_per_sample, int compression_level, int use_runlength, uint8_t* output,
+                         size_t output_size) {
+    // 按 N0zoM1z0/siglusengine-reverse-engineering nwa_decoder.c（MIT）移植的最小块解码器
+    struct BitReader { const uint8_t* data; size_t size; size_t bit_position; int failed; };
+    auto read_bits = [](BitReader* r, unsigned int count) -> uint32_t {
+        uint32_t value = 0;
+        if (count > 31 || r->bit_position + count > r->size * 8) { r->failed = 1; return 0; }
+        for (unsigned int ob = 0; ob < count; ++ob) {
+            size_t bi = r->bit_position >> 3;
+            unsigned int ii = (unsigned int)(r->bit_position & 7);
+            value |= (uint32_t)((r->data[bi] >> ii) & 1) << ob;
+            ++r->bit_position;
+        }
+        return value;
+    };
+    int32_t predictors[2] = {0, 0};
+    if (!packed || !output || (channels != 1 && channels != 2)) return -1;
+    if (bits_per_sample != 8 && bits_per_sample != 16) return -2;
+    if (compression_level < 0 || compression_level > 5) return -3;
+    size_t bps = (size_t)bits_per_sample / 8, pred_bytes = (size_t)channels * bps;
+    if (packed_size < pred_bytes || output_size != (size_t)sample_count * bps) return -4;
+    if (bits_per_sample == 8) {
+        predictors[0] = packed[0];
+        if (channels == 2) predictors[1] = packed[1];
+    } else {
+        predictors[0] = (int32_t)((uint32_t)packed[0] | ((uint32_t)packed[1] << 8));
+        if (channels == 2) predictors[1] = (int32_t)((uint32_t)packed[2] | ((uint32_t)packed[3] << 8));
+    }
+    BitReader reader{packed + pred_bytes, packed_size - pred_bytes, 0, 0};
+    size_t op = 0;
+    int channel = 0, runlength = 0;
+    for (uint32_t si = 0; si < sample_count; ++si) {
+        if (runlength == 0) {
+            uint32_t exponent = read_bits(&reader, 3);
+            if (reader.failed) return -5;
+            if (exponent == 7) {
+                if (read_bits(&reader, 1) != 0) predictors[channel] = 0;
+                else {
+                    unsigned int bit_count = (compression_level >= 3) ? 8u : (unsigned int)(8 - compression_level);
+                    unsigned int shift = (compression_level >= 3) ? 9u : (unsigned int)(9 + compression_level);
+                    uint32_t sign_mask = (uint32_t)1 << (bit_count - 1), mag_mask = sign_mask - 1;
+                    uint32_t value = read_bits(&reader, bit_count);
+                    int32_t delta = (int32_t)((value & mag_mask) << shift);
+                    predictors[channel] += (value & sign_mask) ? -delta : delta;
+                }
+            } else if (exponent != 0) {
+                unsigned int bit_count = (compression_level >= 3) ? (unsigned int)(compression_level + 3) : (unsigned int)(5 - compression_level);
+                unsigned int shift = (compression_level >= 3) ? (unsigned int)(1 + exponent) : (unsigned int)(2 + exponent + compression_level);
+                uint32_t sign_mask = (uint32_t)1 << (bit_count - 1), mag_mask = sign_mask - 1;
+                uint32_t value = read_bits(&reader, bit_count);
+                int32_t delta = (int32_t)((value & mag_mask) << shift);
+                predictors[channel] += (value & sign_mask) ? -delta : delta;
+            } else if (use_runlength == 1) {
+                runlength = (int)read_bits(&reader, 1);
+                if (runlength == 1) {
+                    runlength = (int)read_bits(&reader, 2);
+                    if (runlength == 3) runlength = (int)read_bits(&reader, 8);
+                }
+            }
+            if (reader.failed) return -5;
+        } else {
+            --runlength;
+        }
+        if (bits_per_sample == 8) output[op++] = (uint8_t)predictors[channel];
+        else { uint16_t smp = (uint16_t)predictors[channel]; output[op++] = (uint8_t)(smp & 0xff); output[op++] = (uint8_t)(smp >> 8); }
+        if (channels == 2) channel ^= 1;
+    }
+    return 0;
+}
+
+bool nwa_decode_pcm(const Bytes& d, OggPcm& out) {
+    if (d.size() < 44) return false;
+    int ch = siglus::le16(d.data()), bps = siglus::le16(d.data() + 2);
+    uint32_t rate = siglus::le32(d.data() + 4);
+    int32_t level = int32_t(siglus::le32(d.data() + 8)), rle = int32_t(siglus::le32(d.data() + 12));
+    uint32_t blocks = siglus::le32(d.data() + 16), pcm_size = siglus::le32(d.data() + 20);
+    uint32_t bsize = siglus::le32(d.data() + 32), final_n = siglus::le32(d.data() + 36);
+    if (!((ch == 1 || ch == 2) && (bps == 8 || bps == 16) && rate > 0 && rate <= 192000) || pcm_size > 512u * 1024 * 1024) return false;
+    out.sample_rate = int(rate);
+    out.channels = ch;
+    out.pcm.clear();
+    if (level == -1) {
+        if (d.size() < 44ull + pcm_size) return false;
+        out.pcm.resize(pcm_size / 2);
+        std::memcpy(out.pcm.data(), d.data() + 44, pcm_size & ~1u);
+        return pcm_size / 2 > 0;
+    }
+    if (level < 0 || level > 5 || blocks == 0 || blocks > 20000000 || 44ull + 4ull * blocks > d.size()) return false;
+    size_t bps_bytes = size_t(bps) / 8;
+    std::vector<uint8_t> pcm;
+    pcm.reserve(pcm_size);
+    for (uint32_t i = 0; i < blocks && pcm.size() < pcm_size; ++i) {
+        uint32_t start = siglus::le32(d.data() + 44 + 4 * i);
+        uint32_t end = (i + 1 < blocks) ? siglus::le32(d.data() + 44 + 4 * (i + 1)) : uint32_t(d.size());
+        if (start >= d.size() || end > d.size() || start >= end) return false;
+        uint32_t n = (i == blocks - 1 && final_n > 0) ? final_n : bsize;
+        if (n == 0 || n > 1u << 24) return false;
+        size_t need = size_t(n) * bps_bytes;
+        std::vector<uint8_t> blk(need);
+        if (nwa_decode_block_ref(d.data() + start, end - start, n, ch, bps, level, rle, blk.data(), blk.size()) != 0) return false;
+        size_t take = std::min(blk.size(), pcm_size - pcm.size());
+        pcm.insert(pcm.end(), blk.begin(), blk.begin() + long(take));
+    }
+    if (pcm.size() < pcm_size) return false;
+    if (bps == 16) {
+        out.pcm.resize(pcm_size / 2);
+        std::memcpy(out.pcm.data(), pcm.data(), pcm_size & ~1u);
+    } else {
+        out.pcm.resize(pcm_size);
+        for (size_t i = 0; i < pcm_size; ++i) out.pcm[i] = int16_t((int(pcm[i]) - 128) << 8);
+    }
+    return !out.pcm.empty();
+}
+
+// 最小 RIFF/WAVE PCM 解析（wav/*.wav：se_knock3.wav、se_station_pass.wav）
+bool wav_decode_pcm(const Bytes& d, OggPcm& out) {
+    if (d.size() < 44 || std::memcmp(d.data(), "RIFF", 4) != 0 || std::memcmp(d.data() + 8, "WAVE", 4) != 0) return false;
+    int channels = 0, bits = 0, sr = 0;
+    size_t pos = 12, data_off = 0, data_len = 0;
+    while (pos + 8 <= d.size()) {
+        uint32_t sz = siglus::le32(d.data() + pos + 4);
+        if (std::memcmp(d.data() + pos, "fmt ", 4) == 0 && pos + 24 <= d.size()) {
+            uint16_t fmt = siglus::le16(d.data() + pos + 8);
+            channels = siglus::le16(d.data() + pos + 10);
+            sr = int(siglus::le32(d.data() + pos + 12));
+            bits = siglus::le16(d.data() + pos + 22);
+            if (fmt != 1) return false;
+        } else if (std::memcmp(d.data() + pos, "data", 4) == 0) {
+            data_off = pos + 8;
+            data_len = std::min<size_t>(sz, d.size() - data_off);
+            break;
+        }
+        pos += 8 + size_t(sz) + (sz & 1);
+    }
+    if (!channels || !sr || !data_off || !data_len) return false;
+    out.sample_rate = sr;
+    out.channels = channels;
+    out.pcm.clear();
+    if (bits == 16) {
+        out.pcm.resize(data_len / 2);
+        std::memcpy(out.pcm.data(), d.data() + data_off, data_len & ~1u);
+    } else if (bits == 8) {
+        out.pcm.resize(data_len);
+        for (size_t i = 0; i < data_len; ++i) out.pcm[i] = int16_t((int(d[data_off + i]) - 128) << 8);
+    } else return false;
+    return !out.pcm.empty();
 }
 }  // namespace
 
@@ -489,6 +867,21 @@ struct SiglusEngine::Impl {
     bool bgm_loop = true;
     std::string bgm_name;
     std::string bg_name, sprite_name;
+    // 语音（koe/zNNNN.ovk → Ogg Vorbis）与 SE/PCM 通道（wav/*.ogg|*.wav|*.nwa）
+    OggPcm koe_pcm;
+    size_t koe_pos = 0;
+    std::string koe_name;
+    struct SfxCh { OggPcm pcm; size_t pos = 0; bool loop = false; std::string name; };
+    std::vector<SfxCh> sfx;
+    std::map<int, std::shared_ptr<Bytes>> ovk_cache;  // koe/zNNNN.ovk 内容缓存（FIFO，最多 5 个）
+    std::vector<int> ovk_order;
+    std::set<int> ovk_missing;
+    int koe_events = 0, se_events = 0, pcm_events = 0, nwa_decodes = 0, ogg_sfx_decodes = 0, wav_decodes = 0;
+    uint64_t koe_decoded_frames = 0, sfx_decoded_frames = 0;
+    uint64_t mix_voice_samples = 0, mix_sfx_samples = 0;  // 实际混入输出的非 BGM 采样数（证据用）
+    uint64_t mix_clipped = 0;                              // 混音后超出 int16 范围被限幅的采样数
+    int32_t mix_voice_peak = 0, mix_sfx_peak = 0;
+    std::set<std::string> koe_missing_logged;
 
     // VM
     size_t pc = 0;
@@ -569,9 +962,14 @@ struct SiglusEngine::Impl {
     int title_panel = 0;        // 0=根菜单 1=CONFIG 2=EXTRA 3=CONTINUE
     std::string game_name;      // Gameexe GAMENAME（EVB 汉化 Gameexe.chs 给出中文名）
     bool quit_requested = false;
-    // ---------- 过场/特效动画（mov/*.omv：OMV 索引 → Ogg Theora 页流 → OgvVideoFile） ----------
-    std::unique_ptr<OgvVideoFile> movie;
-    Image movie_img;            // 当前视频帧（BGRA）
+    // ---------- 过场/特效动画（mov/*.omv：OMV 1.1 头 → 自带 Theora 解码 → mode1 透明视频/mode2 普通） ----------
+    std::unique_ptr<OmvTheoraDecoder> movie;
+    OmvInfo movie_info;
+    bool movie_has_alpha = false;
+    bool movie_loop = false;
+    bool movie_paused = false;
+    int movie_hidden = 0;       // 透明视频：按原始 alpha 叠加（mode1）；非透明视频全屏覆盖
+    Image movie_img;            // 当前视频帧（BGRA；mode1 时 has_alpha=true）
     std::string movie_name;
     int movie_tick = 0;
     int movie_frames_shown = 0;
@@ -819,19 +1217,187 @@ struct SiglusEngine::Impl {
         if (!bgm_name.empty()) note("BGM stop %s", bgm_name.c_str());
         bgm = {}; bgm_pos = 0; bgm_name.clear();
     }
+    void stop_koe() {
+        if (koe_pcm.frames()) note("koe stop [%s]", koe_name.c_str());
+        koe_pcm = {}; koe_pos = 0; koe_name.clear();
+    }
+    // ---- OVK 语音包（koe/zNNNN.ovk：u32 n + n×16B 索引，项为完整 Ogg Vorbis 子流） ----
+    std::shared_ptr<Bytes> load_ovk(int scene) {
+        auto it = ovk_cache.find(scene);
+        if (it != ovk_cache.end()) return it->second;
+        if (ovk_missing.count(scene)) return nullptr;
+        char nm[40];
+        std::snprintf(nm, sizeof nm, "koe/z%04d.ovk", scene);
+        auto b = std::make_shared<Bytes>();
+        if (!read_resource(source, nm, *b) || b->size() < 4) {
+            ovk_missing.insert(scene);
+            ovk_cache[scene] = nullptr;
+            return nullptr;
+        }
+        int n = int(int32_t(siglus::le32(b->data())));
+        if (n < 0) n = 0;
+        note("koe ovk load: %s (%zu bytes, %d entries)", nm, b->size(), n);
+        ovk_cache[scene] = b;
+        ovk_order.push_back(scene);
+        while (ovk_order.size() > 5) {
+            int old = ovk_order.front();
+            ovk_order.erase(ovk_order.begin());
+            if (old != scene) ovk_cache.erase(old);
+        }
+        return b;
+    }
+    bool play_voice(int id) {
+        if (id <= 0) return false;
+        int scene = id / 100000, entry = id % 100000;
+        if (scene <= 0) return false;
+        auto d = load_ovk(scene);
+        if (!d) return false;
+        int n = int(int32_t(siglus::le32(d->data())));
+        if (n <= 0 || 4ull + 16ull * n > d->size()) return false;
+        for (int k = 0; k < n; ++k) {
+            const uint8_t* e = d->data() + 4 + 16 * k;
+            uint32_t sz = siglus::le32(e), off = siglus::le32(e + 4), vid = siglus::le32(e + 8);
+            if (int(vid) != entry) continue;
+            if (uint64_t(off) + sz > d->size() || sz < 16) break;
+            OggPcm pcm;
+            if (!decode_ogg(d->data() + off, sz, pcm) || !pcm.frames()) {
+                note("koe decode failed id=%d (z%04d[%u] %u bytes)", id, scene, vid, sz);
+                return false;
+            }
+            koe_pcm = std::move(pcm); koe_pos = 0;
+            char nm[40]; std::snprintf(nm, sizeof nm, "z%04d[%u]", scene, vid); koe_name = nm;
+            ++koe_events; koe_decoded_frames += koe_pcm.frames();
+            if (koe_events <= 6) note("koe play id=%d -> koe/z%04d.ovk[%d] %u bytes, %dch %dHz %zu frames", id, scene, entry, sz, koe_pcm.channels, koe_pcm.sample_rate, koe_pcm.frames());
+            return true;
+        }
+        if (koe_missing_logged.insert(std::to_string(id)).second && koe_missing_logged.size() <= 10)
+            note("koe id=%d not found in koe/z%04d.ovk", id, scene);
+        return false;
+    }
+    // ---- SE / PCM（wav/<name>.ogg|.wav|.nwa） ----
+    bool load_sfx_pcm(const std::string& file, OggPcm& pcm, std::string& kind) {
+        Bytes raw;
+        if (!read_resource(source, file, raw) || raw.empty()) return false;
+        std::string lo = siglus::lower_ascii(file);
+        if (lo.size() >= 4 && lo.compare(lo.size() - 4, 4, ".nwa") == 0) {
+            if (nwa_decode_pcm(raw, pcm)) { ++nwa_decodes; kind = "nwa"; return true; }
+            return false;
+        }
+        if (lo.size() >= 4 && lo.compare(lo.size() - 4, 4, ".wav") == 0) {
+            if (wav_decode_pcm(raw, pcm)) { ++wav_decodes; kind = "wav"; return true; }
+            if (decode_ogg(raw.data(), raw.size(), pcm) && pcm.frames()) { ++ogg_sfx_decodes; kind = "ogg"; return true; }
+            return false;
+        }
+        if (decode_ogg(raw.data(), raw.size(), pcm) && pcm.frames()) { ++ogg_sfx_decodes; kind = "ogg"; return true; }
+        return false;
+    }
+    bool play_se_file(const std::string& raw_name, bool loop_hint = false) {
+        std::string nm = raw_name;
+        if (nm.rfind("wav/", 0) == 0) nm = nm.substr(4);
+        if (nm.empty() || nm.size() > 96) return false;
+        for (char c : nm)
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ' ')) return false;
+        std::string lo = siglus::lower_ascii(nm);
+        std::vector<std::string> cands;
+        if (lo.size() >= 4 && (lo.compare(lo.size() - 4, 4, ".ogg") == 0 || lo.compare(lo.size() - 4, 4, ".wav") == 0 || lo.compare(lo.size() - 4, 4, ".nwa") == 0)) {
+            cands.push_back("wav/" + nm);
+        } else {
+            cands.push_back("wav/" + nm + ".ogg");
+            cands.push_back("wav/" + nm + ".wav");
+            cands.push_back("wav/" + nm + ".nwa");
+        }
+        for (const auto& c : cands) {
+            OggPcm pcm;
+            std::string kind;
+            if (!load_sfx_pcm(c, pcm, kind)) continue;
+            SfxCh ch;
+            ch.pcm = std::move(pcm); ch.loop = loop_hint; ch.name = nm; ch.pos = 0;
+            if (sfx.size() >= 10) sfx.erase(sfx.begin());
+            sfx_decoded_frames += ch.pcm.frames();
+            int chn = ch.pcm.channels, rate = ch.pcm.sample_rate;
+            size_t fr = ch.pcm.frames();
+            sfx.push_back(std::move(ch));
+            ++se_events;
+            if (se_events <= 40) note("se play [%s] (%s, %dch %dHz %zu frames, loop=%d)", nm.c_str(), kind.c_str(), chn, rate, fr, loop_hint ? 1 : 0);
+            return true;
+        }
+        if (se_events == 0) note("se unavailable: %s", nm.c_str());
+        return false;
+    }
+    bool start_pcm(const std::string& name) {  // global pcm(43)/pcmch(44) 的指定资源播放 → 经 wav/ 资源进 PCM 通道
+        ++pcm_events;
+        bool ok = play_se_file(name, false);
+        if (!ok && pcm_events <= 5) note("pcm resource unavailable: %s", name.c_str());
+        return ok;
+    }
+    void stop_all_sfx() { sfx.clear(); }
     void mix(AudioChunk& audio) {
         audio = {};
-        if (!bgm.frames()) return;
-        audio.sample_rate = bgm.sample_rate; audio.channels = bgm.channels;
-        const size_t want = size_t(std::max(1, (bgm.sample_rate * 16 + 500) / 1000)) * size_t(bgm.channels);
-        while (audio.pcm.size() < want && bgm.frames()) {
-            size_t n = std::min(want - audio.pcm.size(), bgm.pcm.size() - bgm_pos);
-            audio.pcm.insert(audio.pcm.end(), bgm.pcm.begin() + bgm_pos, bgm.pcm.begin() + bgm_pos + n);
-            bgm_pos += n;
-            if (bgm_pos >= bgm.pcm.size()) {
-                if (bgm_loop) bgm_pos = 0;
-                else { bgm = {}; bgm_name.clear(); break; }
+        const bool has_bgm = bgm.frames() > 0;
+        if (koe_pcm.frames() && koe_pos >= koe_pcm.pcm.size()) { koe_pcm = {}; koe_pos = 0; koe_name.clear(); }
+        for (auto it = sfx.begin(); it != sfx.end();) {
+            if (!it->pcm.frames() || (!it->loop && it->pos >= it->pcm.pcm.size())) it = sfx.erase(it);
+            else ++it;
+        }
+        const bool has_koe = koe_pcm.frames() > 0 && koe_pos < koe_pcm.pcm.size();
+        const bool has_sfx = !sfx.empty();
+        if (!has_bgm && !has_koe && !has_sfx) return;
+        if (!has_koe && !has_sfx) {
+            // 仅 BGM：保持与旧版完全一致的原生采样率/声道直通
+            audio.sample_rate = bgm.sample_rate; audio.channels = bgm.channels;
+            const size_t want = size_t(std::max(1, (bgm.sample_rate * 16 + 500) / 1000)) * size_t(bgm.channels);
+            while (audio.pcm.size() < want && bgm.frames()) {
+                size_t n = std::min(want - audio.pcm.size(), bgm.pcm.size() - bgm_pos);
+                audio.pcm.insert(audio.pcm.end(), bgm.pcm.begin() + bgm_pos, bgm.pcm.begin() + bgm_pos + n);
+                bgm_pos += n;
+                if (bgm_pos >= bgm.pcm.size()) {
+                    if (bgm_loop) bgm_pos = 0;
+                    else { bgm = {}; bgm_name.clear(); break; }
+                }
             }
+            return;
+        }
+        // 语音/SE 混音：44.1kHz 立体声（BGM + 当前语音 + 各路 SE 叠加后限幅）
+        const int rate = 44100, chn = 2;
+        const size_t frames = size_t((rate * 16 + 500) / 1000);
+        std::vector<int32_t> acc(frames * chn, 0);
+        auto add = [&](OggPcm& p, size_t& pos, bool loop, uint64_t* mixed, int32_t* peak, int gain256) -> void {
+            if (!p.frames() || p.sample_rate <= 0 || p.channels <= 0) return;
+            const size_t total = p.frames();
+            size_t pf = pos / size_t(p.channels);
+            const double step = double(p.sample_rate) / double(rate);
+            for (size_t k = 0; k < frames; ++k) {
+                double sf = double(pf) + double(k) * step;
+                if (sf >= double(total)) {
+                    if (!loop) break;
+                    sf = std::fmod(sf, double(total));
+                }
+                size_t si = size_t(sf);
+                int32_t l, r;
+                if (p.channels == 1) l = r = p.pcm[si];
+                else { l = p.pcm[si * 2]; r = p.pcm[si * 2 + 1]; }
+                acc[k * 2] += (l * gain256) >> 8; acc[k * 2 + 1] += (r * gain256) >> 8;
+                if (mixed) {
+                    ++*mixed;
+                    int32_t av = std::max(std::abs(l), std::abs(r));
+                    if (av > *peak) *peak = av;
+                }
+            }
+            size_t consumed = size_t(double(frames) * step);
+            size_t npf = pf + consumed;
+            if (loop) npf = total ? npf % total : 0;
+            else if (npf > total) npf = total;
+            pos = npf * size_t(p.channels);
+        };
+        // 混音余量：BGM 224/256、语音 232/256、SE 192/256，叠加后再限幅
+        if (has_bgm) add(bgm, bgm_pos, bgm_loop, nullptr, nullptr, 224);
+        if (has_koe) add(koe_pcm, koe_pos, false, &mix_voice_samples, &mix_voice_peak, 232);
+        for (auto& s : sfx) add(s.pcm, s.pos, s.loop, &mix_sfx_samples, &mix_sfx_peak, 192);
+        audio.sample_rate = rate; audio.channels = chn;
+        audio.pcm.resize(frames * chn);
+        for (size_t i = 0; i < frames * chn; ++i) {
+            if (acc[i] > 32767 || acc[i] < -32768) ++mix_clipped;
+            audio.pcm[i] = int16_t(std::clamp<int32_t>(acc[i], -32768, 32767));
         }
     }
 
@@ -1461,7 +2027,7 @@ struct SiglusEngine::Impl {
         }
         if (stage < 0 || stage > 2 || idx < 0 || idx > 8192) return;
         auto& stg = stages[stage];
-        if (op == 38 || op == 39 || op == 40 || op == 120 || op == 130 || op == 132 || op == 165 || op == 174) {
+        if (op == 38 || op == 39 || op == 40 || op == 120 || op == 122 || op == 143 || op == 130 || op == 132 || op == 165 || op == 174) {
             StageObj o; o.created = true;
             const size_t argc = a.size();
             for (size_t k = 0; k < std::min<size_t>(argc, 2); ++k)
@@ -1472,6 +2038,10 @@ struct SiglusEngine::Impl {
             if (argc >= 5) o.patno = int(a[4].i);
             o.visible = disp;
             o.tag = classify_asset(o.name);
+            if (op == 120 || op == 122 || op == 143) {  // create_movie / create_movie_wait / create_movie_wait_key（单次播放）
+                o.tag = "movie";
+                if (!o.name.empty()) start_movie(o.name, false);
+            }
             auto prev = stg.find(idx);
             if (prev != stg.end() && (prev->second.name != o.name || prev->second.tag != o.tag)) unbind_stage_obj(prev->second);
             stg[idx] = o;
@@ -1514,9 +2084,15 @@ struct SiglusEngine::Impl {
             case 13: case 68: o.scale_y = val_i; break;
             case 23: case 72: o.alpha = std::clamp(val_i, 0, 255); refresh_stage_obj(o); break;
             case 55: o.order = val_i; break;
-            case 121:  // SET_MOVIE：STAGE.BACK[-1][id][121]("ef_bath01",1,0,0) → 播放 mov/<name>.omv 过场/特效动画
-                if (has_s && !val_s.empty()) { o.name = val_s; o.tag = "movie"; start_movie(val_s); }
+            case 120: case 121: case 122: case 143:
+                // create_movie(120)/create_movie_loop(121)/create_movie_wait(122)/create_movie_wait_key(143)：
+                // STAGE.BACK[-1][id][121]("ef_bath01",1,0,0) → 播放 mov/<name>.omv 过场/特效动画（121 循环）
+                if (has_s && !val_s.empty()) { o.name = val_s; o.tag = "movie"; start_movie(val_s, op == 121); }
                 break;
+            case 171: stop_movie(); break;               // end_movie_loop
+            case 125: movie_paused = true; break;         // pause_movie
+            case 126: movie_paused = false; break;        // resume_movie
+            case 172: break;                               // set_movie_auto_free (no-op)
             default: break;
         }
         if (op == 1 && has_s) { std::string t = classify_asset(val_s); if (!t.empty()) { o.name = val_s; o.tag = t; refresh_stage_obj(o); } }
@@ -1618,6 +2194,26 @@ struct SiglusEngine::Impl {
         const int32_t op = elm.size() > 1 ? elm[1] : -1;
         auto as_i = [](const Arg& v) -> int64_t { return v.i; };
         auto as_s = [](const Arg& v) -> const std::string& { return v.s; };
+        // 诊断追踪（环境变量 VGEMU_SIGLUS_TRACE=1）：打印过场/音频/辅助场景相关原生命令（找真实字节码调用形态用）
+        {
+            static const bool trace_on = std::getenv("VGEMU_SIGLUS_TRACE") != nullptr;
+            static int trace_n = 0;
+            if (trace_on && trace_n < 5000 &&
+                (root == 5 || root == 18 || root == 42 || root == 43 || root == 44 || root == 45 || root == 82 || root == 74 || root == 48)) {
+                ++trace_n;
+                std::string line;
+                char lb[64];
+                for (size_t k = 0; k < elm.size(); ++k) { std::snprintf(lb, sizeof lb, "%s%d", k ? "." : "", int(elm[k])); line += lb; }
+                line += "(";
+                for (size_t k = 0; k < a.size(); ++k) {
+                    if (k) line += ",";
+                    if (a[k].form == 20 || a[k].form == 23) { line += "\"" + a[k].s + "\""; }
+                    else { std::snprintf(lb, sizeof lb, "%lld", (long long)a[k].i); line += lb; }
+                }
+                line += ")";
+                note("trace cmd pc=%zu scene=%s %s", pc, scene_name.c_str(), line.c_str());
+            }
+        }
         // SELBTN / 选择支：COMMAND 76(字符串选项..., 返回所选序号)。
         // 真实字节码：ELM_POINT 写回 GLOBAL[27][-1][90] ← COMMAND 76("行くなと言う","灯華の好きにさせる")
         if (root == 76 && new_abi) {
@@ -1664,6 +2260,17 @@ struct SiglusEngine::Impl {
                         return;
                     }
                     if (dest == "_00grp" || dest == "_00bupSub") return;
+                    if (dest == "_00bgv") {
+                        // 实测调用：FARCALL _00bgv(1, "bgv_tk01") → 背景语音 wav/BGV_<PREFIX>01.nwa（NWA 解码）
+                        std::string pref;
+                        for (size_t k = 1; k < a.size(); ++k)
+                            if (a[k].form == 20 && !a[k].s.empty()) { pref = a[k].s; break; }
+                        if (!pref.empty()) {
+                            std::string nm = upper_ascii(pref) + "01";  // pref 形如 "bgv_tk01" → BGV_TK0101(.nwa)
+                            if (!play_se_file(nm, false)) play_se_file(upper_ascii(pref) + "01B", false);
+                        }
+                        return;
+                    }
                     if (archive.has(dest) && is_story_scene_name(dest) && scene_stack.size() < 12) {
                         CallFrame f{current, scene_name, pc, uint32_t(line)};
                         scene_stack.push_back(std::move(f));
@@ -1702,9 +2309,28 @@ struct SiglusEngine::Impl {
                 }
                 return;
             }
+            case 18: {  // KOE：global.koe(voice_id)；voice_id = 场景×100000 + 条目 → koe/zNNNN.ovk[条目]（Ogg Vorbis）
+                if (!a.empty() && a[0].form != 20 && a[0].i > 0) play_voice(int(a[0].i));
+                return;
+            }
+            case 43: {  // PCM：global.pcm.play(name)[0] / stop[1]
+                if (op == 0 && !a.empty() && a[0].form == 20) start_pcm(as_s(a[0]));
+                else if (op == 1) stop_all_sfx();
+                return;
+            }
+            case 44: {  // PCMCH：链形如 pcmch[-1][subop][x](...)；实测 subop=0/1/2 首参为 SE 资源名（"se_gakuen_door1" 等）
+                int sub = (elm.size() >= 3 && elm[1] == -1) ? elm[2] : op;
+                if ((sub == 0 || sub == 1 || sub == 2) && !a.empty() && a[0].form == 20 && !a[0].s.empty()) play_se_file(as_s(a[0]), sub == 2);
+                else if (sub == 5 && a.empty()) stop_all_sfx();
+                return;
+            }
+            case 45: {  // SE：se.play_by_file_name[5](str) / se.play[0] / stop[7]
+                if ((op == 5 || op == 0) && !a.empty() && a[0].form == 20 && !a[0].s.empty()) play_se_file(as_s(a[0]), false);
+                else if (op == 7) stop_all_sfx();
+                return;
+            }
             case 39:  // MATH / 表达式
             case 84:  // MSG_BLOCK
-            case 18:  // KOE
             case 6:   // DISP
             case 13:  // PP
             case 14:  // R
@@ -1729,8 +2355,6 @@ struct SiglusEngine::Impl {
                     date_title = as_s(a[0]);
                     note("title/date: %s", date_title.c_str());
                 }
-                return;
-            case 44:  // PCMCH / SE（音频：当前仅忽略；BGM 走 root 42）
                 return;
             case 92:  // global getter/script state
             default: return;
@@ -2193,7 +2817,7 @@ struct SiglusEngine::Impl {
         }
     }
     // ---------- OMV 过场/特效动画（mov/*.omv） ----------
-    bool start_movie(const std::string& n) {
+    bool start_movie(const std::string& n, bool loop = false) {
         stop_movie(false);
         if (n.empty() || n.size() > 64) return false;
         for (char c : n)
@@ -2201,19 +2825,26 @@ struct SiglusEngine::Impl {
         Bytes raw, ogv;
         std::string info;
         if (!read_resource(source, "mov/" + n + ".omv", raw)) { note("movie missing: mov/%s.omv", n.c_str()); return false; }
-        if (!omv_to_ogv(raw, ogv, info)) { note("movie: mov/%s.omv not a valid OMV container (%zu bytes)", n.c_str(), raw.size()); return false; }
-        auto dec = std::make_unique<OgvVideoFile>();
+        OmvInfo hi;
+        if (!omv_prepare(raw, hi, ogv, info)) { note("movie: mov/%s.omv not a valid OMV container (%zu bytes)", n.c_str(), raw.size()); return false; }
+        auto dec = std::make_unique<OmvTheoraDecoder>();
         std::string e;
-        if (!dec->open(ogv, &e)) { note("movie: OgvVideoFile open failed: %s (%s)", e.c_str(), info.c_str()); return false; }
+        if (!dec->open(ogv, hi.serial, &e)) { note("movie: Theora open failed: %s (%s)", e.c_str(), info.c_str()); return false; }
         dec->decode_next();
-        movie_img = {};
-        movie_img.width = dec->width(); movie_img.height = dec->height(); movie_img.has_alpha = false;
-        if (dec->width() > 0 && dec->height() > 0)
-            movie_img.bgra.assign(dec->frame_bgra(), dec->frame_bgra() + size_t(dec->width()) * size_t(dec->height()) * 4);
+        Image img;
+        bool ha = false;
+        if (!omv_frame_to_image(*dec, hi, img, &ha)) { note("movie: first frame convert failed (%s)", info.c_str()); return false; }
+        movie_img = std::move(img);
+        movie_has_alpha = ha;
         movie = std::move(dec);
+        movie_info = hi;
+        movie_loop = loop;
+        movie_paused = false;
         movie_name = n; movie_tick = 0; movie_frames_shown = 1; ++movie_events;
         movie_raw.swap(raw); movie_ogv.swap(ogv);
-        note("movie play [%s] (%s, %dx%d fps=%.1f omv=%zu bytes)", n.c_str(), info.c_str(), movie->width(), movie->height(), movie->fps(), movie_raw.size());
+        note("movie play [%s] (%s alpha=%s coded=%dx%d fmt=%d fps=%.1f loop=%d omv=%zu bytes)", n.c_str(), info.c_str(),
+             movie_has_alpha ? "alpha" : "opaque", int(movie->info.frame_width), int(movie->info.frame_height),
+             int(movie->info.pixel_fmt), movie->fps, movie_loop ? 1 : 0, movie_raw.size());
         dirty = true;
         return true;
     }
@@ -2221,19 +2852,29 @@ struct SiglusEngine::Impl {
         if (!movie) return;
         if (log_it) note("movie stop [%s] frames=%d", movie_name.c_str(), movie_frames_shown);
         movie.reset(); movie_img = {}; movie_name.clear(); movie_raw.clear(); movie_ogv.clear(); movie_tick = 0;
+        movie_loop = false; movie_paused = false; movie_has_alpha = false; movie_info = OmvInfo{};
         dirty = true;
     }
     void step_movie() {
-        if (!movie) return;
+        if (!movie || movie_paused) return;
         if (++movie_tick < 2) return;  // 30fps 视频对应 2 步/帧
         movie_tick = 0;
-        if (movie->decode_next()) {
-            movie_img.width = movie->width(); movie_img.height = movie->height(); movie_img.has_alpha = false;
-            movie_img.bgra.assign(movie->frame_bgra(), movie->frame_bgra() + size_t(movie->width()) * size_t(movie->height()) * 4);
-            ++movie_frames_shown; dirty = true;
-        } else {
-            note("movie end [%s] frames=%d", movie_name.c_str(), movie_frames_shown);
-            stop_movie(false);
+        for (int guard = 0; guard < 4; ++guard) {
+            if (movie->decode_next()) {
+                Image img;
+                bool ha = false;
+                if (omv_frame_to_image(*movie, movie_info, img, &ha)) {
+                    movie_img = std::move(img); movie_has_alpha = ha;
+                    ++movie_frames_shown; dirty = true;
+                }
+                return;
+            }
+            if (!movie_loop) {
+                note("movie end [%s] frames=%d", movie_name.c_str(), movie_frames_shown);
+                stop_movie(false);
+                return;
+            }
+            movie->rewind();  // create_movie_loop(121)：循环播放直到 end_movie_loop(171)/DISP 0/FREE
         }
     }
 
@@ -2609,6 +3250,27 @@ bool SiglusEngine::play_movie(const std::string& name) { return p_->start_movie(
 int SiglusEngine::movie_event_count() const { return p_->movie_events; }
 std::string SiglusEngine::current_movie() const { return p_->movie_name; }
 int SiglusEngine::movie_frames_shown() const { return p_->movie_frames_shown; }
+uint64_t SiglusEngine::mix_clipped_samples() const { return p_->mix_clipped; }
+bool SiglusEngine::start_scene_direct(const std::string& name) {
+    if (!p_->started) return false;
+    p_->title = false; p_->confirm = false; p_->wait_mode = false;
+    std::string nm = name;
+    if (nm.size() > 1 && nm[0] == 35) { size_t ix = size_t(std::atoi(nm.c_str() + 1)); nm = p_->archive.name_at(ix); }
+    if (!p_->begin_scene(nm)) return false;
+    p_->dirty = true;
+    return true;
+}
+bool SiglusEngine::play_sfx_by_name(const std::string& name) { return p_->play_se_file(name, false); }
+int SiglusEngine::koe_event_count() const { return p_->koe_events; }
+int SiglusEngine::se_event_count() const { return p_->se_events; }
+int SiglusEngine::pcm_event_count() const { return p_->pcm_events; }
+int SiglusEngine::nwa_decode_count() const { return p_->nwa_decodes; }
+uint64_t SiglusEngine::koe_decoded_frames() const { return p_->koe_decoded_frames; }
+uint64_t SiglusEngine::mix_voice_samples() const { return p_->mix_voice_samples; }
+int32_t SiglusEngine::mix_voice_peak() const { return p_->mix_voice_peak; }
+uint64_t SiglusEngine::mix_sfx_samples() const { return p_->mix_sfx_samples; }
+int32_t SiglusEngine::mix_sfx_peak() const { return p_->mix_sfx_peak; }
+std::string SiglusEngine::current_voice() const { return p_->koe_name; }
 std::vector<std::string> SiglusEngine::g00_patch_selftest() {
     std::vector<std::string> r;
     if (!p_->evb) return r;

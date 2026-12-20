@@ -1,0 +1,6 @@
+ymfm — upstream snapshot (unmodified sources)
+Repository: https://github.com/aaronsgiles/ymfm
+Commit: 7c14828549bcfc0fde5347aa32518eb25386d68b (main, fetched 2026-12-20)
+License: BSD 3-Clause (c) 2021 Aaron Giles — see LICENSE in this directory.
+Files in this directory are byte-for-byte copies of upstream `src/*` plus LICENSE, README.md and GeneralInfo.md.
+VGEmu compiles ymfm_opn.cpp / ymfm_ssg.cpp / ymfm_adpcm.cpp from src/sys35_fm.cpp (unity include); no upstream file is modified.

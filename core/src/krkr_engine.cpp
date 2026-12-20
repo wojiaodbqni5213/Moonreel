@@ -488,6 +488,27 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
             }
         }
     }
+    // EVB（Enigma Virtual Box）只读补丁容器：根目录中的 *.chs / *evb* 文件若含 "EVB\0" 魔数，
+    // 作为最高优先级虚拟存储层挂载（条目 data/xxx → xxx，覆盖 data.xp3 同名资源，中文脚本生效）。
+    {
+        std::vector<std::string> evb_candidates;
+        for (const auto& de : root_entries) {
+            if (de.is_dir) continue;
+            std::string low = lower_copy(de.name);
+            if (ext_of(de.name) == "chs" || low.find("evb") != std::string::npos || ext_of(de.name) == "evb")
+                evb_candidates.push_back(de.name);
+        }
+        std::sort(evb_candidates.begin(), evb_candidates.end());
+        for (const auto& nm : evb_candidates) {
+            std::string ee;
+            if (host_->add_evb_patch(src.root + "/" + nm, nm, &ee)) {
+                host_->log_line("[krkr] EVB patch layer: " + nm + " entries=" +
+                                std::to_string(host_->evb_entry_count()) + " (highest priority, read-only)");
+            } else if (std::getenv("VG_TRACE_EVB")) {
+                host_->log_line("[krkr] EVB candidate skipped: " + nm + " (" + ee + ")");
+            }
+        }
+    }
     // 甘神様の恋祭 汉化：chs.xp3 内使用 amakoi_cn/ 前缀的脚本/字体资源，按自动搜索路径挂接。
     for (size_t i = 0; i < packs_.size(); ++i) {
         if (lower_copy(mounts_[i]) != "chs.xp3") continue;
@@ -520,6 +541,8 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
         status_ += ", Hxv4/CxdecV2 protected (" + std::to_string(stats_.hxv4) + " packs)";
     if (stats_.hxv4_decrypted)
         status_ += ", Hxv4 decrypted (" + std::to_string(stats_.hxv4_decrypted) + " packs)";
+    if (host_ && host_->evb_entry_count())
+        status_ += ", EVB patch layer (" + std::to_string(host_->evb_entry_count()) + " entries)";
     update_pack_audit_reports();
     return running_;
 }
@@ -636,6 +659,7 @@ void KrkrEngine::update_pack_audit_reports() {
                 (entry.winner ? " priority-winner" : "") + " reason=" + entry.reason + "\n";
     }
     overlay_audit_json_ = pack_audit_json(pack_audit_, pack_unaddressable_entries_, pack_priorities_);
+    if (host_) overlay_audit_text_ += host_->evb_audit_text();
 }
 
 const std::string& KrkrEngine::overlay_audit_text() const { return overlay_audit_text_; }

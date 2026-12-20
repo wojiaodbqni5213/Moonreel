@@ -1741,6 +1741,57 @@ void Vm::execute_op(uint16_t opcode) {
             break;
         }
         case OP_S_MOD: {
+            if (ain.version >= 11) {
+                // AIN v11+: S_MOD <kind> is a streaming sprintf. Stack: [fmt, value];
+                // the first remaining conversion spec in fmt is filled from value and
+                // the resulting format string is pushed back for the next argument.
+                // kind: 2=int, 3=float, 4=string (observed), 48=other.
+                int32_t kind = arg(0);
+                int32_t val = pop();
+                int32_t fmt = pop();
+                std::string f = str(fmt);
+                std::string repl;
+                if (kind == 4) repl = str(val);
+                else if (kind == 3) { char b[64]; std::snprintf(b, sizeof(b), "%g", bits_to_float(val)); repl = b; }
+                else repl = std::to_string(val);
+                std::string out;
+                size_t i = 0;
+                bool done = false;
+                while (i < f.size()) {
+                    if (!done && f[i] == '%' && i + 1 < f.size()) {
+                        size_t j = i + 1;
+                        while (j < f.size() && (f[j] == '-' || f[j] == '+' || f[j] == ' ' || f[j] == '#' || f[j] == '0' || f[j] == '.' || (f[j] >= '0' && f[j] <= '9'))) j++;
+                        if (j < f.size()) {
+                            char conv = f[j];
+                            if (conv == '%') { out.push_back('%'); i = j + 1; continue; }
+                            char spec[32];
+                            size_t sl = j - i + 1;
+                            if (sl >= sizeof(spec)) sl = sizeof(spec) - 1;
+                            std::memcpy(spec, f.data() + i, sl);
+                            spec[sl] = 0;
+                            if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X') {
+                                std::string sp = spec; sp.pop_back();
+                                if (sp == "%") sp += "lld";
+                                else sp += "lld";
+                                char tb[128]; std::snprintf(tb, sizeof(tb), sp.c_str(), (long long)val); out += tb;
+                            } else if (conv == 's') {
+                                out += repl;
+                            } else if (conv == 'f' || conv == 'g' || conv == 'e' || conv == 'G') {
+                                char tb[128]; std::snprintf(tb, sizeof(tb), spec, (double)(kind == 3 ? bits_to_float(val) : (float)val)); out += tb;
+                            } else {
+                                out += repl;
+                            }
+                            i = j + 1;
+                            done = true;
+                            continue;
+                        }
+                    }
+                    out.push_back(f[i]);
+                    i++;
+                }
+                push(new_string_slot(out));
+                break;
+            }
             int32_t type = pop();
             int32_t val = pop();
             int32_t fmt = pop();
@@ -1847,6 +1898,31 @@ void Vm::execute_op(uint16_t opcode) {
         }
         case OP_SR_POP: { int32_t s = pop(); destroy_page_slot(s); break; }
         case OP_SR_ASSIGN: {
+            if (ain.version >= 11) {
+                // AIN v11+ (System4.2+): stack is [dst_value, src_value]. The dst
+                // variable receives a deep copy of src; the *previous* object of
+                // dst is returned in a fresh slot so the following `DEL` releases it
+                // (observed pattern: `... REF; ... REF; A_REF; SR_ASSIGN; DEL`).
+                int32_t src = pop(), dst = pop();
+                if (vs(dst)) {
+                    int32_t old = alloc_slot(1);
+                    heap[old].page = heap[dst].page;
+                    heap[old].str = heap[dst].str;
+                    if (vs(src) && heap[src].page) {
+                        heap[dst].page = copy_page(heap[src].page);
+                        heap[dst].str.reset();
+                        heap[dst].type = 1;
+                    } else if (vs(src) && heap[src].str) {
+                        heap[dst].str = std::make_shared<StrObj>(*heap[src].str);
+                        heap[dst].page.reset();
+                        heap[dst].type = 2;
+                    }
+                    push(old);
+                } else {
+                    push(src);
+                }
+                break;
+            }
             if (ain.version > 1) pop();
             int32_t rval = pop(), lval = pop();
             Page* rp = page(rval);
@@ -2321,6 +2397,45 @@ void Vm::execute_op(uint16_t opcode) {
         }
         case OP_DG_CALL: {
             int32_t dg_no = arg(0);
+            if (ain.version >= 11) {
+                // AIN v11+ delegate invocation: compiled shape
+                //   <delegate value> <arg0..argN-1> DG_CALLBEGIN n
+                //   DG_CALL n, L_after ; JUMP (DG_CALL pc) ; L_after:
+                // The delegate value is pushed first (bottom-most). Locate it by
+                // scanning down from the top for the first delegate-like heap slot
+                // (kind-4 delegate page, or an empty slot = null delegate), remove
+                // it, then call entry 0 with the remaining args popped by
+                // function_call. An empty delegate is a no-op that continues at
+                // L_after; a handler returns directly to L_after.
+                int idx = -1;
+                for (int k = 0; k < 24 && k < (int)stack.size(); k++) {
+                    int32_t v = stack[stack.size() - 1 - k];
+                    if (!vs(v)) continue;
+                    HeapSlot& hsl = heap[v];
+                    if (hsl.type == 1 && hsl.page && hsl.page->kind == 4) { idx = (int)stack.size() - 1 - k; break; }
+                    if (hsl.type == 1 && !hsl.page) { idx = (int)stack.size() - 1 - k; break; }
+                }
+                int32_t retaddr = arg(1);
+                if (idx < 0) { ip = retaddr; jumped = true; break; }
+                int32_t dg_slot = stack[(size_t)idx];
+                Page* dg = page(dg_slot);
+                int obj = -1, fun = -1;
+                if (dg && dg->kind == 4 && dg->v.size() >= 2) { obj = dg->v[0]; fun = dg->v[1]; }
+                stack.erase(stack.begin() + idx);
+                if (fun >= 0 && fun < (int32_t)ain.funcs.size()) {
+                    int slot = function_call(fun, retaddr);
+                    if (!call_stack.empty()) {
+                        call_stack.back().struct_page = obj;
+                        Page* lp = page(slot);
+                        if (lp) lp->struct_ptr = obj;
+                    }
+                    jumped = true;
+                } else {
+                    ip = retaddr;
+                    jumped = true;
+                }
+                break;
+            }
             int32_t dg_slot = peek(1);
             Page* dg = page(dg_slot);
             if (dg && dg->v.size() >= 3) {
@@ -2364,12 +2479,30 @@ void Vm::execute_op(uint16_t opcode) {
         }
         case OP_DG_CLEAR: {
             int32_t slot = pop();
-            if (slot > 0) heap[slot].page = std::make_shared<Page>();
+            if (slot > 0) {
+                if (ain.version >= 11) { heap[slot].page = std::make_shared<Page>(); heap[slot].page->kind = 4; }
+                else heap[slot].page = std::make_shared<Page>();
+            }
             break;
         }
         case OP_DG_COPY: push(copy_page_slot(pop())); break;
         case OP_DG_ASSIGN: {
             int32_t set_i = pop(), dst_i = pop();
+            if (ain.version >= 11) {
+                // v11+: dst <- deep copy of src; the previous dst value is moved to
+                // a fresh slot and returned so the following DEL releases it.
+                int32_t old = alloc_slot(1);
+                if (vs(dst_i)) {
+                    heap[old].page = heap[dst_i].page;
+                    heap[old].str = heap[dst_i].str;
+                    heap[old].type = heap[dst_i].type ? heap[dst_i].type : 1;
+                    heap[dst_i].page = (vs(set_i) && heap[set_i].page) ? copy_page(heap[set_i].page) : nullptr;
+                    heap[dst_i].str.reset();
+                    heap[dst_i].type = 1;
+                }
+                push(old);
+                break;
+            }
             if (set_i >= 0 && set_i < (int32_t)heap.size()) heap[dst_i].page = copy_page(heap[set_i].page);
             push(set_i);
             break;
@@ -2377,6 +2510,34 @@ void Vm::execute_op(uint16_t opcode) {
         case OP_DG_PLUSA:
         case OP_DG_MINUSA: {
             int32_t add_i = pop(), dst_i = pop();
+            if (ain.version >= 11) {
+                // v11+: multicast delegate list update (dst = dst +/- add). Value
+                // semantics: a fresh page is built, the old dst object is returned
+                // in a fresh slot for the following DEL.
+                Page* a = page(add_i);
+                std::shared_ptr<Page> oldpg = vs(dst_i) ? heap[dst_i].page : nullptr;
+                auto np = std::make_shared<Page>();
+                np->kind = 4;
+                if (oldpg) np->v = oldpg->v;
+                if (a) {
+                    if (opcode == OP_DG_PLUSA) {
+                        for (size_t i2 = 0; i2 + 2 < a->v.size(); i2 += 3) np->v.insert(np->v.end(), {a->v[i2], a->v[i2 + 1], 0});
+                    } else {
+                        for (size_t i2 = 0; i2 + 2 < np->v.size();) {
+                            bool rem = false;
+                            for (size_t j2 = 0; j2 + 2 < a->v.size(); j2 += 3)
+                                if (np->v[i2] == a->v[j2] && np->v[i2 + 1] == a->v[j2 + 1]) { rem = true; break; }
+                            if (rem) np->v.erase(np->v.begin() + (long)i2, np->v.begin() + (long)i2 + 3);
+                            else i2 += 3;
+                        }
+                    }
+                }
+                int32_t oldslot = alloc_slot(1);
+                heap[oldslot].page = oldpg;
+                if (vs(dst_i)) { heap[dst_i].page = np; heap[dst_i].type = 1; }
+                push(oldslot);
+                break;
+            }
             Page* a = page(add_i);
             Page* d = page(dst_i);
             if (a && d) {
@@ -2409,10 +2570,25 @@ void Vm::execute_op(uint16_t opcode) {
             break;
         }
         case OP_DG_NEW: {
+            if (ain.version >= 11) {
+                auto dg = std::make_shared<Page>();
+                dg->kind = 4;
+                push(new_page_slot(dg));
+                break;
+            }
             push(new_page_slot(std::make_shared<Page>()));
             break;
         }
         case OP_DG_STR_TO_METHOD: {
+            if (ain.version >= 11) {
+                // v11+: stack [delegate, object, method_name]; resolves the method
+                // name and leaves [delegate, object, function_index] (the Func:95
+                // pair expected by Delegate.Set/Add).
+                int32_t s = pop();
+                auto it2 = ain.func_index.find(str(s));
+                push(it2 != ain.func_index.end() ? it2->second : 0);
+                break;
+            }
             int32_t dg_no = pop(), s = pop();
             auto it = ain.func_index.find(str(s));
             push(it != ain.func_index.end() ? it->second : 0);
@@ -2447,9 +2623,12 @@ void Vm::execute_op(uint16_t opcode) {
             break;
         }
         case OP_X_ICAST: {
-            // Interface cast: top of stack is an object page slot. Result is the
-            // pair (object slot, vtable offset of the target interface) or
-            // (object slot, -1) when the object does not implement it.
+            // Interface cast (AIN v11+): pops the object page slot; pushes
+            // (object, vtable_offset_of_target_interface, same offset) — the top
+            // copy is consumed by the following `PUSH -1; EQUALE; IFNZ <fail>`
+            // test, while the pair (object, offset) remains for the success path
+            // (or (-1,-1) style defaults on failure). Verified against the
+            // compiled pattern in parts::detail::CConstructionParts@Core::get.
             int32_t c = pop();
             int32_t off = -1;
             Page* p = page(c);
@@ -2458,6 +2637,7 @@ void Vm::execute_op(uint16_t opcode) {
                     if (pr.first == arg(0)) { off = pr.second; break; }
             }
             push(c);
+            push(off);
             push(off);
             break;
         }

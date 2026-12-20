@@ -151,6 +151,10 @@ public:
     void set_text_input(const std::string& s);
     // Self-test hooks (evidence): exercise S3 fade/cursor/dialog/verb-obj/save-load round trip on the live VM.
     std::string s3_selftest(const std::string& which);
+    // FM synth self-test hooks (ymfm YM2608 + original MML adapter; see sys35_fm.h):
+    // "fmrender" renders the built-in MML demo and reports stats; "fmplay" also feeds it to the
+    // live Sys35Audio mixer as BGM (id 777).
+    std::string fm_selftest(const std::string& which);
     // Audio diagnostics (mixer stats as "key=value" lines).
     std::string audio_stats_text() const;
     std::string sact_stats_text() const;

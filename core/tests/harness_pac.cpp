@@ -70,6 +70,52 @@ bool parse_shot(const std::string& s, int& frame, std::string& path) {
     if (!end || *end || n < 0 || n > 1000000) return false;
     frame = (int)n; path = s.substr(colon + 1); return !path.empty();
 }
+// Minimal GDI Unicode glyph raster (coverage alpha) for rendering ADV preview frames.
+SoftGlyphRaster make_harness_glyph_raster() {
+#ifdef _WIN32
+    return [](uint32_t codepoint, int size, SoftGlyph& out) -> bool {
+        static HDC hdc = CreateCompatibleDC(nullptr);
+        if (!hdc) return false;
+        LOGFONTW lf{};
+        lf.lfHeight = -size;
+        lf.lfWeight = FW_NORMAL;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        lf.lfQuality = ANTIALIASED_QUALITY;
+        wcscpy_s(lf.lfFaceName, L"Microsoft YaHei");
+        HFONT font = CreateFontIndirectW(&lf);
+        if (!font) return false;
+        HFONT old = (HFONT)SelectObject(hdc, font);
+        wchar_t wc[2] = {0, 0};
+        uint32_t cp = codepoint;
+        if (cp < 0x10000) wc[0] = (wchar_t)cp;
+        else { cp -= 0x10000; wc[0] = (wchar_t)(0xD800 + (cp >> 10)); wc[1] = (wchar_t)(0xDC00 + (cp & 0x3FF)); }
+        GLYPHMETRICS gm{};
+        MAT2 mat = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+        DWORD need = GetGlyphOutlineW(hdc, wc[0], GGO_GRAY8_BITMAP, &gm, 0, nullptr, &mat);
+        bool ok = false;
+        if (need > 0 && need < (1u << 24) && gm.gmBlackBoxX > 0 && gm.gmBlackBoxY > 0) {
+            std::vector<uint8_t> buf(need);
+            if (GetGlyphOutlineW(hdc, wc[0], GGO_GRAY8_BITMAP, &gm, need, buf.data(), &mat) != GDI_ERROR) {
+                const int bw = (int)((gm.gmBlackBoxX + 3) & ~3);
+                out.width = (int)gm.gmBlackBoxX;
+                out.height = (int)gm.gmBlackBoxY;
+                out.alpha.assign((size_t)out.width * out.height, 0);
+                for (int y = 0; y < out.height; ++y)
+                    for (int x = 0; x < out.width; ++x) {
+                        const uint8_t v = buf[(size_t)y * bw + x];
+                        out.alpha[(size_t)y * out.width + x] = (uint8_t)(v >= 64 ? 255 : v * 255 / 64);
+                    }
+                ok = true;
+            }
+        }
+        SelectObject(hdc, old);
+        DeleteObject(font);
+        return ok;
+    };
+#else
+    return SoftGlyphRaster();
+#endif
+}
 int self_test() {
     const std::string base = "G:/VGEmuTmp/build_pac4/selftest/base.pac";
     const std::string patch = "G:/VGEmuTmp/build_pac4/selftest/patch.pac";
@@ -122,7 +168,8 @@ int self_test() {
 
 int run_harness(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--self-test") return self_test();
-    std::string root, out_dir, shot_path, vm_report; int frames = 180, shot_frame = -1; bool auto_click = false, audit = false; int vm_steps = 0;
+    std::string root, out_dir, shot_path, vm_report, vm_shot; int frames = 180, shot_frame = -1; bool auto_click = false, audit = false; int vm_steps = 0;
+    int vm_scene = -1, vm_scene_steps = 0, vm_lines = 0;
     std::vector<std::string> reads;
     std::vector<std::pair<std::string, std::string>> images;
     for (int i = 1; i < argc; ++i) {
@@ -133,6 +180,10 @@ int run_harness(int argc, char** argv) {
         else if (arg == "--audit") audit = true;
         else if (arg == "--vm-steps" && i + 1 < argc) vm_steps = std::max(0, std::atoi(argv[++i]));
         else if (arg == "--vm-report" && i + 1 < argc) vm_report = argv[++i];
+        else if (arg == "--vm-scene" && i + 1 < argc) vm_scene = std::atoi(argv[++i]);
+        else if (arg == "--vm-scene-steps" && i + 1 < argc) vm_scene_steps = std::max(0, std::atoi(argv[++i]));
+        else if (arg == "--vm-lines" && i + 1 < argc) vm_lines = std::max(0, std::atoi(argv[++i]));
+        else if (arg == "--vm-shot" && i + 1 < argc) vm_shot = argv[++i];
         else if (arg == "--out" && i + 1 < argc) out_dir = argv[++i];
         else if (arg == "--read" && i + 1 < argc) reads.push_back(argv[++i]);
         else if (arg == "--image" && i + 1 < argc) {
@@ -140,7 +191,7 @@ int run_harness(int argc, char** argv) {
             if (colon == std::string::npos || colon == 0 || colon + 1 >= v.size()) return 2;
             images.emplace_back(v.substr(0, colon), v.substr(colon + 1));
         } else if (arg == "--shot" && i + 1 < argc) { if (!parse_shot(argv[++i], shot_frame, shot_path)) return 2; }
-        else { std::cerr << "Usage: harness_pac --root DIR [--frames N] [--auto] [--shot FRAME:PATH] [--out DIR] [--read NAME] [--image NAME:PATH] [--audit] [--vm-steps N] [--vm-report PATH] | --self-test\n"; return 2; }
+        else { std::cerr << "Usage: harness_pac --root DIR [--frames N] [--auto] [--shot FRAME:PATH] [--out DIR] [--read NAME] [--image NAME:PATH] [--audit] [--vm-steps N] [--vm-report PATH] [--vm-scene POINT] [--vm-scene-steps N] [--vm-lines K] [--vm-shot PATH] | --self-test\n"; return 2; }
     }
     if (root.empty()) { std::cerr << "--root required\n"; return 2; }
     PacEngine engine; std::string err; GameSource src = make_dir_source(root);
@@ -208,6 +259,38 @@ int run_harness(int argc, char** argv) {
         const std::filesystem::path parent = std::filesystem::u8path(vm_report).parent_path();
         if (!parent.empty()) ensure_dir_utf8(parent.u8string());
         write_file_utf8(vm_report, r.data(), r.size());
+    }
+    if (vm_scene >= 0 && engine.sv20_loaded()) {
+        Sv20Vm& vm = engine.sv20();
+        vm.reset_to_point((uint32_t)vm_scene);
+        const int steps = vm_scene_steps > 0 ? vm_scene_steps : std::max(vm_steps, 20000);
+        // Auto-advance preview: run the real script until the first ADV line is on screen.
+        int done = 0;
+        for (; done < steps; ++done) {
+            if (!vm.step()) { ++done; break; }
+            if (vm.text_visible && !vm.cur_text.empty()) break;
+        }
+        vm.run(0);
+        const Sv20Stats& vs = vm.stats();
+        std::cout << "SV20_SCENE point=" << vm_scene << " pc=0x" << std::hex << vs.pc << std::dec << " steps=" << vs.steps << " invokes=" << vs.invokes << " distinct=" << vs.distinct_invokes
+                  << " text_calls=" << vs.text_calls << " text_shown=" << vs.text_shown << " dialogue_lines=" << vs.dialogue_lines
+                  << " wait_clicks=" << vs.wait_clicks << " text_record=" << vs.text_record << " name_record=" << vs.name_record
+                  << " halted=" << (vs.halted ? 1 : 0) << " reason=" << vs.halt_reason << "\n";
+        const std::vector<std::string>& lines = vm.dialogue_log.empty() ? vm.scene_lines : vm.dialogue_log;
+        const size_t show = std::min<size_t>(lines.size(), vm_lines > 0 ? (size_t)vm_lines : lines.size());
+        for (size_t i = 0; i < show; ++i) std::cout << "SV20_DIALOGUE_LINE[" << i << "] " << lines[i] << "\n";
+        std::cout << "SV20_CURRENT name=" << vm.cur_name << " | text=" << vm.cur_text << "\n";
+        if (!vm_shot.empty()) {
+            const int w = engine.stats().width, h = engine.stats().height;
+            SoftSurface canvas; canvas.reset(w, h); canvas.clear(0, 0, 0, 255);
+            const SoftGlyphRaster raster = make_harness_glyph_raster();
+            const bool drawn = vm.render_dialogue(canvas, raster, w, h);
+            Frame f; canvas.to_frame(f);
+            const std::filesystem::path parent = std::filesystem::u8path(vm_shot).parent_path();
+            if (!parent.empty()) ensure_dir_utf8(parent.u8string());
+            if (write_png(vm_shot, f)) std::cout << "VM_SHOT=" << vm_shot << " drawn=" << (drawn ? 1 : 0) << " size=" << w << "x" << h << "\n";
+            else std::cerr << "VM_SHOT_FAIL=" << vm_shot << "\n";
+        }
     }
     Frame frame; AudioChunk audio; int shown = 0;
     for (int i = 0; i < frames; ++i) {

@@ -62,6 +62,27 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
     vm_.reset();
     exited_ = false;
     root_ = src.root;
+    patch_stats_ = PatchStats{};
+    // 汉化补丁借字映射表（cn_sjis_map）：默认用 kCnSjisMap（ハピメア）；不同补丁的借字码位分配不同，
+    // 可由游戏目录内 mai/cn_sjis_map.bin（65536×uint16 LE）或环境变量 VG_CN_MAP_FILE 覆盖。
+    ps2a_reset_cn_map();
+    cn_map_note_.clear();
+    if (cn_patch_) {
+        std::string map_path;
+        const char* env_map = std::getenv("VG_CN_MAP_FILE");
+        if (env_map && *env_map) map_path = env_map;
+        else if (path_exists_utf8(root_ + "/mai/cn_sjis_map.bin")) map_path = root_ + "/mai/cn_sjis_map.bin";
+        if (!map_path.empty()) {
+            std::string me;
+            if (ps2a_load_cn_map_file(map_path, &me)) {
+                cn_map_note_ = "cn map override: " + map_path;
+                std::fprintf(stderr, "[cmvs] %s\n", cn_map_note_.c_str());
+            } else {
+                cn_map_note_ = "cn map override FAILED (" + me + "): " + map_path;
+                std::fprintf(stderr, "[cmvs] %s\n", cn_map_note_.c_str());
+            }
+        }
+    }
     int opened = 0;
     for (const char* name : kPackNames) {
         std::string path = root_ + "/data/pack/" + name + ".cpz";
@@ -163,6 +184,7 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
             if (longinus_.is_open() && longinus_.find(name)) {
                 if (longinus_.extract(name, out)) {
                     vm_->load_text_mode = 2;
+                    ++patch_stats_.script_longinus;
                     return true;
                 }
             }
@@ -170,6 +192,7 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
             std::string cn_path = root_ + "/mai/sc/" + name;
             if (path_exists_utf8(cn_path) && read_file_utf8(cn_path, out)) {
                 vm_->load_text_mode = 1;
+                ++patch_stats_.script_mai;
                 return true;
             }
             // 汉化补丁（天津罪）：Pk/Scripts.pk（PKP，GBK 文本 → 模式 2）
@@ -177,11 +200,13 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
                 const PkpEntry* pe = pkp_scripts_.find(name);
                 if (pe && pkp_scripts_.extract(*pe, out)) {
                     vm_->load_text_mode = 2;
+                    ++patch_stats_.script_pkp;
                     return true;
                 }
             }
         }
         vm_->load_text_mode = 0;
+        ++patch_stats_.script_base;
         bool okd = read_entry(name, out);
         const char* dd = std::getenv("VG_DUMP_SCRIPT");
         if (okd && dd) {
@@ -346,6 +371,7 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
             if (png_decode(raw.data(), raw.size(), *img, &perr)) {
                 const Image* p = img.get();
                 img_cache_[name] = std::move(img);
+                ++patch_stats_.img_mai;
                 return p;
             }
         }
@@ -386,6 +412,7 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
                     if (trace_img) std::fprintf(stderr, "[img] ok '%s' %dx%d (pkp)\n", name.c_str(), img->width, img->height);
                     const Image* p = img.get();
                     img_cache_[name] = std::move(img);
+                    ++patch_stats_.img_pkp;
                     return p;
                 }
             }
@@ -424,7 +451,8 @@ const Image* CmvsEngine::fetch_image(const std::string& name) {
         return nullptr;
     }
     if (trace_img) std::fprintf(stderr, "[img] ok '%s' %dx%d\n", name.c_str(), img->width, img->height);
-    apply_longinus_image(name, *img);
+    if (apply_longinus_image(name, *img)) ++patch_stats_.img_longinus;
+    else ++patch_stats_.img_base;
     const Image* p = img.get();
     img_cache_[name] = std::move(img);
     return p;

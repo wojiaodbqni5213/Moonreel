@@ -92,10 +92,10 @@ std::string now_label() {
     return buf;
 }
 
-void ser_object(BW& w, const SceneObject& o);
+void ser_object(BW& w, const SceneObject& o, bool top_level = false);
 void deser_object(BR& r, SceneObject& o);
 
-void ser_object(BW& w, const SceneObject& o) {
+void ser_object(BW& w, const SceneObject& o, bool top_level) {
     w.u8(o.shown ? 1 : 0);
     w.u32(o.flags);
     w.str(o.image);
@@ -107,7 +107,17 @@ void ser_object(BW& w, const SceneObject& o) {
     w.raw(o.inline_img.bgra.data(), o.inline_img.bgra.size());
     w.u8(o.has_draw ? 1 : 0);
     w.f32(o.depth_bias);
-    w.raw(o.draw.words, sizeof(o.draw.words));
+    // 顶层对象的 draw.words[21]（透明度因子）是过渡瞬时值：读档时 restore 归一为 256
+    // （deserialize 中 "过渡状态不存档，读档时恢复完整不透明度"）。写入时同样归一，
+    // 保证 存档→读档→再存档 字节稳定。
+    if (top_level && o.has_draw) {
+        uint32_t dw[sizeof(o.draw.words) / sizeof(o.draw.words[0])];
+        std::memcpy(dw, o.draw.words, sizeof(dw));
+        dw[21] = 256;
+        w.raw(dw, sizeof(dw));
+    } else {
+        w.raw(o.draw.words, sizeof(o.draw.words));
+    }
     w.u8(o.anim.playing ? 1 : 0);
     w.u32(o.anim.start);
     w.u32(o.anim.current);
@@ -229,7 +239,7 @@ std::string Ps2aVm::serialize_vm_state() {
     w.u32((uint32_t)objects.size());
     for (const auto& kv : objects) {
         w.i32(kv.first);
-        ser_object(w, kv.second);
+        ser_object(w, kv.second, true);
     }
     for (int i = 0; i < 12; ++i) {
         const TextObject& t = texts[i];
@@ -347,18 +357,39 @@ std::string Ps2aVm::serialize_vm_state() {
     // 存/读档菜单打开期间会把 0x89 设为 0、0x352（手势启用）设为 0，而 0x2b5 读档后菜单的
     // 恢复代码不会再执行（VM 状态已被快照替换）；不从快照恢复的话，读档后自动回调
     // （工具栏 cb[17]、intproc 轮询）和手势全部失效。
+    // 回调项规范化（对应 cmvs-rs Callback::unused）：slot 0 + target=-1 + params 全 0 的条目
+    // 与“从未注册”不可区分（0x8b 注销后留下的占位、或 0x88 注册空回调），读档时按 cmvs-rs
+    // restore_callbacks 规则丢弃。写入时同样跳过，保证“存档→读档→再存档”字节稳定
+    // （否则该占位在读档后消失，重序列化比存档少 25 B，如 FD 的 cb[3]）。
+    auto cb_unused = [](const Callback& c) {
+        return c.slot == 0 && c.target == 0xffffffffu && c.params[0] == 0 && c.params[1] == 0 && c.params[2] == 0;
+    };
+    uint32_t cb_count = 0;
+    for (const auto& kv : callbacks)
+        if (!cb_unused(kv.second)) ++cb_count;
     w.raw("CBX1", 4);
     w.u8(callbacks_enabled ? 1 : 0);
     w.u8(callbacks_suspended ? 1 : 0);
-    w.u32((uint32_t)callbacks.size());
+    w.u32(cb_count);
     for (const auto& kv : callbacks) {
+        if (cb_unused(kv.second)) continue;
         w.u32(kv.first);
         w.i32(kv.second.slot);
         w.u32(kv.second.target);
         for (int k = 0; k < 3; ++k) w.u32(kv.second.params[k]);
         w.u8(kv.second.enabled ? 1 : 0);
     }
-    w.raw(gesture_f, sizeof(gesture_f));
+    // gesture_f 中的瞬时跟踪量（按压起点/滑动位移等）读档时由 gesture_reset_tracking() 清零；
+    // 写入时按同一规范化处理，保证 存档→读档→再存档 字节稳定（配置项 0,4,8,12,16,20,24,28,... 保持原值）。
+    {
+        uint32_t gf[sizeof(gesture_f) / sizeof(gesture_f[0])];
+        std::memcpy(gf, gesture_f, sizeof(gf));
+        gf[44] = 0xffffffffu;
+        gf[88] = 0xffffffffu;
+        gf[172] = 0xffffffffu;
+        for (int off : {48, 52, 72, 76, 80, 84, 92, 108, 120, 180, 184}) gf[off] = 0;
+        w.raw(gf, sizeof(gf));
+    }
     // 可选尾部 CNT1：各文本对象的汉化解码标志（读档后恢复的文字用 raw 里的 SJIS 码位重新光栅化，
     // 必须知道该用汉化映射表还是 CP932，否则会把汉化字画成 CP932 同码位的错字）
     w.raw("CNT1", 4);

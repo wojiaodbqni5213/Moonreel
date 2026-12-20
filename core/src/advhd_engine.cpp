@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <sstream>
 
 #include "vgemu/fsutil.h"
 #include "vgemu/png.h"
@@ -342,6 +343,9 @@ bool advhd_ws2_decode(const uint8_t* raw, size_t size, AdvhdProgram& out, std::s
     const uint8_t* d = out.code.data();
     size_t n = out.code.size();
     out.trailer = rd32(d + n - 8);
+    // Raw tail (not ROR2-ed) is plaintext [u32 messages][u32 choice entries].
+    out.raw_tail_messages = rd32(raw + n - 8);
+    out.raw_tail_choices = rd32(raw + n - 4);
     Ws2Decoder dec;
     dec.d = d; dec.n = n; dec.prog = &out;
     size_t limit = n - 8;
@@ -363,6 +367,16 @@ bool advhd_ws2_decode(const uint8_t* raw, size_t size, AdvhdProgram& out, std::s
         if (err) *err = out.error;
         return false;
     }
+    // Text slots in playback order: every 0x14 takes one slot, every 0x0F
+    // entry takes one slot; the zh-CN .lng companion is indexed by slot.
+    out.ins_slot.assign(out.ins.size(), -1);
+    int slot = 0;
+    for (size_t i = 0; i < out.ins.size(); ++i) {
+        const AdvhdInstruction& ii = out.ins[i];
+        if (ii.opcode == 0x14) out.ins_slot[i] = slot++;
+        else if (ii.opcode == 0x0F) { out.ins_slot[i] = slot; slot += (int)ii.choices.size(); }
+    }
+    out.slot_count = slot;
     out.ok = true;
     if (err) err->clear();
     return true;
@@ -428,38 +442,141 @@ bool advhd_pna_parse(const uint8_t* data, size_t size, AdvhdPna& out, std::strin
 // ---------------------------------------------------------------------------
 bool advhd_lng_parse(const uint8_t* raw, size_t size, AdvhdLng& out, std::string* err) {
     out = AdvhdLng{};
-    if (!raw || size < 8) { out.error = "lng too small"; if (err) *err = out.error; return false; }
-    std::vector<uint8_t> d;
-    advhd_ror2(raw, size, d);
-    out.header = rd32(d.data());
-    size_t off = 4;
-    // Leading table: one 16-bit word per message (values observed < 0x300).
-    while (off + 2 <= d.size()) {
-        uint16_t v = rd16(d.data() + off);
-        if (v >= 0x300) break;
-        out.keys.push_back(v);
-        off += 2;
+    auto fail = [&](const std::string& m) { out.error = m; if (err) *err = m; return false; };
+    if (!raw || size < 8) return fail("lng: too small");
+    uint32_t count = rd32(raw);
+    if (count == 0 || count > 1000000u) return fail("lng: bad count");
+    if ((uint64_t)4 + (uint64_t)count * 2 > size) return fail("lng: length table truncated");
+    out.count = count;
+    out.lengths.resize(count);
+    uint64_t payload_bytes = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint16_t len = rd16(raw + 4 + (size_t)i * 2);
+        if (len < 2 || (len & 1)) return fail("lng: bad entry length");
+        out.lengths[i] = len;
+        payload_bytes += len;
     }
-    out.payload_offset = off;
-    // Remaining bytes are 16-bit text codes. Each message ends with the
-    // fixed token sequence that corresponds to "%K%P" + terminator.
-    static const uint16_t kEnd[] = {0x3970, 0x39eb, 0x3970, 0x392d, 0x3939};
-    std::vector<uint16_t> units;
-    for (size_t p = off; p + 1 < d.size(); p += 2) units.push_back(rd16(d.data() + p));
-    out.code_units = units.size();
-    std::vector<uint16_t> cur;
-    for (size_t i = 0; i < units.size(); ++i) {
-        cur.push_back(units[i]);
-        if (cur.size() >= 5 && std::equal(kEnd, kEnd + 5, cur.end() - 5)) {
-            cur.resize(cur.size() - 5);
-            out.messages.push_back(std::move(cur));
-            cur.clear();
-        }
+    const uint64_t data_off = 4 + (uint64_t)count * 2;
+    if (data_off + payload_bytes != size) return fail("lng: payload size mismatch");
+    out.payload_bytes = (size_t)payload_bytes;
+    // Single-byte XOR key: the byte that turns every entry's trailing UTF-16
+    // NUL pair (00 00) into zero. Nightmare x Sisters key = 0xE4.
+    const uint8_t* payload = raw + data_off;
+    uint64_t first_end = (uint64_t)out.lengths[0];
+    uint8_t key = payload[first_end - 1];
+    if (payload[first_end - 2] != key) return fail("lng: terminator is not a uniform NUL pair");
+    out.xor_key = key;
+    out.texts.reserve(count);
+    std::vector<uint8_t> tmp;
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint16_t len = out.lengths[i];
+        const uint8_t* seg = payload + at;
+        if (seg[len - 2] != key || seg[len - 1] != key) return fail("lng: entry terminator mismatch");
+        tmp.resize(len - 2);
+        for (size_t k = 0; k + 2 < len; ++k) tmp[k] = (uint8_t)(seg[k] ^ key);
+        out.texts.push_back(advhd_utf16le_to_utf8(tmp.data(), tmp.size()));
+        at += len;
     }
-    if (!cur.empty()) out.messages.push_back(std::move(cur));
     out.ok = true;
     if (err) err->clear();
     return true;
+}
+
+// PTF font container: [u32 unpacked size][LZSS stream]; unpacked bytes are
+// XOR-ed with the game key to yield OpenType (OTTO) / TrueType (glyf) bytes.
+// LZSS facts per GalRev docs (no code copied): flag bits LSB-first; bit=1
+// literal; bit=0 two-byte match: dist=(b1>>4)+16*b0, len=(b1&0xF)+2 in a
+// 0x1000 ring; write pointer starts at 1 and the ring holds XOR-ed bytes.
+bool advhd_ptf_decode(const uint8_t* raw, size_t size, uint8_t xor_key, std::vector<uint8_t>& font_out,
+                      uint32_t* declared_size, std::string* err) {
+    font_out.clear();
+    auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
+    if (!raw || size < 8) return fail("ptf: too small");
+    uint32_t usize = rd32(raw);
+    if (declared_size) *declared_size = usize;
+    if (usize < 1024 || usize > (256u << 20)) return fail("ptf: implausible unpacked size");
+    const uint8_t* src = raw + 4;
+    size_t n = size - 4;
+    size_t i = 0;
+    std::vector<uint8_t> ring(0x1000, 0);
+    uint32_t wp = 1;
+    font_out.reserve(usize);
+    while (font_out.size() < usize && i < n) {
+        uint8_t flag = src[i++];
+        for (int bit = 0; bit < 8 && font_out.size() < usize; ++bit) {
+            if (flag & (1u << bit)) {
+                if (i >= n) break;
+                uint8_t b = src[i++];
+                ring[wp & 0xfff] = b;
+                font_out.push_back(b);
+                ++wp;
+            } else {
+                if (i + 1 >= n) break;
+                uint8_t b0 = src[i], b1 = src[i + 1];
+                i += 2;
+                // 12-bit ring source index (absolute in the 0x1000 window;
+                // verified against the OTF table directory + fontTools).
+                uint32_t sidx = 16u * (uint32_t)b0 + (uint32_t)(b1 >> 4);
+                uint32_t len = (uint32_t)(b1 & 0x0F) + 2u;
+                for (uint32_t k = 0; k < len && font_out.size() < usize; ++k) {
+                    uint8_t b = ring[(sidx + k) & 0xfff];
+                    ring[wp & 0xfff] = b;
+                    font_out.push_back(b);
+                    ++wp;
+                }
+            }
+        }
+    }
+    if (font_out.size() != usize) return fail("ptf: unpacked size mismatch");
+    for (uint8_t& b : font_out) b = (uint8_t)(b ^ xor_key);
+    if (err) err->clear();
+    return true;
+}
+
+std::string advhd_sfnt_family_name(const uint8_t* f, size_t n) {
+    if (!f || n < 12) return {};
+    auto be16 = [](const uint8_t* p) -> uint16_t { return (uint16_t)((p[0] << 8) | p[1]); };
+    auto be32 = [](const uint8_t* p) -> uint32_t { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; };
+    uint16_t num_tables = be16(f + 4);
+    if ((uint64_t)12 + (uint64_t)num_tables * 16 > n) return {};
+    const uint8_t* name = nullptr;
+    size_t name_len = 0;
+    for (uint16_t t = 0; t < num_tables; ++t) {
+        const uint8_t* rec = f + 12 + (size_t)t * 16;
+        if (std::memcmp(rec, "name", 4) == 0) {
+            uint32_t off = be32(rec + 8), len = be32(rec + 12);
+            if ((uint64_t)off + len <= n) { name = f + off; name_len = len; }
+            break;
+        }
+    }
+    if (!name || name_len < 6) return {};
+    uint16_t count = be16(name + 2), str_off = be16(name + 4);
+    std::string best;
+    for (uint16_t r = 0; r < count; ++r) {
+        const uint8_t* rp = name + 6 + (size_t)r * 12;
+        if ((size_t)(rp - name) + 12 > name_len) break;
+        uint16_t platform = be16(rp), lang = be16(rp + 4), name_id = be16(rp + 6), len = be16(rp + 8), off = be16(rp + 10);
+        if (name_id != 1 && name_id != 4 && name_id != 16) continue;
+        if (platform != 3 && platform != 0) continue;
+        if ((uint64_t)str_off + off + len > name_len) continue;
+        std::string val;
+        if (platform == 3) {
+            for (size_t k = 0; k + 1 < len; k += 2) {
+                uint32_t cp = (uint32_t)((name[str_off + off + k] << 8) | name[str_off + off + k + 1]);
+                if (cp < 0x80) val.push_back((char)cp);
+                else if (cp < 0x800) { val.push_back((char)(0xC0 | (cp >> 6))); val.push_back((char)(0x80 | (cp & 0x3F))); }
+                else { val.push_back((char)(0xE0 | (cp >> 12))); val.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); val.push_back((char)(0x80 | (cp & 0x3F))); }
+            }
+        } else {
+            val.assign((const char*)name + str_off + off, len);
+        }
+        if (val.empty()) continue;
+        if (name_id == 16 && (lang == 0x409 || lang == 0x804)) { best = val; break; }
+        if (name_id == 1 && (lang == 0x409 || lang == 0x804)) best = val;
+        if (best.empty()) best = val;
+    }
+    return best;
 }
 
 // ---------------------------------------------------------------------------
@@ -815,11 +932,14 @@ bool AdvhdEngine::load_name_table() {
 }
 
 void AdvhdEngine::scan_language_pack() {
-    lng_report_ = "files=0 parsed=0 messages=0 ws2_texts=0 match=0 code_units=0";
+    lng_report_ = "files=0 parsed=0 entries=0 key=none scenes_ws2=0 lng_slot_match=0 mismatch=0";
     ptf_info_ = "absent";
+    lng_key_known_ = false;
+    lng_key_ = 0;
     if (!lang_patch_) return;
-    int files = 0, parsed = 0, messages = 0, ws2_texts = 0, mismatch = 0, code_units = 0, ws2_ok = 0;
+    int files = 0, parsed = 0, entries = 0, mismatch = 0, ws2_ok = 0, slot_match = 0;
     std::string first_lng_sample;
+    // Pass 1: .lng (text containers) - also detects the per-game XOR key.
     for (const auto& layer : arc_layers_) {
         if (!layer->patch) continue;
         for (const auto& ae : layer->info.entries) {
@@ -830,57 +950,83 @@ void AdvhdEngine::scan_language_pack() {
             if (!read_resource(ae.name, raw, &prov)) { mismatch++; continue; }
             AdvhdLng lng;
             std::string lerr;
-            if (!advhd_lng_parse(raw.data(), raw.size(), lng, &lerr)) { mismatch++; continue; }
+            if (!advhd_lng_parse(raw.data(), raw.size(), lng, &lerr)) {
+                ++mismatch;
+                log_line("[lng] parse fail " + ae.name + ": " + lerr);
+                continue;
+            }
             ++parsed;
-            messages += (int)lng.messages.size();
-            code_units += (int)lng.code_units;
-            // Compare against the original WS2 script it localises.
+            entries += (int)lng.count;
+            if (!lng_key_known_) { lng_key_ = lng.xor_key; lng_key_known_ = true; }
+            // Compare with the original WS2 script: strict slot equation
+            // (.lng entries == 0x14 count + sum of 0x0F choice entries).
             std::string base = ae.name.substr(0, ae.name.size() - 4);
             auto prog = program_for(base);
             if (prog && prog->ok) {
                 ++ws2_ok;
-                int texts = 0;
-                for (const auto& ins : prog->ins) if (ins.opcode == 0x14) ++texts;
-                ws2_texts += texts;
-                if (prog->trailer != lng.header || texts != (int)lng.messages.size()) ++mismatch;
+                if (prog->has_lng && (int)prog->lng_texts.size() == prog->slot_count) ++slot_match;
+                else ++mismatch;
                 if (first_lng_sample.empty()) {
-                    char buf[192];
-                    std::snprintf(buf, sizeof(buf), "first=%s header=0x%x ws2_trailer=0x%x keys=%zu messages=%zu ws2_texts=%d",
-                                  ae.name.c_str(), (unsigned)lng.header, (unsigned)prog->trailer, lng.keys.size(),
-                                  lng.messages.size(), texts);
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf), "first=%s count=%u key=0x%02x ws2_slots=%d ws2_0x14=%u ws2_0x0f=%u tail=(%u,%u) text0=[%.27s]",
+                                  ae.name.c_str(), lng.count, (unsigned)lng.xor_key, prog->slot_count,
+                                  prog->raw_tail_messages, prog->raw_tail_choices, prog->raw_tail_messages,
+                                  prog->raw_tail_choices, lng.texts.empty() ? "" : lng.texts[0].c_str());
                     first_lng_sample = buf;
                 }
             }
         }
+    }
+    // Pass 2: .PTF font (Fonts.arc) - decode with the lng key and inspect.
+    for (const auto& layer : arc_layers_) {
+        if (!layer->patch) continue;
         for (const auto& ae : layer->info.entries) {
-            if (ends_with_ci(ae.name, ".ptf")) {
-                std::vector<uint8_t> raw;
-                OverlayReadProvenance prov;
-                if (read_resource(ae.name, raw, &prov)) {
-                    stats_.ptf_bytes = (int)raw.size();
-                    char buf[256];
-                    std::snprintf(buf, sizeof(buf), "%s bytes=%zu magic=%02x%02x%02x%02x layer=%s (obfuscated TrueType, not decoded; platform glyph raster used)",
-                                  ae.name.c_str(), raw.size(), raw.size() > 0 ? raw[0] : 0, raw.size() > 1 ? raw[1] : 0,
-                                  raw.size() > 2 ? raw[2] : 0, raw.size() > 3 ? raw[3] : 0, prov.layer.c_str());
-                    ptf_info_ = buf;
-                    patch_manifest_.push_back("patch-font " + prov.layer + "!" + ae.name + " bytes=" + std::to_string(raw.size()));
-                }
+            if (!ends_with_ci(ae.name, ".ptf")) continue;
+            std::vector<uint8_t> raw;
+            OverlayReadProvenance prov;
+            if (!read_resource(ae.name, raw, &prov)) continue;
+            stats_.ptf_bytes = (int)raw.size();
+            std::vector<uint8_t> font;
+            uint32_t decl = 0;
+            std::string perr;
+            bool ok = advhd_ptf_decode(raw.data(), raw.size(), lng_key_, font, &decl, &perr);
+            if (ok) {
+                std::string magic((const char*)font.data(), 4);
+                std::string family = advhd_sfnt_family_name(font.data(), font.size());
+                ptf_family_ = family;
+                stats_.ptf_decoded = 1;
+                stats_.ptf_font_bytes = (int)font.size();
+                char buf[420];
+                std::snprintf(buf, sizeof(buf),
+                              "%s bytes=%zu -> decoded=%u bytes magic=%s family=[%s] key=0x%02x layer=%s (OTF verified; display uses platform glyph raster / fallback)",
+                              ae.name.c_str(), raw.size(), (unsigned)decl, magic.c_str(), family.c_str(), (unsigned)lng_key_,
+                              prov.layer.c_str());
+                ptf_info_ = buf;
+                log_line("[patch] ptf: " + ptf_info_);
+                patch_manifest_.push_back("patch-font " + prov.layer + "!" + ae.name + " bytes=" + std::to_string(raw.size()) +
+                                          " decoded=" + std::to_string(font.size()) + " magic=" + magic + " family=[" + family + "]");
+            } else {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf), "%s bytes=%zu decode_failed: %s", ae.name.c_str(), raw.size(), perr.c_str());
+                ptf_info_ = buf;
+                log_line("[patch] ptf: " + ptf_info_);
             }
         }
     }
     stats_.lng_files = files;
     stats_.lng_parsed = parsed;
-    stats_.lng_messages_total = messages;
-    char buf[320];
-    std::snprintf(buf, sizeof(buf), "files=%d parsed=%d messages=%d ws2_texts=%d ws2_ok=%d mismatch=%d code_units=%d %s",
-                  files, parsed, messages, ws2_texts, ws2_ok, mismatch, code_units, first_lng_sample.c_str());
+    stats_.lng_messages_total = entries;
+    stats_.lng_xor_key = lng_key_known_ ? (int)lng_key_ : -1;
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "files=%d parsed=%d entries=%d key=0x%02x scenes_ws2=%d lng_slot_match=%d mismatch=%d %s",
+                  files, parsed, entries, (unsigned)lng_key_, ws2_ok, slot_match, mismatch, first_lng_sample.c_str());
     lng_report_ = buf;
     log_line("[patch] lng: " + lng_report_);
-    log_line("[patch] ptf: " + ptf_info_);
     if (files > 0) {
         patch_manifest_.push_back("patch-lng files=" + std::to_string(files) + " parsed=" + std::to_string(parsed) +
-                                  " messages=" + std::to_string(messages) + " ws2_texts=" + std::to_string(ws2_texts) +
-                                  " mismatch=" + std::to_string(mismatch) + " code_units=" + std::to_string(code_units));
+                                  " entries=" + std::to_string(entries) + " key_detected=0x" + std::to_string((int)lng_key_) +
+                                  " slot_match=" + std::to_string(slot_match) + "/" + std::to_string(ws2_ok) +
+                                  " mismatch=" + std::to_string(mismatch) + " (positional replacement, UTF-16LE XOR)");
     }
 }
 
@@ -904,9 +1050,36 @@ std::shared_ptr<AdvhdProgram> AdvhdEngine::program_for(const std::string& scene)
         stats_.ws2_decoded++;
         stats_.ws2_instructions += (int)prog->ins.size();
         char buf[256];
-        std::snprintf(buf, sizeof(buf), "[ws2] decoded %s ins=%zu trailer=0x%x layer=%s", path.c_str(), prog->ins.size(),
-                      (unsigned)prog->trailer, prov.layer.c_str());
+        std::snprintf(buf, sizeof(buf), "[ws2] decoded %s ins=%zu trailer=0x%x tail=(%u,%u) slots=%d layer=%s", path.c_str(),
+                      prog->ins.size(), (unsigned)prog->trailer, prog->raw_tail_messages, prog->raw_tail_choices,
+                      prog->slot_count, prov.layer.c_str());
         log_line(buf);
+        // zh-CN companion .lng: same member base name, replaces displayed text
+        // by playback slot (0x14 lines + each 0x0F choice entry).
+        std::vector<uint8_t> lraw;
+        OverlayReadProvenance lprov;
+        if (read_resource(key + ".lng", lraw, &lprov)) {
+            AdvhdLng lng;
+            std::string lerr;
+            if (!advhd_lng_parse(lraw.data(), lraw.size(), lng, &lerr)) {
+                log_line("[lng] " + key + ".lng parse fail: " + lerr);
+            } else if ((int)lng.texts.size() != prog->slot_count) {
+                char wb[224];
+                std::snprintf(wb, sizeof(wb), "[lng] %s.lng entries=%u != slots=%d -> not applied", key.c_str(), lng.count, prog->slot_count);
+                log_line(wb);
+            } else {
+                prog->has_lng = true;
+                prog->lng_key = lng.xor_key;
+                prog->lng_texts = std::move(lng.texts);
+                if (!lng_key_known_) { lng_key_ = prog->lng_key; lng_key_known_ = true; }
+                stats_.lng_loaded_scenes++;
+                char lb[224];
+                std::snprintf(lb, sizeof(lb), "[lng] %s.lng APPLIED entries=%d key=0x%02x layer=%s text0=[%.30s]", key.c_str(),
+                              prog->slot_count, (unsigned)prog->lng_key, lprov.layer.c_str(),
+                              prog->lng_texts.empty() ? "" : prog->lng_texts[0].c_str());
+                log_line(lb);
+            }
+        }
     }
     ProgramEntry pe;
     pe.program = prog;
@@ -1147,8 +1320,10 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
             int op = (int)F(0);
             int16_t idx = (int16_t)F(1);
             double val = F(2);
+            // bit7: float variable array; bit6: right operand is also a variable index.
+            if (op & 0x40) val = var((int16_t)val);
             double cur = (op & 0x80) ? var(idx) : (flag(idx) ? 1.0 : 0.0);
-            if (!compare_values(op & 0x7f, cur, val)) {
+            if (!compare_values(op & 0x3f, cur, val)) {
                 uint32_t otherwise = (uint32_t)F(3);
                 uint32_t end = (uint32_t)F(4);
                 if (otherwise != 0) pc_ = otherwise;
@@ -1161,9 +1336,18 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
             pc_ = (uint32_t)F(0);
             break;
         case 0x04: {
+            std::string target = upper_ascii(S(0));
+            if (target == "CASTOFF") {
+                // AdvHD side-routine that applies a costume/cast-off state from
+                // variable 140 to PNA sublayers. Not reimplemented: treated as a
+                // no-op so H-scenes continue (CastOff.ws2 calls it recursively).
+                static bool logged = false;
+                if (!logged) { log_line("[vm] RunFile CASTOFF treated as no-op (engine costume routine not reimplemented)"); logged = true; }
+                break;
+            }
             if (stack_.size() >= 64) { log_line("[vm] call depth exceeded"); halted_ = true; break; }
             stack_.push_back({scene_, ins.next});
-            scene_ = upper_ascii(S(0));
+            scene_ = target;
             pc_ = 0;
             break;
         }
@@ -1246,10 +1430,23 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
         }
         case 0x0f: {
             select_items_.clear();
+            int lng_base = -1;
+            auto pit = program.by_pc.find(ins.pc);
+            if (pit != program.by_pc.end() && pit->second < program.ins_slot.size()) lng_base = program.ins_slot[pit->second];
+            size_t choice_index = 0;
             for (const auto& c : ins.choices) {
                 ChoiceItem item;
                 item.id = c.ops.size() > 0 ? (int16_t)c.ops[0].num() : 0;
-                item.text = c.ops.size() > 1 ? clean_message_text(advhd_cp932_to_utf8(c.ops[1].s)) : std::string();
+                std::string raw_text;
+                if (program.has_lng && lng_base >= 0 &&
+                    lng_base + (int)choice_index < (int)program.lng_texts.size()) {
+                    raw_text = program.lng_texts[(size_t)(lng_base + (int)choice_index)];
+                    stats_.lng_applied_choices++;
+                } else if (c.ops.size() > 1) {
+                    raw_text = advhd_cp932_to_utf8(c.ops[1].s);
+                }
+                ++choice_index;
+                item.text = clean_message_text(raw_text);
                 int kind = c.ops.size() > 2 ? (int)c.ops[2].num() : 0;
                 int16_t fidx = c.ops.size() > 3 ? (int16_t)c.ops[3].num() : -1;
                 item.enabled = kind == 0 && flag(fidx);
@@ -1285,7 +1482,21 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
         case 0x13: break;
         case 0x14: {
             int32_t id = (int32_t)F(0);
-            show_message(id, o.size() > 2 ? o[2].s : std::string());
+            std::string raw_text;
+            bool already_utf8 = false;
+            int lng_slot = -1;
+            auto pit = program.by_pc.find(ins.pc);
+            if (pit != program.by_pc.end() && pit->second < program.ins_slot.size()) lng_slot = program.ins_slot[pit->second];
+            if (program.has_lng && lng_slot >= 0 && lng_slot < (int)program.lng_texts.size() &&
+                !program.lng_texts[(size_t)lng_slot].empty()) {
+                // zh-CN .lng replaces the displayed text by playback slot.
+                raw_text = program.lng_texts[(size_t)lng_slot];
+                already_utf8 = true;
+                stats_.lng_applied++;
+            } else {
+                raw_text = o.size() > 2 ? o[2].s : std::string();
+            }
+            show_message(id, raw_text, already_utf8);
             wait_.kind = WaitKind::Text;
             wait_.deadline = 0;
             wait_.click_skip = true;
@@ -1684,8 +1895,8 @@ std::string AdvhdEngine::clean_message_text(const std::string& raw_utf8) const {
     return out;
 }
 
-void AdvhdEngine::show_message(int32_t id, const std::string& raw_cp932) {
-    std::string raw_utf8 = advhd_cp932_to_utf8(raw_cp932);
+void AdvhdEngine::show_message(int32_t id, const std::string& raw_input, bool already_utf8) {
+    std::string raw_utf8 = already_utf8 ? raw_input : advhd_cp932_to_utf8(raw_input);
     msg_.open = true;
     msg_.id = id;
     msg_.raw = raw_utf8;
@@ -2184,6 +2395,237 @@ bool AdvhdEngine::step(Frame& frame, AudioChunk& audio) {
 // ---------------------------------------------------------------------------
 // Patch / overlay report
 // ---------------------------------------------------------------------------
+namespace {
+std::string save_escape(const std::string& in) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (unsigned char c : in) {
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '_' ||
+            c == '-' || c == ' ' || c == '/') {
+            out.push_back((char)c);
+        } else {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 15]);
+        }
+    }
+    return out;
+}
+std::string save_unescape(const std::string& in) {
+    auto hv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    std::string out;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            int a = hv(in[i + 1]), b = hv(in[i + 2]);
+            if (a >= 0 && b >= 0) { out.push_back((char)((a << 4) | b)); i += 2; continue; }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+}  // namespace
+
+// VGEmu-owned save format "VGADV1": snapshot at a text wait (scene/pc/call stack,
+// variables, flags, layer properties, current message). It is NOT the native
+// CCST snapshot chain; native menus/saves need the Lua 5.3 host (not implemented).
+bool AdvhdEngine::debug_save_state(const std::string& path) {
+    if (phase_ != Phase::Story) { log_line("[save] refused: not in story"); return false; }
+    std::string out = "VGADV1\n";
+    out += "scene " + save_escape(scene_) + "\n";
+    out += "pc " + std::to_string(pc_) + "\n";
+    out += "stack " + std::to_string(stack_.size()) + "\n";
+    for (const auto& fr : stack_) out += "frame " + save_escape(fr.first) + " " + std::to_string(fr.second) + "\n";
+    out += "vars " + std::to_string(vars_.size()) + "\n";
+    for (const auto& kv : vars_) out += "var " + std::to_string(kv.first) + " " + std::to_string(kv.second) + "\n";
+    out += "flags " + std::to_string(flags_.size()) + "\n";
+    for (uint16_t f : flags_) out += "flag " + std::to_string(f) + "\n";
+    out += "order " + std::to_string(order_.size()) + "\n";
+    for (const auto& o : order_) out += "ord " + save_escape(o) + "\n";
+    out += "layers " + std::to_string(layers_.size()) + "\n";
+    for (const auto& kv : layers_) {
+        const Layer& l = kv.second;
+        out += "layer " + save_escape(kv.first) + " " + save_escape(l.asset) + " " + std::to_string((int)l.src) + " " +
+               std::to_string(l.id);
+        for (float v : l.pos) out += " " + std::to_string(v);
+        for (float v : l.offset) out += " " + std::to_string(v);
+        for (float v : l.rot) out += " " + std::to_string(v);
+        for (float v : l.scale) out += " " + std::to_string(v);
+        for (float v : l.color) out += " " + std::to_string(v);
+        out += " " + std::to_string(l.pna_indexes.size());
+        for (int ix : l.pna_indexes) out += " " + std::to_string(ix);
+        out += "\n";
+    }
+    out += "msgopen " + std::to_string(msg_.open ? 1 : 0) + "\n";
+    out += "msgid " + std::to_string(msg_.id) + "\n";
+    out += "speaker_raw " + save_escape(msg_.speaker_raw) + "\n";
+    out += "speaker " + save_escape(msg_.speaker) + "\n";
+    out += "msgraw " + save_escape(msg_.raw) + "\n";
+    out += "msgtext " + save_escape(msg_.text) + "\n";
+    out += "msgs " + std::to_string(msg_.segments.size()) + " " + std::to_string(msg_.seg_index) + "\n";
+    for (const auto& sg : msg_.segments) out += "seg " + save_escape(sg) + "\n";
+    out += "counters " + std::to_string(messages_shown_) + "\n";
+    if (!write_file_utf8(path, out.data(), out.size())) { log_line("[save] write failed " + path); return false; }
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "[save] VGADV1 written %s scene=%s pc=%u messages=%d layers=%zu", path.c_str(), scene_.c_str(),
+                  (unsigned)pc_, messages_shown_, layers_.size());
+    log_line(buf);
+    return true;
+}
+
+bool AdvhdEngine::debug_load_state(const std::string& path) {
+    std::vector<uint8_t> bytes;
+    if (!read_file_utf8(path, bytes)) { log_line("[load] cannot read " + path); return false; }
+    std::string text((const char*)bytes.data(), bytes.size());
+    if (text.rfind("VGADV1", 0) != 0) { log_line("[load] bad magic"); return false; }
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string ln = text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        if (!ln.empty()) lines.push_back(ln);
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    std::string nscene, nspeaker_raw, nspeaker, nraw, ntext;
+    uint32_t npc = 0;
+    std::vector<std::pair<std::string, uint32_t>> nstack;
+    std::unordered_map<uint16_t, double> nvars;
+    std::set<uint16_t> nflags;
+    std::vector<std::string> norder, nseg;
+    struct NL {
+        std::string name, asset;
+        int src = 0, id = 0;
+        float pos[4] = {0, 0, 0, 0}, offset[4] = {0, 0, 0, 0}, rot[4] = {0, 0, 0, 0}, scale[4] = {1, 1, 1, 0}, color[4] = {1, 1, 1, 1};
+        std::vector<int> pna;
+    };
+    std::vector<NL> nlayers;
+    bool nopen = false;
+    int nid = -1, nsegidx = 0, ncounters = 0;
+    size_t nsegs = 0;
+    for (size_t li = 1; li < lines.size(); ++li) {
+        const std::string& ln = lines[li];
+        size_t sp = ln.find(' ');
+        std::string tag = ln.substr(0, sp);
+        std::string rest = sp == std::string::npos ? std::string() : ln.substr(sp + 1);
+        std::istringstream iss(rest);
+        if (tag == "scene") nscene = save_unescape(rest);
+        else if (tag == "pc") iss >> npc;
+        else if (tag == "frame") { std::string s; uint32_t p = 0; iss >> s >> p; nstack.emplace_back(save_unescape(s), p); }
+        else if (tag == "var") { int k = 0; double v = 0; iss >> k >> v; nvars[(uint16_t)k] = v; }
+        else if (tag == "flag") { int k = 0; iss >> k; nflags.insert((uint16_t)k); }
+        else if (tag == "ord") norder.push_back(save_unescape(rest));
+        else if (tag == "layer") {
+            NL l;
+            std::string n, a; int src = 0, id = 0;
+            iss >> n >> a >> src >> id;
+            l.name = save_unescape(n); l.asset = save_unescape(a); l.src = src; l.id = id;
+            for (float& v : l.pos) iss >> v;
+            for (float& v : l.offset) iss >> v;
+            for (float& v : l.rot) iss >> v;
+            for (float& v : l.scale) iss >> v;
+            for (float& v : l.color) iss >> v;
+            int pcnt = 0; iss >> pcnt;
+            for (int k = 0; k < pcnt; ++k) { int ix = 0; iss >> ix; l.pna.push_back(ix); }
+            nlayers.push_back(std::move(l));
+        } else if (tag == "msgopen") { int v = 0; iss >> v; nopen = v != 0; }
+        else if (tag == "msgid") iss >> nid;
+        else if (tag == "speaker_raw") nspeaker_raw = save_unescape(rest);
+        else if (tag == "speaker") nspeaker = save_unescape(rest);
+        else if (tag == "msgraw") nraw = save_unescape(rest);
+        else if (tag == "msgtext") ntext = save_unescape(rest);
+        else if (tag == "msgs") { iss >> nsegs >> nsegidx; }
+        else if (tag == "seg") nseg.push_back(save_unescape(rest));
+        else if (tag == "counters") iss >> ncounters;
+    }
+    if (nscene.empty()) { log_line("[load] missing scene"); return false; }
+    // Commit.
+    phase_ = Phase::Story;
+    scene_ = nscene;
+    pc_ = npc;
+    stack_ = std::move(nstack);
+    vars_ = std::move(nvars);
+    flags_ = std::move(nflags);
+    if (!norder.empty()) order_ = std::move(norder);
+    layers_.clear();
+    tweens_.clear();
+    queued_tracks_.clear();
+    timers_.clear();
+    keys_.clear();
+    next_layer_id_ = 1;
+    for (auto& l : nlayers) {
+        Layer layer;
+        layer.id = l.id;
+        next_layer_id_ = std::max(next_layer_id_, l.id + 1);
+        layer.asset = l.asset;
+        std::memcpy(layer.pos, l.pos, sizeof(layer.pos));
+        std::memcpy(layer.offset, l.offset, sizeof(layer.offset));
+        std::memcpy(layer.rot, l.rot, sizeof(layer.rot));
+        std::memcpy(layer.scale, l.scale, sizeof(layer.scale));
+        std::memcpy(layer.color, l.color, sizeof(layer.color));
+        if (l.src == 1) { layer.src = Layer::ImageSrc; layer.image = load_image(l.asset); }
+        else if (l.src == 2) { layer.src = Layer::PnaSrc; layer.pna = load_pna(l.asset); layer.pna_indexes = l.pna; }
+        layers_[l.name] = std::move(layer);
+    }
+    msg_.open = nopen;
+    msg_.id = nid;
+    msg_.speaker_raw = nspeaker_raw;
+    msg_.speaker = nspeaker;
+    msg_.raw = nraw;
+    msg_.text = ntext;
+    msg_.segments = nseg;
+    msg_.seg_index = (size_t)nsegidx;
+    messages_shown_ = ncounters;
+    pending_exec_.reset();
+    halted_ = false;
+    transition_active_ = false;
+    has_prev_ = false;
+    wait_ = WaitState{};
+    if (msg_.open) { wait_.kind = WaitKind::Text; wait_.click_skip = true; }
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "[load] VGADV1 loaded %s scene=%s pc=%u messages=%d layers=%zu", path.c_str(), scene_.c_str(),
+                  (unsigned)pc_, messages_shown_, layers_.size());
+    log_line(buf);
+    return true;
+}
+
+bool AdvhdEngine::debug_decode_ptf(std::vector<uint8_t>& font_out, std::string* info) const {
+    font_out.clear();
+    for (const auto& layer : arc_layers_) {
+        if (!layer->patch) continue;
+        for (const auto& ae : layer->info.entries) {
+            if (!ends_with_ci(ae.name, ".ptf")) continue;
+            std::vector<uint8_t> raw;
+            if (!read_resource(ae.name, raw)) return false;
+            uint32_t decl = 0;
+            std::string perr;
+            bool ok = advhd_ptf_decode(raw.data(), raw.size(), lng_key_, font_out, &decl, &perr);
+            if (info) {
+                char buf[256];
+                if (ok) {
+                    std::string magic((const char*)font_out.data(), 4);
+                    std::string family = advhd_sfnt_family_name(font_out.data(), font_out.size());
+                    std::snprintf(buf, sizeof(buf), "name=%s raw=%zu decoded=%zu declared=%u magic=%s family=[%s] key=0x%02x",
+                                  ae.name.c_str(), raw.size(), font_out.size(), (unsigned)decl, magic.c_str(), family.c_str(),
+                                  (unsigned)lng_key_);
+                } else {
+                    std::snprintf(buf, sizeof(buf), "name=%s raw=%zu decode_failed=%s", ae.name.c_str(), raw.size(), perr.c_str());
+                }
+                *info = buf;
+            }
+            return ok;
+        }
+    }
+    if (info) *info = "no .ptf member found in patch layers";
+    return false;
+}
+
 bool AdvhdEngine::debug_patch_report(std::string& out) const {
     out.clear();
     out += "== ADVHD / WillPlus overlay & patch report ==\n";
@@ -2208,6 +2650,11 @@ bool AdvhdEngine::debug_patch_report(std::string& out) const {
                   "cg_changes=%d messages=%d transitions=%d\n",
                   stats_.ws2_decoded, stats_.ws2_failed, stats_.ws2_instructions, stats_.images_decoded, stats_.images_failed,
                   stats_.pna_decoded, stats_.pna_failed, stats_.cg_changes, stats_.messages, stats_.transitions);
+    out += buf;
+    std::snprintf(buf, sizeof(buf),
+                  "  lng(xor_key=0x%02x loaded_scenes=%d applied_0x14=%d applied_0x0f=%d) ptf(decoded=%d font_bytes=%d family=[%s])\n",
+                  (unsigned)lng_key_, stats_.lng_loaded_scenes, stats_.lng_applied, stats_.lng_applied_choices,
+                  stats_.ptf_decoded, stats_.ptf_font_bytes, ptf_family_.c_str());
     out += buf;
     std::snprintf(buf, sizeof(buf), "  audio(bgm=%d se=%d voice=%d decode_fail=%d nonzero_steps=%d peak=%d)\n", stats_.bgm_plays,
                   stats_.se_plays, stats_.voice_plays, stats_.audio_decode_fail, audio_nonzero_steps_, last_audio_peak_);

@@ -833,6 +833,7 @@ private struct LegacyLibraryView: View {
 
 enum LibrarySection: String, CaseIterable, Identifiable {
     case all = "全部游戏"
+    case unplayed = "未开始"
     case recent = "最近游玩"
     case favorites = "我的收藏"
     case statistics = "统计概览"
@@ -841,6 +842,7 @@ enum LibrarySection: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .all: return "square.grid.2x2.fill"
+        case .unplayed: return "hourglass"
         case .recent: return "clock.fill"
         case .favorites: return "star.fill"
         case .statistics: return "chart.bar.fill"
@@ -850,6 +852,7 @@ enum LibrarySection: String, CaseIterable, Identifiable {
 
 enum LibraryFilter: String, CaseIterable, Identifiable {
     case all = "全部"
+    case unplayed = "未开始"
     case translated = "有汉化"
     case original = "原版"
     case patched = "有补丁"
@@ -858,6 +861,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
 }
 
 enum LibrarySort: String, CaseIterable, Identifiable {
+    case lastPlayed = "最近游玩"
     case recent = "最近添加"
     case title = "名称"
     case engine = "引擎"
@@ -967,6 +971,9 @@ private struct GameDetailView: View {
 
     @State private var encodingAssist: VGTextEncodingAssist
     @State private var fontAssist: VGFontAssist
+    @State private var fontAssistFile: String?
+    @State private var fontImportError: String?
+    @State private var showFontImporter = false
     @State private var showAllPatches = false
 
     init(game: LibraryItem, cover: UIImage?, patch: PatchInventory, useCn: Bool, favorite: Bool,
@@ -986,20 +993,61 @@ private struct GameDetailView: View {
         self.onDelete = onDelete
         _encodingAssist = State(initialValue: VGPerGameAssist.encoding(for: game.root))
         _fontAssist = State(initialValue: VGPerGameAssist.font(for: game.root))
+        _fontAssistFile = State(initialValue: VGPerGameAssist.validFontFilePath(for: game.root))
     }
 
     private var fontAssistDetail: String {
         if fontAssist == .followGlobal {
             let globalName = VGSettings.fontPreset.title
-            return "参考全局外置字体方案（当前：" + globalName + "）；游戏内显式字体仍优先，当前仅记录偏好。"
+            return "参考全局外置字体方案（当前：" + globalName + "）；作为 iOS 字形回退，游戏内显式字体仍优先。"
         }
         return fontAssist.detail
+    }
+
+    private var fontFileNameText: String? {
+        guard let path = fontAssistFile, !path.isEmpty else { return nil }
+        return VGFontFileStore.displayName(forPath: path)
+    }
+
+    private var encodingStatusText: String {
+        if encodingAssist == .followGame { return "跟随游戏（默认，自动检测）" }
+        return "外置辅助：" + encodingAssist.title + "（启动前 env，游戏内优先）"
     }
 
     private func logAssistChange() {
         let enc = encodingAssist.logName
         let fnt = fontAssist.logName
-        VGLog.write("game.assist.set title=\(game.title) root=\(game.root) encoding=\(enc) font=\(fnt) mode=assist-only")
+        let file = VGPerGameAssist.fontFileDisplayName(for: game.root)
+        VGLog.write("game.assist.set title=\(game.title) root=\(game.root) encoding=\(enc) font=\(fnt) fontFile=\(file) mode=assist-only")
+    }
+
+    private func handleFontImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let outcome = VGFontFileStore.importFont(from: url, forRoot: game.root)
+            if let path = outcome.path {
+                VGPerGameAssist.setFontFilePath(path, for: game.root)
+                fontAssistFile = path
+                fontImportError = nil
+                logAssistChange()
+            } else {
+                let message = outcome.error ?? "字体文件导入失败"
+                fontImportError = message
+                VGLog.write("game.assist.fontfile.fail root=\(game.root) reason=\(message)")
+            }
+        case .failure(let error):
+            let message = ChineseError.map(error)
+            fontImportError = "选择字体文件失败：" + message
+            VGLog.write("game.assist.fontfile.fail root=\(game.root) reason=\(message)")
+        }
+    }
+
+    private func clearFontFile() {
+        VGPerGameAssist.setFontFilePath(nil, for: game.root)
+        fontAssistFile = nil
+        fontImportError = nil
+        logAssistChange()
     }
 
     var body: some View {
@@ -1008,6 +1056,7 @@ private struct GameDetailView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     headerBlock
                     quickActionsRow
+                    statsBox
                     launchModeBox
                     patchStatusBox
                     assistBox
@@ -1069,6 +1118,40 @@ private struct GameDetailView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(Color(red: 0.52, green: 0.25, blue: 0.18))
+    }
+
+    private var statsBox: some View {
+        let stats = VGPlayStats.stats(for: game.root)
+        let lastText = VGPlayStats.formattedDateTime(stats.lastPlayedAt)
+        let durationText = VGPlayStats.formattedDuration(stats.totalSeconds)
+        let totalText = String(stats.playCount) + " 次"
+        let recentText = String(VGPlayStats.last30Count(for: stats)) + " 次"
+        let encStatus = encodingStatusText
+        return GroupBox("游玩记录与外置编码状态") {
+            VStack(alignment: .leading, spacing: 8) {
+                infoRow("上次游玩", lastText)
+                infoRow("累计时长", durationText)
+                infoRow("累计游玩", totalText)
+                infoRow("近 30 天", recentText)
+                Divider()
+                infoRow("编码辅助", encStatus)
+            }
+        }
+    }
+
+    private func infoRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 76, alignment: .leading)
+            Text(value)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(Color(red: 0.27, green: 0.17, blue: 0.12))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 28)
     }
 
     private var launchModeBox: some View {
@@ -1144,7 +1227,7 @@ private struct GameDetailView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "info.circle.fill").foregroundStyle(.orange)
-                    Text("外置辅助，游戏内优先；当前仅记录偏好，不修改游戏文件。")
+                    Text("外置辅助，游戏内优先；仅作兜底，不修改游戏文件。")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color(red: 0.42, green: 0.21, blue: 0.15))
                         .fixedSize(horizontal: false, vertical: true)
@@ -1172,7 +1255,58 @@ private struct GameDetailView: View {
                 Text(fontAssistDetail)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("选择保存在本机 UserDefaults 并写入诊断日志（game.assist.set），供后续核心接入；默认全部跟随游戏，不会覆盖游戏内编码或字体设置。")
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("外置字体文件（可选）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.42, green: 0.21, blue: 0.15))
+                    if let name = fontFileNameText {
+                        Text("已选择：" + name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(red: 0.27, green: 0.17, blue: 0.12))
+                            .lineLimit(2)
+                    } else {
+                        Text("未选择；仅使用上方字体方案与游戏自身字体。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 10) {
+                        Button {
+                            showFontImporter = true
+                        } label: {
+                            Label(fontAssistFile == nil ? "选择字体文件" : "更换字体文件", systemImage: "folder")
+                                .font(.footnote.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color(red: 0.98, green: 0.91, blue: 0.83), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color(red: 0.52, green: 0.25, blue: 0.18))
+                        .accessibilityLabel("选择外置字体文件")
+                        if fontAssistFile != nil {
+                            Button(role: .destructive) {
+                                clearFontFile()
+                            } label: {
+                                Label("清除", systemImage: "trash")
+                                    .font(.footnote.weight(.semibold))
+                                    .frame(minWidth: 72, minHeight: 44)
+                                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.red.opacity(0.85))
+                            .accessibilityLabel("清除外置字体文件")
+                        }
+                    }
+                    if let error = fontImportError {
+                        Text(error)
+                            .font(.caption2)
+                            .foregroundStyle(Color.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("支持 TTF / OTF / TTC，1 字节至 32 MB；只复制到 App 文档目录，不写入游戏目录。启动前经 VGEMU_FONT_FILE 作为最低优先级兜底，游戏内显式字体优先。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text("启动前会设置 VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE 并在 iOS 字形层应用字体方案作为回退；仅已接入该通道的核心引擎会消费（未接入时保留记录），游戏内/配置显式编码与字体始终优先，不修改游戏文件。实际以诊断日志 game.assist.apply 为准。")
                     .font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1184,6 +1318,9 @@ private struct GameDetailView: View {
         .onChange(of: fontAssist) { _ in
             VGPerGameAssist.setFont(fontAssist, for: game.root)
             logAssistChange()
+        }
+        .fileImporter(isPresented: $showFontImporter, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+            handleFontImport(result)
         }
     }
 
@@ -1216,7 +1353,8 @@ struct LibraryView: View {
     @StateObject private var model = LibraryModel()
     @State private var section: LibrarySection = .all
     @State private var filter: LibraryFilter = .all
-    @State private var sort: LibrarySort = .recent
+    @State private var sort: LibrarySort = .lastPlayed
+    @State private var statsMetric: Int = 0
     @State private var query = ""
     @State private var selectedGame: LibraryItem?
     @State private var pendingDetailAction: LibraryDetailFollowUp?
@@ -1240,20 +1378,34 @@ struct LibraryView: View {
         return t
     }()
 
+    private func lastPlayedTS(_ root: String, statsMap: [String: VGGameStats]) -> Double {
+        if let value = statsMap[root]?.lastPlayedAt, value > 0 { return value }
+        if VGSettings.lastPlayedRoot == root, let legacy = VGSettings.lastPlayedAt { return legacy }
+        return 0
+    }
+
     private var visibleGames: [LibraryItem] {
         var result = model.games
+        let statsMap = VGPlayStats.all()
         switch section {
         case .all: break
+        case .unplayed:
+            result = result.filter { (statsMap[$0.root]?.playCount ?? 0) == 0 }
         case .recent:
-            // 真正按最近游玩记录排序；没有记录时保持为空（不再拿前 6 个游戏冒充最近游玩）
-            var ordered: [LibraryItem] = []
-            for root in VGSettings.recentPlayedRoots {
-                if let item = result.first(where: { $0.root == root }) { ordered.append(item) }
+            // 按最近成功启动时间排序；旧版 recentRoots 仅作为无统计时间时的兜底顺序
+            let recentRoots = VGSettings.recentPlayedRoots
+            result = result.filter { game in
+                recentRoots.contains(game.root) || (statsMap[game.root]?.playCount ?? 0) > 0 || game.root == VGSettings.lastPlayedRoot
             }
-            if ordered.isEmpty, let last = VGSettings.lastPlayedRoot, let item = result.first(where: { $0.root == last }) {
-                ordered = [item]
+            result.sort { lhs, rhs in
+                let lt = lastPlayedTS(lhs.root, statsMap: statsMap)
+                let rt = lastPlayedTS(rhs.root, statsMap: statsMap)
+                if lt != rt { return lt > rt }
+                let li = recentRoots.firstIndex(of: lhs.root) ?? Int.max
+                let ri = recentRoots.firstIndex(of: rhs.root) ?? Int.max
+                if li != ri { return li < ri }
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
             }
-            result = ordered
         case .favorites: result = result.filter { VGSettings.isFavorite($0.root) }
         case .statistics: result = []
         }
@@ -1264,6 +1416,7 @@ struct LibraryView: View {
             let patch = model.patchInfo[game.root] ?? PatchInventory(entries: [])
             switch filter {
             case .all: return true
+            case .unplayed: return (statsMap[game.root]?.playCount ?? 0) == 0
             // 筛选按“已发现的补丁文件”判断，与实际启动模式解耦
             case .translated: return patch.hasChinesePatch
             case .original: return !patch.hasChinesePatch
@@ -1271,6 +1424,16 @@ struct LibraryView: View {
             }
         }
         switch sort {
+        case .lastPlayed:
+            result.sort { lhs, rhs in
+                let lt = lastPlayedTS(lhs.root, statsMap: statsMap)
+                let rt = lastPlayedTS(rhs.root, statsMap: statsMap)
+                if lt != rt { return lt > rt }
+                let lc = statsMap[lhs.root]?.playCount ?? 0
+                let rc = statsMap[rhs.root]?.playCount ?? 0
+                if lc != rc { return lc > rc }
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            }
         case .recent: break
         case .title: result.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         case .engine: result.sort { $0.engineName.localizedStandardCompare($1.engineName) == .orderedAscending }
@@ -1284,6 +1447,10 @@ struct LibraryView: View {
 
     private var isRecentEmptyState: Bool {
         section == .recent && trimmedQuery.isEmpty && filter == .all && visibleGames.isEmpty
+    }
+
+    private var isUnplayedEmptyState: Bool {
+        section == .unplayed && trimmedQuery.isEmpty && filter == .all && !model.games.isEmpty && visibleGames.isEmpty
     }
 
     private var lastPlayedGame: LibraryItem? {
@@ -1459,7 +1626,9 @@ struct LibraryView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let statsMap = VGPlayStats.all()
+        let unplayedCount = model.games.filter { (statsMap[$0.root]?.playCount ?? 0) == 0 }.count
+        return VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 10) {
                 Image(systemName: "books.vertical.fill").font(.title2).foregroundStyle(Color(red: 0.70, green: 0.30, blue: 0.22))
                 VStack(alignment: .leading, spacing: 2) {
@@ -1485,6 +1654,7 @@ struct LibraryView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("库状态").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 12)
                 Label("游戏 \(model.games.count) 个", systemImage: "gamecontroller").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
+                Label("未开始 \(unplayedCount) 个", systemImage: "hourglass").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
                 Label("补丁 \(model.patchInfo.values.filter { !$0.entries.isEmpty }.count) 个", systemImage: "square.stack.3d.up").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
             }
             Spacer()
@@ -1563,7 +1733,10 @@ struct LibraryView: View {
                             } label: { Label("排序：\(sort.rawValue)", systemImage: "arrow.up.arrow.down").font(.caption.weight(.semibold)).foregroundStyle(Color(red: 0.50, green: 0.26, blue: 0.20)).padding(.horizontal, 12).frame(minHeight: 44).background(Color.white.opacity(0.8), in: Capsule()) }
                         }
                     }
-                    if filter != .all {
+                    if filter == .unplayed {
+                        Text("筛选按成功启动记录统计：尚未成功开始过的游戏显示在此。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    } else if filter != .all {
                         Text("筛选按已发现的补丁文件统计，不代表已加载；实际挂载以引擎与诊断日志为准。")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
@@ -1600,13 +1773,15 @@ struct LibraryView: View {
 
     private var emptyTitle: String {
         if model.games.isEmpty { return "游戏库还是空的" }
+        if isUnplayedEmptyState { return "所有游戏都已开始" }
         if isRecentEmptyState { return "还没有游玩记录" }
         return "没有符合条件的游戏"
     }
 
     private var emptyMessage: String {
         if model.games.isEmpty { return "导入压缩包后，作品会出现在这里。" }
-        if isRecentEmptyState { return "从游戏卡片启动一部作品后，它会出现在最近游玩中。" }
+        if isUnplayedEmptyState { return "未开始的游戏会出现在这里；可切换其他分区或导入新游戏。" }
+        if isRecentEmptyState { return "从游戏卡片成功启动一部作品后，它会出现在最近游玩中。" }
         return "试试更换筛选条件或搜索关键词。"
     }
 
@@ -1626,12 +1801,25 @@ struct LibraryView: View {
     private var statisticsView: some View {
         let patched = model.patchInfo.values.filter { !$0.entries.isEmpty }.count
         let favorites = model.games.filter { VGSettings.isFavorite($0.root) }.count
+        let totals = VGPlayStats.totals()
+        let gameCountText = String(model.games.count)
+        let playedText = String(totals.playedGames) + " / " + String(model.games.count)
+        let favoriteText = String(favorites)
+        let patchedText = String(patched)
+        let durationText = VGPlayStats.formattedDuration(totals.totalSeconds)
+        let sessionsText = String(totals.totalSessions) + " 次"
+        let last30Text = String(totals.last30Count) + " 次 · " + VGPlayStats.formattedDuration(totals.last30Seconds)
         return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                statCard(title: "游戏总数", value: "\(model.games.count)", icon: "gamecontroller.fill")
-                statCard(title: "我的收藏", value: "\(favorites)", icon: "star.fill")
-                statCard(title: "已检测补丁", value: "\(patched)", icon: "square.stack.3d.up.fill")
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: horizontalSizeClass == .compact ? 138 : 168, maximum: 240), spacing: 10)], spacing: 10) {
+                statCard(title: "游戏总数", value: gameCountText, icon: "gamecontroller.fill")
+                statCard(title: "已开始游戏", value: playedText, icon: "play.circle.fill")
+                statCard(title: "我的收藏", value: favoriteText, icon: "star.fill")
+                statCard(title: "已检测补丁", value: patchedText, icon: "square.stack.3d.up.fill")
+                statCard(title: "累计时长", value: durationText, icon: "clock.fill")
+                statCard(title: "累计游玩", value: sessionsText, icon: "arrow.clockwise.circle.fill")
+                statCard(title: "近 30 天", value: last30Text, icon: "calendar")
             }
+            trendBox
             GroupBox("补丁覆盖概况") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("每个游戏会在详情页列出已发现的汉化、字体、修正、升级与覆盖文件；是否加载由引擎决定，以引擎日志与诊断页为准，未检测到的文件不会被虚报为已加载。")
@@ -1650,10 +1838,84 @@ struct LibraryView: View {
         }
     }
 
+    private var trendBox: some View {
+        let points = VGPlayStats.dailyPoints(days: 14)
+        let isDuration = statsMetric == 0
+        let values = points.map { isDuration ? ($0.seconds / 60.0) : Double($0.count) }
+        let peak = values.max() ?? 0
+        let maxValue = max(peak, 1.0)
+        let totalSeconds = points.reduce(0.0) { $0 + $1.seconds }
+        let peakSeconds = points.map { $0.seconds }.max() ?? 0
+        let totalCount = points.reduce(0) { $0 + $1.count }
+        let peakCount = points.map { $0.count }.max() ?? 0
+        let totalText: String
+        let peakText: String
+        if isDuration {
+            totalText = VGPlayStats.formattedDuration(totalSeconds)
+            peakText = VGPlayStats.formattedDuration(peakSeconds)
+        } else {
+            totalText = String(totalCount) + " 次"
+            peakText = String(peakCount) + " 次"
+        }
+        return GroupBox("近 14 天游玩趋势") {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("趋势指标", selection: $statsMetric) {
+                    Text("游玩时长（分钟）").tag(0)
+                    Text("游玩次数").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .frame(minHeight: 44)
+                .accessibilityLabel("趋势图指标")
+                Text("近 14 天合计 " + totalText + " · 单日峰值 " + peakText)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.42, green: 0.21, blue: 0.15))
+                    .fixedSize(horizontal: false, vertical: true)
+                if points.isEmpty {
+                    Text("暂无趋势数据").font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    HStack(alignment: .bottom, spacing: 4) {
+                        ForEach(points) { point in
+                            trendBar(point: point, isDuration: isDuration, maxValue: maxValue)
+                        }
+                    }
+                    .frame(height: 126, alignment: .bottom)
+                    .frame(maxWidth: 560, alignment: .leading)
+                    .accessibilityElement(children: .contain)
+                }
+                Text("按成功启动的会话统计（每游戏保留最近 240 次）；时长为 App 前台累计，每 15 秒写入检查点，异常退出最多丢失约 15 秒。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func trendBar(point: VGPlayDailyPoint, isDuration: Bool, maxValue: Double) -> some View {
+        let raw = isDuration ? (point.seconds / 60.0) : Double(point.count)
+        let ratio = maxValue > 0 ? min(1.0, max(0.0, raw / maxValue)) : 0.0
+        let barHeight: CGFloat = raw > 0 ? max(6, CGFloat(ratio) * 84) : 2
+        let barColor = raw > 0 ? Color(red: 0.76, green: 0.34, blue: 0.25) : Color(red: 0.82, green: 0.70, blue: 0.62).opacity(0.45)
+        let valueText = isDuration ? VGPlayStats.formattedDuration(point.seconds) : String(point.count) + " 次"
+        return VStack(spacing: 4) {
+            Spacer(minLength: 0)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(barColor)
+                .frame(height: barHeight)
+            Text(point.dayLabel)
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 126, alignment: .bottom)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(point.fullLabel + "：" + valueText)
+    }
+
     private func statCard(title: String, value: String, icon: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Image(systemName: icon).foregroundStyle(Color(red: 0.70, green: 0.30, blue: 0.22))
-            Text(value).font(.title2.weight(.bold))
+            Text(value).font(.title3.weight(.bold)).lineLimit(1).minimumScaleFactor(0.55)
             Text(title).font(.caption).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(14).background(.white.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
     }

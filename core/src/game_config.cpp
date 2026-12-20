@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -250,7 +251,130 @@ std::string normalize_rel_path(const std::string& in, bool& ok) {
     return out;
 }
 
+// ---------- R6-01 外置 env 辅助通道辅助函数 ----------
+std::mutex& config_log_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+GameConfigLogSink& config_log_sink() {
+    static GameConfigLogSink sink;
+    return sink;
+}
+
+void emit_config_log(const std::string& line) {
+    std::lock_guard<std::mutex> lock(config_log_mutex());
+    auto& sink = config_log_sink();
+    if (sink) { sink(line); return; }
+    std::fprintf(stderr, "[vgemu_config] %s\n", line.c_str());
+}
+
+void add_config_note(VgemuConfig& cfg, const std::string& msg) {
+    for (const auto& existing : cfg.notes) if (existing == msg) return;  // 幂等：重复合并时不重复记
+    cfg.notes.push_back(msg);
+    emit_config_log(msg);
+}
+
+std::string trim_ws(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+}
+
+bool is_absolute_path(const std::string& p) {
+    if (p.empty()) return false;
+    if (p[0] == '/' || p[0] == '\\') return true;
+    if (p.size() >= 2 && p[1] == ':') return true;  // Windows 盘符
+    return false;
+}
+
+std::string join_root(const std::string& root, const std::string& rel) {
+    std::string full = root;
+    if (!full.empty() && full.back() != '/' && full.back() != '\\') full.push_back('/');
+    full += rel;
+    return full;
+}
+
+bool validate_font_path(const std::string& full, const std::string& display, std::string* err) {
+    uint64_t sz = 0;
+    if (!file_size_utf8(full, sz)) { if (err) *err = "font_file not found: \"" + display + "\""; return false; }
+    if (sz == 0 || sz > kVgemuFontMaxBytes) {
+        if (err) *err = "font_file size out of range (1 B..32 MiB): \"" + display + "\" (" + std::to_string(sz) + " bytes)";
+        return false;
+    }
+    std::string ferr;
+    if (!is_supported_font_file(full, &ferr)) { if (err) *err = "invalid font_file \"" + display + "\": " + ferr; return false; }
+    return true;
+}
+
 }  // namespace
+
+void game_config_set_log_sink(GameConfigLogSink sink) {
+    std::lock_guard<std::mutex> lock(config_log_mutex());
+    config_log_sink() = std::move(sink);
+}
+
+GameConfigEnv game_config_env_from_process() {
+    GameConfigEnv env;
+    if (const char* v = std::getenv(kVgemuEnvTextEncoding)) env.text_encoding = v;
+    if (const char* v = std::getenv(kVgemuEnvFontFile)) env.font_file = v;
+    return env;
+}
+
+void apply_game_config_env(VgemuConfig& cfg, const std::string& game_root, const GameConfigEnv& env) {
+    if (!cfg.valid) return;
+    // ---- VGEMU_TEXT_ENCODING ----
+    const std::string enc_raw = trim_ws(env.text_encoding);
+    if (!enc_raw.empty()) {
+        TextEncoding parsed = TextEncoding::Unknown;
+        if (!text_encoding_from_name(enc_raw, parsed)) {
+            add_config_note(cfg, "env VGEMU_TEXT_ENCODING ignored: unknown encoding name \"" + enc_raw +
+                                     "\" (accepted: auto, UTF-8, UTF-16LE, UTF-16BE, GBK, GB18030, CP932, BIG5)");
+        } else if (parsed == TextEncoding::Unknown) {
+            // ""/"auto" = 未设置（默认即自动检测），静默忽略
+        } else if (cfg.text.has_encoding) {
+            add_config_note(cfg, "env VGEMU_TEXT_ENCODING=" + enc_raw + " ignored: vgemu_config.json text.encoding=" +
+                                     cfg.text.encoding_name + " takes precedence");
+        } else {
+            cfg.text.encoding = parsed;
+            cfg.text.encoding_name = text_encoding_canonical_name(parsed);
+            cfg.text.has_encoding = true;
+            cfg.text.encoding_source = "env";
+            add_config_note(cfg, "env VGEMU_TEXT_ENCODING applied: " + cfg.text.encoding_name + " (assist channel)");
+        }
+    }
+    // ---- VGEMU_FONT_FILE ----
+    const std::string font_raw = trim_ws(env.font_file);
+    if (!font_raw.empty()) {
+        if (cfg.text.has_font_file) {
+            add_config_note(cfg, std::string("env VGEMU_FONT_FILE ignored: vgemu_config.json text.font_file takes precedence"));
+        } else {
+            std::string full;
+            bool ok = false;
+            if (is_absolute_path(font_raw)) { full = font_raw; ok = true; }
+            else {
+                bool valid_rel = false;
+                std::string rel = normalize_rel_path(font_raw, valid_rel);
+                if (valid_rel && !game_root.empty()) { full = join_root(game_root, rel); ok = true; }
+            }
+            if (!ok) {
+                add_config_note(cfg, "env VGEMU_FONT_FILE ignored: path must be absolute or relative inside game directory: \"" + font_raw + "\"");
+            } else {
+                std::string ferr;
+                if (!validate_font_path(full, font_raw, &ferr)) {
+                    add_config_note(cfg, "env VGEMU_FONT_FILE ignored: " + ferr);
+                } else {
+                    cfg.text.font_file = font_raw;
+                    cfg.text.font_source = "env";
+                    cfg.text.has_font_file = true;
+                    cfg.text.font_path = full;
+                    add_config_note(cfg, "env VGEMU_FONT_FILE applied: " + full + " (assist channel)");
+                }
+            }
+        }
+    }
+}
 
 bool is_supported_font_file(const std::string& path, std::string* err) {
     std::FILE* fp = open_file_utf8(path, "rb");
@@ -294,6 +418,7 @@ bool parse_vgemu_config_json(const std::string& json, const std::string& game_ro
             out.text.encoding = parsed;
             out.text.encoding_name = parsed == TextEncoding::Unknown ? std::string() : std::string(text_encoding_canonical_name(parsed));
             out.text.has_encoding = parsed != TextEncoding::Unknown;
+            out.text.encoding_source = parsed != TextEncoding::Unknown ? "config" : "auto";
         }
     }
     if (const JsonValue* ff = text->find("font_file")) {
@@ -305,16 +430,12 @@ bool parse_vgemu_config_json(const std::string& json, const std::string& game_ro
             if (!ok) return fail("vgemu_config.json: \"text.font_file\" must be a relative path inside the game directory: \"" + ff->str + "\"");
             out.text.font_file = rel;
             out.text.has_font_file = true;
+            out.text.font_source = "config";
             if (!game_root.empty()) {
-                std::string full = game_root;
-                if (!full.empty() && full.back() != '/' && full.back() != '\\') full.push_back('/');
-                full += rel;
-                uint64_t sz = 0;
-                if (!file_size_utf8(full, sz)) return fail("vgemu_config.json: font_file not found in game directory: \"" + rel + "\"");
-                if (sz == 0 || sz > kVgemuFontMaxBytes)
-                    return fail("vgemu_config.json: font_file size out of range (1 B..32 MiB): \"" + rel + "\" (" + std::to_string(sz) + " bytes)");
+                std::string full = join_root(game_root, rel);
                 std::string ferr;
-                if (!is_supported_font_file(full, &ferr)) return fail("vgemu_config.json: invalid font_file \"" + rel + "\": " + ferr);
+                if (!validate_font_path(full, rel, &ferr)) return fail("vgemu_config.json: " + ferr);
+                out.text.font_path = full;
             }
         }
     }
@@ -322,35 +443,43 @@ bool parse_vgemu_config_json(const std::string& json, const std::string& game_ro
     return true;
 }
 
-bool load_vgemu_config(const std::string& game_root, VgemuConfig& out) {
+bool load_vgemu_config(const std::string& game_root, VgemuConfig& out, const GameConfigEnv* env) {
     out = VgemuConfig();
-    if (game_root.empty()) return true;
-    std::string path = game_root;
-    if (path.back() != '/' && path.back() != '\\') path.push_back('/');
-    path += "vgemu_config.json";
-    out.path = path;
-    if (!path_exists_utf8(path)) { out.present = false; out.valid = true; return true; }
-    out.present = true;
-    std::vector<uint8_t> bytes;
-    if (!read_file_utf8(path, bytes)) {
-        out.valid = false;
-        out.error = "vgemu_config.json: cannot read file: " + path;
-        return false;
+    bool json_ok = true;
+    if (!game_root.empty()) {
+        std::string path = join_root(game_root, "vgemu_config.json");
+        out.path = path;
+        if (path_exists_utf8(path)) {
+            out.present = true;
+            std::vector<uint8_t> bytes;
+            if (!read_file_utf8(path, bytes)) {
+                out.valid = false;
+                out.error = "vgemu_config.json: cannot read file: " + path;
+                json_ok = false;
+            } else if (bytes.size() > kVgemuConfigMaxBytes) {
+                out.valid = false;
+                out.error = "vgemu_config.json exceeds 1 MiB limit (" + std::to_string(bytes.size()) + " bytes)";
+                json_ok = false;
+            } else {
+                VgemuConfig parsed;
+                std::string json((const char*)bytes.data(), bytes.size());
+                if (!parse_vgemu_config_json(json, game_root, parsed)) {
+                    out.valid = false;
+                    out.error = parsed.error;
+                    json_ok = false;
+                } else {
+                    parsed.path = path;
+                    const std::string keep_path = path;
+                    out = std::move(parsed);
+                    out.path = keep_path;
+                }
+            }
+        }
     }
-    if (bytes.size() > kVgemuConfigMaxBytes) {
-        out.valid = false;
-        out.error = "vgemu_config.json exceeds 1 MiB limit (" + std::to_string(bytes.size()) + " bytes)";
-        return false;
-    }
-    VgemuConfig parsed;
-    std::string json((const char*)bytes.data(), bytes.size());
-    if (!parse_vgemu_config_json(json, game_root, parsed)) {
-        out.valid = false;
-        out.error = parsed.error;
-        return false;
-    }
-    parsed.path = path;
-    out = std::move(parsed);
+    if (!json_ok || !out.valid) return false;  // 配置文件非法：不应用 env，交调用方按诊断停止/报告
+    // 外置辅助通道（最低优先级）：默认实时读取进程环境；json 显式字段优先
+    if (env) apply_game_config_env(out, game_root, *env);
+    else apply_game_config_env(out, game_root, game_config_env_from_process());
     return true;
 }
 
@@ -374,15 +503,16 @@ bool game_config_resolve_font(const VgemuConfig& cfg, const std::string& game_ro
     out_path.clear();
     if (!cfg.valid) { if (err) *err = cfg.error; return false; }
     if (!cfg.text.has_font_file || cfg.text.font_file.empty()) { if (err) *err = "no font_file configured"; return false; }
-    if (game_root.empty()) { if (err) *err = "game root is empty"; return false; }
-    std::string full = game_root;
-    if (full.back() != '/' && full.back() != '\\') full.push_back('/');
-    full += cfg.text.font_file;
-    uint64_t sz = 0;
-    if (!file_size_utf8(full, sz)) { if (err) *err = "font_file not found: " + cfg.text.font_file; return false; }
-    if (sz == 0 || sz > kVgemuFontMaxBytes) { if (err) *err = "font_file size out of range: " + cfg.text.font_file; return false; }
+    std::string full = cfg.text.font_path;
+    if (full.empty()) {
+        if (is_absolute_path(cfg.text.font_file)) full = cfg.text.font_file;
+        else {
+            if (game_root.empty()) { if (err) *err = "game root is empty"; return false; }
+            full = join_root(game_root, cfg.text.font_file);
+        }
+    }
     std::string ferr;
-    if (!is_supported_font_file(full, &ferr)) { if (err) *err = ferr; return false; }
+    if (!validate_font_path(full, cfg.text.font_file, &ferr)) { if (err) *err = ferr; return false; }
     out_path = full;
     if (err) err->clear();
     return true;

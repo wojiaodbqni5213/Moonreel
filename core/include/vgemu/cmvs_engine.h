@@ -50,6 +50,14 @@ public:
     // 是否启用汉化补丁（mai/sc 脚本 + mai/pic PNG 替换图）；false = 原版日文
     void set_cn_patch(bool on) { cn_patch_ = on; }
     bool cn_patch() const { return cn_patch_; }
+    // 最近一次 start() 的借字映射表覆盖状态（空 = 使用默认 kCnSjisMap）
+    const std::string& cn_map_note() const { return cn_map_note_; }
+    // 补丁命中计数（审计用）：脚本/图像分别来自 汉化补丁(mai/sc、Pk/Scripts.pk、Longinus.dat) 还是原版 CPZ
+    struct PatchStats {
+        int script_mai = 0, script_pkp = 0, script_longinus = 0, script_base = 0;
+        int img_mai = 0, img_pkp = 0, img_longinus = 0, img_base = 0;
+    };
+    const PatchStats& patch_stats() const { return patch_stats_; }
     void set_story_override(const std::string& story, bool seed_slots) {
         story_override_ = story;
         seed_slots_ = seed_slots;
@@ -95,6 +103,8 @@ private:
     LonginusDat longinus_;   // 青鸟汉化：Longinus.dat（替换脚本 GBK 版 + CN UI 图原始像素）
     std::string root_;
     std::string err_;
+    std::string cn_map_note_;  // 借字映射表覆盖状态（harness/日志用）
+    PatchStats patch_stats_;
     std::unique_ptr<Ps2aVm> vm_;
     std::map<std::string, std::unique_ptr<Image>> img_cache_;
     std::map<std::string, bool> img_missing_;

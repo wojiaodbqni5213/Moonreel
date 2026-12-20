@@ -189,6 +189,12 @@ vgemu::SoftGlyphRaster make_unicode_glyph_raster() {
 #endif
 }
 
+std::string hex8(uint8_t v) {
+    char b[8];
+    std::snprintf(b, sizeof(b), "%02x", (unsigned)v);
+    return b;
+}
+
 int run_selftest(const std::string& root) {
     int pass = 0, fail = 0;
     auto report = [&](const char* name, bool ok, const std::string& detail) {
@@ -253,18 +259,59 @@ int run_selftest(const std::string& root) {
                "canvas=" + std::to_string(pna.canvas_w) + "x" + std::to_string(pna.canvas_h) + " parts=" +
                    std::to_string(pna.parts.size()));
     }
-    // 5) zh-CN .lng parse
+    // 5) zh-CN .lng parse (UTF-16LE XOR container) + strict slot equation
     {
         std::vector<uint8_t> raw;
         bool got = read_arc_member(root + "/zh-CN/RIO1.arc", "s0_01.lng", raw);
         vgemu::AdvhdLng lng;
         std::string err;
         bool ok = got && vgemu::advhd_lng_parse(raw.data(), raw.size(), lng, &err);
-        char hbuf[64];
-        std::snprintf(hbuf, sizeof(hbuf), "header=0x%x", (unsigned)lng.header);
-        report("lng_s0_01", ok && lng.header == 0xd1 && lng.messages.size() == 71 && lng.keys.size() == 71,
-               std::string(hbuf) + " keys=" + std::to_string(lng.keys.size()) + " messages=" +
-                   std::to_string(lng.messages.size()) + " code_units=" + std::to_string(lng.code_units));
+        bool zh = !lng.texts.empty() && lng.texts[0].find("\xE9\x99\xA4\xE7\x81\xB5") != std::string::npos;  // "除灵"
+        report("lng_s0_01", ok && lng.count == 71 && lng.xor_key == 0xE4 && lng.texts.size() == 71 && zh,
+               "count=" + std::to_string(lng.count) + " key=0x" + hex8(lng.xor_key) + " texts=" +
+                   std::to_string(lng.texts.size()) + " zh_first=" + (zh ? "yes" : "no"));
+    }
+    {
+        // Strict equation for all 45 scripts: lng.count == 0x14 count + sum(0x0F entries).
+        std::vector<uint8_t> lng_arc, ws2_arc;
+        bool ok1 = vgemu::read_file_utf8(root + "/zh-CN/RIO1.arc", lng_arc);
+        bool ok2 = vgemu::read_file_utf8(root + "/Rio1.arc", ws2_arc);
+        vgemu::AdvhdArcInfo li, wi;
+        bool ok = ok1 && ok2 && vgemu::advhd_arc_parse(lng_arc.data(), lng_arc.size(), lng_arc.size(), li) &&
+                  vgemu::advhd_arc_parse(ws2_arc.data(), ws2_arc.size(), ws2_arc.size(), wi);
+        int match = 0, total = 0, key_ok = 0;
+        if (ok) {
+            for (const auto& le : li.entries) {
+                if (le.name.size() < 5 || le.name.substr(le.name.size() - 4) != ".lng") continue;
+                std::string want = le.name.substr(0, le.name.size() - 4) + ".ws2";
+                const vgemu::AdvhdArcEntry* we = nullptr;
+                for (const auto& e : wi.entries) if (e.name == want) { we = &e; break; }
+                if (!we) continue;
+                ++total;
+                vgemu::AdvhdLng lng;
+                vgemu::AdvhdProgram prog;
+                bool a = vgemu::advhd_lng_parse(lng_arc.data() + le.offset, le.size, lng);
+                bool b = vgemu::advhd_ws2_decode(ws2_arc.data() + we->offset, we->size, prog);
+                if (a && b && (int)lng.count == prog.slot_count) ++match;
+                if (a && (int)lng.xor_key == 0xE4) ++key_ok;
+            }
+        }
+        report("lng_slot_equation", ok && total == 45 && match == 45 && key_ok == 45,
+               "match=" + std::to_string(match) + "/" + std::to_string(total) + " key_e4=" + std::to_string(key_ok));
+    }
+    // 5b) zh-CN PTF font decode (LZSS + XOR key) -> OpenType OTTO
+    {
+        std::vector<uint8_t> raw;
+        bool got = read_arc_member(root + "/zh-CN/Fonts.arc", "NotoSansCJKsc-Regular.PTF", raw);
+        std::vector<uint8_t> font;
+        uint32_t decl = 0;
+        std::string perr;
+        bool ok = got && vgemu::advhd_ptf_decode(raw.data(), raw.size(), 0xE4, font, &decl, &perr);
+        std::string magic = ok && font.size() >= 4 ? std::string((const char*)font.data(), 4) : std::string();
+        std::string family = ok ? vgemu::advhd_sfnt_family_name(font.data(), font.size()) : std::string();
+        report("ptf_font_decode", ok && magic == "OTTO" && font.size() == decl && !family.empty(),
+               "raw=" + std::to_string(raw.size()) + " decoded=" + std::to_string(font.size()) + " magic=" + magic +
+                   " family=[" + family + "]");
     }
     // 6) NameTable.txt UTF-16LE decode
     {
@@ -301,8 +348,8 @@ int wmain(int argc, wchar_t** wargv) {
 #else
 int main(int argc, char** argv) {
 #endif
-    std::string root, dump_prefix, out_dir, start_scene;
-    int frames = 1200, auto_click = 0;
+    std::string root, dump_prefix, out_dir, start_scene, dump_ptf, dump_lng, save_file, load_file;
+    int frames = 1200, auto_click = 0, save_at = 0, load_at = 0;
     std::vector<int> shots, click_frames;
     bool selftest = false, patch_report = false, quiet_log = false, no_glyph = false;
     for (int i = 1; i < argc; ++i) {
@@ -313,6 +360,12 @@ int main(int argc, char** argv) {
         else if (a == "--start") start_scene = next();
         else if (a == "--dump-prefix") dump_prefix = next();
         else if (a == "--out-dir") out_dir = next();
+        else if (a == "--dump-ptf") dump_ptf = next();
+        else if (a == "--dump-lng-texts") dump_lng = next();
+        else if (a == "--save-file") save_file = next();
+        else if (a == "--save-at") save_at = std::atoi(next().c_str());
+        else if (a == "--load-file") load_file = next();
+        else if (a == "--load-at") load_at = std::atoi(next().c_str());
         else if (a == "--selftest") selftest = true;
         else if (a == "--patch-report") patch_report = true;
         else if (a == "--quiet-log") quiet_log = true;
@@ -336,8 +389,8 @@ int main(int argc, char** argv) {
                 for (int k = first; k <= last; k += stepn) click_frames.push_back(k);
             }
         } else if (a == "--help" || a == "-h") {
-            std::printf("usage: harness_advhd <game_dir> [--frames N] [--auto-click K] [--start SCENE] [--shots f1,f2]\n"
-                        "       [--dump-prefix P] [--out-dir DIR] [--selftest] [--patch-report] [--no-glyph] [--quiet-log]\n");
+            std::printf("usage: harness_advhd <game_dir> [--frames N] [--auto-click K] [--click-frames f1,f2] [--click-range a,b,s] [--start SCENE] [--shots f1,f2]\n"
+                        "       [--dump-prefix P] [--out-dir DIR] [--selftest] [--patch-report] [--dump-ptf FILE] [--dump-lng-texts FILE] [--no-glyph] [--quiet-log]\n");
             return 0;
         } else if (root.empty()) root = a;
     }
@@ -360,6 +413,26 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("START_OK\n");
+    if (!dump_ptf.empty()) {
+        std::vector<uint8_t> font;
+        std::string info;
+        bool ok = eng.debug_decode_ptf(font, &info);
+        bool wr = ok && vgemu::write_file_utf8(dump_ptf, font.data(), font.size());
+        std::printf("PTF_DUMP ok=%d wrote=%d %s path=%s\n", ok ? 1 : 0, wr ? 1 : 0, info.c_str(), dump_ptf.c_str());
+    }
+    if (!dump_lng.empty()) {
+        std::vector<uint8_t> raw;
+        vgemu::AdvhdLng lng;
+        bool got = read_arc_member(root + "/zh-CN/RIO1.arc", "s0_01.lng", raw);
+        bool ok = got && vgemu::advhd_lng_parse(raw.data(), raw.size(), lng);
+        std::string text;
+        for (size_t i = 0; i < lng.texts.size(); ++i) {
+            text += "[" + std::to_string(i) + "] " + lng.texts[i] + "\n";
+        }
+        bool wr = ok && vgemu::write_file_utf8(dump_lng, text.data(), text.size());
+        std::printf("LNG_DUMP ok=%d wrote=%d count=%u key=0x%02x path=%s\n", ok ? 1 : 0, wr ? 1 : 0, lng.count,
+                    (unsigned)lng.xor_key, dump_lng.c_str());
+    }
     if (!start_scene.empty()) {
         eng.debug_start_story(start_scene);
         std::printf("DEBUG_START=%s\n", start_scene.c_str());
@@ -374,8 +447,20 @@ int main(int argc, char** argv) {
     for (int f = 1; f <= frames; ++f) {
         vgemu::Frame frame;
         vgemu::AudioChunk audio;
+        if (load_at > 0 && f == load_at && !load_file.empty()) {
+            bool lok = eng.debug_load_state(load_file);
+            std::printf("LOAD frame=%d ok=%d scene=%s pc=%u messages_shown=%d speaker=[%s] text=[%s]\n", f, lok ? 1 : 0,
+                        eng.scene().c_str(), (unsigned)eng.pc(), eng.messages_shown(), eng.speaker().c_str(),
+                        eng.message_text().c_str());
+        }
         if (std::find(click_frames.begin(), click_frames.end(), f) != click_frames.end()) eng.debug_click();
         bool rc = eng.step(frame, audio);
+        if (save_at > 0 && f == save_at && !save_file.empty()) {
+            bool sok = eng.debug_save_state(save_file);
+            std::printf("SAVE frame=%d ok=%d file=%s scene=%s pc=%u messages_shown=%d speaker=[%s] text=[%s]\n", f, sok ? 1 : 0,
+                        save_file.c_str(), eng.scene().c_str(), (unsigned)eng.pc(), eng.messages_shown(), eng.speaker().c_str(),
+                        eng.message_text().c_str());
+        }
         uint32_t h = frame.rgba.empty() ? 0 : frame_hash(frame);
         if (h != prev_hash) { ++distinct_frames; prev_hash = h; }
         if (!audio.pcm.empty()) {
@@ -403,10 +488,13 @@ int main(int argc, char** argv) {
                 st.messages, st.transitions);
     std::printf("STATS bgm_plays=%d se_plays=%d voice_plays=%d audio_decode_fail=%d\n", st.bgm_plays, st.se_plays,
                 st.voice_plays, st.audio_decode_fail);
+    std::printf("STATS_LNG key=0x%02x loaded_scenes=%d applied_0x14=%d applied_0x0f=%d ptf_decoded=%d ptf_font_bytes=%d\n",
+                (unsigned)st.lng_xor_key, st.lng_loaded_scenes, st.lng_applied, st.lng_applied_choices, st.ptf_decoded,
+                st.ptf_font_bytes);
     std::printf("AUDIO_HARNESS steps_with_audio=%d peak=%d\n", steps_with_audio, audio_peak);
-    std::printf("PATCH lang_patch=%d name_table=%d name_table_applied=%d lng_files=%d lng_parsed=%d lng_messages=%d ptf_bytes=%d\n",
+    std::printf("PATCH lang_patch=%d name_table=%d name_table_applied=%d lng_files=%d lng_parsed=%d lng_entries=%d lng_key=0x%02x ptf_bytes=%d ptf_decoded=%d\n",
                 eng.language_patch_active() ? 1 : 0, st.name_table_entries, st.name_table_applied, st.lng_files, st.lng_parsed,
-                st.lng_messages_total, st.ptf_bytes);
+                st.lng_messages_total, (unsigned)st.lng_xor_key, st.ptf_bytes, st.ptf_decoded);
     std::printf("TITLE_SELECTION=%d\n", eng.title_selection());
 
     if (!out_dir.empty()) {

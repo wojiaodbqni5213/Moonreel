@@ -1120,8 +1120,19 @@ void KrkrHost::register_graphics_natives() {
         set_prop(tv.o.get(), "pan", I(0));
         set_prop(tv.o.get(), "looping", I(0));
         set_prop(tv.o.get(), "paused", I(0));
+        // KiriKiri WaveSoundBuffer.filters 集合（SoundBuffer.play 在 createFilter 时调用 .filters.clear()/.filters.add()）。
+        set_prop(tv.o.get(), "filters", Value::object(v.make_array()));
         return Value::void_();
     });
+    {
+        auto pv = vm_.define_native_class("PhaseVocoder", [](Vm&, const Value& tv, std::vector<Value>&) {
+            set_prop(tv.o.get(), "time", R(1.0));
+            set_prop(tv.o.get(), "pitch", R(0.0));
+            set_prop(tv.o.get(), "speed", R(1.0));
+            return Value::void_();
+        });
+        set_prop(wsb.get(), "PhaseVocoder", Value::object(pv));
+    }
     auto wave_find = [](Vm& v, const Value& tv) -> WaveBuffer* {
         auto& buffers = host_of(v)->wave_buffers_;
         auto it = buffers.find(tv.o.get());
@@ -1282,7 +1293,7 @@ void KrkrHost::register_graphics_natives() {
         set_prop(tv.o.get(), "top", I(0));
         set_prop(tv.o.get(), "width", I(0));
         set_prop(tv.o.get(), "height", I(0));
-        set_prop(tv.o.get(), "visible", I(0));
+        set_prop(tv.o.get(), "visible", I(1));
         set_prop(tv.o.get(), "status", S("unload"));
         set_prop(tv.o.get(), "numberOfAudioStream", I(0));
         set_prop(tv.o.get(), "audioVolume", I(100000));
@@ -1558,6 +1569,14 @@ void KrkrHost::tick(uint64_t now_ms) {
     if (!video_states_.empty()) {
         for (auto& vs : video_states_) {
             if (!vs.obj.isObj()) continue;
+            // VideoOverlay.visible 代理到 layer1.visible（MovieLayer 脚本在播放结束置 _movie.visible=false 隐藏黑幕层）。
+            {
+                Value layer1 = vm_.get_property(vs.obj, "layer1");
+                if (layer1.isObj() && layer1.o) {
+                    Value vis = vm_.get_property(vs.obj, "visible");
+                    if (!vis.isVoid()) vm_.set_property(layer1, "visible", I(vis.truthy() ? 1 : 0));
+                }
+            }
             if (vs.playing && now_ms >= vs.stop_at && !vs.stop_notified) {
                 vs.playing = false;
                 vs.stop_notified = true;
@@ -1625,7 +1644,17 @@ void KrkrHost::tick(uint64_t now_ms) {
             if (trace_on())
                 std::fprintf(stderr, "[async] fire act=%d at %llu\n", (int)(act.isObj() && act.o->func), (unsigned long long)now_ms);
             try {
-                if (!invoke_deferred_action(tv)) continue;
+                // TJS2 子类（如 OnceTimer extends Timer）覆写 onTimer()：Timer 到时调用派生方法，
+                // 由派生方法自行 cancel/转发（否则 OnceTimer 永不复位 enabled，会按 interval 反复触发）。
+                Value on_timer = vm_.get_property(tv, "onTimer");
+                bool fired = false;
+                if (on_timer.isObj() && on_timer.o->func) {
+                    vm_.call(on_timer.o->func, tv, {});
+                    fired = true;
+                } else {
+                    fired = invoke_deferred_action(tv);
+                }
+                if (!fired) continue;
             } catch (tjs2::ThrowSignal& ts) {
                 std::string msg = ts.v.asString();
                 if (ts.v.isObj()) {
@@ -1645,7 +1674,15 @@ void KrkrHost::tick(uint64_t now_ms) {
             try {
                 vm_.call(fn.o->func, Value::object(vm_.global), {Value::real((double)now_ms)});
             } catch (tjs2::ThrowSignal& ts) {
-                log_line("continuous handler exception: " + ts.v.asString());
+                std::string msg = ts.v.asString();
+                if (ts.v.isObj()) {
+                    Value m = vm_.get_property(ts.v, "message");
+                    if (!m.isVoid()) msg = m.asString();
+                }
+                if (std::getenv("VG_TRACE_CONT"))
+                    msg += " | " + fn.o->func->name + " @" + (fn.o->func->bound_this ? fn.o->func->bound_this->cls_name : std::string("?")) +
+                           " | " + vm_.stack_trace();
+                log_line("continuous handler exception: " + msg);
             }
         }
     }

@@ -9,6 +9,7 @@
 //   harness_sys35 <game-dir> [--frames=N] [--auto] [--shot=PATH] [--shot-at=N:PATH]
 //                  [--click=N:X:Y] [--log] [--sleep=MS]
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include "vgemu/engine.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/sys35.h"
+#include "vgemu/sys35_fm.h"
 
 #ifndef MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
@@ -163,6 +165,28 @@ static bool write_png_rgba(const std::string& path, const Frame& f) {
     return ok;
 }
 
+static bool read_text_file(const std::string& path, std::string& out) {
+    std::vector<uint8_t> b;
+    if (!read_file_utf8(path, b)) return false;
+    out.assign((const char*)b.data(), b.size());
+    return true;
+}
+
+static bool write_wav_s16(const std::string& path, const std::vector<int16_t>& pcm, uint32_t rate, uint16_t channels) {
+    if (pcm.empty() || rate == 0 || channels == 0) return false;
+    uint32_t data_bytes = (uint32_t)(pcm.size() * 2);
+    FILE* wf = open_file_utf8(path, "wb");
+    if (!wf) return false;
+    auto w32 = [&](uint32_t v) { uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)}; fwrite(b, 1, 4, wf); };
+    auto w16 = [&](uint16_t v) { uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)}; fwrite(b, 1, 2, wf); };
+    fwrite("RIFF", 1, 4, wf); w32(36 + data_bytes); fwrite("WAVE", 1, 4, wf);
+    fwrite("fmt ", 1, 4, wf); w32(16); w16(1); w16(channels); w32(rate); w32(rate * channels * 2); w16(channels * 2); w16(16);
+    fwrite("data", 1, 4, wf); w32(data_bytes);
+    fwrite(pcm.data(), 1, data_bytes, wf);
+    fclose(wf);
+    return true;
+}
+
 static void print_stats(Sys35Engine& e) {
     const Sys35Stats& s = e.stats();
     std::printf("[sys35] variant=%s page=%d idx=0x%x cmds=%lld texts=%lld cg=%lld fail=%lld unknown=%lld waits=%lld size=%dx%d title=\"%s\"\n",
@@ -230,6 +254,8 @@ int main(int argc, char** argv) {
     std::vector<SchedTest> tests;
     std::vector<std::pair<int, std::string>> text_at;
     std::string audio_wav_path;
+    bool fm_demo = false; int fm_max_ms = 0;
+    std::string fm_mml, fm_mml_file, fm_wav, fm_out;
     int test_order = 0;
     for (int i = 2; i < argc; i++) {
         std::string a = arg(i);
@@ -263,6 +289,18 @@ int main(int argc, char** argv) {
             if (c != std::string::npos) text_at.emplace_back(atoi(v.substr(0, c).c_str()), v.substr(c + 1));
         } else if (a.rfind("--audio-wav=", 0) == 0) {
             audio_wav_path = a.substr(12);
+        } else if (a == "--fm-demo") {
+            fm_demo = true;
+        } else if (a.rfind("--fm-demo=", 0) == 0) {
+            fm_demo = true; fm_max_ms = atoi(a.c_str() + 10);
+        } else if (a.rfind("--fm-mml-file=", 0) == 0) {
+            fm_mml_file = a.substr(14);
+        } else if (a.rfind("--fm-mml=", 0) == 0) {
+            fm_mml = a.substr(9);
+        } else if (a.rfind("--fm-wav=", 0) == 0) {
+            fm_wav = a.substr(9);
+        } else if (a.rfind("--fm-out=", 0) == 0) {
+            fm_out = a.substr(9);
         }
     }
     std::sort(tests.begin(), tests.end(), [](const SchedTest& a, const SchedTest& b) { return a.frame != b.frame ? a.frame < b.frame : a.order < b.order; });
@@ -323,6 +361,38 @@ int main(int argc, char** argv) {
     }
     std::printf("[sys35] START OK variant=%s\n", engine.stats().variant.c_str());
     engine.set_auto_click(autoclk);
+    bool fm_done = false, fm_ok = false;
+    if (fm_demo || !fm_mml.empty() || !fm_mml_file.empty()) {
+        fm_done = true;
+        std::string mml = fm_mml;
+        if (!fm_mml_file.empty()) {
+            std::string fbuf;
+            if (read_text_file(fm_mml_file, fbuf)) mml = fbuf;
+            else std::printf("[sys35] fm mml file read failed: %s\n", fm_mml_file.c_str());
+        }
+        if (mml.empty()) mml = s35_fm_demo_mml();
+        S35Sound snd;
+        S35FmStats st;
+        s35_fm_render_mml(mml, fm_max_ms, snd, &st);
+        fm_ok = st.ok;
+        std::printf("[sys35] fm ok=%d chip=%s clock=%d native=%d rate=%d frames=%d ms=%d peak=%d rms=%.1f nonzero=%d notes=%d ons=%d errors=%d tracks=%d bpm=%d clipped=%d err=%s\n",
+                    st.ok ? 1 : 0, st.chip.c_str(), st.clock, st.native_rate, st.rate, st.frames, st.rendered_ms, st.peak, st.rms,
+                    st.nonzero_frames, st.notes, st.note_ons, st.errors, st.tracks, st.tempo_bpm, st.clipped, st.error.c_str());
+        if (!fm_wav.empty() && !snd.pcm.empty()) {
+            bool wok = write_wav_s16(fm_wav, snd.pcm, (uint32_t)snd.rate, (uint16_t)snd.channels);
+            std::printf("[sys35] fm wav -> %s (%d bytes PCM, %.2f s) %s\n", fm_wav.c_str(), (int)(snd.pcm.size() * 2),
+                        (double)snd.frames() / (double)(snd.rate > 0 ? snd.rate : 44100), wok ? "OK" : "WRITE_FAILED");
+        }
+        if (!fm_out.empty()) {
+            FILE* fp = open_file_utf8(fm_out, "wb");
+            if (fp) {
+                std::fprintf(fp, "ok=%d\nchip=%s\nlicense=ymfm BSD-3-Clause\nclock=%d\nnative_rate=%d\nrate=%d\nframes=%d\nrendered_ms=%d\npeak=%d\nrms=%.2f\nnonzero_frames=%d\nnotes=%d\nnote_ons=%d\nerrors=%d\ntracks=%d\ntempo_bpm=%d\nclipped=%d\nerror=%s\n",
+                             st.ok ? 1 : 0, st.chip.c_str(), st.clock, st.native_rate, st.rate, st.frames, st.rendered_ms, st.peak, st.rms,
+                             st.nonzero_frames, st.notes, st.note_ons, st.errors, st.tracks, st.tempo_bpm, st.clipped, st.error.c_str());
+                std::fclose(fp);
+            }
+        }
+    }
 
     Frame frame;
     AudioChunk audio;
@@ -331,11 +401,12 @@ int main(int argc, char** argv) {
     uint64_t last_hash = 0;
     int nonblack_frames = 0;
     long long aud_chunks = 0, aud_frames = 0, aud_nonzero_frames = 0, aud_peak = 0;
+    double aud_sumsq = 0.0; long long aud_sumsq_n = 0;
     std::vector<int16_t> aud_capture;
     for (int f = 0; f < frames && !engine.exited(); f++) {
         for (auto& t : tests) {
             if (t.frame == f) {
-                std::string r = engine.s3_selftest(t.which);
+                std::string r = (t.which.rfind("fm", 0) == 0) ? engine.fm_selftest(t.which) : engine.s3_selftest(t.which);
                 std::printf("[selftest] f=%d %s -> %s\n", f, t.which.c_str(), r.c_str());
             }
         }
@@ -357,6 +428,8 @@ int main(int argc, char** argv) {
                 int a = v < 0 ? -(int)v : (int)v;
                 if (a > aud_peak) aud_peak = a;
                 if (a) nz = true;
+                aud_sumsq += (double)v * (double)v;
+                aud_sumsq_n++;
             }
             if (nz) aud_nonzero_frames++;
             if (!audio_wav_path.empty() && audio.sample_rate == 44100 && audio.channels == 2 &&
@@ -391,8 +464,9 @@ int main(int argc, char** argv) {
         if (write_png_rgba(shot_path, frame)) std::printf("[sys35] shot -> %s\n", shot_path.c_str());
     }
     print_stats(engine);
-    std::printf("[sys35] audio: chunks=%lld frames=%lld nonzero_chunks=%lld peak=%d captured_samples=%d\n",
-                aud_chunks, aud_frames, aud_nonzero_frames, (int)aud_peak, (int)aud_capture.size());
+    double aud_rms = aud_sumsq_n > 0 ? std::sqrt(aud_sumsq / (double)aud_sumsq_n) : 0.0;
+    std::printf("[sys35] audio: chunks=%lld frames=%lld samples=%lld nonzero_chunks=%lld peak=%d rms=%.1f captured_samples=%d\n",
+                aud_chunks, aud_frames, aud_sumsq_n, aud_nonzero_frames, (int)aud_peak, aud_rms, (int)aud_capture.size());
     if (!audio_wav_path.empty() && !aud_capture.empty()) {
         // write 16-bit stereo 44100 Hz RIFF/WAVE
         uint32_t data_bytes = (uint32_t)(aud_capture.size() * 2);
@@ -433,8 +507,8 @@ int main(int argc, char** argv) {
             std::fprintf(fp, "frames=%d\ndistinct=%d\nnonblack_frames=%d\nexited=%d\n", frames, distinct, nonblack_frames,
                          engine.exited() ? 1 : 0);
             std::fprintf(fp, "last_error=%s\n", engine.last_error().c_str());
-            std::fprintf(fp, "audio_chunks=%lld\naudio_frames=%lld\naudio_nonzero_chunks=%lld\naudio_peak=%lld\n",
-                         aud_chunks, aud_frames, aud_nonzero_frames, aud_peak);
+            std::fprintf(fp, "audio_chunks=%lld\naudio_frames=%lld\naudio_samples=%lld\naudio_nonzero_chunks=%lld\naudio_peak=%lld\naudio_rms=%.2f\n",
+                         aud_chunks, aud_frames, aud_sumsq_n, aud_nonzero_frames, aud_peak, aud_rms);
             std::string extra = engine.audio_stats_text() + engine.sact_stats_text();
             std::fwrite(extra.data(), 1, extra.size(), fp);
             std::fclose(fp);
@@ -446,5 +520,5 @@ int main(int argc, char** argv) {
         size_t start = lg.size() > 20000 ? lg.size() - 20000 : 0;
         std::printf("---- log tail ----\n%s\n---- end log ----\n", lg.c_str() + start);
     }
-    return !have_frame ? 1 : 0;
+    return (!have_frame && !(fm_done && fm_ok)) ? 1 : 0;
 }

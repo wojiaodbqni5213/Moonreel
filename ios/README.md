@@ -13,7 +13,8 @@ ios/
     LibraryView.swift    游戏库：扫描 / 导入 ZIP（fileImporter + onOpenURL）/ 启动 / 详情页补丁清单与每游戏外置辅助
     SettingsView.swift   中文设置界面（外置辅助：主音量总增益 / 文字速度辅助 / 默认启动模式 / 画质 / 触屏手势 / 诊断入口）
     DiagnosticsView.swift 诊断与日志：App/构建信息、最近启动与引擎面包屑、导出 VGLog 报告（ShareLink）
-    AppSettings.swift    外置设置键、枚举与读取（@AppStorage + UserDefaults；外置仅作辅助，游戏内设置优先；含每游戏编码/字体偏好）
+    PlayStats.swift      本地游玩统计：累计时长/次数/近 30 天/14 天趋势（UserDefaults，不写游戏目录）
+    AppSettings.swift    外置设置键、枚举与读取（@AppStorage + UserDefaults；外置仅作辅助，游戏内设置优先；含每游戏编码/字体偏好、字体文件存储与启动前环境变量通道）
     Log.swift            轻量日志 vgemu.log（2 MB 轮转）+ 启动面包屑 + 诊断报告导出
     ChineseError.swift   core / 系统英文错误 → 中文映射
     GameScreen.swift     CADisplayLink 驱动 core 步进、Metal 画面、互斥触屏手势 + 安全区浮层
@@ -53,9 +54,14 @@ ios/
    - 默认启动模式（汉化优先 / 原版日文，仅作默认值，可被单游戏卡片菜单覆盖）；
    - 画质（高 / 标准 / 低，映射到 MTKView drawable 分辨率缩放与 CADisplayLink 帧率上限，默认标准）；
    - **外置设置仅作辅助，游戏内设置优先。**
-   - 「诊断 → 诊断与日志」（侧栏或设置页也可进入）：查看 App 版本/构建、最近启动与引擎面包屑、每游戏外置辅助记录；一键生成诊断报告并通过系统分享面板导出 VGLog 文本（`Documents/Diagnostics/vgemu-diagnostics-*.txt`，保留最近 6 份）。
-5. 游戏详情页的「每游戏外置辅助」：文本编码（跟随游戏 / UTF-8 / GBK / CP932 / Big5 / UTF-16LE）与字体辅助（跟随游戏 / 跟随全局 / MS Gothic / MS Mincho / 中文字体映射）。默认跟随游戏，选择只写入 UserDefaults 并记入 VGLog（`game.assist.set`），当前仅记录偏好，不修改游戏文件或覆盖游戏内设置；待后续 core 接入后再生效。
-6. 存档/配置写在 `Documents/Library/<游戏>/save/`（system.dat + saveNNN.dat）。
+   - 「诊断 → 诊断与日志」（侧栏、iPhone 工具栏或设置页也可进入）：查看 App 版本/构建、最近启动与引擎面包屑、每游戏外置辅助记录；一键生成诊断报告并通过系统分享面板导出 VGLog 文本（`Documents/Diagnostics/vgemu-diagnostics-*.txt`，保留最近 6 份）。
+5. 游戏库（第六轮）：分区含「全部游戏 / 未开始 / 最近游玩 / 我的收藏 / 统计概览」，筛选含「全部 / 未开始 / 有汉化 / 原版 / 有补丁」；排序默认「最近游玩」（按最近成功启动时间，另可选最近添加/名称/引擎）。**「未开始」/ 统计以成功启动的会话为准，启动失败不计入次数。**
+6. 游戏详情页：
+   - 「游玩记录与外置编码状态」：上次游玩、累计时长、累计游玩次数、近 30 天次数、当前编码辅助状态；
+   - 「每游戏外置辅助」：文本编码（跟随游戏 / UTF-8 / GBK / CP932 / Big5 / UTF-16LE）、字体辅助（跟随游戏 / 跟随全局 / MS Gothic / MS Mincho / 中文字体映射）与可选的**外置字体文件**（TTF/OTF/TTC，≤32 MB）。字体文件只复制到 App 文档目录 `Documents/FontAssist/`，**不写入游戏目录**。
+   - 启动前（`VGGameSession` 创建与 `startGame` 之前）设置 R6-01 环境变量通道：`VGEMU_TEXT_ENCODING`（仅显式选择编码时）与 `VGEMU_FONT_FILE`（仅有效的字体文件绝对路径），跟随游戏时 unset；字体方案还会按游戏作用于 iOS 字形回退映射（`VGApplyFontSettingsForRoot`）。每次启动写 `game.assist.apply`，退出/失败写 `game.assist.clear`；游戏内/`vgemu_config.json` 显式设置优先、外置仅最低优先级兜底；**当前多数 core 引擎尚未调用 `load_vgemu_config` 消费 env，未接入时仅保留记录，实际生效以引擎接入与 `game.assist.apply` 日志为准**。
+7. 统计概览：卡片显示游戏总数、已开始游戏、收藏、已检测补丁、累计时长、累计游玩次数、近 30 天次数与时长；「近 14 天游玩趋势」可用分段开关切换**时长（分钟）/次数**柱状图（自绘 SwiftUI，不依赖 Swift Charts）。判定统计：每游戏保留最近 240 次会话；时长只累计 App 前台时间（DisplayLink 暂停不计），每 15 秒写检查点，异常退出最多丢失约 15 秒；第五轮之前的 `lastPlayedRoot/lastPlayedAt` 首次启动迁移为 1 条历史记录（不虚构其他游戏次数）。
+8. 存档/配置写在 `Documents/Library/<游戏>/save/`（system.dat + saveNNN.dat）。
 
 ## 与桌面 core 的差异
 

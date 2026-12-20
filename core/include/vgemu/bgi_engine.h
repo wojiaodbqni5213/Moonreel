@@ -64,6 +64,20 @@ struct BgiStats {
     int bp_tests_run = 0;
     int bp_decoded_ops = 0;
     int bp_executed = 0;
+    // ---- round 6 ----
+    int chapters_total = 0;        // ordered story chapters registered by `main`
+    int chapters_completed = 0;    // chapters finished in this session
+    std::string current_chapter;   // script name currently/last played
+    int saves_written = 0;         // save_to_slot() successes
+    int saves_loaded = 0;          // load_from_slot() successes
+    int save_slots_found = 0;      // existing save files discovered on disk
+    int otf_fonts_loaded = 0;      // system.arc CJK OTF faces registered (+rasterised)
+    std::string font_face;         // face name used by the default glyph raster
+    int glyphs_rasterized = 0;     // glyph raster calls served (all faces)
+    int halfwidth_chars = 0;       // half-width cells laid out (ASCII + U+FF61..FF9F)
+    int kinsoku_moves = 0;         // punctuation pushed to the next line by wrap
+    int bp_selectors_abi = 0;      // selectors with known argc/outputs contract in the ABI table
+    int bp_selector_calls = 0;     // stubbed native selector invocations during traces
 };
 
 struct BgiImage {
@@ -103,6 +117,19 @@ struct BgiMessageRecord {
     bool localized = false;
 };
 
+// One save slot on disk (custom VGEmu BGI save format, see bgi_engine.cpp).
+struct BgiSaveSlotInfo {
+    int slot = 0;
+    bool exists = false;
+    std::string script;
+    int message_index = -1;
+    int page = 0;
+    int layers = 0;
+    uint64_t bytes = 0;
+    std::string text;   // shown dialogue line at save time (UTF-8)
+    std::string path;
+};
+
 // Clickable rectangle (title menu / language buttons / dialogs), in script coords.
 struct BgiHotZone {
     std::string id;  // menu:start, lang:sc, dialog:yes ...
@@ -119,10 +146,12 @@ struct BgiBpResult {
     int code_end = 0;
     int executed = 0;          // instructions executed by the core VM
     int natives = 0;           // subop/native calls seen
+    int selector_known = 0;    // native calls whose (argc, outputs) contract is known
     int unsupported = 0;       // opcodes outside the core subset
     bool stopped_on_unsupported = false;
     bool stopped_on_budget = false;
     std::string trace;         // first N executed instructions (mnemonic)
+    std::string selector_hits; // "group:sub xN known=1 ..." sorted by count
     std::string error;
 };
 
@@ -147,7 +176,7 @@ public:
     std::string last_error() const override { return err_; }
     bool waiting_click() const { return waiting_click_; }
     bool exited() const { return exited_; }
-    void set_glyph_raster(SoftGlyphRaster raster) { glyph_ = std::move(raster); }
+    void set_glyph_raster(SoftGlyphRaster raster) { glyph_ = std::move(raster); glyph_is_default_ = false; }
     bool read_resource(const std::string& path, std::vector<uint8_t>& out,
                        OverlayReadProvenance* provenance = nullptr) const;
     std::string overlay_audit_text() const;
@@ -166,6 +195,16 @@ public:
     BgiBpResult bp_inspect(const std::string& script, int budget = 20000, bool execute = true);
     // Synthetic BP core self-test; returns number of failed checks.
     static int bp_self_test(std::string* report = nullptr, int* checks_out = nullptr);
+
+    // ---- round 6: disk saves (custom format, 3 slots), chapters, fonts ----
+    bool set_save_dir(const std::string& dir);          // "" = memory-only (default)
+    const std::string& save_dir() const;
+    std::vector<BgiSaveSlotInfo> save_slots() const;     // probe slots 0..2 on disk (+memory)
+    bool save_to_slot(int slot);                         // story only; memory + disk if dir set
+    bool load_from_slot(int slot);                       // restores code from overlay, state from slot
+    const std::string& chapter_list_text() const;        // comma separated chapter order
+    void set_auto_chapters(bool on);                     // default true: follow main's chapter order after END
+    bool has_otf_font() const { return stats_.otf_fonts_loaded > 0; }
 
 private:
     struct Archive;
@@ -189,6 +228,7 @@ private:
     bool confirm_down_ = false;
     bool waiting_click_ = false;
     bool exited_ = false;
+    bool glyph_is_default_ = false;  // true while glyph_ is our internal GDI/OTF raster
     std::vector<BgiMessageRecord> message_log_;
 };
 

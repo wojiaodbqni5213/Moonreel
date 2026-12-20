@@ -97,6 +97,12 @@ extern int g_vg_frame;  // 测试用：vgtest 帧号（仅调试日志）
 
 // 汉化补丁映射：Shift-JIS 码 -> Unicode（从 PC 汉化版内存导出的 65536 项表）
 std::string cn_code_to_utf8(uint32_t code);
+// 可选：用外部借字映射表覆盖默认的 ハピメア 表（不同汉化补丁的借字码位分配不同）。
+// 文件格式：65536 个 uint16 小端（131072 字节），下标 = SJIS 码，值 = Unicode 码位（0x003f=未映射）。
+// 加载成功返回 true；失败返回 false 并保持原表。ps2a_reset_cn_map() 恢复默认表。
+bool ps2a_load_cn_map_file(const std::string& path, std::string* err = nullptr);
+void ps2a_reset_cn_map();
+bool ps2a_cn_map_is_custom();
 // 字形光栅器当前是否处于汉化文本模式（渲染器在绘制汉化 TextObject 前设置）
 void set_glyph_mode(int mode);
 int glyph_mode();

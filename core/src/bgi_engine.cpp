@@ -169,10 +169,40 @@ bool dsc_decompress(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
 }
 
 #ifdef _WIN32
-SoftGlyphRaster make_bgi_gdi_glyph_raster() {
-    struct GlyphState { HDC dc = nullptr; HFONT font = nullptr; HBITMAP bmp = nullptr; void* bits = nullptr; int size = -1, w = 0, h = 0; };
+static std::wstring utf8_to_wide_bgi(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+static std::string wide_to_utf8_bgi(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+// Private (process-only) font faces registered from system.arc OTF resources.
+struct BgiOtfRegistry { std::vector<std::vector<uint8_t>> blobs; std::vector<HANDLE> handles; };
+static BgiOtfRegistry& bgi_otf_registry() { static BgiOtfRegistry r; return r; }
+static bool bgi_register_otf_face(const std::vector<uint8_t>& data) {
+    if (data.size() < 64) return false;
+    BgiOtfRegistry& reg = bgi_otf_registry();
+    reg.blobs.push_back(data);
+    DWORD count = 0;
+    HANDLE h = AddFontMemResourceEx((void*)reg.blobs.back().data(), (DWORD)reg.blobs.back().size(), nullptr, &count);
+    if (!h || count == 0) { reg.blobs.pop_back(); return false; }
+    reg.handles.push_back(h);
+    return true;
+}
+SoftGlyphRaster make_bgi_gdi_glyph_raster(const std::string& face_utf8 = std::string("Microsoft YaHei"), std::string* resolved_face = nullptr) {
+    struct GlyphState { HDC dc = nullptr; HFONT font = nullptr; HBITMAP bmp = nullptr; void* bits = nullptr; int size = -1, w = 0, h = 0; bool reported = false; };
     auto st = std::make_shared<GlyphState>();
-    return [st](uint32_t cp, int size, SoftGlyph& out) -> bool {
+    const std::wstring want_face = utf8_to_wide_bgi(face_utf8);
+    return [st, want_face, resolved_face](uint32_t cp, int size, SoftGlyph& out) -> bool {
         if (!cp || cp > 0xFFFF || size < 6 || size > 128) return false;
         if (!st->dc) st->dc = CreateCompatibleDC(nullptr);
         if (st->size != size || !st->bmp) {
@@ -180,10 +210,11 @@ SoftGlyphRaster make_bgi_gdi_glyph_raster() {
             if (st->font) { DeleteObject(st->font); st->font = nullptr; }
             st->font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
-                                   L"Microsoft YaHei");
+                                   want_face.empty() ? L"Microsoft YaHei" : want_face.c_str());
             if (!st->font) st->font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                                  DEFAULT_PITCH, L"Yu Gothic UI");
+                                                  DEFAULT_PITCH, L"Microsoft YaHei");
+            st->reported = false;
             st->w = size + 6; st->h = size + size / 2 + 6;
             BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = st->w;
             bi.bmiHeader.biHeight = -st->h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
@@ -192,6 +223,11 @@ SoftGlyphRaster make_bgi_gdi_glyph_raster() {
         }
         if (!st->bmp || !st->font) return false;
         HGDIOBJ oldbmp = SelectObject(st->dc, st->bmp), oldfont = SelectObject(st->dc, st->font);
+        if (!st->reported && resolved_face) {
+            wchar_t got[LF_FACESIZE] = {0};
+            if (GetTextFaceW(st->dc, LF_FACESIZE, got) > 0) *resolved_face = wide_to_utf8_bgi(got);
+            st->reported = true;
+        }
         RECT rc{0, 0, st->w, st->h}; FillRect(st->dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
         SetBkMode(st->dc, TRANSPARENT); SetTextColor(st->dc, RGB(255,255,255));
         wchar_t text[2] = {(wchar_t)cp, 0}; TextOutW(st->dc, 2, 2, text, 1); GdiFlush();
@@ -668,6 +704,402 @@ int bp_decode(const uint8_t* c, size_t n, size_t pc, int& kind, int& sub, int64_
 // not the retail native API: they are counted and return 0. Verification is
 // done with synthetic bytecode in bp_self_test(); real scripts can be decoded
 // and optionally traced with bp_inspect().
+// Native selector ABI contracts (argc = operand-ring values popped, outputs =
+// values pushed back) for the 375 selectors actually referenced by the 86
+// dgg ._bp scripts. Counts were derived by reading the public behaviour
+// reference of the native dispatch tables in xmoezzz/ethornell-rs
+// (MPL-2.0, read-only reference; see G:/VGEmuTmp/bgi6/SUMMARY.md). Only the
+// numeric contract per selector is reproduced here as a factual table.
+struct BpAbiEntry { uint16_t key; uint8_t argc; uint8_t outputs; };
+static const BpAbiEntry kBpAbiUsed[] = {
+    {0x8000, 1, 0},
+    {0x8002, 1, 1},
+    {0x8004, 0, 1},
+    {0x8006, 1, 0},
+    {0x8007, 2, 0},
+    {0x8008, 0, 2},
+    {0x800C, 1, 0},
+    {0x800D, 0, 2},
+    {0x800F, 0, 1},
+    {0x8011, 1, 1},
+    {0x8012, 1, 1},
+    {0x8014, 1, 0},
+    {0x8015, 1, 0},
+    {0x8016, 0, 0},
+    {0x8017, 0, 1},
+    {0x8018, 1, 0},
+    {0x8019, 1, 0},
+    {0x801A, 1, 1},
+    {0x801B, 2, 0},
+    {0x801C, 1, 1},
+    {0x801F, 6, 0},
+    {0x8020, 1, 1},
+    {0x8021, 1, 1},
+    {0x8025, 5, 1},
+    {0x8027, 2, 1},
+    {0x8028, 1, 1},
+    {0x802A, 1, 1},
+    {0x802B, 5, 1},
+    {0x8030, 3, 1},
+    {0x8031, 5, 1},
+    {0x8032, 3, 1},
+    {0x8033, 2, 1},
+    {0x8034, 2, 1},
+    {0x8035, 2, 1},
+    {0x8036, 1, 0},
+    {0x8037, 1, 0},
+    {0x8038, 2, 1},
+    {0x8039, 1, 1},
+    {0x803B, 6, 1},
+    {0x803D, 2, 1},
+    {0x8040, 2, 1},
+    {0x8041, 0, 1},
+    {0x8044, 5, 1},
+    {0x8046, 0, 1},
+    {0x8047, 1, 1},
+    {0x8048, 2, 0},
+    {0x8049, 1, 1},
+    {0x804A, 3, 0},
+    {0x804B, 2, 1},
+    {0x804C, 4, 1},
+    {0x8050, 1, 0},
+    {0x8052, 1, 0},
+    {0x8058, 1, 0},
+    {0x805A, 0, 1},
+    {0x805C, 3, 0},
+    {0x805E, 1, 0},
+    {0x805F, 0, 0},
+    {0x8060, 3, 0},
+    {0x8061, 0, 1},
+    {0x8062, 2, 0},
+    {0x8063, 1, 0},
+    {0x8064, 1, 0},
+    {0x8065, 0, 0},
+    {0x8066, 1, 0},
+    {0x8067, 1, 0},
+    {0x8068, 1, 0},
+    {0x8069, 0, 0},
+    {0x806A, 0, 0},
+    {0x8070, 1, 1},
+    {0x8074, 1, 0},
+    {0x8080, 0, 3},
+    {0x8081, 0, 1},
+    {0x8082, 3, 0},
+    {0x8083, 3, 0},
+    {0x8084, 1, 1},
+    {0x8085, 1, 1},
+    {0x8088, 2, 1},
+    {0x808A, 4, 1},
+    {0x808B, 3, 1},
+    {0x8098, 3, 1},
+    {0x8099, 1, 1},
+    {0x809A, 2, 1},
+    {0x809C, 2, 1},
+    {0x809D, 3, 1},
+    {0x80A0, 1, 1},
+    {0x80A1, 2, 0},
+    {0x80A8, 2, 1},
+    {0x80AC, 3, 1},
+    {0x80AF, 1, 1},
+    {0x80C0, 3, 0},
+    {0x80C1, 2, 1},
+    {0x80C4, 4, 0},
+    {0x80C5, 2, 1},
+    {0x80D0, 2, 1},
+    {0x80D1, 1, 1},
+    {0x80D2, 3, 1},
+    {0x80D3, 2, 1},
+    {0x80D4, 4, 1},
+    {0x80D9, 1, 1},
+    {0x80DA, 3, 1},
+    {0x80DB, 2, 1},
+    {0x80DC, 2, 1},
+    {0x80DD, 3, 1},
+    {0x80E3, 1, 1},
+    {0x80E8, 1, 0},
+    {0x80FD, 0, 1},
+    {0x810E, 1, 0},
+    {0x8110, 2, 1},
+    {0x8128, 3, 1},
+    {0x8129, 2, 1},
+    {0x812A, 4, 1},
+    {0x812B, 3, 1},
+    {0x812C, 4, 1},
+    {0x812D, 4, 1},
+    {0x8130, 5, 0},
+    {0x8135, 2, 1},
+    {0x8162, 1, 1},
+    {0x8164, 2, 0},
+    {0x81E9, 3, 0},
+    {0x9000, 1, 0},
+    {0x9001, 1, 0},
+    {0x9002, 1, 0},
+    {0x9003, 1, 0},
+    {0x9004, 1, 0},
+    {0x9005, 2, 0},
+    {0x9006, 2, 0},
+    {0x9007, 1, 0},
+    {0x9008, 1, 0},
+    {0x9009, 1, 0},
+    {0x900C, 2, 0},
+    {0x900D, 1, 0},
+    {0x9010, 3, 0},
+    {0x9011, 4, 0},
+    {0x9012, 1, 1},
+    {0x9013, 2, 0},
+    {0x9014, 5, 0},
+    {0x9015, 4, 0},
+    {0x9016, 2, 1},
+    {0x9017, 2, 1},
+    {0x9018, 6, 0},
+    {0x9019, 7, 0},
+    {0x901E, 8, 0},
+    {0x901F, 6, 0},
+    {0x9020, 6, 0},
+    {0x9022, 7, 0},
+    {0x9023, 10, 0},
+    {0x9028, 12, 0},
+    {0x9029, 12, 0},
+    {0x9030, 2, 0},
+    {0x9031, 2, 0},
+    {0x9032, 2, 0},
+    {0x9033, 3, 0},
+    {0x9034, 2, 0},
+    {0x9035, 2, 0},
+    {0x9036, 3, 0},
+    {0x9037, 3, 0},
+    {0x9038, 4, 0},
+    {0x9039, 2, 0},
+    {0x903A, 2, 0},
+    {0x903C, 2, 0},
+    {0x903D, 1, 1},
+    {0x9043, 9, 0},
+    {0x9047, 5, 0},
+    {0x904A, 5, 0},
+    {0x904C, 2, 0},
+    {0x904D, 0, 1},
+    {0x9050, 0, 1},
+    {0x9051, 1, 0},
+    {0x9053, 5, 0},
+    {0x9054, 2, 0},
+    {0x9055, 2, 0},
+    {0x9056, 7, 0},
+    {0x9057, 2, 0},
+    {0x9058, 9, 0},
+    {0x905A, 10, 0},
+    {0x905C, 17, 0},
+    {0x9060, 0, 1},
+    {0x9061, 1, 0},
+    {0x9064, 2, 0},
+    {0x9065, 4, 0},
+    {0x9066, 7, 0},
+    {0x9080, 2, 1},
+    {0x9081, 1, 0},
+    {0x9083, 2, 0},
+    {0x9084, 2, 0},
+    {0x9085, 7, 0},
+    {0x9086, 4, 0},
+    {0x9087, 2, 0},
+    {0x9088, 5, 0},
+    {0x9089, 2, 1},
+    {0x9090, 6, 0},
+    {0x9094, 1, 0},
+    {0x9095, 2, 0},
+    {0x9096, 2, 0},
+    {0x9097, 2, 0},
+    {0x9098, 2, 0},
+    {0x9099, 1, 0},
+    {0x909A, 3, 0},
+    {0x909B, 2, 0},
+    {0x909C, 1, 0},
+    {0x909D, 3, 0},
+    {0x909F, 1, 0},
+    {0x90AF, 1, 0},
+    {0x90B6, 2, 1},
+    {0x90B7, 2, 1},
+    {0x90B8, 1, 1},
+    {0x90B9, 1, 1},
+    {0x90BA, 2, 1},
+    {0x90BC, 2, 1},
+    {0x90BF, 2, 1},
+    {0x90D0, 1, 1},
+    {0x90D1, 1, 0},
+    {0x90D5, 3, 0},
+    {0x90D6, 3, 0},
+    {0x90D7, 1, 2},
+    {0x90D8, 3, 0},
+    {0x90D9, 3, 0},
+    {0x90DA, 1, 1},
+    {0x90DB, 0, 1},
+    {0x90DD, 1, 1},
+    {0x90DE, 1, 0},
+    {0x90DF, 1, 0},
+    {0x90E0, 0, 1},
+    {0x90E1, 1, 0},
+    {0x90E4, 2, 0},
+    {0x90E5, 4, 0},
+    {0x90E8, 4, 0},
+    {0x90E9, 2, 0},
+    {0x90F1, 0, 0},
+    {0x90F2, 0, 1},
+    {0x90F3, 1, 0},
+    {0x90F5, 1, 1},
+    {0x90F6, 3, 1},
+    {0x90F7, 2, 1},
+    {0x910D, 1, 0},
+    {0x9110, 5, 0},
+    {0x9111, 2, 0},
+    {0x9112, 6, 0},
+    {0x9116, 7, 0},
+    {0x911B, 5, 0},
+    {0x911C, 5, 0},
+    {0x911D, 5, 0},
+    {0x911E, 4, 0},
+    {0x911F, 2, 0},
+    {0x9131, 2, 0},
+    {0x9133, 4, 0},
+    {0x9136, 4, 0},
+    {0x9137, 4, 0},
+    {0x9138, 3, 0},
+    {0x913E, 4, 0},
+    {0x913F, 2, 0},
+    {0x9140, 9, 0},
+    {0x9148, 3, 0},
+    {0x9149, 3, 0},
+    {0x914A, 4, 0},
+    {0x9155, 2, 1},
+    {0x9160, 0, 1},
+    {0x9161, 1, 0},
+    {0x9164, 2, 0},
+    {0x9165, 6, 0},
+    {0x9166, 4, 0},
+    {0x9169, 3, 0},
+    {0x9188, 7, 0},
+    {0x9189, 2, 0},
+    {0x918B, 2, 0},
+    {0x918C, 3, 0},
+    {0x918D, 1, 3},
+    {0x918E, 1, 1},
+    {0x9194, 2, 0},
+    {0x9195, 2, 1},
+    {0x9196, 1, 1},
+    {0x9197, 5, 0},
+    {0x9198, 6, 0},
+    {0x9199, 1, 1},
+    {0x919A, 2, 0},
+    {0x919B, 7, 1},
+    {0x919D, 15, 1},
+    {0x919F, 2, 0},
+    {0x91B8, 1, 1},
+    {0x91BA, 2, 1},
+    {0x91F1, 2, 1},
+    {0x91F2, 1, 1},
+    {0x91F6, 1, 1},
+    {0x9201, 7, 0},
+    {0x9210, 5, 0},
+    {0x9214, 2, 0},
+    {0x9215, 0, 0},
+    {0x9217, 4, 1},
+    {0x9219, 1, 1},
+    {0x921E, 9, 1},
+    {0x9288, 2, 0},
+    {0x9289, 6, 0},
+    {0x928C, 2, 0},
+    {0x928E, 1, 0},
+    {0x9290, 15, 0},
+    {0x9291, 11, 0},
+    {0x9298, 6, 0},
+    {0x929C, 21, 1},
+    {0x92F0, 6, 1},
+    {0x92F1, 5, 0},
+    {0x92F2, 5, 1},
+    {0x92F4, 2, 1},
+    {0x92F5, 2, 1},
+    {0xA008, 2, 0},
+    {0xA009, 2, 0},
+    {0xA011, 5, 0},
+    {0xA012, 7, 0},
+    {0xA014, 2, 0},
+    {0xA015, 2, 1},
+    {0xA016, 3, 0},
+    {0xA019, 2, 0},
+    {0xA020, 3, 0},
+    {0xA021, 5, 0},
+    {0xA022, 1, 0},
+    {0xA024, 3, 1},
+    {0xA025, 1, 0},
+    {0xA026, 2, 0},
+    {0xA028, 5, 0},
+    {0xB003, 2, 1},
+    {0xB005, 1, 0},
+    {0xB006, 0, 1},
+    {0xB008, 7, 0},
+    {0xB010, 5, 1},
+    {0xB011, 1, 0},
+    {0xB014, 2, 0},
+    {0xB017, 1, 2},
+    {0xB019, 6, 0},
+    {0xB01C, 2, 0},
+    {0xB020, 8, 0},
+    {0xB021, 0, 1},
+    {0xB022, 1, 1},
+    {0xB024, 1, 0},
+    {0xB025, 1, 0},
+    {0xB026, 1, 0},
+    {0xB027, 1, 1},
+    {0xB080, 1, 0},
+    {0xB082, 3, 1},
+    {0xB08C, 4, 1},
+    {0xB0C1, 2, 1},
+    {0xB0C3, 2, 1},
+    {0xB0C6, 2, 1},
+    {0xC000, 2, 1},
+    {0xC001, 1, 0},
+    {0xC004, 2, 0},
+    {0xC005, 6, 0},
+    {0xC009, 2, 0},
+    {0xC00A, 2, 0},
+    {0xC00B, 10, 0},
+    {0xC00C, 2, 0},
+    {0xC00D, 2, 0},
+    {0xC00F, 1, 0},
+    {0xC010, 12, 0},
+    {0xC018, 7, 0},
+    {0xC01F, 1, 0},
+    {0xC020, 4, 0},
+    {0xC028, 4, 0},
+    {0xC029, 16, 0},
+    {0xC02D, 18, 0},
+    {0xC040, 2, 1},
+    {0xC041, 1, 0},
+    {0xC042, 2, 0},
+    {0xC043, 2, 0},
+    {0xC044, 2, 0},
+    {0xC045, 6, 0},
+    {0xC046, 7, 0},
+    {0xC047, 2, 0},
+    {0xC048, 2, 0},
+    {0xC049, 2, 0},
+    {0xC04A, 2, 0},
+    {0xC04B, 2, 0},
+    {0xC04C, 4, 0},
+    {0xC04D, 4, 0},
+    {0xC04E, 2, 0},
+    {0xC04F, 2, 0},
+    {0xC0F0, 5, 1},
+};
+static const int kBpAbiUsedCount = (int)(sizeof(kBpAbiUsed) / sizeof(kBpAbiUsed[0]));
+static bool bp_abi_lookup(int group, int sub, int& argc, int& outputs) {
+    const uint16_t key = (uint16_t)(((group & 0xFF) << 8) | (sub & 0xFF));
+    int lo = 0, hi = kBpAbiUsedCount - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        if (kBpAbiUsed[mid].key == key) { argc = kBpAbiUsed[mid].argc; outputs = kBpAbiUsed[mid].outputs; return true; }
+        if (kBpAbiUsed[mid].key < key) lo = mid + 1; else hi = mid - 1;
+    }
+    return false;
+}
+
 struct BpVm {
     const uint8_t* code = nullptr;
     size_t len = 0, pc = 0;
@@ -675,10 +1107,12 @@ struct BpVm {
     std::unordered_map<uint32_t, int32_t> mem;
     std::vector<size_t> callstack;
     int32_t base = 0x10000;
-    int executed = 0, natives = 0, unsupported = 0;
+    int executed = 0, natives = 0, selector_known = 0, unsupported = 0;
     bool halted = false, stopped_unsupported = false, stopped_budget = false;
     std::string trace;
     int trace_limit = 0;
+    std::map<uint32_t, int> selector_hits;
+    uint32_t alloc_bump = 0;
 
     void push(int32_t v) { st.push_back(v); }
     int32_t pop() { if (st.empty()) return 0; int32_t v = st.back(); st.pop_back(); return v; }
@@ -688,6 +1122,22 @@ struct BpVm {
 
     static bool jc_take(int flag, int32_t cond) {
         return ((flag & 1) && cond == 0) || ((flag & 2) && cond != 0) || ((flag & 4) && cond < 0);
+    }
+    // Comparison flags (behaviour reference: BGI compare/jump condition codes,
+    // bit 0x80 selects signed comparison; low bits: 0 nz, 1 z, 2 gt, 3 ge, 4 le, 5 lt).
+    static bool cmp_take(int flag, int32_t a, int32_t b) {
+        const bool sign = (flag & 0x80) != 0;
+        const int64_t sa = sign ? (int64_t)a : (int64_t)(uint32_t)a;
+        const int64_t sb = sign ? (int64_t)b : (int64_t)(uint32_t)b;
+        switch (flag & 0x7F) {
+            case 0: return sa != sb;
+            case 1: return sa == sb;
+            case 2: return sa > sb;
+            case 3: return sa >= sb;
+            case 4: return sa <= sb;
+            case 5: return sa < sb;
+            default: return false;
+        }
     }
 
     // Returns false when halted.
@@ -704,7 +1154,29 @@ struct BpVm {
         if (trace_limit > 0) { char b[64]; std::snprintf(b, sizeof b, "%04x op=%02x ", (unsigned)at, (unsigned)op); trace += b; }
         if (kind == 1) {
             ++natives;
-            push(0);  // stub return value for unknown native selector groups
+            const uint32_t skey = ((uint32_t)op << 8) | (uint32_t)(sub & 0xFF);
+            selector_hits[skey]++;
+            int argc = 0, outputs = 0;
+            const bool known = bp_abi_lookup(op, sub, argc, outputs);
+            int32_t last_arg = 0;
+            if (known) {
+                ++selector_known;
+                for (int i = 0; i < argc; ++i) last_arg = pop();
+                for (int i = 0; i < outputs; ++i) {
+                    int32_t v = 1;
+                    switch (skey) {
+                        case 0x8004: v = (int32_t)(0x1000 + executed * 16); break;        // GetEngineTick
+                        case 0x8020: alloc_bump += (uint32_t)(last_arg > 0 ? (last_arg + 0xFFF) & ~0xFFF : 0x1000); v = (int32_t)(0x50000000u + alloc_bump); break;  // Alloc
+                        case 0x8001: v = 0x1234; break;                                   // Rand
+                        case 0x8002: v = (int32_t)((uint32_t)0x1234 % ((uint32_t)last_arg ? (uint32_t)last_arg : 1u)); break;  // RandMax
+                        case 0x8040: v = (int32_t)(0x90000000u + (uint32_t)executed); break; // LoadProgramModule (stub handle)
+                        default: v = (outputs == 1) ? 1 : 0; break;                       // bool success / opaque handle stubs
+                    }
+                    push(v);
+                }
+            } else {
+                push(0);  // unknown selector: opaque stub return
+            }
             pc = next;
             return true;
         }
@@ -733,6 +1205,10 @@ struct BpVm {
                     else pc = next;
                     return true;
                 }
+                case 0x36: { const int flag = code[at + 1]; const int32_t a = pop(); push(cmp_take(flag, a, (int32_t)imm) ? 1 : 0); pc = next; return true; }
+                case 0x37: { const int flag = code[at + 1]; const int32_t a = pop(); if (cmp_take(flag, a, (int32_t)imm)) pc = next + (size_t)(int32_t)bp_s16(code + at + 2); else pc = next; return true; }
+                case 0x3B: { const int flag = code[at + 1]; const int32_t b = pop(), a = pop(); pc = cmp_take(flag, a, b) ? next + (size_t)(int32_t)imm : next; return true; }
+                case 0x3C: { const int sh = (int)(int8_t)code[at + 1]; const int32_t a = pop(); push(sh >= 0 ? (int32_t)((uint32_t)a << (sh & 31)) : (int32_t)((uint32_t)a >> (((-sh) & 31)))); pc = next; return true; }
                 case 0x0D: case 0x0E: case 0x1A: case 0x1B: break;  // handled by the base switch below
                 default:
                     unsupported++; stopped_unsupported = true; halted = true; return false;
@@ -755,6 +1231,15 @@ struct BpVm {
             case 0x09: wr((uint32_t)(base - (int8_t)code[at + 1]), pop()); pc = next; return true;
             case 0x0A: wr(0x40000000u + (uint8_t)code[at + 1], pop()); pc = next; return true;
             case 0x0B: push(rd((uint32_t)(int32_t)(int8_t)code[at + 1])); pc = next; return true;
+            case 0x0C: {  // copystack(width, count): pop count values, then dst pointer
+                const int width = code[at + 1]; const int count = code[at + 2];
+                const uint32_t stride = 1u << (width < 2 ? width : 2);
+                std::vector<int32_t> vals; vals.reserve((size_t)count);
+                for (int i = 0; i < count; ++i) vals.push_back(pop());
+                const uint32_t dst = (uint32_t)pop();
+                for (int i = 0; i < count; ++i) wr(dst + stride * (uint32_t)i, vals[(size_t)count - 1 - (size_t)i]);
+                pc = next; return true;
+            }
             case 0x0D: { const int32_t a = pop(); wr((uint32_t)a, (int32_t)(imm >> 2)); pc = next; return true; }
             case 0x0E: wr((uint32_t)(base - (int32_t)le16(code + at + 1)), (int32_t)(imm >> 2)); pc = next; return true;
             case 0x0F: wr(le16(code + at + 1), base); pc = next; return true;
@@ -791,8 +1276,14 @@ struct BpVm {
                 push(r); pc = next; return true;
             }
             case 0x28: push(~pop()); pc = next; return true;
+            case 0x3C: { const int sh = (int)(int8_t)code[at + 1]; const int32_t a = pop(); push(sh >= 0 ? (int32_t)((uint32_t)a << (sh & 31)) : (int32_t)((uint32_t)a >> (((-sh) & 31)))); pc = next; return true; }  // shift_imm
             case 0x3A: push(pop() == 0 ? 1 : 0); pc = next; return true;
             case 0x48: case 0x49: { const double ang = (double)pop() / 65536.0; push((int32_t)((op == 0x48 ? std::sin(ang) : std::cos(ang)) * 65536.0)); pc = next; return true; }
+            case 0x60: { const int32_t size = pop(), src = pop(), dst = pop(); for (int32_t i = 0; i < size && i < 4096; ++i) if (rd((uint32_t)(src + i))) wr((uint32_t)(dst + i), rd((uint32_t)(src + i))); pc = next; return true; }  // memcpy (cell granularity)
+            case 0x61: { const int32_t size = pop(), ptr = pop(); for (auto it = mem.begin(); it != mem.end();) { if ((int64_t)it->first >= ptr && (int64_t)it->first < (int64_t)ptr + size) it = mem.erase(it); else ++it; } pc = next; return true; }  // memclr
+            case 0x62: { const int32_t value = pop(), size = pop(), ptr = pop(); for (int32_t i = 0; i < size && i < 4096; ++i) wr((uint32_t)(ptr + i), value); pc = next; return true; }  // memset
+            case 0x68: { const int32_t ptr = pop(); int32_t n = 0; if (ptr >= 0 && (size_t)ptr < len) while ((size_t)(ptr + n) < len && code[ptr + n]) ++n; push(n); pc = next; return true; }  // strlen (code-region strings)
+            case 0x63: { const int32_t size = pop(), right = pop(), left = pop(); bool eq = true; for (int32_t i = 0; i < size && i < 4096; ++i) if (rd((uint32_t)(left + i)) != rd((uint32_t)(right + i))) { eq = false; break; } push(eq ? 1 : 0); pc = next; return true; }  // memcmp
             case 0x40: { const int32_t f = pop(); const int32_t t = pop(); const int32_t cond = pop(); push(cond ? t : f); pc = next; return true; }
             default:
                 unsupported++; stopped_unsupported = true; halted = true; return false;
@@ -916,12 +1407,46 @@ struct BgiEngine::Impl {
         int32_t base = 0;
         std::vector<size_t> call_stack;
         int pending_nargs = -1, msg_index = 0, cur_idx = -1, page = 0;
-        std::string cur_orig_text, cur_orig_speaker, bgm_name;
+        std::string cur_orig_text, cur_orig_speaker, bgm_name, lang;
+        uint64_t code_hash = 0;
         std::map<int, std::string> layers;
         bool has_current_msg = false;
     };
     bool has_save = false;
     SaveState save;
+    SaveState mem_slots[3];
+    bool mem_slot_ok[3] = {false, false, false};
+    std::string save_dir;              // disk save directory; empty = memory only
+    int chapter_index = -1;
+    bool auto_chapters = true;  // follow main's chapter order after a chapter ends
+
+    // Ordered story chapters registered by `main` through f_0f0 ("exec_script").
+    static const std::vector<std::string>& chapter_order() {
+        static const std::vector<std::string> c = {
+            "riptrip_01", "riptrip_02", "riptrip_03", "riptrip_04", "riptrip_04_01a", "riptrip_04_02",
+            "riptrip_05", "riptrip_06", "riptrip_07", "riptrip_07_01a", "riptrip_07_02", "riptrip_07_03a",
+            "riptrip_07_04", "riptrip_08", "riptrip_08_01a", "riptrip_08_02", "riptrip_08_03a", "riptrip_08_04",
+            "riptrip_09"};
+        return c;
+    }
+    std::string otf_face_for_language() const {
+        if (lang == "tc") return "Noto Sans Mono CJK TC";
+        if (lang == "kr") return "Noto Sans Mono CJK KR";
+        return "Noto Sans Mono CJK SC";  // sc / jp / en
+    }
+    static std::string hex_enc(const std::string& s) {
+        static const char* d = "0123456789abcdef"; std::string o; o.reserve(s.size() * 2);
+        for (unsigned char c : s) { o.push_back(d[c >> 4]); o.push_back(d[c & 15]); }
+        return o;
+    }
+    static std::string hex_dec(const std::string& s) {
+        auto d = [](char c) -> int { if (c >= '0' && c <= '9') return c - '0'; if (c >= 'a' && c <= 'f') return c - 'a' + 10; if (c >= 'A' && c <= 'F') return c - 'A' + 10; return -1; };
+        std::string o; o.reserve(s.size() / 2);
+        for (size_t i = 0; i + 1 < s.size(); i += 2) { const int hi = d(s[i]), lo = d(s[i + 1]); if (hi < 0 || lo < 0) break; o.push_back((char)((hi << 4) | lo)); }
+        return o;
+    }
+    static uint64_t code_hash(const std::vector<uint8_t>& c) { uint64_t h = 1469598103934665603ULL; for (uint8_t b : c) { h ^= b; h *= 1099511628211ULL; } return h; }
+    std::string save_path(int slot) const { return save_dir + "/bgi_save_slot" + std::to_string(slot) + ".bgsv"; }
 
     // ---------- small helpers ----------
     void log(const std::string& s) { if (q) q->log_line(s); }
@@ -998,12 +1523,79 @@ struct BgiEngine::Impl {
             q->message_log_.back() = rec;
     }
 
+    // Half-width cells: ASCII and half-width katakana (U+FF61..U+FF9F). The
+    // original engine lays half-width characters out with proportional metrics
+    // when ConfigureWindowFont (graphcall 91:88) is enabled; our renderer always
+    // uses those metrics directly, so no script patch is needed for dgg.
+    static bool is_halfwidth_cp(uint32_t cp) { return cp < 0x80 || (cp >= 0xFF61 && cp <= 0xFF9F); }
+    static bool is_kinsoku_head(uint32_t cp) {
+        switch (cp) {
+            case 0x3001: case 0x3002: case 0xFF0C: case 0xFF0E: case 0xFF01: case 0xFF1F: case 0xFF1A: case 0xFF1B:
+            case 0x300D: case 0x300F: case 0xFF09: case 0x3011: case 0x3015: case 0x300B: case 0x3009:
+            case 0x2026: case 0x2015: case 0x30FC: case 0xFF5E: return true;
+            default: return false;
+        }
+    }
+    static bool is_kinsoku_tail(uint32_t cp) {
+        switch (cp) {
+            case 0x300C: case 0x300E: case 0xFF08: case 0x3010: case 0x3014: case 0x300A: case 0x3008: return true;
+            default: return false;
+        }
+    }
+    static int cp_advance(uint32_t cp, int size) { return is_halfwidth_cp(cp) ? std::max(1, size / 2) : size; }
+    static std::string cps_to_utf8(const std::vector<uint32_t>& cps) {
+        std::string s;
+        for (uint32_t cp : cps) {
+            if (cp < 0x80) s.push_back((char)cp);
+            else if (cp < 0x800) { s.push_back((char)(0xC0 | (cp >> 6))); s.push_back((char)(0x80 | (cp & 0x3F))); }
+            else if (cp < 0x10000) { s.push_back((char)(0xE0 | (cp >> 12))); s.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); s.push_back((char)(0x80 | (cp & 0x3F))); }
+            else { s.push_back((char)(0xF0 | (cp >> 18))); s.push_back((char)(0x80 | ((cp >> 12) & 0x3F))); s.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); s.push_back((char)(0x80 | (cp & 0x3F))); }
+        }
+        return s;
+    }
+    std::vector<std::string> bgi_wrap(const std::string& text, int size, int max_width) {
+        std::vector<std::string> lines; std::vector<uint32_t> cur; int cur_w = 0;
+        auto flush = [&]() { lines.push_back(cps_to_utf8(cur)); cur.clear(); cur_w = 0; };
+        for (uint32_t cp : utf8_codepoints(text)) {
+            if (cp == '\r') continue;
+            if (cp == '\n') { flush(); continue; }
+            const int w = cp_advance(cp, size);
+            if (cur_w > 0 && cur_w + w > max_width) {
+                if (is_kinsoku_head(cp)) { cur.push_back(cp); cur_w += w; ++q->stats_.kinsoku_moves; continue; }  // hanging punctuation
+                if (is_kinsoku_tail(cur.back()) && cur.size() > 1) {
+                    const uint32_t moved = cur.back(); cur.pop_back(); flush();
+                    cur.push_back(moved); cur_w += cp_advance(moved, size); ++q->stats_.kinsoku_moves;
+                } else flush();
+            }
+            cur.push_back(cp); cur_w += w;
+            if (is_halfwidth_cp(cp) && cp != ' ' && cp != 0x3000) ++q->stats_.halfwidth_chars;
+        }
+        if (!cur.empty() || lines.empty()) flush();
+        return lines;
+    }
     void compute_pages() {
-        wrapped = soft_wrap_text(q->message_, kTextSize, kTextWidth);
+        wrapped = bgi_wrap(q->message_, kTextSize, kTextWidth);
         if (wrapped.empty()) wrapped.push_back("");
         pages = std::max(1, (int)((wrapped.size() + kMaxLines - 1) / kMaxLines));
         if (page >= pages) page = pages - 1;
         if (page < 0) page = 0;
+    }
+    // Draw one pre-wrapped line with the same half-width metrics used for wrapping.
+    void draw_line_bgi(const std::string& line, int x, int y, const SoftTextStyle& st) {
+        if (!q->glyph_ || line.empty()) return;
+        int cx = x;
+        for (uint32_t cp : utf8_codepoints(line)) {
+            if (cp == '\r') continue;
+            const int w = cp_advance(cp, st.size);
+            if (cp == ' ' || cp == 0x3000) { cx += w; continue; }
+            SoftGlyph g;
+            if (q->glyph_(cp, st.size, g) && g.width > 0 && g.height > 0) {
+                if (st.shadow) q->surface_.draw_glyph(g, cx - 2 + 2, y - 2 + 2, 0, 0, 0, (uint8_t)(st.a * 3 / 4));
+                q->surface_.draw_glyph(g, cx - 2, y - 2, st.r, st.g, st.b, st.a);
+                ++q->stats_.glyphs_rasterized;
+            }
+            cx += w + st.spacing;
+        }
     }
 
     // ---------- images ----------
@@ -1207,8 +1799,10 @@ struct BgiEngine::Impl {
         if (glyph) {
             // Footer / adapter transparency line (not part of the original UI).
             SoftTextStyle st; st.size = 18; st.r = 235; st.g = 235; st.b = 240; st.shadow = true;
-            const std::string foot = "BGI/Ethornell 适配器标题菜单（真实按钮素材 SGTitle*/语言 Logo；title._bp 未全量执行）  语言=" + lang +
-                                     "（" + lang_file(lang) + "._bsi）  START → BCS 场景 VM: riptrip_01";
+            const std::string foot = "BGI/Ethornell 标题菜单（真实按钮/语言 Logo；title._bp 仅选择器追踪，菜单由适配器驱动）  语言=" + lang +
+                                     "（" + lang_file(lang) + "._bsi）  章节=" + std::to_string(chapter_order().size()) +
+                                     "  字体=" + (q->stats_.font_face.empty() ? std::string("-") : q->stats_.font_face) +
+                                     "  存档=" + (save_dir.empty() ? std::string("内存") : std::string("磁盘槽0-2"));
             soft_draw_text(q->surface_, glyph, foot, 24, 16, W - 48, st, 1);
             if (hint_frames > 0 && !hint.empty()) {
                 q->surface_.fill_rect(40, 70, std::min(W - 80, 40 + soft_text_width(hint, 26) + 32), 46, 10, 10, 20, 200);
@@ -1505,12 +2099,45 @@ struct BgiEngine::Impl {
     }
 
     void finish_story() {
-        done = true; story_done = true; has_current_msg = false; q->waiting_click_ = false;
+        BgiStats& S = q->stats_;
+        done = true; has_current_msg = false; q->waiting_click_ = false;
         log("BCS finish: " + script_name + " messages=" + std::to_string(msg_index) + " instructions=" +
-            std::to_string(q->stats_.bcs_instructions) + " unsupported=" + std::to_string(q->stats_.bcs_unsupported));
+            std::to_string(S.bcs_instructions) + " unsupported=" + std::to_string(S.bcs_unsupported));
+        ++S.chapters_completed;
+        const auto& order = chapter_order();
+        const std::string finished = script_name;
         q->message_.clear(); q->speaker_.clear();
-        mode = Mode::Title; selected = 0; confirm_exit = false; dirty = true;
-        q->status_ = script_name + " 播放完毕（END），返回标题菜单";
+        // Multi-chapter playback: follow the chapter order registered by `main`.
+        int next = -1;
+        if (auto_chapters && chapter_index >= 0 && chapter_index + 1 < (int)order.size()) next = chapter_index + 1;
+        else if (chapter_index < 0) {
+            for (size_t i = 0; i + 1 < order.size(); ++i) if (order[i] == finished) { next = (int)i + 1; break; }
+        }
+        if (next >= 0) {
+            const std::string nxt = order[(size_t)next];
+            log("BCS next chapter: " + finished + " -> " + nxt + " (" + std::to_string(next + 1) + "/" + std::to_string(order.size()) + ")");
+            if (start_story(nxt)) return;
+            log("next chapter not loadable: " + nxt);
+        }
+        story_done = true; mode = Mode::Title; selected = 0; confirm_exit = false; dirty = true;
+        q->status_ = finished + " 播放完毕（最终章 END），返回标题菜单";
+    }
+
+    bool load_script_code(const std::string& script, std::vector<uint8_t>& out_code, std::string& layer, size_t& decoded_size) {
+        std::vector<uint8_t> raw; OverlayReadProvenance prov;
+        if (!q->read_resource(script, raw, &prov) || raw.size() < 0x20) return false;
+        std::vector<uint8_t> dec;
+        if (raw.size() >= 16 && std::memcmp(raw.data(), "DSC FORMAT 1.00\0", 16) == 0) {
+            std::string e;
+            if (!dsc_decompress(raw.data(), raw.size(), dec, &e)) return false;
+        } else dec = raw;
+        if (dec.size() < 0x20 || std::memcmp(dec.data(), "BurikoCompiledScriptVer1.00\0", 28) != 0) return false;
+        const uint32_t hdr = le32(dec.data() + 0x1c);
+        const size_t body = (size_t)0x1c + (size_t)hdr;
+        if (body + 16 > dec.size()) return false;
+        out_code.assign(dec.begin() + (std::ptrdiff_t)body, dec.end());
+        layer = prov.layer; decoded_size = dec.size();
+        return true;
     }
 
     void run_until_yield() {
@@ -1544,6 +2171,12 @@ struct BgiEngine::Impl {
         const size_t body = (size_t)0x1c + (size_t)hdr;
         if (body + 16 > dec.size()) { log("story script body offset invalid: " + script); return false; }
         script_name = script;
+        {
+            const auto& order = chapter_order();
+            chapter_index = -1;
+            for (size_t i = 0; i < order.size(); ++i) if (order[i] == script) { chapter_index = (int)i; break; }
+            S.current_chapter = script;
+        }
         code.assign(dec.begin() + (std::ptrdiff_t)body, dec.end());
         pc = 0; stack.clear(); mem.clear(); argmem.clear(); globals.clear(); base = 0; call_stack.clear();
         pending_nargs = -1; msg_index = 0; done = false; story_done = false; has_current_msg = false; cur_idx = -1;
@@ -1552,7 +2185,8 @@ struct BgiEngine::Impl {
         q->message_.clear(); q->speaker_.clear();
         mode = Mode::Story; confirm_exit = false; dirty = true; q->waiting_click_ = true; q->status_ = "BCS 场景运行中: " + script;
         ++S.scenes;
-        log("BCS start: " + script + " from=" + prov.layer + " decoded=" + std::to_string(dec.size()) +
+        log("BCS start: " + script + " chapter=" + (chapter_index >= 0 ? std::to_string(chapter_index + 1) + "/" + std::to_string(chapter_order().size()) : std::string("-")) +
+            " from=" + prov.layer + " decoded=" + std::to_string(dec.size()) +
             " code=" + std::to_string(code.size()) + " lang=" + lang);
         run_until_yield();
         return true;
@@ -1566,36 +2200,154 @@ struct BgiEngine::Impl {
         run_until_yield();
     }
 
-    void quick_save() {
-        if (mode != Mode::Story || !has_current_msg) { set_hint("当前没有可存档的对话"); return; }
-        save = SaveState{};
-        save.script_name = script_name; save.code = code; save.pc = pc; save.stack = stack; save.mem = mem;
-        save.argmem = argmem; save.globals = globals; save.base = base; save.call_stack = call_stack;
-        save.pending_nargs = pending_nargs; save.msg_index = msg_index; save.cur_idx = cur_idx; save.page = page;
-        save.cur_orig_text = cur_orig_text_; save.cur_orig_speaker = cur_orig_speaker_; save.bgm_name = bgm_name;
-        save.layers = layers; save.has_current_msg = true;
-        has_save = true;
-        set_hint("已快速存档（槽 0）: " + script_name + " #" + std::to_string(cur_idx));
-        log("SAVE slot0: script=" + script_name + " msg=" + std::to_string(cur_idx) + " pc=" + std::to_string(pc));
+    bool capture_state(SaveState& st) {
+        if (mode != Mode::Story || !has_current_msg) return false;
+        st = SaveState{};
+        st.script_name = script_name; st.pc = pc; st.stack = stack; st.mem = mem; st.argmem = argmem; st.globals = globals;
+        st.base = base; st.call_stack = call_stack; st.pending_nargs = pending_nargs; st.msg_index = msg_index; st.cur_idx = cur_idx;
+        st.page = page; st.cur_orig_text = cur_orig_text_; st.cur_orig_speaker = cur_orig_speaker_; st.bgm_name = bgm_name;
+        st.layers = layers; st.has_current_msg = true; st.lang = lang; st.code_hash = code_hash(code);
+        return true;
     }
-
-    bool load_save() {
-        if (!has_save) return false;
-        script_name = save.script_name; code = save.code; pc = save.pc; stack = save.stack; mem = save.mem;
-        argmem = save.argmem; globals = save.globals; base = save.base; call_stack = save.call_stack;
-        pending_nargs = save.pending_nargs; msg_index = save.msg_index; cur_idx = save.cur_idx;
-        cur_orig_text_ = save.cur_orig_text; cur_orig_speaker_ = save.cur_orig_speaker;
-        layers = save.layers; has_current_msg = save.has_current_msg; done = false; story_done = false;
+    static std::string serialize_state(const SaveState& st) {
+        std::string o = "BGISAVE 1\n";
+        o += "script=" + st.script_name + "\n";
+        o += "lang=" + st.lang + "\n";
+        o += "code_hash=" + std::to_string(st.code_hash) + "\n";
+        o += "pc=" + std::to_string(st.pc) + "\n";
+        o += "msg_index=" + std::to_string(st.msg_index) + "\n";
+        o += "cur_idx=" + std::to_string(st.cur_idx) + "\n";
+        o += "page=" + std::to_string(st.page) + "\n";
+        o += "base=" + std::to_string(st.base) + "\n";
+        o += "pending_nargs=" + std::to_string(st.pending_nargs) + "\n";
+        o += "has_current_msg=" + std::to_string(st.has_current_msg ? 1 : 0) + "\n";
+        o += "orig_text=" + hex_enc(st.cur_orig_text) + "\n";
+        o += "orig_speaker=" + hex_enc(st.cur_orig_speaker) + "\n";
+        o += "bgm=" + hex_enc(st.bgm_name) + "\n";
+        for (const auto& v : st.stack) o += "stack=" + std::to_string((int)v.kind) + ":" + std::to_string(v.i) + ":" + hex_enc(v.s) + "\n";
+        for (const auto& kv : st.mem) o += "mem=" + std::to_string(kv.first) + ":" + std::to_string((int)kv.second.kind) + ":" + std::to_string(kv.second.i) + ":" + hex_enc(kv.second.s) + "\n";
+        for (const auto& kv : st.argmem) o += "arg=" + std::to_string(kv.first) + ":" + std::to_string((int)kv.second.kind) + ":" + std::to_string(kv.second.i) + ":" + hex_enc(kv.second.s) + "\n";
+        for (const auto& kv : st.globals) o += "glob=" + std::to_string(kv.first) + ":" + std::to_string((int)kv.second.kind) + ":" + std::to_string(kv.second.i) + ":" + hex_enc(kv.second.s) + "\n";
+        for (size_t v : st.call_stack) o += "call=" + std::to_string(v) + "\n";
+        for (const auto& kv : st.layers) o += "layer=" + std::to_string(kv.first) + ":" + hex_enc(kv.second) + "\n";
+        return o;
+    }
+    static bool parse_state(const std::string& text, SaveState& st, std::string& err) {
+        st = SaveState{};
+        if (text.rfind("BGISAVE 1", 0) != 0) { err = "bad magic"; return false; }
+        auto pv = [](const std::string& v, BcsVal& x) -> bool {
+            const size_t a = v.find(':'); if (a == std::string::npos) return false;
+            const size_t b = v.find(':', a + 1); if (b == std::string::npos) return false;
+            x.kind = (BcsVal::Kind)std::atoi(v.substr(0, a).c_str());
+            x.i = (int32_t)std::strtol(v.substr(a + 1, b - a - 1).c_str(), nullptr, 10);
+            x.s = hex_dec(v.substr(b + 1));
+            return true;
+        };
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t e = text.find('\n', pos); if (e == std::string::npos) e = text.size();
+            const std::string line = text.substr(pos, e - pos); pos = e + 1;
+            if (line.empty()) continue;
+            const size_t eq = line.find('=');
+            const std::string k = eq == std::string::npos ? line : line.substr(0, eq);
+            const std::string v = eq == std::string::npos ? std::string() : line.substr(eq + 1);
+            if (k == "script") st.script_name = v;
+            else if (k == "lang") st.lang = v;
+            else if (k == "code_hash") st.code_hash = std::strtoull(v.c_str(), nullptr, 10);
+            else if (k == "pc") st.pc = (size_t)std::strtoull(v.c_str(), nullptr, 10);
+            else if (k == "msg_index") st.msg_index = std::atoi(v.c_str());
+            else if (k == "cur_idx") st.cur_idx = std::atoi(v.c_str());
+            else if (k == "page") st.page = std::atoi(v.c_str());
+            else if (k == "base") st.base = (int32_t)std::strtol(v.c_str(), nullptr, 10);
+            else if (k == "pending_nargs") st.pending_nargs = std::atoi(v.c_str());
+            else if (k == "has_current_msg") st.has_current_msg = std::atoi(v.c_str()) != 0;
+            else if (k == "orig_text") st.cur_orig_text = hex_dec(v);
+            else if (k == "orig_speaker") st.cur_orig_speaker = hex_dec(v);
+            else if (k == "bgm") st.bgm_name = hex_dec(v);
+            else if (k == "stack") { BcsVal x; if (pv(v, x)) st.stack.push_back(std::move(x)); }
+            else if (k == "mem" || k == "arg" || k == "glob") {
+                const size_t c = v.find(':'); if (c == std::string::npos) continue;
+                const int32_t key = (int32_t)std::strtol(v.substr(0, c).c_str(), nullptr, 10);
+                BcsVal x; if (pv(v.substr(c + 1), x)) { if (k == "mem") st.mem[key] = std::move(x); else if (k == "arg") st.argmem[key] = std::move(x); else st.globals[key] = std::move(x); }
+            } else if (k == "call") st.call_stack.push_back((size_t)std::strtoull(v.c_str(), nullptr, 10));
+            else if (k == "layer") {
+                const size_t c = v.find(':'); if (c == std::string::npos) continue;
+                st.layers[(int)std::strtol(v.substr(0, c).c_str(), nullptr, 10)] = hex_dec(v.substr(c + 1));
+            }
+        }
+        if (st.script_name.empty()) { err = "missing script"; return false; }
+        return true;
+    }
+    int count_disk_slots() const {
+        if (save_dir.empty()) return 0;
+        int n = 0;
+        for (int s = 0; s < 3; ++s) { std::vector<uint8_t> raw; if (read_file_utf8(save_path(s), raw) && !raw.empty()) ++n; }
+        return n;
+    }
+    bool save_slot(int slot) {
+        if (slot < 0 || slot > 2) return false;
+        SaveState st;
+        if (!capture_state(st)) { set_hint("当前没有可存档的对话"); return false; }
+        mem_slots[slot] = st; mem_slot_ok[slot] = true; has_save = true; if (slot == 0) save = st;
+        bool disk = false; size_t bytes = 0;
+        if (!save_dir.empty()) {
+            ensure_dir_utf8(save_dir);
+            const std::string text = serialize_state(st); bytes = text.size();
+            if (write_file_utf8(save_path(slot), text.data(), text.size())) disk = true;
+            else log("save write failed: " + save_path(slot));
+        }
+        ++q->stats_.saves_written;
+        q->stats_.save_slots_found = count_disk_slots();
+        set_hint("已存档（槽 " + std::to_string(slot) + (disk ? " · 磁盘" : " · 内存") + "）: " + script_name + " #" + std::to_string(cur_idx));
+        log("SAVE slot" + std::to_string(slot) + ": script=" + script_name + " msg=" + std::to_string(cur_idx) + " pc=" + std::to_string(pc) +
+            (disk ? " to=" + save_path(slot) + " bytes=" + std::to_string(bytes) : std::string(" memory-only")));
+        return true;
+    }
+    bool load_slot(int slot) {
+        if (slot < 0 || slot > 2) return false;
+        SaveState st; bool ok = false; bool from_disk = false;
+        if (mem_slot_ok[slot]) { st = mem_slots[slot]; ok = true; }
+        else if (!save_dir.empty()) {
+            std::vector<uint8_t> raw;
+            if (read_file_utf8(save_path(slot), raw) && !raw.empty()) {
+                std::string e;
+                ok = parse_state(std::string(raw.begin(), raw.end()), st, e);
+                if (!ok) log("save parse failed (" + save_path(slot) + "): " + e);
+                from_disk = true;
+            }
+        }
+        if (!ok) return false;
+        std::vector<uint8_t> new_code; std::string layer; size_t decoded = 0;
+        if (!load_script_code(st.script_name, new_code, layer, decoded)) { log("LOAD slot" + std::to_string(slot) + ": script missing " + st.script_name); return false; }
+        if (code_hash(new_code) != st.code_hash) { log("LOAD slot" + std::to_string(slot) + ": script hash mismatch for " + st.script_name + " (script changed since save)"); return false; }
+        code = new_code;
+        script_name = st.script_name; pc = st.pc; stack = st.stack; mem = st.mem; argmem = st.argmem; globals = st.globals;
+        base = st.base; call_stack = st.call_stack; pending_nargs = st.pending_nargs; msg_index = st.msg_index; cur_idx = st.cur_idx;
+        cur_orig_text_ = st.cur_orig_text; cur_orig_speaker_ = st.cur_orig_speaker;
+        layers = st.layers; has_current_msg = st.has_current_msg; done = false; story_done = false;
+        chapter_index = -1;
+        { const auto& order = chapter_order(); for (size_t i = 0; i < order.size(); ++i) if (order[i] == script_name) { chapter_index = (int)i; break; } }
+        q->stats_.current_chapter = script_name;
         mode = Mode::Story; confirm_exit = false; q->waiting_click_ = true;
-        if (!save.bgm_name.empty()) { const std::string keep = bgm_name; if (keep != save.bgm_name) play_bgm(save.bgm_name); }
+        if (!st.bgm_name.empty() && bgm_name != st.bgm_name) play_bgm(st.bgm_name);
         voice.pcm.clear(); voice_cursor = 0; voice_name.clear();
         apply_localization();
         compute_pages();
-        page = save.page; if (page >= pages) page = pages - 1;
+        page = st.page; if (page >= pages) page = pages - 1; if (page < 0) page = 0;
         dirty = true;
-        set_hint("已读取存档（槽 0）: " + script_name + " #" + std::to_string(cur_idx));
-        log("LOAD slot0: script=" + script_name + " msg=" + std::to_string(cur_idx) + " pc=" + std::to_string(pc));
+        ++q->stats_.saves_loaded;
+        set_hint("已读取存档（槽 " + std::to_string(slot) + (from_disk ? " · 磁盘" : " · 内存") + "）: " + script_name + " #" + std::to_string(cur_idx));
+        log("LOAD slot" + std::to_string(slot) + ": script=" + script_name + " msg=" + std::to_string(cur_idx) + " pc=" + std::to_string(pc) + (from_disk ? " from=disk" : " from=memory"));
         return true;
+    }
+    void quick_save() { save_slot(0); }
+    bool load_save() {
+        for (int s = 0; s < 3; ++s) if (mem_slot_ok[s] && load_slot(s)) return true;
+        if (!save_dir.empty()) for (int s = 0; s < 3; ++s) {
+            std::vector<uint8_t> raw;
+            if (read_file_utf8(save_path(s), raw) && !raw.empty() && load_slot(s)) return true;
+        }
+        return false;
     }
 
     void return_to_title() {
@@ -1608,7 +2360,7 @@ struct BgiEngine::Impl {
     // ---------- input ----------
     void activate(const std::string& id) {
         if (id == "menu:start") { start_story("riptrip_01"); return; }
-        if (id == "menu:load" || id == "menu:continue") { if (!load_save()) set_hint("没有可读取的存档（剧情中按 2 快速存档到槽 0）"); return; }
+        if (id == "menu:load" || id == "menu:continue") { if (!load_save()) set_hint(save_dir.empty() ? "没有可读取的存档（剧情中按 2 快速存档到槽 0）" : "没有可读取的存档（剧情中按 2 快速存档：内存+磁盘槽 0）"); return; }
         if (id == "menu:exit") { confirm_exit = true; dirty = true; log("EXIT clicked: confirming"); return; }
         if (id == "menu:official") { set_hint("OFFICIAL: https://sukerasparo.com/somero/liptrip/index.html"); return; }
         if (id == "menu:config") { set_hint("CONFIG 未实现（可用底部语言按钮切换语言）"); return; }
@@ -1623,6 +2375,12 @@ struct BgiEngine::Impl {
         if (!valid) return false;
         const std::string old = lang;
         lang = l; q->stats_.language = l; ensure_pack(l);
+#ifdef _WIN32
+        if (q->glyph_is_default_ && q->stats_.otf_fonts_loaded > 0) {
+            q->glyph_ = make_bgi_gdi_glyph_raster(otf_face_for_language(), &q->stats_.font_face);
+            log("glyph raster face=" + q->stats_.font_face + " lang=" + l);
+        }
+#endif
         if (mode == Mode::Story && has_current_msg) { apply_localization(); compute_pages(); }
         dirty = true; set_hint("语言已切换: " + old + " -> " + l);
         log("language set: " + l + " pack=" + (ensure_pack(l) ? "ok" : "missing"));
@@ -1675,14 +2433,10 @@ struct BgiEngine::Impl {
                 SoftTextStyle ns; ns.size = 30; ns.r = 255; ns.g = 244; ns.b = 236; ns.shadow = true;
                 soft_draw_text(q->surface_, glyph, q->speaker_, 98, H - kWinH - 17, 214, ns, 1);
             }
-            std::string text;
             const int first = page * kMaxLines;
-            for (int i = 0; i < kMaxLines && first + i < (int)wrapped.size(); ++i) {
-                if (i) text.push_back('\n');
-                text += wrapped[(size_t)(first + i)];
-            }
             SoftTextStyle ts; ts.size = kTextSize; ts.r = 250; ts.g = 247; ts.b = 240; ts.shadow = true;
-            soft_draw_text(q->surface_, glyph, text, kTextX, text_y, kTextWidth, ts, kMaxLines);
+            for (int i = 0; i < kMaxLines && first + i < (int)wrapped.size(); ++i)
+                draw_line_bgi(wrapped[(size_t)(first + i)], kTextX, text_y + i * kLineHeight, ts);
             if (pages > 1) {
                 SoftTextStyle ps; ps.size = 22; ps.r = 255; ps.g = 220; ps.b = 150; ps.shadow = true;
                 const std::string pg = std::to_string(page + 1) + "/" + std::to_string(pages);
@@ -1868,6 +2622,8 @@ bool BgiEngine::start(const GameSource& src, std::string* err) {
     src_ = src; overlay_.reset(new OverlaySource()); archives_.clear(); resources_.clear();
     err_.clear(); log_.clear(); status_.clear(); message_.clear(); speaker_.clear(); stats_ = BgiStats{};
     frame_no_ = 0; pointer_x_ = pointer_y_ = 0; confirm_down_ = false; exited_ = false; message_log_.clear();
+    waiting_click_ = false;
+    { const bool keep_external = glyph_ && !glyph_is_default_; glyph_is_default_ = false; if (!keep_external) glyph_ = SoftGlyphRaster(); }
     impl_.reset(new Impl()); impl_->q = this;
     auto fail = [&](const std::string& s) { err_ = s; if (err) *err = s; log_line("start FAIL: " + s); return false; };
     std::vector<DirEntry> top;
@@ -1909,8 +2665,36 @@ bool BgiEngine::start(const GameSource& src, std::string* err) {
     stats_.width = 1920; stats_.height = 1080;
     surface_.reset(stats_.width, stats_.height);
 #ifdef _WIN32
-    if (!glyph_) glyph_ = make_bgi_gdi_glyph_raster();
+    // Consume the CJK OpenType fonts shipped in system.arc (NotoSansMonoCJK*):
+    // register them as private process fonts and use them for the default
+    // glyph raster (falls back to Microsoft YaHei when unavailable, e.g. a
+    // synthetic stage without system.arc). Platform layers may still inject
+    // their own raster through set_glyph_raster().
+    {
+        struct OtfRes { const char* res; const char* face; };
+        const OtfRes otfs[] = {
+            {"NotoSansMonoCJKsc-Regular.otf", "Noto Sans Mono CJK SC"},
+            {"NotoSansMonoCJKtc-Regular.otf", "Noto Sans Mono CJK TC"},
+            {"NotoSansMonoCJKkr-Regular.otf", "Noto Sans Mono CJK KR"},
+        };
+        for (const auto& o : otfs) {
+            std::vector<uint8_t> raw;
+            if (read_resource(o.res, raw) && bgi_register_otf_face(raw)) {
+                ++stats_.otf_fonts_loaded;
+                log_line(std::string("OTF font registered from system.arc: ") + o.res + " (" + std::to_string(raw.size()) + " bytes) face=" + o.face);
+            } else log_line(std::string("OTF font unavailable: ") + o.res);
+        }
+    }
+    if (!glyph_) {
+        const char* face = stats_.otf_fonts_loaded > 0 ? "Noto Sans Mono CJK SC" : "Microsoft YaHei";
+        glyph_ = make_bgi_gdi_glyph_raster(face, &stats_.font_face);
+        glyph_is_default_ = true;
+        log_line(std::string("glyph raster: default GDI face requested=") + face + " resolved=" + stats_.font_face);
+    } else {
+        log_line("glyph raster: external raster supplied by platform");
+    }
 #endif
+    stats_.chapters_total = (int)Impl::chapter_order().size();
     // Load the built-in multi-language text packs (data07000.arc *_._bsi).
     stats_.language = impl_->lang;
     for (const auto& l : languages()) impl_->ensure_pack(l);
@@ -1919,6 +2703,8 @@ bool BgiEngine::start(const GameSource& src, std::string* err) {
     // Title BGM (same resource the 2nd-round adapter decoded: ov_bgm110, BW/Ogg).
     impl_->play_bgm("ov_bgm110");
     impl_->compose_title();
+    stats_.save_slots_found = impl_->count_disk_slots();
+    log_line("chapters registered by main: " + std::to_string(stats_.chapters_total) + " (" + chapter_list_text() + ")");
     log_line("start ok: BGI/Ethornell ARC20 archives=" + std::to_string(stats_.archives) + " entries=" + std::to_string(stats_.entries) +
              " scripts=" + std::to_string(stats_.scripts) + " size=1920x1080 overlay=archive<loose<patch");
     log_line("title adapter: real SGTitle* button sheets + localized SGTitle990100_* logo; title._bp not executed (adapter menu)");
@@ -1942,10 +2728,54 @@ bool BgiEngine::read_resource(const std::string& path, std::vector<uint8_t>& out
 std::string BgiEngine::overlay_audit_text() const { return overlay_ ? overlay_->audit_text() : std::string(); }
 
 bool BgiEngine::set_language(const std::string& lang) { return impl_ && impl_->set_language(lang); }
+void BgiEngine::set_auto_chapters(bool on) { if (impl_) impl_->auto_chapters = on; }
 bool BgiEngine::start_story(const std::string& script) { return impl_ && impl_->start_story(script); }
 bool BgiEngine::in_story() const { return impl_ && impl_->mode == Impl::Mode::Story; }
 bool BgiEngine::story_done() const { return impl_ && impl_->story_done; }
 std::vector<BgiHotZone> BgiEngine::hotzones() const { return impl_ ? impl_->hotzones() : std::vector<BgiHotZone>{}; }
+
+bool BgiEngine::set_save_dir(const std::string& dir) {
+    if (!impl_) return false;
+    impl_->save_dir = dir;
+    if (!dir.empty()) ensure_dir_utf8(dir);
+    stats_.save_slots_found = impl_->count_disk_slots();
+    if (!dir.empty()) log_line("save dir set: " + dir + " existing_slots=" + std::to_string(stats_.save_slots_found));
+    return true;
+}
+const std::string& BgiEngine::save_dir() const { static const std::string empty; return impl_ ? impl_->save_dir : empty; }
+std::vector<BgiSaveSlotInfo> BgiEngine::save_slots() const {
+    std::vector<BgiSaveSlotInfo> out;
+    for (int s = 0; s < 3; ++s) {
+        BgiSaveSlotInfo z; z.slot = s;
+        if (impl_ && impl_->mem_slot_ok[s]) {
+            const auto& st = impl_->mem_slots[s];
+            z.exists = true; z.script = st.script_name; z.message_index = st.cur_idx; z.page = st.page;
+            z.layers = (int)st.layers.size(); z.text = st.cur_orig_text; z.path = "memory";
+            std::string shown; if (impl_->lookup_script_text(impl_->lang, st.script_name, st.cur_idx, shown)) z.text = shown;
+        } else if (impl_ && !impl_->save_dir.empty()) {
+            std::vector<uint8_t> raw;
+            if (read_file_utf8(impl_->save_path(s), raw) && !raw.empty()) {
+                Impl::SaveState st; std::string e;
+                if (Impl::parse_state(std::string(raw.begin(), raw.end()), st, e)) {
+                    z.exists = true; z.script = st.script_name; z.message_index = st.cur_idx; z.page = st.page;
+                    z.layers = (int)st.layers.size(); z.bytes = raw.size(); z.path = impl_->save_path(s); z.text = st.cur_orig_text;
+                    std::string shown; if (impl_->lookup_script_text(impl_->lang, st.script_name, st.cur_idx, shown)) z.text = shown;
+                }
+            }
+        }
+        out.push_back(z);
+    }
+    return out;
+}
+bool BgiEngine::save_to_slot(int slot) { return impl_ && impl_->save_slot(slot); }
+bool BgiEngine::load_from_slot(int slot) { return impl_ && impl_->load_slot(slot); }
+const std::string& BgiEngine::chapter_list_text() const {
+    static std::string s;
+    s.clear();
+    const auto& c = Impl::chapter_order();
+    for (size_t i = 0; i < c.size(); ++i) { if (i) s += ","; s += c[i]; }
+    return s;
+}
 
 void BgiEngine::set_pointer(int x, int y) { pointer_x_ = x; pointer_y_ = y; }
 
@@ -2012,7 +2842,21 @@ BgiBpResult BgiEngine::bp_inspect(const std::string& script, int budget, bool ex
         BpVm vm; vm.code = code; vm.len = n; vm.trace_limit = 48; vm.run(budget);
         r.executed = vm.executed; r.unsupported = vm.unsupported; r.stopped_on_budget = vm.stopped_budget;
         r.stopped_on_unsupported = vm.stopped_unsupported; r.trace = vm.trace;
+        r.natives = vm.natives; r.selector_known = vm.selector_known;
+        std::vector<std::pair<uint32_t, int>> hits(vm.selector_hits.begin(), vm.selector_hits.end());
+        std::sort(hits.begin(), hits.end(), [](const std::pair<uint32_t, int>& a, const std::pair<uint32_t, int>& b) {
+            if (a.second != b.second) return a.second > b.second;
+            return a.first < b.first;
+        });
+        for (const auto& h : hits) {
+            char buf[64]; int ac = 0, oc = 0;
+            const bool kn = bp_abi_lookup((int)(h.first >> 8), (int)(h.first & 0xFF), ac, oc);
+            std::snprintf(buf, sizeof buf, "%02x:%02x x%d%s ", (unsigned)(h.first >> 8), (unsigned)(h.first & 0xFF), h.second, kn ? "" : "?");
+            r.selector_hits += buf;
+        }
         stats_.bp_executed += vm.executed;
+        stats_.bp_selector_calls += vm.natives;
+        stats_.bp_selectors_abi = kBpAbiUsedCount;
     }
     r.ok = true;
     return r;
@@ -2072,11 +2916,26 @@ int BgiEngine::bp_self_test(std::string* report, int* checks_out) {
     { BpAsm a; a.push_dword(0).push_dword(11).push_dword(22).op(0x40).op(0x17);
       BpVm vm; run(a, vm); check("bp: ternary cond=0 picks 22", vm.halted && vm.st.size() == 1 && vm.st[0] == 22); }
     // 11. opcode outside the core subset stops cleanly
-    { BpAsm a; a.push_dword(1).op(0x60).push_dword(2).op(0x17); BpVm vm; run(a, vm);
-      check("bp: unsupported op 0x60 stops VM cleanly", vm.stopped_unsupported && vm.unsupported == 1 && vm.executed == 2); }
+    { BpAsm a; a.push_dword(1).op(0x70).push_dword(2).op(0x17); BpVm vm; run(a, vm);
+      check("bp: unsupported op 0x70 (malloc builtin) stops VM cleanly", vm.stopped_unsupported && vm.unsupported == 1 && vm.executed == 2); }
     // 12. sleep: stack comparisons / bitwise
     { BpAsm a; a.push_dword(6).push_dword(3).op(0x29); a.push_dword(0x0f).push_dword(0x33).op(0x25).op(0x26).op(0x17);
       BpVm vm; run(a, vm); check("bp: shl/and/or (6<<3) | (15&0x33) = 51", vm.halted && vm.st.size() == 1 && vm.st[0] == 51); }
+    // 13. jcmp(0x82 = signed >) jumps when left > right
+    { BpAsm a; a.push_dword(9).push_dword(4); const size_t at = a.here(); a.op(0x3B).b(0x82).w(0);
+      a.push_dword(100); const size_t t = a.here(); a.push_dword(7); a.op(0x17);
+      const int rel = (int)t - (int)(at + 4); a.c[at + 2] = (uint8_t)(rel & 0xff); a.c[at + 3] = (uint8_t)((rel >> 8) & 0xff);
+      BpVm vm; run(a, vm); check("bp: jcmp(0x82) 9>4 jumps over 100, stack=[7]", vm.halted && vm.st.size() == 1 && vm.st[0] == 7); }
+    // 14. memclr pops size+ptr and clears frame cells in range
+    { BpAsm a; a.push_dword(0x2000); a.op(0x0D); a.sleb((55 << 2) | 2);  // mem[0x2000] = 55
+      a.push_dword(0x2000).push_dword(4).op(0x61);                     // memclr(ptr, size)
+      a.op(0x18).d(0x2000); a.op(0x17);                                // load mem[0x2000] -> 0
+      BpVm vm; run(a, vm); check("bp: memclr zeroes mem[0x2000]", vm.halted && vm.st.size() == 1 && vm.st[0] == 0); }
+    // 15. cmp_imm_jc(flag=0x81 signed ==, rel) taken on equal
+    { BpAsm a; a.push_dword(5); const size_t at = a.here(); a.op(0x37).b(0x81).w(0).b(5);
+      a.push_dword(200); const size_t t = a.here(); a.push_dword(6); a.op(0x17);
+      const int rel = (int)t - (int)(at + 5); a.c[at + 2] = (uint8_t)(rel & 0xff); a.c[at + 3] = (uint8_t)((rel >> 8) & 0xff);
+      BpVm vm; run(a, vm); check("bp: cmp_imm_jc(==5) from 5 skips 200, stack=[6]", vm.halted && vm.st.size() == 1 && vm.st[0] == 6); }
     if (report) *report = rep;
     if (checks_out) *checks_out = checks;
     return failed;

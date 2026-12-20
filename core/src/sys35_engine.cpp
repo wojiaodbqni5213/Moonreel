@@ -19,6 +19,7 @@
 #include "vgemu/audio.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/sys35_audio.h"
+#include "vgemu/sys35_fm.h"
 #include "vgemu/sys35_impl.h"
 #include "vgemu/sys35_sact.h"
 #include "vgemu/sys35_s3.h"
@@ -3367,6 +3368,41 @@ std::string Sys35Engine::s3_selftest(const std::string& which) {
         out = "UNKNOWN_TEST";
     }
     resume();
+    return out;
+}
+
+// FM synth self-test: original MML demo -> YM2608 (ymfm, BSD-3) -> S35Sound. "fmplay" additionally
+// feeds the result into the live Sys35Audio mixer as BGM (id 777) so the normal step()/mix path and
+// the limiter stats cover it (non-zero, peak, RMS evidence).
+std::string Sys35Engine::fm_selftest(const std::string& which) {
+    Impl& I = *impl_;
+    if (which != "fmrender" && which != "fmplay") return "UNKNOWN_TEST";
+    S35Sound snd;
+    S35FmStats st;
+    bool ok = s35_fm_render_mml(s35_fm_demo_mml(), 0, snd, &st);
+    char b[900];
+    std::snprintf(b, sizeof(b),
+                  "OK %s ok=%d chip=%s clock=%d native=%d rate=%d frames=%d ms=%d peak=%d rms=%.1f nonzero=%d "
+                  "notes=%d ons=%d errors=%d tracks=%d bpm=%d clipped=%d err=%s",
+                  which.c_str(), ok ? 1 : 0, st.chip.c_str(), st.clock, st.native_rate, st.rate, st.frames, st.rendered_ms,
+                  st.peak, st.rms, st.nonzero_frames, st.notes, st.note_ons, st.errors, st.tracks, st.tempo_bpm,
+                  st.clipped, st.error.c_str());
+    std::string out = b;
+    if (which == "fmplay") {
+        int okp = 0;
+        if (ok && I.audio) {
+            // Isolate the FM BGM in the mixer stats: stop any current BGM/SE and zero counters,
+            // then start the synthesized stream as BGM id 777. Later VM commands may override it,
+            // so run this in a quiet window (or --fm-demo for a pure offline render).
+            I.audio->reset();
+            auto sp = std::make_shared<S35Sound>(std::move(snd));
+            okp = I.audio->bgm_play(777, sp, 0, 100, 0, "MML:demo") ? 1 : 0;
+        }
+        char t[96];
+        std::snprintf(t, sizeof(t), " bgm_play=%d bgm_id=%d", okp, I.audio ? I.audio->bgm_id() : -1);
+        out += t;
+        if (okp) I.logf("[fm] selftest fmplay -> Sys35Audio::bgm_play id=777 %d ms, %d Hz stereo (YM2608 via ymfm)\n", st.rendered_ms, st.rate);
+    }
     return out;
 }
 
