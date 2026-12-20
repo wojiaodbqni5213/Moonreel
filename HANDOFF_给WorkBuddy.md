@@ -2792,3 +2792,99 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - **桌面替换**：旧桌面 IPA（r4 崩溃包 2,609,442 B）备份至 `G:/VGEmuTmp/lead/backup/VGEmu-unsigned.old-r4-crash-20261220-0515.ipa`；`C:\Users\我叫对不起你\Desktop\VGEmu-unsigned.ipa` 已替换为修复包（md5 一致；本机副本 `G:/VGEmuTmp/lead/VGEmu-unsigned.r5fix.ipa` / `VGEmu-unsigned.new.ipa`）。
 - **待用户真机复验**：在 iPad 安装新包确认可进入游戏库/设置/启动游戏；若仍异常，请再提供新的 `.ips`。
 - 团队清理：`vgemu-squad4` 已 `TeamDelete` 清理完成；第五轮新团队 `vgemu-squad5` 已获批启动（§81）。
+
+## 81. 第五轮 Agent Team（vgemu-squad5）：EVB/编码覆盖层、BGI 正文 VM、ADVHD 新引擎、PAC Sv20 VM、Siglus EVB 汉化+OMV、System4/35 缺口、iOS 诊断与设置（2026-12-20）
+
+> 用户要求：iPad 闪退修复（§80）后启动团队，按上一轮 hitode/Aether/CrySirror 调研建议推进 P0–P2：补丁完整性剩余项（EVB/ChihanaPacker、编码与字体设置范式）、BGI `._bp` VM、ADVHD/WillPlus 新引擎、PAC VM、System4/35、Siglus、krkr 缺口及 Aether/CrySirror 可借鉴之处落地；合规：不新增解密/保护绕过；参考或移植第三方代码前先做许可证评估；并清理 `vgemu-squad4`（已 `TeamDelete` 完成）。团队 `vgemu-squad5`（11 成员：patch-vfs-dev、krkr-runtime-dev、newengine-bgi-dev、newengine-advhd-dev、newengine-pac-dev、siglus-dev、sys4-dev、sys35-dev、existing-dev、ios-dev、verifier；模型 gpt-6.2-sol / deepseek-1214 / grok-4.7）。证据在 `G:/VGEmuTmp/{patch5,krkr5,bgi5,advhd5,pac5,siglus5,sys4_5,sys35_5,existing5,ios5,verify5}/`。
+
+### 1. 各成员交付（如实）
+
+**补丁基础设施（patch-vfs-dev；新增 `include/vgemu/{evb.h,game_config.h,chihanapack.h}`、`src/{evb.cpp,game_config.cpp,chihanapack.cpp}`；改 `overlay.h/.cpp`、`harness_patch.cpp`）**
+- EVB（Enigma Virtual Box）只读解析（外部 `.chs` 包与封装 exe 的 `.enigma1` 内树）+ aPLib 分块解压 + `evb_mount(OverlaySource)`。献神 `kamikimi_ex.chs`：459 条全读 ok（86,449,942 B）；严格编码审计 ks 303=UTF-16LE(BOM)+1=GBK、tjs 26=CP932/8=GBK/16=UTF-16LE/2=UTF-8、ams 16=UTF-16LE 等；overlay 审计（data.xp3 357 + EVB 200）：EVB 覆盖 356 条、新增 103 条、unused=0，READ_ALL 460/460 ok；根目录为最新修正版（`补丁/kamikimi_ex_chs` 443 条旧版）。在月 EVB：191 条（Scene.chs 19,874,639 / Gameexe.chs 33,821 / g01×189）READ_ALL 191/191 ok。**月彼 SSR `月彼SSR汉化补丁.exe` 不是 EVB，是 Enigma Protector 壳（证书串 + 混淆节）→ 不做脱壳/绕过，如实 PARTIAL**。
+- `vgemu_config.json`（`text.encoding`/`text.font_file`，用户显式优先自动检测；严格解码失败不回退、非法配置诊断）；严格编码 API 含 GB18030/GBK/CP932/BIG5/CP949/UTF-8。
+- ChihanaPackerVer2.0 `.chs`：本地无真实样本/无公开规范 → 仅实现自定合成约定 `CHSPACK2` + 自测，**如实标未验证**（probe 按魔数分流不猜测）。
+- `harness_patch` 扩展自测 `SELF_TEST=PASS`；`INTEGRATION.md` 全量审计命令。
+
+**KiriKiri/TJS2（krkr-runtime-dev；改 `tjs2_vm.cpp`、`tjs2_builtins.inc`、`krkr_host.cpp`、`krkr_engine.cpp`、`krkr_natives.inc`、`krkr_host.h`；新增 `src/krkr_tlg.inc`）**
+- 修复：TJS2 类实例成员初值延迟到构造实例时求值；默认参数求值 `Frame&` UAF；裸函数调用 `this=global`；原生 `bind_member` 绑定 `bound_this`；类 accessor（带 setter）优先于原生实例裸属性；Super 赋值/读取基类无 accessor 时直接写/读 ref2 实例裸属性（修复星相町 `BaseLayer.tjs` `super.absolute = abs` 无限递归）；`String.indexOf/lastIndexOf(void)` 返回 -1；`Math.RandomGenerator.random32()` 无符号。
+- 新增能力：TLG0/5/6 解码器（甘神 `amakoi_cn/FRM_0512.tlg` 解出中文 LOGO「甘神大人的糖浆恋祭」）；render 前 TJS `onPaint` 回调并跳过 AffineLayer `_image` 重复绘制；`VideoOverlay` open/play/stop + 900ms 播放完成 `onStatusChanged("stop")`；`WaveSoundBuffer` ActionNotify→`owner.action(ev)`。
+- 实测（集成后 probe + 成员 harness）：甘神様 `STARTUP FAIL(check on void:732)` → **STARTUP OK**（7 packs/19878 files，1500–1600 帧 exited=0 无异常）；但停在纯白 SPR_COVER（AttentionVoice 的 `ANS220045.ogg` audio_samples=0，onEndAttentionVoice→step04 淡出未触发）→ 未达标题/正文（PARTIAL）。献神 STARTUP OK 1920x1080（仍全黑；EVB 459 条接口未接入此引擎）。星相町 STARTUP OK，60 帧 frames=60 size=1280x720 exited=0 distinct=2（第四轮 exited=1 frames=0；仍 Timer `DefaultAction on void line=1165`，未到标题）。エロ本仍 `unshift on void:68`。ATRI 未动。`harness_tjs2_synth` 38 checks PASS；`harness_krkrz` 何度目か 240 帧 `START OK texts_shown=41 bg_changes=4` 未退化。
+
+**BGI/Ethornell（newengine-bgi-dev；改 `bgi_engine.h/.cpp`、`harness_bgi.cpp`；-Wall -Wextra 0 警告）**
+- `D:/dgg` 正文第一章真实执行：`--demo-all` 从标题 START 跑 `riptrip_01` 到 END：`messages=265 localized=265 fallback=0 bcs_unsupported=0 names_localized=120 voices=131 se=20 bgm_tracks=15 movies_skipped=3 images_decoded=127 failed=0`；中文来自内置官方多语言表 `data07000.arc:sc._bsi`（1784/1784 与脚本 msg 全量对齐）；真实背景/立绘/CG/消息窗渲染（`bgi5/full/*.png`）；另冒烟 riptrip_09（含条件分支）/04_01a/08_03a。
+- 标题=真实素材适配器（START/CONTINUE/LOAD/CONFIG/GALLERY/EXIT/OFFICIAL/APPEND + 5 语言即时切换 + 退出确认 + 悬停/点击/键盘 + 内存单槽存读档 SAVE_TEST match=1；顶部明示 title._bp 未全量执行）。
+- `._bp`：完整 BP 解码器（title._bp 3054 条/code_end 9531/natives 179、ipl._bp 1972/5721/139，与 MIT 参考一致）；BP 核心 VM 子集 + 合成自测 `--bp-test` 15/15 PASS；scrmsg exec 冒烟 executed=108 unsupported=0；**原版 695 原生选择器未移植，title._bp/ipl._bp 未端到端执行**。
+- 补丁/编码：5/5 `*._bsi` 加载；`--encoding-test` 7/7 PASS；overlay 合成回归通过；D:/dgg 无外置补丁（如实“不适用”）；OTF 未消费、mpg/bm movie 跳过、存档仅内存、CONFIG/GALLERY/APPEND 未实现、仅 riptrip_01 全量。许可：MIT Bgi_asdis 仅事实表参考、ethornell-rs(MPL-2.0) 仅语义参考无代码拷贝。**结论 PARTIAL+**。
+
+**ADVHD / WillPlus 新引擎（newengine-advhd-dev；新增 `include/vgemu/advhd_engine.h`、`src/advhd_engine.cpp`（REGISTER_ENGINE "advhd"）、`tests/harness_advhd.cpp`）**
+- 格式：AdvHD PackFile 18 ARC（`base=16+idx-8`）；WS2 整文件 ROR2 + V3 操作数（51/52 解码）；PNA 40 字节记录+内嵌 PNG；`.lng` 结构（u16 keys + 16-bit 码流）；LICENSE 评估（WillPlus/AdvHD 参考 CrySirror willplus 文档/Aether 描述，无代码拷贝）。
+- 实测 `D:/献祭/Nightmare×Sisters`：selftest 13/13；probe=100/start OK；1700 帧（`--click-frames 630,690 --click-range 720,1700,25`）→ mainmenu.ws2 真实品牌画面→TITLE→`S0_01` 正文 41 句：真实 `Sys_Dialog.pna` 中文对话框 + 日文对白（CP932+GDI）+ 金色中文人名（NameTable 90 条映射，26 次命中）+ 事件 CG 20+ 张（2560×1440→0.5x）解码 0 失败 + BGM/SE/语音 Ogg Vorbis 真实解码混音（decode_fail=0，1162/1700 步有音频 peak=30438）；PNA 立绘解码（ST01A_L.pna）。
+- 补丁：zh-CN 3 ARC（prio 200–202）47/47 条目全读（NameTable 生效、45/45 `.lng` 解出 5701 条码流、PTF 16,088,329 B 读取），overlay 审计/覆盖报告 `advhd5/evidence/flow/overlay_audit.*`、`patch_report.txt`；二进制注入 DLL/EXE 与 *.dat 不加载。
+- 缺口（PARTIAL）：`.lng` 正文为私有 16-bit 单表替换码未映射 Unicode → 中文正文 0 条（正文日文原版）；PTF 混淆字体未解；Lua 5.1 宿主未实现 → 原版菜单/存读档/设置/画廊未复刻（TITLE 用真实中文 `sys_nms.pna` 113 PNG + 4 项简易菜单替代并标注）；ASF/WMV 视频与部分外观 opcode 未实现。
+
+**CRYSTALiA .pac（newengine-pac-dev；新增 `include/vgemu/pac_sv20.h`；改 `pac_engine.h/.cpp`、`harness_pac.cpp`）**
+- 逆向 Sv20：`0x458440` 表解密（`rol8((4+i)&7)` XOR `0xF7D5859D`）；入口 pc=文件+8=0x31c；617 条内置命令 pops/pushes 表；组 1 指令 + token 求值 + invoke 分发；TEXT/Overlay 分层（loose 900 > patch.pac 700 > 原版）。
+- 实测：白刃 `loose-patch:mekurabe_cn` 优先，TEXT 30,648 条全部解码（utf8/gbk 29,713 + cp932 935，failed=0，较原版差异 22,919）；VM 300k 步 invokes=9,115 distinct=126 未崩溃，进入主循环，脚本自身 printf 输出简体中文「……上流阶级的世界和纱月不同」；红月 loose 48,455 条为自定义字码（疑 CHS.TBL）未解→中文内文不成立；伊吕波 51,260 / RE:D 52,368 原版 CP932 failed=0；`--self-test` PASS；标题与 pac4 一致。**未达“标题点击→正文对白”画面**（text_show 文本 id/主循环等待/文本渲染未接通，未伪造）→ PARTIAL。补丁覆盖报告见 `pac5/SUMMARY.md` §6（白刃 patch.pac 35 项 overrides=30 unused=0、loose 287 文件 overrides=288；红月 patch 1 项+loose 368 文件；伊吕波/RE:D 二进制注入补丁未支持）。
+
+**Siglus（siglus-dev；改 `siglus_engine.cpp/.h`、`harness_siglus.cpp`；+663/−10）**
+- 自包含只读 EVB 覆盖层（扫描 root `*.exe` 认 `EVB\0`，与开源 evbunpack pe_external_tree 同格式；不执行 exe/不落盘/不恢复 PE）：在月 `在月之彼岸邂逅.exe` VFS 191 条作为最高优先级（Scene.chs→Scene.pck、Gameexe.chs→Gameexe.dat、g00 优先 `.chs→.g01→.g00`）。实测 `tsuki_final_cn` 1300 帧 `--no-tw --select=1`：`texts=1298 scene_switches=1 choices=1 transitions=3 result=OK`，中文正文「是月色清冷的寒夜。」、中文选择支 f=558「跟她说不要去/让灯华自己随意」、分支 0/1 中文对白不同、face=新宋体、GAMENAME 中文；`patch_evb entries=191 read=2 unused=189`、`--g01-selftest` 189/189 OK → 对白/选择支/标题中文字体生效，但 189 g01 运行时未到达 → PARTIAL。
+- 月彼 SSR：确认 `月彼SSR汉化补丁.exe` 为 Enigma Protector 壳，不做保护绕过 → 日文原版 `ssr_reg/` texts=299 OK，PARTIAL。
+- OMV 过场：逆向 OMV（0xa8 头 + 28B/条 Ogg 页索引 + 数据区）拼标准 Ogg Theora 交现有 `OgvVideoFile`；实播 `ef_bath01`（62 页 640x480 30fps 201 帧）、`ef_sun01`（303 页 1280x960）、`ef_fnoise00`（69 帧自动停）、`ef_rec_black01`（`siglus5/movie1..5/` 截图+日志）；`SR_*` 超大仅核对页数未端到端；WMV（ASF+WMV3）无解码器未实现；特效滤镜/键控未做。
+- 标题多按钮/菜单：在月/SSR 真实素材 `_mm00_start/continue/config/extra/quit`（cut0/cut1 高亮），↑↓←→/Enter/点击/Esc，CONFIG/EXTRA/CONTINUE 面板，QUIT=exited，START 进正文；7 用例 rc0 + 截图。缺口：EXTRA 未实现；语音/SE 未实现（koe/*.ovk 271、wav/BGV_*.nwa 363 未解码；354 个 wav/*.ogg 可解码但未接线）。
+- 回归：終のステラ 400 帧 OK（思源黑体、patch_overlay g00/ef_title_logo.chs、patch_evb none）；罚抄_PLUS legacy `lines_shown=72 bg=8 chr=9`、字体差 16048/11124/11495 一致。
+
+**System4（sys4-dev；改 `sys4_internal.h`、`sys4_ain.cpp`、`sys4_vm.cpp`、`sys4_hll.cpp`、`harness_sys4.cpp`；+1098/−14）**
+- 许可评估：xsystem4=GPLv2 → 未读其 .c，仅公开文档事实 + 自有反汇编；`sys4_4/ref/` GPL 副本仅在 temp 不入包。
+- Rance10（AIN v12）：实现 v11+ VM（R_ASSIGN/A_REF/NEW 显式 ctor/X_GETENV/X_ICAST/X_SET/接口列表/CALLHLL 泛型绑定/Func:95 回调 + Array 74/74、String 23/36）→ **不再 bad_alloc、不再挂起**（startup 1,154,985 指令，120 帧 rc=0 0.65s；集成 probe start=OK）；**仍黑屏**（首错 `CALLMETHOD bad fno=0x3F800000 in CDebugMemorySize@0`、stack-underflow、缺 PartsEngine(804 函数仅 11 触达)/MainEXFile(.ex VM)/Delegate.Clear/system.GetTime 等 28 类）。
+- Rance07：补 SACT2.Effect/Joypad_ClearKeyDownFlag/IntToHankaku → 900 帧标题中文「战国兰斯」LOGO + 4 菜单框 + 框内中文按钮文字；system.Error 实为开场 OP 影片初始化失败；未进正文；config.ini 字体补丁/NSPic 待做。
+- Rance01/03/08/09 仍黑屏（缺 MainEXFile/.ex VM 与 GUIEngine/GoatGUIEngine/PartsEngine/SealEngine/MarmotModelEngine 等）；Rance02/Rance06 回归不退化（Rance06 新增 err=MsgBox DrawDungeon初期化エラー）、Rance09 AIN 为 SJIS 无中文。8 目录回归全部 rc=0（`sys4_5/SUMMARY.md`§2/§4）。
+
+**System35（sys35-dev；改 `sys35_audio.h`、`sys35_s3.h`、`sys35_engine.cpp`、`harness_sys35.cpp`）**
+- 载入列表 Y239：读存档 mtime→var[1..6]；新增 GAIJI.DAT 188 字形（U+E000..U+E0BB）绘制；修菜单行 `menu_style` 字体；`ll_final_list.png` 显示「1 12/20 AM 5:57」、点 slot1 → `L load slot=1 page=8 addr=0x120 music=9` → 中文剧情继续；修 tracks41 越界循环。
+- 削波：`mix()` 16ms 块峰值限制器——Rance5D 600 帧 `preclip_peak=67094 clipped_samples=764 limited_blocks=9 peak=32767`（旧 1142 满幅/734 饱和帧）；R4/4.1/4.2 limited_blocks=0。
+- 回归：Rance4 400 帧 `texts=273 cg=186 cg_fail=0 unknown=0 waits=264`，bgm 7/se 2/decode_fail=0；R5D texts=66 cg=93 unknown=0；4.1 texts=875 cg=146 peak=15186；4.2 texts=661 cg=83 peak=26468。补丁报告 `sys35_5/patch_report.md`。
+- **合规处理**：原 FM/AMUS 合成基于 GPLv2（system3-sdl2 makofm）的移植 → lead 要求后已全部移除（`sys35_fm*.h`、`sys35_ymfm/` 及引用；ymfm BSD-3 一并移除）；FM 如实记为“未实现（GPLv2 移植不符合许可要求已移除）”；MIDI 四作无资产不适用。
+
+**Existing（existing-dev；改 `harness_existing.cpp`、`ps2a_vm.cpp` +9 行 VG_TRACE_CHOICE 门控日志）**
+- E 盘 ONS 罚抄：HEAD 已支持 `%02d.txt`；第四轮 FAIL 是目录层级/传参（数据根 `.../罚抄_ONS/CrySirror.Data`）；3000 帧 auto → `STARTUP OK script=00.txt+78 enc=gbk 800x450 lines=503603 archives=5 files=41676`，标题→序章→**50 条中文对白**，`videos=2`（prologue/op00 H.264 真实解码）、`images=382 failed=1(copyright/war2.png 包内缺图) unsupported=0 distinct=785`；`existing5/shots/e5_ons_pchao_{500,1300,2999}.png`。
+- CMVS FD：`pc=0x1790` 不是死循环——前 ~1600 帧为 `prologue01..19.pb3` 图片轮播（文字烘焙图内），f=1602 起走 `0x152/0x153` 真文本管线 text_log 正常；`--auto` 6000 帧 CN `distinct=4757 texts=169` 脚本 `s01p02→s01p03`；`--no-cn` 2400 帧 41 条干净日文。新发现：FD 的 `mai/sc` 用ハピメア `cn_sjis_map.inc` 解码约 15–20% 错字（两作 mai.dll 借字码位不同）→ FD 中文 PARTIAL，需专用表。
+- 选择支/存档：ハピメア sir0200 f1356 出现 2 项中文选择支（`shots/hap5_choice_1430.png`），点击 id=2 → 分支；`--auto` 选 id1→sir0210b.ps3，12000 帧 texts=697 全通顺中文到 sky031；存档 ハピメア save005.dat 212,502B 读档 `state_equal=1` 逐字节一致续跑；FD save003.dat `LOAD ok pc_equal=1` 从存档句重放续跑（`state_equal=0` 少 25B 动态回调项）。
+- 回归：虜ノ鎖 1900f 与第四轮逐项一致；虜ノ旋律 80f texts=244 failed=0；E 盘 11 目录实测表 `existing5/SUMMARY.md` §4（突然 texts=44、天津罪 3600f texts=77/distinct=2011、青鸟 texts=20/distinct=872、色恋華 STARTUP OK、旧 Artemis PC/Ty texts=460/images=385/failed=0）。
+
+**iOS（ios-dev；改 `ios/README.md`、`AppSettings/GameScreen/LibraryView/Log/SettingsView/VGEmuApp/VirtualMouse.swift`、新增 `DiagnosticsView.swift`；零 ObjC++ 改动）**
+- 诊断：`app.launch`（版本/构建/iOS/机型）面包屑、game.launch/start.ok/fail/firstframe/error/exit/close/assist.set；`VGLog` 2MB 轮转/尾部读取/报告导出；`DiagnosticsView`（侧栏/设置/compact 工具栏入口）展示面包屑/偏好/日志预览 + `ShareLink` 导出 `Documents/Diagnostics/vgemu-diagnostics-*.txt`（保留 6 份）。
+- 每游戏外置辅助：文本编码（跟随游戏/UTF-8/GBK/CP932/Big5/UTF-16LE）、字体（跟随游戏/跟随全局/MS Gothic/MS Mincho/中文字体映射），默认跟随游戏，写 `vgemu.game.textEncoding.<root>`/`vgemu.game.fontAssist.<root>` 并记日志；界面明示“外置辅助，游戏内优先；当前仅记录偏好，未改 core/游戏文件”。
+- 修复：详情 sheet 内启动/删除/选封面被阻塞（onDismiss 后续执行）、删除用真实 root 并限库目录、导入/删除失败底部 toast、最近游玩按真实记录、有汉化筛选项按已发现补丁、PatchInventory 真实优先级/截断提示/只统计常规文件、iPhone compact NavigationStack+分区条、GameScreen 安全区改由全屏 MTKView 上报 UIKit `safeAreaInsets`（原 GeometryReader+ignoresSafeArea 可能为 0）、多处 44pt、`flick→甩动`、VGRenderQuality.high 说明修正。
+- 自检 `ios5/static_check.py` → `STATIC CHECK: PASS`（12 Swift+5 ObjC++ 词法/插值检查）；`git diff --check` 通过。
+
+**lead 集成**
+- `core/Makefile` SRC 追加 `src/evb.cpp src/game_config.cpp src/chihanapack.cpp src/advhd_engine.cpp`；`player_win32.cpp` 自动选择顺序加 `advhd`（generic 前）、字形光栅与 exited 链；`CoreBridge.mm`/`LibraryView.swift` 接入 `advhd`（glyph/setPointer/pressAction/exited/名称配色）。
+- 集成期修复：**AdvhdEngine probe 抢占**——`D:/xilie1/虜ノ旋律The Motion` 为混合目录（新 iMel Artemis `root.pfs` + 残留旧 AdvHD `Rio/Script.arc`），advhd 原 probe=90 > artemis 75；已改为存在 `root.pfs` 时 advhd -80 → artemis 75 胜出；`D:/献祭/Nightmare×Sisters` 仍 advhd 100。
+- 全量构建：`cd core && make -j8 all` → RC=0（`G:/VGEmuTmp/lead/build_final5.log`、`build_final5b.log`）；`vgtest engines` 15 引擎（新增 `advhd`）；`harness_tjs2_synth` → `PASS ... 38 checks`；probe 表 `G:/VGEmuTmp/lead/probe_round5.log`（Rance10 start=OK 不再挂起；甘神 start=OK；星相町/献神 start=OK；ONS 罚抄 probe 启动约 26s 需 timeout≥60s 属正常）。
+- 新增文件：`core/include/vgemu/{advhd_engine.h,chihanapack.h,evb.h,game_config.h,pac_sv20.h}`、`core/src/{advhd_engine.cpp,chihanapack.cpp,evb.cpp,game_config.cpp,krkr_tlg.inc}`、`core/tests/harness_advhd.cpp`、`ios/VGEmu/DiagnosticsView.swift`。
+
+### 2. 补丁完整性门槛（第五轮，如实）
+
+| 游戏 | 结论 | 说明 |
+|---|---|---|
+| D:/在月之彼岸邂逅 | PARTIAL→对白/选择支/标题中文字体生效 | EVB 191 条全读；Scene.chs/Gameexe.chs 优先命中；189 g01 仅自测解码（运行时未到达） |
+| D:/SiglusEngine (月彼 SSR) | PARTIAL/失败 | 补丁 exe 为 Enigma Protector 壳，不做绕过；日文原版（`.pck/.dat` 与原版备份 md5 一致） |
+| D:/終のステラ / E:罚抄_PLUS | 维持第四轮（終のステラ PARTIAL；罚抄_PLUS PASS 数据层） | 回归一致 |
+| D:/【PC】献给神明般的你EX | PARTIAL | EVB 459 条全读/严格编码审计/overlay 覆盖 356+103；但 krkr 引擎尚未接入 EVB 接口 → 原版日文/全黑 |
+| D:/甘神様の恋祭 | PARTIAL（数据层 PASS） | chs.xp3/chs1.xp3 优先（368 生效/read-all 368/368）；本轮 STARTUP OK 且中文 TLG/LOGO 真实渲染，但停在 SPR_COVER 未到正文 |
+| D:/dgg (BGI) | PARTIAL+ | 正文第一章 265 条官方中文全量生效；标题脚本 VM 未全量；无外部补丁 |
+| D:/献祭/Nightmare×Sisters (ADVHD) | PARTIAL | zh-CN 3 ARC 47/47 全读、NameTable 中文人名生效；.lng 私有 16-bit 码未映射 → 中文正文 0 条 |
+| D:/白刃/红月/伊吕波/RE:D/刹那 (.pac) | PARTIAL | 白刃 loose TEXT 30,648 全解码、VM+printf 中文；红月自定义字码未解；伊吕波/RE:D 二进制注入补丁未支持；未达正文画面 |
+| D:/虜ノ旋律 / 虜ノ鎖 | 数据层 PASS（同第四轮） | 回归一致；本轮 Advhd 抢占已修复 |
+| D:/Rance4/5D/4.1/4.2 (System35) | PASS 数据层 | 同第四轮 + 载入列表/GAIJI/限幅；FM 合规移除 |
+| D:/Rance01/02/03/06/07/08/09/10 (System4) | PARTIAL | R02/R06/R07 有中文画面；R10 解析通过/不挂起但黑屏；其余黑屏 |
+| E:/【ONS】罚抄 | PASS（可运行） | 正确根目录 00.txt..78、50 条中文对白、视频/音频正常；failed=1 为包内缺图 |
+| E:/其他游戏 | 按第四轮 | 突然/天津罪/青鸟/色恋華/旧 Artemis 等回归一致 |
+
+### 3. 验证与发布（2026-12-20）
+
+- 独立验收：`G:/VGEmuTmp/verify5/report.md`（verifier；含 IPA 静态复核、E 盘 11 游戏实测、PASS/PARTIAL 表）。最终结论见 §3.1 补记。
+- Codemagic `ios-unsigned`：build **`6b272a0bf3fb5dc605872984`**（commit `2208e28`）全部 action success；IPA `VGEmu-unsigned.ipa` 3,337,147 B，md5 `73cba783bb41d3dffc10a5797787fd8e`；`Payload/VGEmu.app/VGEmu` 9,462,152 B；`Frameworks/PLzmaSDK-Dynamic.framework/PLzmaSDK-Dynamic` 1,080,048 B（arm64）与 Info.plist 内嵌；非系统 dylib 仅 `@rpath/PLzmaSDK-Dynamic.framework/PLzmaSDK-Dynamic`；Info.plist `com.vgemu.app / VGEmu / MinimumOSVersion 16.0 / zh-Hans`；`zip testzip()` 通过。
+- 桌面替换：旧包（r5fix，2,991,337 B）备份至 `G:/VGEmuTmp/lead/backup/VGEmu-unsigned.old-r5fix-20261220-0855.ipa`；`C:\Users\我叫对不起你\Desktop\VGEmu-unsigned.ipa` 已替换为 3,337,147 B 新包（md5 一致；副本 `G:/VGEmuTmp/lead/VGEmu-unsigned.r5.ipa` / `VGEmu-unsigned.new.ipa`）。真机手测（诊断页/每游戏辅助/新 UI）待用户在 iPad 验证。
+- Git：代码 commit `2208e28`（第五轮主提交）；远端 main=`2208e28`；docs-only 提交见 §3.1 补记。
+- 团队：`vgemu-squad4` 已清理；`vgemu-squad5` 待收尾清理。
