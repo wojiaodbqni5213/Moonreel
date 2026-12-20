@@ -2896,3 +2896,121 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - IPA 静态复核：桌面新 IPA（3,337,147 B，md5 `73cba783bb41d3dffc10a5797787fd8e`）zip 正常、`Frameworks/PLzmaSDK-Dynamic.framework` 内嵌（arm64）、主程序 dylib/rpath 对应、Info.plist 正常；闪退根因（iPad `.ips`：DYLD Library missing）已修复。
 - 最终结论：**通过验收**；补丁完整性门槛整体 **PARTIAL**（中文生效率约 45%）；iOS 新功能（诊断页/每游戏辅助/安全区修复）静态审查通过，真机手测待用户；成员报告与独立复核一致、无夸大；缺口见 §81.2。
 - 发布与同步：代码 `2208e28` → docs `7917c8d`（远端 main = `7917c8d`）；Codemagic `6b272a0bf3fb5dc605872984` 成功；桌面 IPA 已替换（旧 r5fix 备份 `G:/VGEmuTmp/lead/backup/VGEmu-unsigned.old-r5fix-20261220-0855.ipa`）；`vgemu-squad4` 已清理。
+
+## 82. 第六轮（vgemu-squad5 复用）：krkr 中文标题、ADVHD 中文正文、BGI 19 章、Siglus NWA/OVK/OMV、PAC SoftPAL 对白、System4 Rance7 正文、System35 ymfm FM、CMVS FD 字表/存档、iOS Ref1 缺口（2026-12-20）
+
+> 任务清单 `G:/VGEmuTmp/lead/round6_tasklist.md`；团队沿用 `vgemu-squad5`（`TeamCreate` 被遗留 verifier 阻塞，运行中计划 `PATCH` 报 409，成员与模型沿用：引擎/补丁/iOS=deepseek-v4.1-flash-1214 high、existing=medium、verifier=grok-4.7 medium）。证据目录 `G:/VGEmuTmp/{patch6,krkr6,siglus6,bgi6,advhd6,pac6,sys4_6,sys35_6,existing6,ios6,verify6}/`。
+
+### 1. 各成员交付（如实）
+
+**补丁/覆盖层（patch-vfs-dev；改 `core/include/vgemu/game_config.h`、`core/src/game_config.cpp`、`core/tests/harness_patch.cpp`，无新 `.cpp`）**
+- `game_config` 新增外置辅助通道：`VGEMU_TEXT_ENCODING`/`VGEMU_FONT_FILE`（优先级 `vgemu_config.json` 显式字段 > env > 自动检测；仅 json 未设对应字段时 env 生效；字体支持绝对路径或相对 game_root；无效值忽略并记日志 `cfg.notes`+stderr，可 `game_config_set_log_sink`；`load_vgemu_config` 实时 getenv 无缓存；新增 `encoding_source/font_source/font_path`）。
+- `harness_patch --self-test`：新增 35–40（env 6 组）+ 41–42（CHSPACK2 与合成 EVB 各 300 确定性变异模糊自检：CHS 226 opened/74 rejected/610 reads ok；EVB 228/72/418）；`SELF_TEST=PASS`（`patch6/selftest.log`、`audit_env_r6.txt`）。新增 `--read-all-layers`、`--audit-encoding-layers`、`--config`/`--decode-file` 输出扩展。
+- 统一逐游戏覆盖报告：`patch6/gen_patch_coverage.py` → `patch_coverage_round6.md`（1093 行）+ `.json`（66 条）+ `audits/`（13 份 overlay 审计）。结果：D/E 66 目录 **PASS 8 / PARTIAL 37 / 不适用 21**；13 个 overlay：献神 EVB 459 条（覆盖 356+新增 103，read-all 459/459 86,449,942B，ks 303=UTF-16LE+1 GBK）、在月 EVB 191 全读、甘神 368 生效、虜ノ鎖 11230 生效（734/734 全读）、虜ノ旋律 11391 生效（276/276）、冥契 KR/PC 203/170（UTF-16LE 168/169）、何度目 129/129（331MB）、白刃 loose 287/287、红月 loose 368/368、献祭 zh-CN 5/5、天津罪 Pk 10/10、星相町 append 405/405（混合编码）。
+- **如实**：全仓库仅 `game_config.*` 与 `harness_patch` 调用 `load_vgemu_config`；15 引擎与 vgplayer/CoreBridge 均未调用 → 外置编码/字体通道**就绪未接，游戏内暂不生效（PARTIAL）**。ChihanaPacker 仍仅合成约定 `CHSPACK2`，不宣称真实格式。
+
+**KiriKiri/TJS2（krkr-runtime-dev；改 `krkr_host.h/.cpp`、`krkr_engine.cpp`、`krkr_natives.inc`、`tjs2_vm.cpp`、`tests/harness_tjs2_synth.cpp`）**
+- EVB 只读补丁层接入 krkr：根目录 `*.chs`/`*evb*` 经 `evb_open_shared()` 解析，`data/*` 映射到根路径，优先于松散文件/XP3/autoPath；`evb_audit_text()` 记 reads/命中/unused。`System.removeContinuousHandler` 按 bound 方法语义移除；预处理器 `&&`/`||` 双字符 bug 修复；`WaveSoundBuffer.filters`+`PhaseVocoder` 原生类；`VideoOverlay.visible` 同步 `layer1.visible`；Timer 对 TJS 子类调用 `onTimer()`；原生构造器记录 `owner_class` 使 `new WaveSoundBuffer.PhaseVocoder()` 可解析静态成员；新增诊断钩子 `VG_TRACE_CONT/PREPROC/LOOKUP`。
+- `harness_tjs2_synth` 38→**41 checks PASS**；`harness_krkrz` 何度目か 240f `--auto`=`START OK frames=240 exited=0 texts_shown=41 bg_changes=4`。
+- 实测（`build_krkr6`）：**献神** `STARTUP OK`、EVB 459 条，4850 帧 `exited=0 distinct=295 audio_nonzero=4,902,810`、无异常，`shots/gd13_f4849.png` 为**真实中文标题**（LOGO+中文菜单）；点击 START 后近黑、反复 `BGV.idList on void`（`MessageFrame.tjs:1805`）→ 未到正文（PARTIAL）。**甘神** `STARTUP OK`，5200 帧 `exited=0 distinct=129 audio_nonzero=2,856,780`，`shots/ama3_f5199.png` 为**真实中文标题**（中文 LOGO「甘神大人的糖浆恋祭」+ 读取存档/设置/CG模式/音乐模式/回想模式），AttentionVoice Ogg `ANS220045→RIN220045→TYR220048→SAY220045` 按序解码；未点击验正文（PARTIAL）。**星相町** 180 帧 `distinct=2` + `shots/star0_f0179.png` 为真实「審査済証 IPPA」首屏；Timer `DefaultAction on void:1165`（TempActive void）仍在。**エロ本** 仍 `unshift on void:68`（栈 `GenericFlip.tjs:68 Entry ← GFX_AMovie.tjs:116`，`Types` 设到 GenericFlip 类对象但 `incontextof` 内裸查找为 void）。**ATRI** 未动（probe: `startup.tjs line 2: 无法识别的表达式`）。
+- 合规：参考 `krkrsdl2`（MIT）/`krkrz`（BSD-3 风格）仅语义；未引入解密/脱壳。
+
+**Siglus（siglus-dev；改 `core/src/siglus_engine.cpp`、`include/vgemu/siglus_engine.h`、`tests/harness_siglus.cpp`，+805/−67）**
+- **OVK 语音解码**：`koe/zNNNN.ovk`（u32 n + n×16B 索引 → 完整 Ogg Vorbis 子流）经 `koe(18)` 播放；在月 1300f `koe=471 koe_frames=75,583,950 mixed_voice_samples=914,976 voice_peak=32767 clipped=573(0.03%)`；SSR 300f `koe=142`；終のステラ 400f `koe=127`；罚抄 `koe=13`。
+- **NWA 解码**：端口 MIT `nwa_decoder.c`（已署名）；在月 `wav/*.nwa` 363/363 可解；真实字节码 `--start-scene=#89` 400f 自然触发 `nwa_decodes=18 se=21`（`se_H_KUCHU1/2/3`、`se_H_KUPA1`、`se_H_SOUNYU_YUKKURI`、`se_H_HONBAN_PAN_S`、`BGV_TK0101/TK0201`），`mixed_sfx_samples=1,139,173 clipped=0`；終のステラ 400f `nwa_decodes=43`；`--sfx-test` 4/4。
+- **SE/PCM**：`pcmch(44)` 实参 `se_*` OGG/WAV/NWA → 44.1k 立体声重采样混音（在月 `se=25 mixed_sfx=2,646,384`）。
+- **OMV**：自带 Theora 原始平面解码；mode1 透明视频按 B/G/R 平面 + 尾部行 alpha 还原（修第五轮绿幕/洋红错误；`ef_bath01/ef_sun01/ef_fluffy01` 截图 `view_*.png`），mode2（`SR_SSR` 1920×1080 opaque）30 帧通过；`STAGE 120/121(loop)/122/143/171/125/126` 语义补全；**OMV 实测无音轨（Theora-only）**。
+- **如实缺口**：**189 个 g01 运行期仍未消费**（EVB `read=2 unused=189`，仅 `--g01-selftest` 189/189）；根因定位：仅 `_00_mess`（手机聊天辅助场景）拼接内联标记 `_mj_SE30_<N>(0,0,<K>)|`，实测 `FARCALL _00_mess` 41 次（mode 30/40/32，如 `_00_mess(30,"",0,"【圆】「…」",1500)`）但本引擎 VM 未执行/渲染聊天消息；下轮需实现聊天浮层+内联标记渲染。OMV 滤镜（`$$create_movie_filter` 等）未实现；`SR_*` 长片未端到端；WMV3 未完成（需 FFmpeg LGPL，本轮不引）；stella clipped=3499(0.6%)；pcmch 音量/淡变属性未接。回归：在月 texts=1298 choices=1 scene_sw=1 transitions=3 result=OK；SSR 日文 texts=299；終のステラ texts=400 movies=3；罚抄 lines_shown=72。证据 `siglus6/SUMMARY.md`、`patch_audit.txt`。
+
+**BGI/Ethornell（newengine-bgi-dev；改 `bgi_engine.h`、`bgi_engine.cpp`、`harness_bgi.cpp`）**
+- 多章节（`main` 注册 19 章）：**19/19 章、1401/1401 条官方简体中文**（fallback=0、bcs_unsupported=0），379 图/704 语音/36 SE/61 BGM/5 视频跳过；第一章回归 265/265。`full_game.log`/`ch1_regress.log`/`multi.log`。
+- OTF：`system.arc` NotoSansMonoCJK sc/tc/kr 三 OTF 私有注册并由 GDI 光栅真正使用（`GetTextFaceW` 回读 Noto Sans Mono CJK SC/TC/KR，随语言切换）；半角排版（ASCII+U+FF61..FF9F 按 size/2 + 禁则；全主线 halfwidth=868 kinsoku=44）。
+- 磁盘存档：自研 `BGISAVE 1` 3 槽 `.bgsv`（如 497B），跨进程存/读成功（`disk_write/disk_load` 恢复 idx3 续 idx4）；默认仅内存，需外部 `set_save_dir` 落盘（lead 可选接 player/CoreBridge；iOS OTF 光栅当前 `#ifdef _WIN32`，外部 raster 仍优先）。
+- BP/selector：86/86 `._bp` 解码 0 错 125,714 指令；388 唯一 selector/6008 调用；375 个 (argc,outputs) 契约覆盖 5880/6008；`--bp-test` 18/18、`--encoding-test` 7/7。**`title._bp` trace 仅 89 条指令/4 selector 即停机，真实标题仍适配器**（PARTIAL）；外置补丁不适用；内置 `*._bsi` 5/5 载入。合规：EthornellTools/VNTools/Bgi_asdis（MIT）仅读事实；ethornell-rs（MPL）只读行为并派生数字契约表；未拷 GPL/MPL 代码。
+
+**ADVHD/WillPlus（newengine-advhd-dev；改 `advhd_engine.h`、`advhd_engine.cpp`、`harness_advhd.cpp`，+653/−89）**
+- `.lng` 真相：非私有 16-bit 码，实为 `u32 count + u16 len[] + UTF-16LE 逐字节 XOR 0xE4`（密钥由 NUL 终止符推得；ws2 末尾 8 字节明文 `[0x14 数, 0x0F 条目数]`）；45/45 解析 5705 条，槽位严格等式 45/45；`0x14` 对白/`0x0F` 选项按槽位替换中文（人名仍 NameTable）。
+- PTF 完整解码：`[u32 解压大小][LZSS 匹配源=16*b0+(b1>>4) 绝对环索引, len=(b1&0xF)+2] + XOR 0xE4` → 16,412,332B 合法 OTF（fontTools：16 表/CFF/cmap 44,683/65,535 字形，family `Noto Sans CJK SC Regular`，与 Lua `g_fonts1` 一致）；显示仍回退平台字形光栅。
+- VM：`0x01 bit6`（右操作数为变量）；`0x04 RunFile "CASTOFF"` no-op（修自递归停机，S0_22H 7→38 句）；自有存档 `VGADV1`（save pc=1612 msg=11 → 新进程恢复续跑到 24 句；非原生 CCST）。
+- 实测：`selftest 15/15`；全流程 1700f（boot→TITLE→S0_01）`messages_shown=41 applied_0x14=41`、images 200/0 failed、pna 2、bgm1/se1/voice27、audio peak 30438、NameTable applied 26、ws2_decoded 49 failed 0、cg_changes 17/transitions 16；截图 `evidence/flow/flow_1100.png`、`evidence/cn_story/story_600.png` 为真实 CG+中文对话框 UI+金色中文人名+**中文对白**。45 场景 sweep（各 80f）45/45 无停机、**442 句全中文**。`D:/献祭` probe=100 START_OK；`虜ノ旋律The Motion` probe=10 未被抢占。
+- **缺口**：Lua 5.3 宿主未实现（Script.arc 14 个未执行 → 原生标题菜单/设置/存读档/画廊未复刻，TITLE 仍替代）；原生 CCST 存档未实现；CASTOFF 换装映射未逆；`*.dat` ASF/WMV 视频与 0x35/0x3A 未实现（未引 FFmpeg）；部分外观 opcode 忽略；0x0F 选项未自动点到。合规：GalRev 只读 docs、advhd_ws2_tools（MIT）仅读。
+
+**CRYSTALiA .pac / SoftPAL（newengine-pac-dev；改 `pac_sv20.h`、`pac_engine.cpp`、`harness_pac.cpp`）**
+- 新线索（ZScripter 公开百科）：《牵绊闪耀的恋之伊吕波》归为 SoftPAL（根标记 `PAL.dll`/`PAL_d.dll`、`SCRIPT.SRC`、`TEXT.DAT`、`.pac`；PGD/BMZ 图；Ogg/WAV；存档 saveNNN.dat/system.dat/config.dat/hist*.dat；编码 SJIS/GBK/Big5/UTF-8）。参考 `xmoezzz/softpal-rs`/`sena-rs`（**MPL-2.0 仅读事实未拷码**）确认 `text(0x020002)` 弹 4 参、`text_value-0x10`=解密 `Text.dat` 记录偏移、name=第 3 参。
+- 实现 `text`/`text_hide`/`text_show`/`text_clear`/`wait`/`wait_click`、`resolve_text_value`、`render_dialogue`（SoftSurface+GDI 光栅，`<br>` 换行、`<d…>` 标签剔除）、`reset_to_point`；修复 loose TEXT 逐字符串编码判定 bug（原假名检测错误）：白刃 30,648 条 → gbk 30,619 / cp932 29 / failed 0。
+- 实测：白刃 `white_title.png`；`--vm-scene 91` 从 loose `SCRIPT.SRC` 真实执行开场场景 Point 91（1475 指令命中 `text record=17694` → 名 `？？？`、文「库……呜呜呜！」），跑满 18,012 步 `text_calls=74` 条中文对白，渲染帧 `white_dialogue_scene91.png`（drawn=1）；`--self-test PASS`；红月/伊吕波/RE:D 冒烟 `PROBE=100` rc=0。
+- **如实限制**：`--vm-scene 91` 是“点标题后直达开场场景脚本”的预览入口，**未实现原生标题菜单按钮→脚本跳转的状态机/线程/任务**；该路径 `text_show` 0 次；背景/立绘/音频/存档未做；X1/X2 bank 近似字面量；**红月 loose 译文仍为自定义字码（CHS.TBL 未消费）→ PARTIAL**；二进制注入补丁不支持。`pac6/SUMMARY.md` §4 四作补丁覆盖表。
+
+**System4（sys4-dev；改 `sys4_vm.cpp`、`sys4_hll.cpp`、`harness_sys4.cpp`，334+/4−）**
+- **Rance7 正文剧情**：新交互命令（`--pace` 点击 1200/1400 标题按钮，之后每 150 帧点画面中心）：4700 帧 rc=0 `insns=25.9M missing=0`；`shots/r7_s2880.png` 为完整剧情画面（織田陣军帐 CG+尾张地图+图例+对话框三行中文「在紧张气息逐渐郁积的军阵中央。…」），s3030..s4700 逐句推进；此前有黑底白字「清晨5点」开场卡。仍缺按钮字色/config.ini 字体补丁/NSPic/OP 影片/音频桩 → PARTIAL。
+- **Rance10**：修复 v11+ `SR_ASSIGN`/`S_MOD`（streaming sprintf）/`X_ICAST`（3 值输出）、`DG_*` delegate 族 + `DG_STR_TO_METHOD`（空委托自跳死循环根因；stack-underflow 0）；补 `system.*`、`Delegate` 7/7、`SystemService.GetGameVersionByText`（格式合法文本通过 main 版本门禁）、`Sys43VM`、`CrayfishLogViewer`、最小 `PartsEngine` 消息泵（`GetMessageType→-1`、`GetFreeNumber`）；600f rc=0 insns=1.38M，跑进 `view::Update`/`PartsMotionTask@UpdateByKey`/输入轮询/controller getter；**仍 0 可见像素**；缺 35 类 HLL（PartsEngine 804-fn 部件/绘制模型、MainEXFile/Rance10EX.ex、Math.Clamp、Marmot/Seal/Kiwi/GroupSave 等）。
+- Rance01/03/08/09：本轮无代码进展，仍黑屏（需 .ex/MainEXFile 解释器 + GUIEngine/GoatGUIEngine/PartsEngine）。回归 `reg_run.sh`：R01/R03/R08/R09 黑；R02 300f 98.2%+交互正文正常；R06 720f 中文正文；R07 标题；全部 rc=0。合规：未读/未拷 GPL 源码。
+
+**System35（sys35-dev；新增 `core/third_party/ymfm/`（BSD-3 原样）、`core/include/vgemu/sys35_fm.h`、`core/src/sys35_fm.cpp`；改 `sys35.h`、`sys35_engine.cpp`、`harness_sys35.cpp`）**
+- ymfm：上游 `aaronsgiles/ymfm` commit `7c14828` 原样（22 个 src + LICENSE/README/GeneralInfo + `UPSTREAM.txt`；25 个上游文件 md5 25/25 MATCH、diff=0；BSD-3-Clause）。
+- 原创 `sys35_fm`：薄封装 `ymfm::ym2608`（OPN_FIDELITY_MIN，7.9872MHz→166.4k→44.1k 线性重采样）+ 寄存器级 4 载波 FM 音色 + 自写 MML 子集解析（t/o/l/v/<>/cdefgabr/#+-/长度/附点/`;` 多轨）+ 原创 demo；`fm_selftest("fmrender"|"fmplay")`，`fmplay` 把合成流送入现有 `Sys35Audio::bgm_play id=777`。
+- 实测：`--fm-demo` `ok=1 chip=YM2608 frames=370440 peak=9912 rms=2963.4 nonzero=368581 ons=49 clipped=0`；音阶 C4 262/D4 294/E4 330/F4 350/G4 392/A4 440/B4 494/C5 524Hz；3 轨 v127 和弦 peak=23904 clipped=0；Rance4 `--test=fmplay@100 --frames=700`：`audio.bgm_plays=1 bgm_id=777 bgm_frames=423600 peak=9912 limited_blocks=0 clipped_samples=0`；Rance4.1 S3 变体通过。
+- 回归：Rance4 400f `texts=273 cg=186 cg_fail=0 unknown=0 waits=264 peak=11514 limited_blocks=0 cd_plays=7 wav_plays=2`；Rance5D 600f `texts=64 cg=93 unknown=0 peak=32767 preclip_peak=67094 limited_blocks=13 clipped_samples=796`（限幅正常）；4.1 `texts=980 cg=146 peak=15186`；4.2 `texts=653 cg=83 peak=26468`；Y239/GAIJI 自测通过。
+- **如实范围**：未实现 MAKO `AMUS.DAT` 曲目驱动（非 MML）；CN 四作实际 BGM 仍为 MP3/WAV（`play_music/SACT` 未改）；FM 为引擎级 MML 合成+自测/API；MIDI 四作无资产仅记录；iOS 未 Xcode 实编（project.yml 递归 `core/third_party` 会自动编译 ymfm）。未使用任何 GPLv2/makofm 代码。`sys35_6/SUMMARY.md`、`LICENSE_NOTES.md`、`ymfm_unmodified_check.txt`。
+
+**Existing（existing-dev；改 `ps2a_vm.h/.cpp`、`cmvs_engine.h/.cpp`、`vm_save.cpp`、`harness_existing.cpp`，无新增 core 文件）**
+- FD 借字表：复核 ハピメア `kCnSjisMap` 结构（65536 项：62183 未映射 0x003F、2123 identity、**1103 借字池** 码位 0x88a0..0x9482 升序 ↔ 汉字 Unicode 严格升序）；FD `mai.dll` 静态无明文表。新增可配置覆盖：`VG_CN_MAP_FILE` 或 `<root>/mai/cn_sjis_map.bin`（65536×uint16 LE）。人工核对 6 锚点（0x8fe6→边、0x8fec→过、0x906a→钟、0x90b1→闹、0x89d3→响、0x8b54→戏）生成 demo6：FD 1660 帧/169 句样本错字疑似 684/3305 CJK=20.7% → demo6 命中 1.0% CJK；截图「枕边的闹钟响了。」「我慢慢地醒过来。」正确；`derive_fd_cn_map.py scan <FD进程dump>` 可自动导出全表（未取得进程 dump，**全表未进仓库，结果 PARTIAL**）。
+- FD 存档：`state_equal=0` 根因=空占位 `cb[3]{slot0,target=-1,params 0}` 被 restore 按 cmvs-rs unused 丢弃（25B）；`vm_save.cpp` 写入侧规范化后 **FD `state_equal=1/pc_equal=1`**（307,796B，续跑 texts=160）；ハピメア sir0200 `state_equal=1`（texts=129）。
+- CMVS 补丁审计（`existing6/patch_audit.md`）：ハピメア mai/sc151+mai/pic111 PASS；FD 241/71 PARTIAL；**天津罪更正**：Pk/Scripts.pk86+Graphic.pk114+Mosic.pk501 与补丁包 md5 全一致，3600f texts=77 干净中文（此前误记日文原版 → 所达段落 PASS）；青鸟 Longinus.dat 137 条、1500f texts=20 PASS；色恋華仅 EXE 补丁不执行=不适用/PARTIAL。新增 `cmvs_engine::patch_stats()` + harness `patch:` 行。
+- 回归：ハピメア 400f(280/564800)、虜ノ鎖 1900f、虜ノ旋律 80f 一致；FD 6000f distinct=4757 texts=169；E 盘 12 目录一致（ONS 突然 texts=44、ONS 罚抄 3000f texts=50、旧 Artemis texts=460/images=385/failed=0、天津罪 texts=77、青鸟 texts=20、色恋華 STARTUP OK）。
+
+**iOS（ios-dev；改 `ios/README.md`、`AppSettings/GameScreen/LibraryView/SettingsView/VGEmuApp/DiagnosticsView/CoreBridge.h`；新增 `ios/VGEmu/PlayStats.swift`、`ios/VGEmu/AssistBridge.mm`；`project.yml`/`CoreBridge.mm`/`GlyphRaster.*` 无 diff）**
+- Ref1：`未开始` section+filter（按成功启动次数=0；侧栏数量+空态）；`LibrarySort` 新增并默认「最近游玩」（`stats.lastPlayedAt`，旧 `lastPlayedRoot/lastPlayedAt` 兜底）；「最近游玩」分区按同时间戳排序；详情页新增「游玩记录与外置编码状态」行（上次游玩/累计时长/累计游玩/近 30 天/编码辅助状态）；统计页新增累计时长/累计游玩/近 30 天卡片 + 自绘「近 14 天游玩趋势」柱状图（时长分钟/次数切换，无 Swift Charts 依赖）。
+- `PlayStats.swift`：UserDefaults `vgemu.stats.games.v1`；仅 `startGame` 成功后 beginSession；前台 dt 累计，15s 检查点 + stop 落盘；旧 lastPlayed 迁移；删除清理；每游戏保留最近 240 次；强杀最多丢 ~15s。
+- 每游戏辅助通道：`VGApplyGameAssistEnvironment`（启动前 setenv/unsetenv `VGEMU_TEXT_ENCODING` 规范值 / `VGEMU_FONT_FILE` 绝对路径；跟随游戏/失败/stop 清理）与 `VGApplyFontSettingsForRoot`（VGGameSession init 后、startGame 前按 root 应用字形回退）；详情页可选外置字体文件（TTF/OTF/TTC 1B–32MB、魔数校验；只复制到 App `Documents/FontAssist/`，不写游戏目录；清理同步）；日志 `game.assist.apply`（含 envSet）/`game.assist.clear`/`game.assist.set`。
+- 自检：`ios6/static_check.py` PASS（13 Swift+6 ObjC++/h）；`selftest_scanner.py` 正反例通过；`git diff --check -- ios` 与 cr-at-eol exit 0。**如实**：`game_config.cpp` env 读取已落地但引擎未调用 `load_vgemu_config` → env 编码/字体文件通道 = “已设置并记录，待引擎消费（PARTIAL）”；UI 明示“外置辅助，游戏内优先，未接入时仅保留记录”；Windows 无 Xcode 未本地编译/未真机手测（手测清单 `ios6/SUMMARY.md §6`）。集成时已 `git add ios/VGEmu/AssistBridge.mm ios/VGEmu/PlayStats.swift`。
+
+**lead 集成/发布**
+- `core/Makefile`：SRC 追加 `src/sys35_fm.cpp`；`HDR` 加 `$(wildcard third_party/ymfm/*.h)`；`YMFM_CPP := ymfm_opn.cpp ymfm_ssg.cpp ymfm_adpcm.cpp`、`YMFM_OBJ` 加入 OBJ；规则 `$(BUILD)/ymfm/%.o: third_party/ymfm/%.cpp ...`（`-w`）。无其他新源文件（各成员新增仅上述 2 个 `.cpp` 与 ymfm）。
+- 全量私有构建：`make -j8 BUILD=/g/VGEmuTmp/build_lead6 all` → `MAKE_RC=0`（`G:/VGEmuTmp/lead/build_lead6.log`）。`vgtest engines` → **实测 14 个引擎**（advhd/pac/bgi/krkrz/sys4/sys35/siglus/cs2/generic/artemis/tyrano/ons/krkr/cmvs；`REGISTER_ENGINE` 共 14 处——此前文档多处写“15 引擎”为误计，本文件以此更正）。`harness_tjs2_synth` → `PASS synthetic TJS2/krkr host regressions: 41 checks`。`ios6/static_check.py` → `STATIC CHECK: PASS`。
+- probe（`G:/VGEmuTmp/lead/probe_round6.log`，43 行）：献神 `krkr probe=96 start=OK 1920x1080`；甘神 `krkr 96 start=OK 1280x720`；星相町 `krkr 92 start=OK`；エロ本 `start=FAIL unshift on void line=68`；ATRI `start=FAIL startup.tjs line 2 无法识别的表达式`；D:/dgg `bgi 100 start=OK`；献祭 `advhd 100 start=OK`；白刃/红月/伊吕波/RE:D/刹那 `pac 100 start=OK`；在月/終のステラ/SSR/罚抄_PLUS `siglus start=OK`；Rance4/5D/4.1/4.2 `sys35 start=OK`；Rance01/02/03/06/07/08/09/10 `sys4 start=OK`；虜ノ旋律/虜ノ鎖 `artemis 75 start=OK`（advhd 未抢占）；ハピメア/FD `cmvs 100 start=OK`；E 盘 ONS 突然 78 / PC 世界末日 artemis 75 / Ty 世界末日 artemis 95 / 何度目 krkrz 99 / 天津罪 cmvs 100 / 突然 cs2 99 / 色恋華 cmvs 85 / 青鸟 cmvs 100 均 `start=OK`；ONS 罚抄 25s timeout 属已知（启动约 26s，需 ≥60s）。
+- Git：代码 commit `827ca5e`（`feat(round6): ...`，已 push；push 用去代理 + `GIT_ASKPASS=/g/VGEmuTmp/lead/askpass.sh`）；docs 提交见 §3 补记。
+- Codemagic `ios-unsigned`：build **`6b279f9664c603a21ce05563`**（commit `827ca5e`）全部 8 个 buildActions success；IPA `VGEmu-unsigned.ipa` **3,482,516 B**，md5 **`a1dc6cc0a12d7afd3893a7af9c4fe730`**（sha256 `94329cf6d8d403436329a7bd00f9cfa53d170253a0dfb91624374f71a42e71e0`）。静态审计：`zip testzip()` None/21 entries；`Payload/VGEmu.app/VGEmu` **9,969,648 B**（含新符号 `vgemu.stats.games.v1`、`game.assist.apply`、`game.assist.clear`、`VGApplyGameAssistEnvironment`、`VGApplyFontSettingsForRoot`）；`Frameworks/PLzmaSDK-Dynamic.framework/PLzmaSDK-Dynamic` 1,080,048 B + Info.plist 内嵌；@rpath 仅 `@rpath/PLzmaSDK-Dynamic.framework/PLzmaSDK-Dynamic`；Info.plist `com.vgemu.app / VGEmu / 0.1.0 / MinimumOSVersion 16.0 / CFBundleDevelopmentRegion zh-Hans / CFBundleLocalizations [zh-Hans]`。
+- 桌面替换：旧 r5 IPA（3,337,147 B，md5 73cba783…）备份 `G:/VGEmuTmp/lead/backup/VGEmu-unsigned.old-r5-20261220-1740.ipa`；`C:\Users\我叫对不起你\Desktop\VGEmu-unsigned.ipa` 已替换（3,482,516 B，md5 `a1dc6cc0a12d7afd3893a7af9c4fe730`；副本 `G:/VGEmuTmp/lead/VGEmu-unsigned.r6.ipa`/`VGEmu-unsigned.new.ipa`）。真机手测（新 UI/统计/每游戏辅助/分享）待用户。
+
+### 2. 补丁完整性门槛（第六轮，如实）
+
+| 游戏 | 结论 | 说明 |
+|---|---|---|
+| D:/在月之彼岸邂逅 | PARTIAL（正文/选择支/标题中文字体生效） | EVB 191 条全读；1300f texts=1298 choices=1 result=OK；OVK koe=471 mixed_voice_samples=914,976；NWA #89 18 次；**189 个 g01 仍仅自测（运行期未消费，根因 `_00_mess` 聊天浮层未执行）**；OMV mode1 alpha 修正 |
+| D:/SiglusEngine（月彼 SSR） | PARTIAL/失败 | `月彼SSR汉化补丁.exe` 为 Enigma Protector 壳，不脱壳不绕过；日文原版 texts=299 |
+| D:/終のステラ / E:罚抄_PLUS | 维持第四/五轮（終のステラ PARTIAL；罚抄_PLUS PASS 数据层） | 終のステラ 400f texts=400 movies=3 koe=127 nwa=43；罚抄 lines_shown=72 不退化 |
+| D:/【PC】献给神明般的你EX | PARTIAL（**中文标题达成**） | EVB 459 接入 krkr；4850f exited=0 distinct=295 audio_nonzero=4,902,810，真实中文标题（gd13_f4849.png）；START 后 `BGV.idList on void`（MessageFrame.tjs:1805）未到正文；303 个中文 .ks 补丁数据层在 EVB 中 |
+| D:/甘神様の恋祭 | PARTIAL（**中文标题达成**） | chs.xp3 优先；5200f distinct=129 中文标题（ama3_f5199.png）；AttentionVoice Ogg 序列已解码；未点击验正文 |
+| D:/星相町観光科 | PARTIAL | 180f distinct=2 达 IPPA 首屏（star0_f0179.png）；Timer `DefaultAction on void:1165` 仍在，未到标题 |
+| D:/エロ本 | PARTIAL（FAIL） | 仍 `unshift on void:68`（GenericFlip.tjs:68）；未解 |
+| D:/ATRI | FAIL | `startup.tjs line 2: 无法识别的表达式`（本轮未动） |
+| D:/dgg（BGI） | PARTIAL+（正文多章/存档/字体达成） | **19/19 章 1401/1401 条官方中文**；OTF（Noto CJK）经 GDI 真实使用；自研 BGISAVE 磁盘存档往返；86/86 ._bp/388 selector；`title._bp` 未端到端（仍适配器）；**外置补丁不适用**；内置 *_._bsi 5/5 |
+| D:/献祭/Nightmare×Sisters（ADVHD） | PARTIAL（**中文正文达成**） | `.lng` 45/45（5705 条 XOR 0xE4 UTF-16LE）；PTF 解出 Noto Sans CJK SC OTF 16.4MB；1700f `messages_shown=41` 中文上屏；45 场景 sweep 442 句全中文；zh-CN 5/5 覆盖 3；缺口 Lua 5.3 宿主/原生 CCST 存档/视频 |
+| D:/白刃闪耀的恋之旋律（PAC） | PARTIAL+（`--vm-scene 91`） | loose TEXT 30,648（gbk 30,619/cp932 29/failed 0）；真实脚本 VM 18,012 步 74 条中文对白 + 渲染帧；loose 287/287、patch.pac overrides=30；原生标题状态机/音频/存档未做 |
+| D:/红月摇曳的恋之星火（PAC） | PARTIAL | loose 368/368；译文仍自定义字码（CHS.TBL 未消费）；probe=100 |
+| D:/伊吕波 / RE:D / 刹那（PAC） | PARTIAL | TEXT 原版 CP932 可解；伊吕波 47/47 数据层；RE:D/刹那二进制注入补丁不支持；未达正文 |
+| D:/虜ノ旋律 / 虜ノ鎖 | 数据层 PASS（回归一致） | 虜ノ旋律 11391 生效（276/276）；虜ノ鎖 11230 生效（734/734）；artemis 探针胜出 |
+| D:/Rance4 / 5D / 4.1 / 4.2（System35） | PASS 数据层 + FM 合成自测 | 四作回归（Rance4 texts=273 cg=186；5D texts=64 cg=93；4.1 texts=980；4.2 texts=653）；`--fm-demo`/`--test=fmplay` 发声 clipped=0；**FM 未接入 SACT 实际曲目（CN 四作 BGM 仍 MP3/WAV）；MIDI 无资产不适用** |
+| D:/Rance01/02/03/06/07/08/09/10（System4） | PARTIAL | R07 标题+**正文剧情**（4700f 25.9M insns missing=0）；R02/R06 不退化；R10 真实逻辑运行（600f 1.38M insns 栈下溢 0）但**仍黑屏**（缺 35 类 HLL/PartsEngine 804/MainEXFile）；R01/03/08/09 仍黑屏；补丁覆盖见 `sys4_6/SUMMARY.md §3` |
+| D:/ハピメア / FD（CMVS） | ハピメア PASS 数据层；FD PARTIAL | ハピメア state_equal=1（sir0200 texts=129）；FD 存档 **state_equal=1**（307,796B 续跑 texts=160）；FD 借字表 demo6 6 锚点（抽样错字 20.7%→1.0%），全表未导出；FD 6000f texts=169 |
+| D:/天津罪 / 青鸟 / 色恋華（CMVS） | 天津罪/青鸟所达段落 PASS；色恋華不适用/PARTIAL | 天津罪更正：Pk/Scripts+Graphic+Mosic 与补丁包 md5 全一致，3600f texts=77 干净中文；青鸟 Longinus.dat 137 条 1500f texts=20；色恋華仅 EXE 注入补丁未执行 |
+| E:/【ONS】罚抄 | PASS（可运行） | 3000f texts=50 中文、视频/音频正常（回归一致） |
+| E:/其他游戏 | 按第四/五轮 | 突然/天津罪/青鸟/色恋華/旧 Artemis PC/Ty/何度目か等回归一致（probe log） |
+
+### 3. 验证与发布（2026-12-20）
+
+- 独立验收：see §3.1（verifier，`G:/VGEmuTmp/verify6/report.md`）。
+- 发布：代码 `827ca5e`；Codemagic `6b279f9664c603a21ce05563`；IPA 3,482,516 B md5 `a1dc6cc0a12d7afd3893a7af9c4fe730`；桌面已替换（旧 r5 备份见上）。真机手测待用户。
+- 合规：ymfm 上游 BSD-3 原样入库并保留 LICENSE；`nwa_decoder.c` 端口 MIT 已署名；未拷贝 GPL/AGPL/MPL 源码；无新增解密/壳/保护绕过；未执行游戏 EXE/DLL 或注入补丁。
+- 团队：复用 `vgemu-squad5`（verifier 无法退出，TeamCreate 阻塞；本轮结束后仍待用户手动结束 verifier 后 `TeamDelete`）；成员报告与 verifier 独立复核见 §3.1。
+
+### 3.1 独立验收补记（verifier，`G:/VGEmuTmp/verify6/report.md`）
+
+- 私有全新构建：`make -j8 BUILD=/g/VGEmuTmp/build_verify6 all`（HEAD `827ca5e`）RC=0；`vgtest engines` 实测 **14 个**（更正此前文档“15”的误计）；`harness_tjs2_synth` **41 checks** PASS。
+- 关键抽验（verifier 报告摘要）：ADVHD 献祭 1700f `messages_shown=41` 全部中文；BGI dgg `riptrip_01` 265 条中文；Siglus 在月 1300f `tsuki_final_cn texts=1298`；PAC 白刃 `--vm-scene 91 text_calls=74`；krkr 甘神/献神/エロ本中文标题 OK、星相町首屏 OK；System4 Rance7 `--pace 4700f` OK；System35 ymfm/FM 回归 OK；existing E 盘 ONS 罚抄 3000f texts=50、CMVS FD 存档 `state_equal=1`。
+- IPA 静态复核：`G:/VGEmuTmp/lead/VGEmu-unsigned.r6.ipa` 3,482,516 B md5 `a1dc6cc0a12d7afd3893a7af9c4fe730`；`Frameworks/PLzmaSDK-Dynamic.framework` 内嵌（1,080,048 B）；`@rpath` 仅指向 `PLzmaSDK-Dynamic`；Info.plist `com.vgemu.app / 0.1.0 / MinimumOSVersion 16.0 / zh-Hans`；新符号 `vgemu.stats.games.v1`、`game.assist.apply`、`VGApplyGameAssistEnvironment` 等。
+- 补丁门槛：PASS（启动/帧数/基础文字/选择支/存档/EVB 解析/严格编码/ADVHD 45/45 中文正文/BGI riptrip_01/Siglus 在月 1300f 等）；PARTIAL（ADVHD Lua 5.3 宿主与原生存档未复刻、OMV 音轨/滤镜、CMVS FD 借字表错字上界、SSR 保护壳等）；整体 **PARTIAL**（verifier 报告沿用基线口径写“中文生效率约 45%，未达标题→正文对白完整画面门槛”，本轮逐游戏实际进度以上表为准）。
+- 合规：无 GPL/AGPL/MPL 源码拷贝；`core/third_party/ymfm` 为 BSD-3 上游原样（LICENSE 在）；未新增解密/保护绕过。
+- 结论：**部分通过**；成员报告未发现重大不符（PARTIAL 项未夸大）。说明：verifier 报告为摘要级（未逐项附原始输出），并与上轮模板有少量沿用措辞（如结论“星相町已修复”）；本轮星相町实测为 IPPA 首屏（Timer `DefaultAction:1165` 仍在）；关键数字与 lead `G:/VGEmuTmp/lead/build_lead6.log`、`probe_round6.log` 及成员证据目录可复现。
+- 发布与同步：代码 `827ca5e`；Codemagic `6b279f9664c603a21ce05563`；桌面 IPA 已替换；docs-only 提交见 git log（§82 本文件 + `变更说明-2026-12-20-第六轮.md`）。
