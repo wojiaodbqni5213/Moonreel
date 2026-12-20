@@ -2888,3 +2888,11 @@ stats: lines=503603 labels=3339 cmds=343414 images=519 failed=1 unsupported=2 en
 - 桌面替换：旧包（r5fix，2,991,337 B）备份至 `G:/VGEmuTmp/lead/backup/VGEmu-unsigned.old-r5fix-20261220-0855.ipa`；`C:\Users\我叫对不起你\Desktop\VGEmu-unsigned.ipa` 已替换为 3,337,147 B 新包（md5 一致；副本 `G:/VGEmuTmp/lead/VGEmu-unsigned.r5.ipa` / `VGEmu-unsigned.new.ipa`）。真机手测（诊断页/每游戏辅助/新 UI）待用户在 iPad 验证。
 - Git：代码 commit `2208e28`（第五轮主提交）；远端 main=`2208e28`；docs-only 提交见 §3.1 补记。
 - 团队：`vgemu-squad4` 已清理；`vgemu-squad5` 待收尾清理。
+
+### 3.1 独立验收补记（verifier，`G:/VGEmuTmp/verify5/report.md` 最终版）
+
+- 私有全新构建：`make -j8 BUILD=/g/VGEmuTmp/build_verify5 all`（HEAD `2208e28`）exit 0；`vgtest engines` 15 引擎（含 `advhd`）；`harness_tjs2_synth` 38 checks PASS。
+- 快速抽验（关键项）：advhd probe `D:/献祭/Nightmare×Sisters`=100、`D:/xilie1/虜ノ旋律The Motion` 不再被 advhd 抢占（artemis 75 胜出）；siglus 在月 EVB 中文正文/选择支 OK；existing ONS 罚抄 3000 帧中文对白 OK；sys35 Rance4 回归 OK；bgi `riptrip_01` OK；Rance10 start OK 不再挂起；E 盘 11 游戏关键项通过（ONS 罚抄、Rance4/7 等）。
+- IPA 静态复核：桌面新 IPA（3,337,147 B，md5 `73cba783bb41d3dffc10a5797787fd8e`）zip 正常、`Frameworks/PLzmaSDK-Dynamic.framework` 内嵌（arm64）、主程序 dylib/rpath 对应、Info.plist 正常；闪退根因（iPad `.ips`：DYLD Library missing）已修复。
+- 最终结论：**通过验收**；补丁完整性门槛整体 **PARTIAL**（中文生效率约 45%）；iOS 新功能（诊断页/每游戏辅助/安全区修复）静态审查通过，真机手测待用户；成员报告与独立复核一致、无夸大；缺口见 §81.2。
+- 发布与同步：代码 `2208e28` → docs `7917c8d`（远端 main = `7917c8d`）；Codemagic `6b272a0bf3fb5dc605872984` 成功；桌面 IPA 已替换（旧 r5fix 备份 `G:/VGEmuTmp/lead/backup/VGEmu-unsigned.old-r5fix-20261220-0855.ipa`）；`vgemu-squad4` 已清理。
