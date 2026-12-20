@@ -25,6 +25,7 @@ struct LibraryItem: Identifiable, Hashable {
         case "artemis": return "Artemis Engine"
         case "bgi": return "BGI / Ethornell"
         case "pac": return "CRYSTALiA PAC"
+        case "advhd": return "WillPlus / AdvHD"
         case "": return "未识别引擎"
         default: return engine.uppercased()
         }
@@ -45,6 +46,7 @@ struct LibraryItem: Identifiable, Hashable {
         case "artemis": return Color(red: 0.80, green: 0.38, blue: 0.66)
         case "bgi": return Color(red: 0.36, green: 0.62, blue: 0.70)
         case "pac": return Color(red: 0.90, green: 0.52, blue: 0.30)
+        case "advhd": return Color(red: 0.45, green: 0.66, blue: 0.42)
         default: return Color(red: 0.55, green: 0.55, blue: 0.60)
         }
     }
@@ -77,36 +79,90 @@ struct PatchEntry: Identifiable, Hashable {
 
 struct PatchInventory: Hashable {
     let entries: [PatchEntry]
+    let truncated: Bool
+
+    init(entries: [PatchEntry], truncated: Bool = false) {
+        self.entries = entries
+        self.truncated = truncated
+    }
 
     var chineseCount: Int { entries.filter { $0.kind == "汉化补丁" }.count }
-    var originalCount: Int { entries.filter { $0.kind == "原版资源" }.count }
+    var fontCount: Int { entries.filter { $0.kind == "字体补丁" }.count }
+    var fixCount: Int { entries.filter { $0.kind == "修正补丁" }.count }
+    var updateCount: Int { entries.filter { $0.kind == "升级补丁" }.count }
     var overlayCount: Int { entries.filter { $0.kind == "覆盖文件" }.count }
+    var originalCount: Int { entries.filter { $0.kind == "原版资源" }.count }
+    var hasChinesePatch: Bool { chineseCount > 0 }
+
+    /// 分类统计（只列出数量大于 0 的类型）
+    var breakdown: String {
+        var parts: [String] = []
+        if chineseCount > 0 { parts.append("汉化 " + String(chineseCount)) }
+        if fontCount > 0 { parts.append("字体 " + String(fontCount)) }
+        if fixCount > 0 { parts.append("修正 " + String(fixCount)) }
+        if updateCount > 0 { parts.append("升级 " + String(updateCount)) }
+        if overlayCount > 0 { parts.append("覆盖 " + String(overlayCount)) }
+        return parts.joined(separator: " · ")
+    }
+
     var summary: String {
         if entries.isEmpty { return "未发现外置补丁，按原版资源启动" }
-        return "发现 \(entries.count) 个补丁/覆盖文件 · 汉化 \(chineseCount) · 覆盖 \(overlayCount)"
+        var text = "发现 " + String(entries.count) + " 个补丁/覆盖文件"
+        if truncated { text += "（已达扫描上限，仅列出前 " + String(entries.count) + " 个）" }
+        if !breakdown.isEmpty { text += " · " + breakdown }
+        return text
     }
 
     var detail: String {
         if entries.isEmpty { return "未发现汉化、字体、修正或升级补丁。游戏内补丁选项仍由游戏自己管理。" }
-        return "启动时由引擎按目录优先级读取；此处只显示文件状态，不替换或覆盖游戏内补丁设置。"
+        var text = "启动时由引擎按目录优先级读取；此处只显示已发现的文件，不代表已加载或已生效，实际挂载以引擎与 VGLog 为准。"
+        if truncated { text += " 当前只列出前 " + String(entries.count) + " 个匹配文件，其余未列入。" }
+        return text
+    }
+
+    private static func priority(for kind: String) -> Int {
+        switch kind {
+        case "汉化补丁": return 300
+        case "字体补丁": return 280
+        case "修正补丁": return 260
+        case "升级补丁": return 240
+        case "覆盖文件": return 200
+        default: return 100
+        }
     }
 
     static func scan(root: String) -> PatchInventory {
         let fm = FileManager.default
-        guard let e = fm.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
+        let rootURL = URL(fileURLWithPath: root)
+        guard let e = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
             return PatchInventory(entries: [])
         }
         let patchExtensions = Set(["evb", "chs", "xdelta", "ips", "patch"])
+        let maxEntries = 96
         var result: [PatchEntry] = []
+        var truncated = false
         for case let url as URL in e {
-            if result.count >= 96 { break }
+            // 只统计文件（目录名含 patch/font 等不应计入）
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+            guard values?.isRegularFile == true else { continue }
             let name = url.lastPathComponent
             let lower = name.lowercased()
             let ext = url.pathExtension.lowercased()
             let namedOverlay = lower.hasPrefix("patch") || lower.hasPrefix("root.pfs.") || lower.hasPrefix("chs.") || lower.contains(".chs.") || lower.contains("汉化") || lower.contains("translation") || lower.contains("chinese")
             let namedPatch = lower.contains("patch") || lower.contains("font") || lower.contains("字库") || lower.contains("字体") || lower.contains("修正") || lower.contains("hotfix") || lower.contains("update") || lower.contains("升级")
             guard patchExtensions.contains(ext) || namedOverlay || namedPatch else { continue }
-            let relative = url.path.replacingOccurrences(of: root, with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+            if result.count >= maxEntries {
+                truncated = true
+                break
+            }
+            let fullPath = url.path
+            let rootPath = rootURL.path
+            let relative: String
+            if fullPath.hasPrefix(rootPath) {
+                relative = String(fullPath.dropFirst(rootPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+            } else {
+                relative = name
+            }
             let kind: String
             if lower.contains("chs") || lower.contains("cn") || lower.contains("汉化") || lower.contains("translation") || lower.contains("chinese") {
                 kind = "汉化补丁"
@@ -119,11 +175,15 @@ struct PatchInventory: Hashable {
             } else {
                 kind = "覆盖文件"
             }
-            result.append(PatchEntry(id: relative, name: name, kind: kind, path: relative, priority: 0))
+            result.append(PatchEntry(id: relative, name: name, kind: kind, path: relative, priority: priority(for: kind)))
         }
-        return PatchInventory(entries: result.sorted { lhs, rhs in
-            lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        })
+        let sorted = result.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+            let order = lhs.name.localizedStandardCompare(rhs.name)
+            if order != .orderedSame { return order == .orderedAscending }
+            return lhs.path < rhs.path
+        }
+        return PatchInventory(entries: sorted, truncated: truncated)
     }
 }
 
@@ -271,12 +331,13 @@ final class LibraryModel: ObservableObject {
         }
         games = out
         covers = cov
-        patchInfo = Dictionary(uniqueKeysWithValues: out.map { ($0.root, PatchInventory.scan(root: $0.root)) })
+        patchInfo = Dictionary(out.map { ($0.root, PatchInventory.scan(root: $0.root)) }, uniquingKeysWith: { _, latest in latest })
         for game in out {
             let audit = patchInfo[game.root] ?? PatchInventory(entries: [])
             let names = audit.entries.prefix(24).map { "\($0.kind):\($0.path)@\($0.priority)" }.joined(separator: ",")
             let namesText = names.isEmpty ? "none" : names
-            VGLog.write("patch-scan title=\(game.title) root=\(game.root) total=\(audit.entries.count) files=\(namesText)")
+            let truncatedText = audit.truncated ? "yes" : "no"
+            VGLog.write("patch-scan title=\(game.title) root=\(game.root) total=\(audit.entries.count) truncated=\(truncatedText) files=\(namesText)")
         }
     }
 
@@ -292,9 +353,31 @@ final class LibraryModel: ObservableObject {
     }
 
     func deleteGame(_ game: LibraryItem) {
-        let dir = libraryRoot + "/" + game.title
-        try? FileManager.default.removeItem(atPath: dir)
-        CoverStore.shared.remove(game.root)
+        let fm = FileManager.default
+        // 只用扫描返回的真实目录，不用 title 拼路径（重名目录会带 _2 后缀，title 也可能与目录名不同）
+        let rootURL = URL(fileURLWithPath: game.root).standardizedFileURL
+        let libraryURL = URL(fileURLWithPath: libraryRoot).standardizedFileURL
+        let libraryPrefix = libraryURL.path.hasSuffix("/") ? libraryURL.path : libraryURL.path + "/"
+        var deleted = false
+        if rootURL.path.hasPrefix(libraryPrefix) {
+            do {
+                try fm.removeItem(at: rootURL)
+                deleted = true
+                VGLog.write("library.delete title=\(game.title) root=\(game.root)")
+            } catch {
+                let mapped = ChineseError.map(error)
+                status = "删除失败：" + mapped
+                VGLog.write("library.delete.fail title=\(game.title) root=\(game.root) reason=\(mapped)")
+            }
+        } else {
+            status = "删除失败：游戏目录不在库目录内"
+            VGLog.write("library.delete.skip title=\(game.title) root=\(game.root) reason=outside-library")
+        }
+        if deleted {
+            CoverStore.shared.remove(game.root)
+            GameLaunchMode.clearOverride(for: game.root)
+            VGSettings.forget(root: game.root)
+        }
         reload()
     }
 
@@ -858,8 +941,8 @@ private struct WarmGameCard: View {
                     Label("继续", systemImage: "play.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
                         .background(Color(red: 0.74, green: 0.34, blue: 0.25), in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -882,97 +965,53 @@ private struct GameDetailView: View {
     let onPickFile: () -> Void
     let onDelete: () -> Void
 
+    @State private var encodingAssist: VGTextEncodingAssist
+    @State private var fontAssist: VGFontAssist
+    @State private var showAllPatches = false
+
+    init(game: LibraryItem, cover: UIImage?, patch: PatchInventory, useCn: Bool, favorite: Bool,
+         onLaunch: @escaping () -> Void, onToggleFavorite: @escaping () -> Void,
+         onToggleMode: @escaping (Bool) -> Void, onPickCover: @escaping () -> Void,
+         onPickFile: @escaping () -> Void, onDelete: @escaping () -> Void) {
+        self.game = game
+        self.cover = cover
+        self.patch = patch
+        self.useCn = useCn
+        self.favorite = favorite
+        self.onLaunch = onLaunch
+        self.onToggleFavorite = onToggleFavorite
+        self.onToggleMode = onToggleMode
+        self.onPickCover = onPickCover
+        self.onPickFile = onPickFile
+        self.onDelete = onDelete
+        _encodingAssist = State(initialValue: VGPerGameAssist.encoding(for: game.root))
+        _fontAssist = State(initialValue: VGPerGameAssist.font(for: game.root))
+    }
+
+    private var fontAssistDetail: String {
+        if fontAssist == .followGlobal {
+            let globalName = VGSettings.fontPreset.title
+            return "参考全局外置字体方案（当前：" + globalName + "）；游戏内显式字体仍优先，当前仅记录偏好。"
+        }
+        return fontAssist.detail
+    }
+
+    private func logAssistChange() {
+        let enc = encodingAssist.logName
+        let fnt = fontAssist.logName
+        VGLog.write("game.assist.set title=\(game.title) root=\(game.root) encoding=\(enc) font=\(fnt) mode=assist-only")
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    HStack(alignment: .top, spacing: 16) {
-                        Group {
-                            if let cover { Image(uiImage: cover).resizable().scaledToFill() }
-                            else { LinearGradient(colors: [game.engineTint, game.engineTint.opacity(0.45)], startPoint: .topLeading, endPoint: .bottomTrailing) }
-                        }
-                        .frame(width: 120, height: 160)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(game.title).font(.title2.weight(.bold)).foregroundStyle(Color(red: 0.26, green: 0.16, blue: 0.12))
-                            Label(game.engineName, systemImage: "cpu").font(.subheadline).foregroundStyle(.secondary)
-                            Text(patch.summary).font(.caption).foregroundStyle(.secondary)
-                            Button(action: onLaunch) {
-                                Label("继续游戏", systemImage: "play.fill")
-                                    .font(.headline)
-                                    .foregroundStyle(.white)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
-                                    .background(Color(red: 0.74, green: 0.34, blue: 0.25), in: RoundedRectangle(cornerRadius: 12))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    HStack(spacing: 10) {
-                        Button(action: onToggleFavorite) {
-                            Label(favorite ? "已收藏" : "收藏", systemImage: favorite ? "star.fill" : "star")
-                                .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                .background(Color(red: 0.98, green: 0.91, blue: 0.83), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                        Button(action: onPickCover) {
-                            Label("相册封面", systemImage: "photo")
-                                .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                .background(Color(red: 0.98, green: 0.91, blue: 0.83), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                        Button(action: onPickFile) {
-                            Label("文件封面", systemImage: "folder")
-                                .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                .background(Color(red: 0.98, green: 0.91, blue: 0.83), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color(red: 0.52, green: 0.25, blue: 0.18))
-                    GroupBox("启动模式") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Picker("启动模式", selection: Binding(get: { useCn }, set: onToggleMode)) {
-                                Text("汉化补丁").tag(true)
-                                Text("原版资源").tag(false)
-                            }
-                            .pickerStyle(.segmented)
-                            Text("外置模式只选择启动时使用的资源；游戏内补丁、脚本与画面设置仍由游戏自己处理。")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    GroupBox("补丁状态") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(patch.detail).font(.caption).foregroundStyle(.secondary)
-                            if patch.entries.isEmpty {
-                                Label("未检测到外置补丁", systemImage: "checkmark.circle")
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                ForEach(patch.entries.prefix(12)) { item in
-                                    HStack(spacing: 8) {
-                                        Image(systemName: item.icon).foregroundStyle(Color(red: 0.70, green: 0.33, blue: 0.24))
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.name).font(.subheadline).lineLimit(1)
-                                            Text("\(item.kind) · 优先级 \(item.priority) · 已发现")
-                                                .font(.caption2).foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                                    }
-                                }
-                                if patch.entries.count > 12 {
-                                    Text("另有 \(patch.entries.count - 12) 个补丁文件，启动时按同样优先级处理。")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-                    Text("补丁说明：汉化、字体、修正、升级与容器覆盖文件会显示在这里。游戏启动仍由核心引擎决定挂载顺序，外置设置不会替换游戏内补丁选项。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Button(role: .destructive, action: onDelete) {
-                        Label("从库中删除游戏", systemImage: "trash")
-                            .frame(maxWidth: .infinity).padding(.vertical, 11)
-                            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("从库中删除游戏")
+                    headerBlock
+                    quickActionsRow
+                    launchModeBox
+                    patchStatusBox
+                    assistBox
+                    bottomBlock
                 }
                 .padding(20)
             }
@@ -980,18 +1019,211 @@ private struct GameDetailView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
     }
+
+    private var headerBlock: some View {
+        HStack(alignment: .top, spacing: 16) {
+            Group {
+                if let cover { Image(uiImage: cover).resizable().scaledToFill() }
+                else { LinearGradient(colors: [game.engineTint, game.engineTint.opacity(0.45)], startPoint: .topLeading, endPoint: .bottomTrailing) }
+            }
+            .frame(width: 120, height: 160)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            VStack(alignment: .leading, spacing: 8) {
+                Text(game.title).font(.title2.weight(.bold)).foregroundStyle(Color(red: 0.26, green: 0.16, blue: 0.12))
+                Label(game.engineName, systemImage: "cpu").font(.subheadline).foregroundStyle(.secondary)
+                Text(patch.summary).font(.caption).foregroundStyle(.secondary)
+                Button(action: onLaunch) {
+                    Label("继续游戏", systemImage: "play.fill")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .padding(.vertical, 8)
+                        .background(Color(red: 0.74, green: 0.34, blue: 0.25), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("继续游戏")
+            }
+        }
+    }
+
+    private var quickActionsRow: some View {
+        HStack(spacing: 10) {
+            Button(action: onToggleFavorite) {
+                Label(favorite ? "已收藏" : "收藏", systemImage: favorite ? "star.fill" : "star")
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Color(red: 0.98, green: 0.91, blue: 0.83), in: RoundedRectangle(cornerRadius: 10))
+            }
+            Button(action: onPickCover) {
+                Label("相册封面", systemImage: "photo")
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Color(red: 0.98, green: 0.91, blue: 0.83), in: RoundedRectangle(cornerRadius: 10))
+            }
+            Button(action: onPickFile) {
+                Label("文件封面", systemImage: "folder")
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Color(red: 0.98, green: 0.91, blue: 0.83), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color(red: 0.52, green: 0.25, blue: 0.18))
+    }
+
+    private var launchModeBox: some View {
+        GroupBox("启动模式") {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("启动模式", selection: Binding(get: { useCn }, set: onToggleMode)) {
+                    Text("汉化补丁").tag(true)
+                    Text("原版资源").tag(false)
+                }
+                .pickerStyle(.segmented)
+                Text("外置模式只选择启动时使用的资源；游戏内补丁、脚本与画面设置仍由游戏自己处理。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var shownEntries: [PatchEntry] {
+        showAllPatches ? patch.entries : Array(patch.entries.prefix(12))
+    }
+
+    private var patchStatusBox: some View {
+        GroupBox("补丁状态") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(patch.summary)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.42, green: 0.21, blue: 0.15))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(patch.detail).font(.caption).foregroundStyle(.secondary)
+                if patch.entries.isEmpty {
+                    Label("未检测到外置补丁", systemImage: "checkmark.circle")
+                        .foregroundStyle(.secondary)
+                } else {
+                    patchEntriesList
+                }
+            }
+        }
+    }
+
+    private var patchEntriesList: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(shownEntries) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: item.icon).foregroundStyle(Color(red: 0.70, green: 0.33, blue: 0.24))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.name).font(.subheadline).lineLimit(1)
+                        Text(item.kind + " · 优先级 " + String(item.priority) + " · 已发现（以引擎日志为准）")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                }
+                .frame(minHeight: 36)
+            }
+            if patch.entries.count > 12 {
+                Button {
+                    showAllPatches.toggle()
+                } label: {
+                    Text(showAllPatches ? "收起补丁列表" : "查看全部 " + String(patch.entries.count) + " 个补丁文件")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color(red: 0.98, green: 0.91, blue: 0.83), in: RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color(red: 0.52, green: 0.25, blue: 0.18))
+                .accessibilityLabel(showAllPatches ? "收起补丁列表" : "查看全部补丁文件")
+            }
+        }
+    }
+
+    private var assistBox: some View {
+        GroupBox("每游戏外置辅助") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill").foregroundStyle(.orange)
+                    Text("外置辅助，游戏内优先；当前仅记录偏好，不修改游戏文件。")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.42, green: 0.21, blue: 0.15))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Picker("文本编码辅助", selection: $encodingAssist) {
+                    ForEach(VGTextEncodingAssist.allCases) { item in
+                        Text(item.title).tag(item)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(minHeight: 44)
+                .accessibilityLabel("每游戏文本编码外置辅助")
+                Text(encodingAssist.detail)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider()
+                Picker("字体辅助", selection: $fontAssist) {
+                    ForEach(VGFontAssist.allCases) { item in
+                        Text(item.title).tag(item)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(minHeight: 44)
+                .accessibilityLabel("每游戏字体外置辅助")
+                Text(fontAssistDetail)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("选择保存在本机 UserDefaults 并写入诊断日志（game.assist.set），供后续核心接入；默认全部跟随游戏，不会覆盖游戏内编码或字体设置。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onChange(of: encodingAssist) { _ in
+            VGPerGameAssist.setEncoding(encodingAssist, for: game.root)
+            logAssistChange()
+        }
+        .onChange(of: fontAssist) { _ in
+            VGPerGameAssist.setFont(fontAssist, for: game.root)
+            logAssistChange()
+        }
+    }
+
+    private var bottomBlock: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("补丁说明：汉化、字体、修正、升级与容器覆盖文件会显示在这里，仅表示已发现；是否加载与生效由核心引擎决定（可对照诊断日志）。EVB 等容器补丁同样以引擎实际解包结果为准，外置设置不会替换游戏内补丁选项。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button(role: .destructive, action: onDelete) {
+                Label("从库中删除游戏", systemImage: "trash")
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .padding(.vertical, 8)
+                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("从库中删除游戏")
+        }
+    }
+}
+
+/// 详情页 sheet 关闭后要接着执行的动作（避免在详情 sheet 仍呈现时再弹全屏/相册/文件选择器）
+private enum LibraryDetailFollowUp {
+    case launch(LibraryItem)
+    case delete(LibraryItem)
+    case photo(LibraryItem)
+    case file(LibraryItem)
 }
 
 struct LibraryView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var model = LibraryModel()
     @State private var section: LibrarySection = .all
     @State private var filter: LibraryFilter = .all
     @State private var sort: LibrarySort = .recent
     @State private var query = ""
     @State private var selectedGame: LibraryItem?
+    @State private var pendingDetailAction: LibraryDetailFollowUp?
     @State private var activeGame: ActiveGame?
     @State private var showImporter = false
     @State private var showSettings = false
+    @State private var showDiagnostics = false
     @State private var coverTarget: LibraryItem?
     @State private var photoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
@@ -1013,20 +1245,28 @@ struct LibraryView: View {
         switch section {
         case .all: break
         case .recent:
-            if let last = VGSettings.lastPlayedRoot, let item = result.first(where: { $0.root == last }) { result = [item] }
-            else { result = Array(result.prefix(6)) }
+            // 真正按最近游玩记录排序；没有记录时保持为空（不再拿前 6 个游戏冒充最近游玩）
+            var ordered: [LibraryItem] = []
+            for root in VGSettings.recentPlayedRoots {
+                if let item = result.first(where: { $0.root == root }) { ordered.append(item) }
+            }
+            if ordered.isEmpty, let last = VGSettings.lastPlayedRoot, let item = result.first(where: { $0.root == last }) {
+                ordered = [item]
+            }
+            result = ordered
         case .favorites: result = result.filter { VGSettings.isFavorite($0.root) }
         case .statistics: result = []
         }
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            result = result.filter { $0.title.localizedCaseInsensitiveContains(query) || $0.engineName.localizedCaseInsensitiveContains(query) }
+        if !trimmedQuery.isEmpty {
+            result = result.filter { $0.title.localizedCaseInsensitiveContains(trimmedQuery) || $0.engineName.localizedCaseInsensitiveContains(trimmedQuery) }
         }
         result = result.filter { game in
             let patch = model.patchInfo[game.root] ?? PatchInventory(entries: [])
             switch filter {
             case .all: return true
-            case .translated: return GameLaunchMode.useCn(for: game.root)
-            case .original: return !GameLaunchMode.useCn(for: game.root)
+            // 筛选按“已发现的补丁文件”判断，与实际启动模式解耦
+            case .translated: return patch.hasChinesePatch
+            case .original: return !patch.hasChinesePatch
             case .patched: return !patch.entries.isEmpty
             }
         }
@@ -1038,31 +1278,95 @@ struct LibraryView: View {
         return result
     }
 
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isRecentEmptyState: Bool {
+        section == .recent && trimmedQuery.isEmpty && filter == .all && visibleGames.isEmpty
+    }
+
     private var lastPlayedGame: LibraryItem? {
         guard let root = VGSettings.lastPlayedRoot else { return nil }
         return model.games.first { $0.root == root }
     }
 
-    var body: some View {
-        NavigationSplitView {
-            sidebar
-        } detail: {
-            libraryContent
+    @ViewBuilder private var rootContent: some View {
+        if horizontalSizeClass == .compact {
+            // iPhone / iPad 窄分屏：用 NavigationStack + 顶部分区条，侧栏不会把内容挡在第二列。
+            NavigationStack {
+                libraryContent
+                    .navigationTitle("VGEmu")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItemGroup(placement: .navigationBarTrailing) {
+                            Button { showDiagnostics = true } label: {
+                                Image(systemName: "doc.text.magnifyingglass")
+                            }
+                            .accessibilityLabel("诊断与日志")
+                            Button { showSettings = true } label: {
+                                Image(systemName: "gearshape.fill")
+                            }
+                            .accessibilityLabel("设置")
+                        }
+                    }
+            }
+        } else {
+            NavigationSplitView {
+                sidebar
+            } detail: {
+                libraryContent
+            }
         }
+    }
+
+    private var gridColumns: [GridItem] {
+        let compact = horizontalSizeClass == .compact
+        return [GridItem(.adaptive(minimum: compact ? 150 : 180, maximum: compact ? 240 : 280), spacing: 18)]
+    }
+
+    private var compactSectionBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(LibrarySection.allCases) { item in
+                    Button {
+                        section = item
+                    } label: {
+                        Label(item.rawValue, systemImage: item.icon)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(section == item ? Color.white : Color(red: 0.50, green: 0.26, blue: 0.20))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(section == item ? Color(red: 0.72, green: 0.33, blue: 0.24) : Color.white.opacity(0.8), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.rawValue)
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        rootContent
         .tint(Color(red: 0.69, green: 0.30, blue: 0.21))
         .background(Color(red: 0.99, green: 0.96, blue: 0.91))
-        .sheet(item: $selectedGame) { game in
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !model.importing, let status = model.status {
+                statusToast(status)
+            }
+        }
+        .sheet(item: $selectedGame, onDismiss: { handlePendingDetailAction() }) { game in
             GameDetailView(game: game,
                            cover: model.covers[game.root],
                            patch: model.patchInfo[game.root] ?? PatchInventory(entries: []),
                            useCn: GameLaunchMode.useCn(for: game.root),
                            favorite: VGSettings.isFavorite(game.root),
-                           onLaunch: { launch(game) },
+                           onLaunch: { pendingDetailAction = .launch(game); selectedGame = nil },
                            onToggleFavorite: { VGSettings.setFavorite(!VGSettings.isFavorite(game.root), root: game.root); model.objectWillChange.send() },
                            onToggleMode: { value in GameLaunchMode.setUseCn(value, for: game.root); model.objectWillChange.send() },
-                           onPickCover: { coverTarget = game; showPhotoPicker = true },
-                           onPickFile: { fileCoverTarget = game; showFileCoverImporter = true },
-                           onDelete: { selectedGame = nil; deleteTarget = game })
+                           onPickCover: { pendingDetailAction = .photo(game); selectedGame = nil },
+                           onPickFile: { pendingDetailAction = .file(game); selectedGame = nil },
+                           onDelete: { pendingDetailAction = .delete(game); selectedGame = nil })
         }
         .fullScreenCover(item: $activeGame) { active in
             GameScreen(game: active.game, useCn: active.useCn)
@@ -1070,6 +1374,11 @@ struct LibraryView: View {
         .sheet(isPresented: $showSettings) { SettingsView() }
         .onChange(of: showSettings) { isOpen in
             if !isOpen { model.objectWillChange.send() }
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            NavigationStack {
+                DiagnosticsView(showsDoneButton: true)
+            }
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.importTypes, allowsMultipleSelection: true) { result in
             if case .success(let urls) = result, !urls.isEmpty { model.importArchives(urls) }
@@ -1105,6 +1414,50 @@ struct LibraryView: View {
         .onAppear { model.reload() }
     }
 
+    private func statusToast(_ status: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.orange)
+            Text(status)
+                .font(.footnote)
+                .foregroundStyle(Color(red: 0.27, green: 0.17, blue: 0.12))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button {
+                model.status = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭导入提示")
+        }
+        .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 4)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+        .padding(.horizontal, 16).padding(.vertical, 8)
+    }
+
+    private func handlePendingDetailAction() {
+        guard let action = pendingDetailAction else { return }
+        pendingDetailAction = nil
+        // 等详情 sheet 完全收起后再弹全屏游戏 / 相册 / 文件选择器或确认框
+        DispatchQueue.main.async {
+            switch action {
+            case .launch(let game):
+                launch(game)
+            case .delete(let game):
+                deleteTarget = game
+            case .photo(let game):
+                coverTarget = game
+                showPhotoPicker = true
+            case .file(let game):
+                fileCoverTarget = game
+                showFileCoverImporter = true
+            }
+        }
+    }
+
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 10) {
@@ -1121,8 +1474,8 @@ struct LibraryView: View {
                         Label(item.rawValue, systemImage: item.icon)
                             .font(.subheadline.weight(section == item ? .semibold : .regular))
                             .foregroundStyle(section == item ? Color(red: 0.56, green: 0.23, blue: 0.17) : .primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12).padding(.vertical, 11)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .padding(.horizontal, 12)
                             .background(section == item ? Color(red: 0.96, green: 0.84, blue: 0.73) : .clear, in: RoundedRectangle(cornerRadius: 12))
                     }
                     .buttonStyle(.plain)
@@ -1135,8 +1488,17 @@ struct LibraryView: View {
                 Label("补丁 \(model.patchInfo.values.filter { !$0.entries.isEmpty }.count) 个", systemImage: "square.stack.3d.up").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
             }
             Spacer()
+            Button { showDiagnostics = true } label: {
+                Label("诊断与日志", systemImage: "doc.text.magnifyingglass")
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .padding(.horizontal, 12)
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .accessibilityLabel("诊断与日志")
             Button { showSettings = true } label: {
-                Label("设置", systemImage: "gearshape.fill").frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 11)
+                Label("设置", systemImage: "gearshape.fill")
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .padding(.horizontal, 12)
             }
             .buttonStyle(.plain).foregroundStyle(.secondary)
             .accessibilityLabel("设置")
@@ -1149,6 +1511,9 @@ struct LibraryView: View {
     private var libraryContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                if horizontalSizeClass == .compact {
+                    compactSectionBar
+                }
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(section.rawValue).font(.largeTitle.weight(.bold)).foregroundStyle(Color(red: 0.27, green: 0.17, blue: 0.12))
@@ -1159,7 +1524,7 @@ struct LibraryView: View {
                     Button { showImporter = true } label: {
                         Label("导入游戏", systemImage: "plus")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                            .padding(.horizontal, 14).padding(.vertical, 10)
+                            .padding(.horizontal, 14).frame(minHeight: 44)
                             .background(Color(red: 0.74, green: 0.34, blue: 0.25), in: Capsule())
                     }
                     .buttonStyle(.plain).accessibilityLabel("导入游戏")
@@ -1173,31 +1538,47 @@ struct LibraryView: View {
                         TextField("搜索游戏名称或引擎", text: $query)
                             .textFieldStyle(.plain)
                             .accessibilityLabel("搜索游戏名称或引擎")
-                        if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain) }
+                        if !query.isEmpty {
+                            Button { query = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清空搜索")
+                        }
                     }
-                    .padding(12).background(.white.opacity(0.76), in: RoundedRectangle(cornerRadius: 13))
+                    .padding(.leading, 12).padding(.trailing, 2).padding(.vertical, 2)
+                    .background(.white.opacity(0.76), in: RoundedRectangle(cornerRadius: 13))
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(LibraryFilter.allCases) { item in
                                 Button { filter = item } label: {
-                                    Text(item.rawValue).font(.caption.weight(.semibold)).foregroundStyle(filter == item ? .white : Color(red: 0.50, green: 0.26, blue: 0.20)).padding(.horizontal, 12).padding(.vertical, 8).background(filter == item ? Color(red: 0.72, green: 0.33, blue: 0.24) : Color.white.opacity(0.8), in: Capsule())
-                                }.buttonStyle(.plain)
+                                    Text(item.rawValue).font(.caption.weight(.semibold)).foregroundStyle(filter == item ? .white : Color(red: 0.50, green: 0.26, blue: 0.20)).padding(.horizontal, 12).frame(minHeight: 44).background(filter == item ? Color(red: 0.72, green: 0.33, blue: 0.24) : Color.white.opacity(0.8), in: Capsule())
+                                }.buttonStyle(.plain).accessibilityLabel("筛选：" + item.rawValue)
                             }
                             Menu {
                                 ForEach(LibrarySort.allCases) { item in Button { sort = item } label: { Label(item.rawValue, systemImage: sort == item ? "checkmark" : "arrow.up.arrow.down") } }
-                            } label: { Label("排序：\(sort.rawValue)", systemImage: "arrow.up.arrow.down").font(.caption.weight(.semibold)).foregroundStyle(Color(red: 0.50, green: 0.26, blue: 0.20)).padding(.horizontal, 12).padding(.vertical, 8).background(Color.white.opacity(0.8), in: Capsule()) }
+                            } label: { Label("排序：\(sort.rawValue)", systemImage: "arrow.up.arrow.down").font(.caption.weight(.semibold)).foregroundStyle(Color(red: 0.50, green: 0.26, blue: 0.20)).padding(.horizontal, 12).frame(minHeight: 44).background(Color.white.opacity(0.8), in: Capsule()) }
                         }
+                    }
+                    if filter != .all {
+                        Text("筛选按已发现的补丁文件统计，不代表已加载；实际挂载以引擎与诊断日志为准。")
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
                 if section == .statistics { statisticsView } else if visibleGames.isEmpty { emptyView } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 280), spacing: 18)], spacing: 20) {
+                    LazyVGrid(columns: gridColumns, spacing: 20) {
                         ForEach(visibleGames) { game in
                             WarmGameCard(game: game, cover: model.covers[game.root], patch: model.patchInfo[game.root] ?? PatchInventory(entries: []), useCn: GameLaunchMode.useCn(for: game.root), favorite: VGSettings.isFavorite(game.root), onLaunch: { launch(game) }, onSelect: { selectedGame = game }, onToggleFavorite: { VGSettings.setFavorite(!VGSettings.isFavorite(game.root), root: game.root); model.objectWillChange.send() })
                         }
                     }
                 }
             }
-            .padding(.horizontal, 26).padding(.top, 26).padding(.bottom, 34)
+            .padding(.horizontal, horizontalSizeClass == .compact ? 18 : 26)
+            .padding(.top, horizontalSizeClass == .compact ? 14 : 26)
+            .padding(.bottom, 34)
         }
         .background(Color(red: 0.99, green: 0.96, blue: 0.91).ignoresSafeArea())
         .overlay(alignment: .top) {
@@ -1217,12 +1598,28 @@ struct LibraryView: View {
         }.buttonStyle(.plain)
     }
 
+    private var emptyTitle: String {
+        if model.games.isEmpty { return "游戏库还是空的" }
+        if isRecentEmptyState { return "还没有游玩记录" }
+        return "没有符合条件的游戏"
+    }
+
+    private var emptyMessage: String {
+        if model.games.isEmpty { return "导入压缩包后，作品会出现在这里。" }
+        if isRecentEmptyState { return "从游戏卡片启动一部作品后，它会出现在最近游玩中。" }
+        return "试试更换筛选条件或搜索关键词。"
+    }
+
     private var emptyView: some View {
         VStack(spacing: 12) {
             Image(systemName: "books.vertical").font(.system(size: 48, weight: .light)).foregroundStyle(Color(red: 0.73, green: 0.48, blue: 0.38))
-            Text(model.games.isEmpty ? "游戏库还是空的" : "没有符合条件的游戏").font(.title3.weight(.semibold))
-            Text(model.games.isEmpty ? "导入压缩包后，作品会出现在这里。" : "试试更换筛选条件或搜索关键词。").font(.footnote).foregroundStyle(.secondary)
-            if model.games.isEmpty { Button("导入第一部游戏") { showImporter = true }.buttonStyle(.borderedProminent) }
+            Text(emptyTitle).font(.title3.weight(.semibold))
+            Text(emptyMessage).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            if model.games.isEmpty {
+                Button("导入第一部游戏") { showImporter = true }
+                    .buttonStyle(.borderedProminent)
+                    .frame(minHeight: 44)
+            }
         }.frame(maxWidth: .infinity).padding(.vertical, 70)
     }
 
@@ -1237,11 +1634,16 @@ struct LibraryView: View {
             }
             GroupBox("补丁覆盖概况") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("每个游戏会在详情页列出汉化、字体、修正、升级与覆盖文件。启动顺序由引擎控制，未检测到的文件不会被虚报为已加载。")
+                    Text("每个游戏会在详情页列出已发现的汉化、字体、修正、升级与覆盖文件；是否加载由引擎决定，以引擎日志与诊断页为准，未检测到的文件不会被虚报为已加载。")
                         .font(.footnote).foregroundStyle(.secondary)
                     ForEach(model.games.prefix(10)) { game in
                         let patch = model.patchInfo[game.root] ?? PatchInventory(entries: [])
-                        HStack { Text(game.title).lineLimit(1); Spacer(); Text(patch.entries.isEmpty ? "原版" : "\(patch.entries.count) 个文件").font(.caption).foregroundStyle(.secondary) }
+                        HStack {
+                            Text(game.title).lineLimit(1)
+                            Spacer()
+                            Text(patch.entries.isEmpty ? "原版" : "已发现 " + String(patch.entries.count) + " 个文件")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }.padding(.vertical, 4)
             }
@@ -1257,7 +1659,10 @@ struct LibraryView: View {
     }
 
     private func launch(_ game: LibraryItem) {
+        let useCn = GameLaunchMode.useCn(for: game.root)
+        let assist = VGPerGameAssist.summary(for: game.root)
         VGSettings.recordLaunch(root: game.root)
-        activeGame = ActiveGame(game: game, useCn: GameLaunchMode.useCn(for: game.root))
+        VGLog.write("game.launch title=\(game.title) engine=\(game.engine) root=\(game.root) useCn=\(useCn) \(assist)")
+        activeGame = ActiveGame(game: game, useCn: useCn)
     }
 }

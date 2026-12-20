@@ -404,6 +404,7 @@ void Vm::register_string_methods() {
     });
     define_native_method(string_methods_, "indexOf", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
         if (tv.t != VT::String || args.empty()) return Value::integer(-1);
+        if (args[0].isVoid()) return Value::integer(-1);  // TJS2: indexOf(void) never matches
         std::string sub = args[0].asString();
         size_t from = args.size() > 1 ? (size_t)std::max<int64_t>(0, args[1].asInt()) : 0;
         // 按字节找，返回字符索引
@@ -413,6 +414,7 @@ void Vm::register_string_methods() {
     });
     define_native_method(string_methods_, "lastIndexOf", [](Vm& vm, const Value& tv, std::vector<Value>& args) {
         if (tv.t != VT::String || args.empty()) return Value::integer(-1);
+        if (args[0].isVoid()) return Value::integer(-1);
         std::string sub = args[0].asString();
         size_t p = tv.s.rfind(sub);
         if (p == std::string::npos) return Value::integer(-1);

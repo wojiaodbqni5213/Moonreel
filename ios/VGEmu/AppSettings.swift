@@ -28,6 +28,9 @@ enum VGSettingsKey {
     static let lastPlayedRoot = "vgemu.library.lastPlayedRoot"
     static let lastPlayedAt = "vgemu.library.lastPlayedAt"
     static let favoritePrefix = "vgemu.library.favorite."
+    // 每游戏外置辅助（仅记录偏好，默认跟随游戏；不覆盖游戏内编码/字体设置）
+    static let gameEncodingPrefix = "vgemu.game.textEncoding."
+    static let gameFontPrefix = "vgemu.game.fontAssist."
 }
 
 /// 外置文字速度（仅用于外置自动推进辅助的点击节奏）
@@ -74,7 +77,7 @@ enum VGRenderQuality: Int, CaseIterable, Identifiable {
 
     var detail: String {
         switch self {
-        case .high: return "原始分辨率 · 最高 60 帧（高刷屏可用 60–120Hz 刷新）"
+        case .high: return "原始分辨率 · 最高 120 帧（高刷屏；核心仍按固定 16ms 步进）"
         case .standard: return "跟随游戏：原始分辨率 · 60 帧（默认）"
         case .low: return "分辨率缩放 65% · 30 帧（省电 / 降低发热）"
         }
@@ -152,6 +155,163 @@ enum VGGlyphSmoothing: Int, CaseIterable, Identifiable {
         case .followGame: return "跟随游戏"
         case .on: return "开"
         case .off: return "关"
+        }
+    }
+}
+
+/// 每游戏文本编码外置辅助（默认跟随游戏；当前仅记录偏好，供后续 core 接入）
+enum VGTextEncodingAssist: Int, CaseIterable, Identifiable, Hashable {
+    case followGame = 0
+    case utf8 = 1
+    case gbk = 2
+    case cp932 = 3
+    case big5 = 4
+    case utf16le = 5
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .followGame: return "跟随游戏（默认）"
+        case .utf8: return "UTF-8"
+        case .gbk: return "GBK（简体中文）"
+        case .cp932: return "CP932（日文 Shift_JIS）"
+        case .big5: return "Big5（繁体中文）"
+        case .utf16le: return "UTF-16LE"
+        }
+    }
+
+    /// 写入 VGLog 的 ASCII 标识（便于真机日志复核）
+    var logName: String {
+        switch self {
+        case .followGame: return "follow-game"
+        case .utf8: return "utf-8"
+        case .gbk: return "gbk"
+        case .cp932: return "cp932"
+        case .big5: return "big5"
+        case .utf16le: return "utf-16le"
+        }
+    }
+
+    var detail: String {
+        if self == .followGame {
+            return "由引擎按游戏自身规则自动检测编码，外置辅助不干预。"
+        }
+        return "已记录为外置偏好；当前版本仅用于诊断记录，引擎自动检测与游戏内编码设置仍然优先。"
+    }
+}
+
+/// 每游戏字体外置辅助（默认跟随游戏；当前仅记录偏好，供后续 core 接入）
+enum VGFontAssist: Int, CaseIterable, Identifiable, Hashable {
+    case followGame = 0
+    case followGlobal = 1
+    case msGothic = 2
+    case msMincho = 3
+    case chinese = 4
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .followGame: return "跟随游戏（默认）"
+        case .followGlobal: return "跟随全局字体方案"
+        case .msGothic: return "MS Gothic（日文）"
+        case .msMincho: return "MS Mincho（日文明朝）"
+        case .chinese: return "中文字体映射"
+        }
+    }
+
+    var logName: String {
+        switch self {
+        case .followGame: return "follow-game"
+        case .followGlobal: return "follow-global"
+        case .msGothic: return "ms-gothic"
+        case .msMincho: return "ms-mincho"
+        case .chinese: return "chinese"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .followGame:
+            return "不干预字形，使用游戏自身指定或默认的字体。"
+        case .followGlobal:
+            return "参考「设置 → 字体 → 字体方案」的外置辅助；游戏内显式字体仍优先。"
+        case .msGothic:
+            return "记录为日文黑体辅助偏好；当前版本仅用于诊断记录，不覆盖游戏内字体。"
+        case .msMincho:
+            return "记录为日文明朝辅助偏好；当前版本仅用于诊断记录，不覆盖游戏内字体。"
+        case .chinese:
+            return "记录为中文映射辅助偏好；当前版本仅用于诊断记录，不覆盖游戏内字体。"
+        }
+    }
+}
+
+/// 每游戏外置辅助的持久化（UserDefaults）与日志记录
+enum VGPerGameAssist {
+    private static var defaults: UserDefaults { UserDefaults.standard }
+
+    static func encoding(for root: String) -> VGTextEncodingAssist {
+        let key = VGSettingsKey.gameEncodingPrefix + root
+        guard defaults.object(forKey: key) != nil else { return .followGame }
+        return VGTextEncodingAssist(rawValue: defaults.integer(forKey: key)) ?? .followGame
+    }
+
+    static func setEncoding(_ value: VGTextEncodingAssist, for root: String) {
+        let key = VGSettingsKey.gameEncodingPrefix + root
+        if value == .followGame {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(value.rawValue, forKey: key)
+        }
+    }
+
+    static func font(for root: String) -> VGFontAssist {
+        let key = VGSettingsKey.gameFontPrefix + root
+        guard defaults.object(forKey: key) != nil else { return .followGame }
+        return VGFontAssist(rawValue: defaults.integer(forKey: key)) ?? .followGame
+    }
+
+    static func setFont(_ value: VGFontAssist, for root: String) {
+        let key = VGSettingsKey.gameFontPrefix + root
+        if value == .followGame {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(value.rawValue, forKey: key)
+        }
+    }
+
+    /// 供 game.launch / 诊断日志使用的单行摘要
+    static func summary(for root: String) -> String {
+        let enc = encoding(for: root)
+        let fnt = font(for: root)
+        return "assistEncoding=" + enc.logName + " assistFont=" + fnt.logName
+    }
+
+    static func clear(root: String) {
+        defaults.removeObject(forKey: VGSettingsKey.gameEncodingPrefix + root)
+        defaults.removeObject(forKey: VGSettingsKey.gameFontPrefix + root)
+    }
+
+    /// 诊断导出：列出当前已保存的每游戏外置偏好（仅记录，不影响引擎）
+    static func overrideSummaryLines() -> [String] {
+        let dict = defaults.dictionaryRepresentation()
+        var roots = Set<String>()
+        for key in dict.keys {
+            if key.hasPrefix(VGSettingsKey.gameEncodingPrefix) {
+                roots.insert(String(key.dropFirst(VGSettingsKey.gameEncodingPrefix.count)))
+            } else if key.hasPrefix(VGSettingsKey.gameFontPrefix) {
+                roots.insert(String(key.dropFirst(VGSettingsKey.gameFontPrefix.count)))
+            }
+        }
+        if roots.isEmpty { return ["未保存任何每游戏外置偏好，全部跟随游戏。"] }
+        return roots.sorted().map { root -> String in
+            let enc = encoding(for: root)
+            let fnt = font(for: root)
+            let name = URL(fileURLWithPath: root).lastPathComponent
+            let e = enc.title
+            let f = fnt.title
+            return name + "：编码 " + e + "，字体 " + f + "（仅记录，游戏内优先）"
         }
     }
 }
@@ -272,6 +432,18 @@ enum VGSettings {
 
     static var lastPlayedRoot: String? { defaults.string(forKey: VGSettingsKey.lastPlayedRoot) }
     static var recentPlayedRoots: [String] { defaults.stringArray(forKey: "vgemu.library.recentRoots") ?? [] }
+
+    /// 删除游戏时清理收藏、最近游玩与每游戏外置偏好，避免残留失效路径
+    static func forget(root: String) {
+        defaults.removeObject(forKey: VGSettingsKey.favoritePrefix + root)
+        if lastPlayedRoot == root {
+            defaults.removeObject(forKey: VGSettingsKey.lastPlayedRoot)
+            defaults.removeObject(forKey: VGSettingsKey.lastPlayedAt)
+        }
+        let roots = recentPlayedRoots.filter { $0 != root }
+        defaults.set(roots, forKey: "vgemu.library.recentRoots")
+        VGPerGameAssist.clear(root: root)
+    }
 
     /// 可选按住拖动（默认关闭：拖动只移动指针，不抢游戏内点击/手势）
     static var dragHoldsLeft: Bool {

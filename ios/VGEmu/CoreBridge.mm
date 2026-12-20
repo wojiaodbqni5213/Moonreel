@@ -9,6 +9,7 @@
 #include "vgemu/artemis_engine.h"
 #include "vgemu/bgi_engine.h"
 #include "vgemu/pac_engine.h"
+#include "vgemu/advhd_engine.h"
 #include "vgemu/cmvs_engine.h"
 #include "vgemu/cs2_engine.h"
 #include "vgemu/engine.h"
@@ -52,6 +53,7 @@ extern "C" void VGApplyFontSettings(void) {
     ArtemisEngine *_artemis;
     BgiEngine *_bgi;
     PacEngine *_pac;
+    AdvhdEngine *_advhd;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -100,6 +102,7 @@ extern "C" void VGApplyFontSettings(void) {
     _artemis = dynamic_cast<ArtemisEngine *>(_holder.get());
     _bgi = dynamic_cast<BgiEngine *>(_holder.get());
     _pac = dynamic_cast<PacEngine *>(_holder.get());
+    _advhd = dynamic_cast<AdvhdEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
@@ -117,6 +120,7 @@ extern "C" void VGApplyFontSettings(void) {
     if (_artemis) _artemis->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_bgi) _bgi->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_pac) _pac->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_advhd) _advhd->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_krkrz) {
         SoftGlyphRaster base = make_ios_soft_glyph_raster();
         _krkrz->set_glyph_raster([base](uint32_t cp, int size, KrkrzEngine::Glyph &g) -> bool {
@@ -205,7 +209,7 @@ extern "C" void VGApplyFontSettings(void) {
            (_tyrano && _tyrano->exited()) || (_generic && _generic->exited()) || (_cs2 && _cs2->exited()) ||
            (_siglus && _siglus->exited()) || (_sys35 && _sys35->exited()) || (_sys4 && _sys4->exited()) ||
            (_krkrz && _krkrz->exited()) || (_artemis && _artemis->exited()) ||
-           (_bgi && _bgi->exited()) || (_pac && _pac->exited());
+           (_bgi && _bgi->exited()) || (_pac && _pac->exited()) || (_advhd && _advhd->exited());
 }
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
@@ -226,6 +230,7 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_artemis) _artemis->set_pointer(x, y);
     else if (_bgi) _bgi->set_pointer(x, y);
     else if (_pac) _pac->set_pointer(x, y);
+    else if (_advhd) _advhd->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
@@ -241,6 +246,7 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_artemis) _artemis->input(action, down);
     else if (_bgi) _bgi->input(action, down);
     else if (_pac) _pac->input(action, down);
+    else if (_advhd) _advhd->input(action, down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);
@@ -263,7 +269,7 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_artemis) {
         (void)key;
     }
-    else if (_bgi || _pac) {
+    else if (_bgi || _pac || _advhd) {
         (void)key;
     }
 }

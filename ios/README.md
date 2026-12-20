@@ -10,9 +10,11 @@ ios/
   project.yml            XcodeGen 工程描述（直接编译 ../core 的 C++17 core）
   VGEmu/
     VGEmuApp.swift       App 入口
-    LibraryView.swift    游戏库：扫描 / 导入 ZIP（fileImporter + onOpenURL）/ 启动 / 工具栏「设置」齿轮
-    SettingsView.swift   中文设置界面（外置辅助：主音量总增益 / 文字速度辅助 / 默认启动模式 / 画质 / 触屏手势）
-    AppSettings.swift    外置设置键、枚举与读取（@AppStorage + UserDefaults；外置仅作辅助，游戏内设置优先）
+    LibraryView.swift    游戏库：扫描 / 导入 ZIP（fileImporter + onOpenURL）/ 启动 / 详情页补丁清单与每游戏外置辅助
+    SettingsView.swift   中文设置界面（外置辅助：主音量总增益 / 文字速度辅助 / 默认启动模式 / 画质 / 触屏手势 / 诊断入口）
+    DiagnosticsView.swift 诊断与日志：App/构建信息、最近启动与引擎面包屑、导出 VGLog 报告（ShareLink）
+    AppSettings.swift    外置设置键、枚举与读取（@AppStorage + UserDefaults；外置仅作辅助，游戏内设置优先；含每游戏编码/字体偏好）
+    Log.swift            轻量日志 vgemu.log（2 MB 轮转）+ 启动面包屑 + 诊断报告导出
     ChineseError.swift   core / 系统英文错误 → 中文映射
     GameScreen.swift     CADisplayLink 驱动 core 步进、Metal 画面、互斥触屏手势 + 安全区浮层
     VirtualMouse.swift   虚拟鼠标面板（触控板 / 左键 / 右键 / 滚轮 / 功能键，按钮 ≥44pt，横竖屏自适应）
@@ -44,14 +46,16 @@ ios/
    - 垂直滑动（快速） = 滚轮（action 2/3，翻页 / 推进）；水平滑动 = 菜单 / 取消；
    - 双指按住 = 保持右键（全部抬起后释放）；
    - 右上角：设置齿轮 + 虚拟鼠标开关；右下角「⋯」= 右键；左上角「×」= 关闭并返回游戏库；
-     所有浮层按钮点击区 ≥ 44×44pt 并按 `safeAreaInsets` 避让安全区。
+     所有浮层按钮点击区 ≥ 44×44pt，浮层挂在安全区布局层上避让刘海与 Home 指示条（画面层全屏渲染）。
 4. 工具栏「设置」齿轮（游戏画面右上角也有齿轮，可在游戏内即时调整）：
    - 主音量（外置总增益 0–100% + 静音，只衰减/静音不放大，实时作用于 `AudioOutput`）；
    - 文字速度 / 自动推进（外置辅助，默认关闭，跟随游戏内设置）；
    - 默认启动模式（汉化优先 / 原版日文，仅作默认值，可被单游戏卡片菜单覆盖）；
    - 画质（高 / 标准 / 低，映射到 MTKView drawable 分辨率缩放与 CADisplayLink 帧率上限，默认标准）；
    - **外置设置仅作辅助，游戏内设置优先。**
-5. 存档/配置写在 `Documents/Library/<游戏>/save/`（system.dat + saveNNN.dat）。
+   - 「诊断 → 诊断与日志」（侧栏或设置页也可进入）：查看 App 版本/构建、最近启动与引擎面包屑、每游戏外置辅助记录；一键生成诊断报告并通过系统分享面板导出 VGLog 文本（`Documents/Diagnostics/vgemu-diagnostics-*.txt`，保留最近 6 份）。
+5. 游戏详情页的「每游戏外置辅助」：文本编码（跟随游戏 / UTF-8 / GBK / CP932 / Big5 / UTF-16LE）与字体辅助（跟随游戏 / 跟随全局 / MS Gothic / MS Mincho / 中文字体映射）。默认跟随游戏，选择只写入 UserDefaults 并记入 VGLog（`game.assist.set`），当前仅记录偏好，不修改游戏文件或覆盖游戏内设置；待后续 core 接入后再生效。
+6. 存档/配置写在 `Documents/Library/<游戏>/save/`（system.dat + saveNNN.dat）。
 
 ## 与桌面 core 的差异
 

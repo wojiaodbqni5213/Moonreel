@@ -79,6 +79,16 @@ Page* Vm::struct_page() {
     return p;
 }
 
+void Vm::note_stack_underflow(const char* what) {
+    stack_underflows++;
+    if (stack_underflows <= 12 || std::getenv("VG_VM_STACKDBG")) {
+        std::fprintf(stderr, "[stack-underflow #%d] %s at ip=%lld insns=%llu fn=%s stack=%zu err=%s\n", stack_underflows, what, (long long)ip,
+                     (unsigned long long)insn_count, cur_func_name().c_str(), stack.size(), last_error.c_str());
+        std::fflush(stderr);
+    }
+    if (last_error.empty()) last_error = std::string("stack underflow in ") + what + " at " + std::to_string(ip) + " in " + cur_func_name();
+}
+
 int32_t* Vm::pop_var() {
     int32_t var = pop();
     int32_t slot = pop();
@@ -169,6 +179,25 @@ int32_t Vm::variable_initval(int32_t type) {
     }
 }
 
+int32_t Vm::var_init_typed(const Type& t) {
+    if (t.data == T_ARRAY || t.data == T_REF_ARRAY) {
+        // Generic array<T>: typed empty array page; element kind is refined by
+        // the generic binding on first HLL Array use. Type::struc carries the
+        // element struct number when T is a struct.
+        auto pg = std::make_shared<Page>();
+        pg->kind = 3;
+        pg->a_type = t.struc >= 0 ? T_STRUCT : 0;
+        pg->struct_type = t.struc >= 0 ? t.struc : -1;
+        pg->rank = 1;
+        return new_page_slot(pg);
+    }
+    if (t.data == T_IFACE || t.data == T_OPTION) {
+        // Two-slot value types: (object page, vtable offset). Null = (-1, 0).
+        return -1;
+    }
+    return variable_initval(t.data);
+}
+
 std::shared_ptr<Page> Vm::copy_page_rec(const std::shared_ptr<Page>& src,
                                         std::unordered_map<const Page*, std::shared_ptr<Page>>& memo) {
     if (!src) return nullptr;
@@ -255,7 +284,7 @@ int32_t Vm::alloc_struct(int32_t struct_no) {
             int32_t inner = alloc_struct(s.members[i].type.struc);
             p->v[i] = inner;
         } else {
-            p->v[i] = variable_initval(s.members[i].type.data);
+            p->v[i] = var_init_typed(s.members[i].type);
         }
     }
     return new_page_slot(p);
@@ -603,7 +632,7 @@ int32_t Vm::function_call(int fno, int64_t return_addr) {
     p->index = fno;
     p->struct_ptr = -1;
     p->v.resize(f.nr_vars);
-    for (int i = f.nr_args; i < f.nr_vars; i++) p->v[i] = variable_initval(i < (int)f.vars.size() ? f.vars[i].type.data : T_INT);
+    for (int i = f.nr_args; i < f.nr_vars; i++) p->v[i] = var_init_typed(i < (int)f.vars.size() ? f.vars[i].type : Type());
     int32_t slot = new_page_slot(p);
     CallFrame fr;
     fr.fno = fno;
@@ -801,6 +830,7 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
     for (int i = (int)f.args.size() - 1; i >= 0; i--) {
         HArg& a = hargs[i];
         a.type = f.args[i].type.data;
+        a.aux = 0;
         switch (a.type) {
             case T_REF_INT:
             case T_REF_LONG_INT:
@@ -811,6 +841,16 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
                 a.ref_page = pg;
                 a.ref_var = var;
                 a.raw = 0;
+                break;
+            }
+            case T_HLL_FUNC: {
+                // AIN v11+ Func:95 argument: stack holds [object/env page, function index].
+                if (ain.version >= 11) {
+                    a.raw = pop();   // function index
+                    a.aux = pop();   // object / environment page slot (may be -1)
+                } else {
+                    a.raw = pop();
+                }
                 break;
             }
             case T_STRING:
@@ -833,6 +873,10 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
             case T_DELEGATE:
             case T_REF_DELEGATE:
             case T_ARRAY:
+            case T_HLL_PARAM:
+            case T_REF_HLL_PARAM:
+            case T_IFACE:
+            case T_OPTION:
                 a.raw = pop();
                 break;
             default:
@@ -844,6 +888,8 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
     hret_type = 0;
     hret_set = false;
     hret_raw = 0;
+    hret_raw2 = 0;
+    hret_pair = false;
     hret_str.clear();
     hret_slot = -1;
 
@@ -918,6 +964,18 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
     switch (rt) {
         case T_VOID:
             break;
+        case T_REF_HLL_PARAM: {
+            // AIN v11+: a "generic reference" result. For page-like generic types
+            // (structs/delegates) the reference is the single object slot; for
+            // value types it is a (container page slot, index) pair.
+            if (hret_pair) {
+                push(hret_raw);
+                push(hret_raw2);
+            } else {
+                push(hret_raw);
+            }
+            break;
+        }
         case T_STRING: {
             int32_t s = new_string_slot(hret_str);
             push(s);
@@ -941,6 +999,78 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
             break;
     }
     hll_counts[lib.name + "." + f.name]++;
+}
+
+// Invoke an AIN function synchronously from HLL. Used for AIN v11+ callback
+// arguments (Func:95): lambda functions and method pointers.
+bool Vm::hll_invoke(int32_t fno, int32_t this_slot, const std::vector<int32_t>& args, std::vector<int32_t>& out) {
+    out.clear();
+    if (fno < 0 || fno >= (int32_t)ain.funcs.size()) return false;
+    if (ain.funcs[(size_t)fno].is_label) return false;
+    size_t base = call_stack.size();
+    size_t sp0 = stack.size();
+    int64_t saved_ip = ip;
+    for (int32_t a : args) push(a);
+    int32_t slot = function_call(fno, -1);
+    if (slot < 0 || call_stack.size() != base + 1) {
+        if (stack.size() > sp0) stack.resize(sp0);
+        return false;
+    }
+    call_stack.back().struct_page = this_slot;
+    Page* lp = page(slot);
+    if (lp) lp->struct_ptr = this_slot;
+    while (!halted && ip >= 0 && call_stack.size() > base) {
+        if (!step_one()) break;
+    }
+    ip = saved_ip;
+    if (stack.size() > sp0) {
+        out.assign(stack.begin() + (long)sp0, stack.end());
+        stack.resize(sp0);
+    }
+    return true;
+}
+
+// Generic arrays (AIN v11+ `array<T>`): variable slots hold a heap slot whose
+// page is the array. The declared type carries the element struct number in
+// Type::struc (or -1 for primitives); the element primitive kind is bound by
+// the third CALLHLL operand (hll_gen_type) on first use.
+std::shared_ptr<Page> Vm::gen_array_ensure(int32_t slot, int32_t elem_type) {
+    if (slot <= 0 || slot >= (int32_t)heap.size()) return nullptr;
+    HeapSlot& h = heap[slot];
+    if (h.type == 2) return nullptr;
+    if (!h.page) {
+        h.type = 1;
+        auto p = std::make_shared<Page>();
+        p->kind = 3;
+        p->rank = 1;
+        p->a_type = elem_type > 0 ? elem_type : 0;
+        p->struct_type = -1;
+        h.page = p;
+    }
+    Page* p = h.page.get();
+    if (!p || p->kind != 3) return nullptr;
+    if ((p->a_type <= 0 || p->a_type == T_ARRAY || p->a_type == T_REF_ARRAY || p->a_type == T_OPTION) && elem_type > 0) p->a_type = elem_type;
+    return h.page;
+}
+
+int32_t Vm::gen_elem_init(int32_t elem_type) {
+    if (elem_type == T_STRING) return new_string_slot(std::string());
+    if (elem_type == T_ARRAY || elem_type == T_REF_ARRAY) {
+        auto p = std::make_shared<Page>();
+        p->kind = 3;
+        p->a_type = 0;
+        p->struct_type = -1;
+        p->rank = 1;
+        return new_page_slot(p);
+    }
+    return 0;
+}
+
+int32_t Vm::gen_elem_copy(int32_t val, int32_t elem_type) {
+    if (elem_type == T_STRING) {
+        return new_string_slot(val >= 0 && val < (int32_t)heap.size() && heap[val].str ? heap[val].str->s : std::string());
+    }
+    return val;
 }
 
 const std::string& Vm::hraw(int i) {
@@ -1123,8 +1253,15 @@ void Vm::execute_op(uint16_t opcode) {
                     dst->v[dst_var + 1] = src_var;
                 }
             }
-            push(dst_slot);
-            push(dst_var);
+            if (ain.version >= 11) {
+                // v11+: leaves the *source* reference pair on the stack so that a
+                // following ASSIGN writes through it (e.g. `arr.EmplaceBack() <- v`).
+                push(src_page);
+                push(src_var);
+            } else {
+                push(dst_slot);
+                push(dst_var);
+            }
             break;
         }
         case OP_R_EQUALE: {
@@ -1140,8 +1277,36 @@ void Vm::execute_op(uint16_t opcode) {
         case OP_NEW: {
             // AIN v11+: NEW carries (struct type, ctor func or -1) as operands;
             // before v11 the struct number is popped from the stack.
-            int32_t s = create_struct(ain.version >= 11 ? arg(0) : pop());
-            push(s);
+            if (ain.version < 11) {
+                int32_t s = create_struct(pop());
+                push(s);
+                break;
+            }
+            int32_t struct_no = arg(0), ctor = arg(1);
+            if (struct_no < 0 || struct_no >= (int32_t)ain.structs.size()) {
+                if (last_error.empty()) last_error = "NEW bad struct no " + std::to_string(struct_no) + " at " + std::to_string(ip);
+                push(-1);
+                break;
+            }
+            int32_t s = alloc_struct(struct_no);
+            if (ctor >= 0 && ctor < (int32_t)ain.funcs.size()) {
+                // Constructor args are on the stack; the new object slot is placed
+                // below them so that it is the result once the ctor returns.
+                gc_pinned.push_back(s);
+                int n = ain.funcs[ctor].nr_args;
+                std::vector<int32_t> cargs((size_t)std::max(0, n));
+                for (int k = n - 1; k >= 0; k--) cargs[(size_t)k] = pop();
+                push(s);
+                for (int k = 0; k < n; k++) push(cargs[(size_t)k]);
+                function_call(ctor, ip + owidth());
+                call_stack.back().struct_page = s;
+                Page* lp = page(call_stack.back().page_slot);
+                if (lp) lp->struct_ptr = s;
+                gc_pinned.pop_back();
+                jumped = true;
+            } else {
+                push(s);
+            }
             break;
         }
         case OP_DEL: {
@@ -1263,7 +1428,11 @@ void Vm::execute_op(uint16_t opcode) {
             jumped = true;
             break;
         }
-        case OP_CALLHLL: hll_call(arg(0), arg(1)); break;
+        case OP_CALLHLL:
+            // AIN v11+: third operand is the bound generic type for HLL param args.
+            hll_gen_type = ain.version >= 11 ? arg(2) : -1;
+            hll_call(arg(0), arg(1));
+            break;
         case OP_RETURN: {
             {
                 static int cdbg = -1;
@@ -1737,6 +1906,11 @@ void Vm::execute_op(uint16_t opcode) {
             break;
         }
         case OP_A_REF: {
+            // Pre-v11: value copy of an array (copy-on-read). AIN v11+ (System4.2
+            // generic params): marks the top-of-stack value as a reference/alias
+            // argument for the following CALLHLL/CALLMETHOD; our HLL layer passes
+            // the slot itself, so the marker is a no-op.
+            if (ain.version >= 11) break;
             int32_t slot = pop();
             push(copy_page_slot(slot));
             break;
@@ -2262,6 +2436,53 @@ void Vm::execute_op(uint16_t opcode) {
             destroy_page_slot(slot);
             break;
         }
+        // ---- AIN v11+ extension opcodes (System4.2) ----
+        case OP_X_GETENV: {
+            // Lambda closure access: `PUSHLOCALPAGE; X_GETENV` yields the local page
+            // of the lexically enclosing frame (the caller frame on the call stack).
+            pop();
+            int32_t env = -1;
+            if (call_stack.size() >= 2) env = call_stack[call_stack.size() - 2].page_slot;
+            push(env);
+            break;
+        }
+        case OP_X_ICAST: {
+            // Interface cast: top of stack is an object page slot. Result is the
+            // pair (object slot, vtable offset of the target interface) or
+            // (object slot, -1) when the object does not implement it.
+            int32_t c = pop();
+            int32_t off = -1;
+            Page* p = page(c);
+            if (p && p->kind == 2 && p->index >= 0 && p->index < (int32_t)ain.structs.size()) {
+                for (const auto& pr : ain.structs[(size_t)p->index].ifaces)
+                    if (pr.first == arg(0)) { off = pr.second; break; }
+            }
+            push(c);
+            push(off);
+            break;
+        }
+        case OP_X_SET: {
+            // Strong assignment between two heap-backed variables (delegate/array
+            // values): move src's object into dst's slot; returns the old object
+            // slot so the caller can DEL/POP it.
+            int32_t src = pop(), dst = pop();
+            int32_t old = -1;
+            if (vs(dst) && vs(src)) {
+                uint8_t ty = heap[dst].type ? heap[dst].type : 1;
+                old = alloc_slot(ty);
+                heap[old].page = heap[dst].page;
+                heap[old].str = heap[dst].str;
+                heap[dst].page = heap[src].page;
+                heap[dst].str = heap[src].str;
+                if (heap[src].type) heap[dst].type = heap[src].type;
+                heap[src].page.reset();
+                heap[src].str.reset();
+            } else if (vs(dst)) {
+                old = dst;
+            }
+            push(old);
+            break;
+        }
         default:
             // Unknown opcode: stop with a descriptive error rather than crashing.
             halted = true;
@@ -2453,7 +2674,7 @@ bool Vm::init(std::string* err) {
         if (ain.globals[i].type.data == T_STRUCT) {
             gp->v[i] = alloc_struct(ain.globals[i].type.struc);
         } else {
-            gp->v[i] = variable_initval(ain.globals[i].type.data);
+            gp->v[i] = var_init_typed(ain.globals[i].type);
         }
     }
     heap[0].page = gp;

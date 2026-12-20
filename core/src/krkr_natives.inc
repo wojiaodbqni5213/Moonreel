@@ -453,6 +453,9 @@ void KrkrHost::register_graphics_natives() {
     };
     // setPos(left, top, width=void, height=void)：KiriKiri 允许同时设置尺寸（KAGLayer.assignImages 传 4 个参数）
     vm_.define_native_method(layer_cls, "setPos", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        if (std::getenv("VG_TRACE_PAINT"))
+            std::fprintf(stderr, "[setPos] id=%lld x=%lld y=%lld\n", (long long)v.get_property(tv, "host_id").asInt(),
+                         (long long)arg_i(a, 0), (long long)arg_i(a, 1));
         set_prop(tv.o.get(), "left", a.size() > 0 ? a[0] : I(0));
         set_prop(tv.o.get(), "top", a.size() > 1 ? a[1] : I(0));
         if (a.size() > 2 && !a[2].isVoid()) set_prop(tv.o.get(), "width", a[2]);
@@ -1106,10 +1109,11 @@ void KrkrHost::register_graphics_natives() {
     vm_.set_global("KAGParser", Value::object(kp_cls));
 
     // ---------------- 声音 / 视频 / 其他占位类 ----------------
-    auto wsb = vm_.define_native_class("WaveSoundBuffer", [](Vm& v, const Value& tv, std::vector<Value>&) {
+    auto wsb = vm_.define_native_class("WaveSoundBuffer", [](Vm& v, const Value& tv, std::vector<Value>& a) {
         auto& wave = host_of(v)->wave_buffers_[tv.o.get()];
         wave = WaveBuffer{};
         wave.owner = tv.o;
+        set_prop(tv.o.get(), "_vg_action_owner", (!a.empty() && a[0].isObj()) ? a[0] : tv);
         set_prop(tv.o.get(), "_wave_status", S("unload"));
         set_prop(tv.o.get(), "_wave_volume", I(100000));
         set_prop(tv.o.get(), "volume2", I(100000));
@@ -1279,9 +1283,83 @@ void KrkrHost::register_graphics_natives() {
         set_prop(tv.o.get(), "width", I(0));
         set_prop(tv.o.get(), "height", I(0));
         set_prop(tv.o.get(), "visible", I(0));
+        set_prop(tv.o.get(), "status", S("unload"));
+        set_prop(tv.o.get(), "numberOfAudioStream", I(0));
+        set_prop(tv.o.get(), "audioVolume", I(100000));
+        set_prop(tv.o.get(), "paused", I(0));
+        set_prop(tv.o.get(), "_vg_file", S(""));
+        auto* h = host_of(v);
+        h->video_states_.push_back(KrkrHost::VideoState{tv, 0, false, false});
         return Value::void_();
     });
-    for (const char* m : {"open", "close", "play", "stop", "pause", "setPos", "setSize", "setBounds", "selectAudioStream"}) {
+    auto vo_has = [](Vm& v, const Value& tv) -> bool {
+        if (!tv.isObj()) return false;
+        for (auto& vs : host_of(v)->video_states_)
+            if (vs.obj.isObj() && vs.obj.o == tv.o) return true;
+        return false;
+    };
+    vm_.define_native_method(vo, "open", [vo_has](Vm& v, const Value& tv, std::vector<Value>& a) {
+        if (!vo_has(v, tv)) return Value::void_();
+        std::string file = a.empty() ? std::string() : a[0].asString();
+        if (std::getenv("VG_TRACE_VIDEO")) std::fprintf(stderr, "[video] open file='%s'\n", file.c_str());
+        set_prop(tv.o.get(), "_vg_file", S(file));
+        set_prop(tv.o.get(), "status", S("stop"));
+        set_prop(tv.o.get(), "numberOfAudioStream", I(0));
+        return Value::void_();
+    });
+    vm_.define_native_method(vo, "close", [vo_has](Vm& v, const Value& tv, std::vector<Value>&) {
+        if (!vo_has(v, tv)) return Value::void_();
+        for (auto& vs : host_of(v)->video_states_)
+            if (vs.obj.isObj() && vs.obj.o == tv.o) { vs.playing = false; vs.stop_notified = false; }
+        set_prop(tv.o.get(), "status", S("unload"));
+        return Value::void_();
+    });
+    vm_.define_native_method(vo, "play", [vo_has](Vm& v, const Value& tv, std::vector<Value>&) {
+        if (!vo_has(v, tv)) return Value::void_();
+        auto* h = host_of(v);
+        if (std::getenv("VG_TRACE_VIDEO"))
+            std::fprintf(stderr, "[video] play file='%s' now=%llu states=%zu\n", prop_str(tv.o, "_vg_file", "").c_str(),
+                         (unsigned long long)h->now_ms_, h->video_states_.size());
+        for (auto& vs : h->video_states_) {
+            if (vs.obj.isObj() && vs.obj.o == tv.o) {
+                // 无法解码 WMV/MPEG 过场：按固定时长模拟播放完成，触发 onStatusChanged("stop")。
+                uint64_t dur = 900;
+                std::string f = prop_str(tv.o, "_vg_file", "");
+                if (f.find("MintCUBE") != std::string::npos) dur = 900;
+                vs.playing = true;
+                vs.stop_notified = false;
+                vs.stop_at = h->now_ms_ + dur;
+            }
+        }
+        set_prop(tv.o.get(), "status", S("play"));
+        set_prop(tv.o.get(), "paused", I(0));
+        return Value::void_();
+    });
+    auto vo_stop_notify = [vo_has](Vm& v, const Value& tv) {
+        if (!vo_has(v, tv)) return;
+        for (auto& vs : host_of(v)->video_states_) {
+            if (vs.obj.isObj() && vs.obj.o == tv.o) {
+                if (vs.stop_notified) return;
+                vs.playing = false;
+                vs.stop_notified = true;
+            }
+        }
+        set_prop(tv.o.get(), "status", S("stop"));
+        try {
+            v.call_method(tv, "onStatusChanged", {S("stop")});
+        } catch (tjs2::ThrowSignal& ts) {
+            host_of(v)->log_line("VideoOverlay onStatusChanged exception: " + ts.v.asString());
+        }
+    };
+    vm_.define_native_method(vo, "stop", [vo_stop_notify](Vm& v, const Value& tv, std::vector<Value>&) {
+        vo_stop_notify(v, tv);
+        return Value::void_();
+    });
+    vm_.define_native_method(vo, "pause", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+        set_prop(tv.o.get(), "paused", I(!a.empty() ? (a[0].truthy() ? 1 : 0) : 0));
+        return Value::void_();
+    });
+    for (const char* m : {"setPos", "setSize", "setBounds", "selectAudioStream"}) {
         vm_.define_native_method(vo, m, [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     }
     vm_.set_global("VideoOverlay", Value::object(vo));
@@ -1472,6 +1550,31 @@ void KrkrHost::tick(uint64_t now_ms) {
         }
         return false;
     };
+    // VideoOverlay：模拟过场播放完成 → onStatusChanged("stop")
+    if (std::getenv("VG_TRACE_VIDEO") && !video_states_.empty())
+        std::fprintf(stderr, "[video] tick now=%llu states=%zu playing=%d stop_at=%llu notified=%d\n",
+                     (unsigned long long)now_ms, video_states_.size(), (int)video_states_[0].playing,
+                     (unsigned long long)video_states_[0].stop_at, (int)video_states_[0].stop_notified);
+    if (!video_states_.empty()) {
+        for (auto& vs : video_states_) {
+            if (!vs.obj.isObj()) continue;
+            if (vs.playing && now_ms >= vs.stop_at && !vs.stop_notified) {
+                vs.playing = false;
+                vs.stop_notified = true;
+                set_prop(vs.obj.o.get(), "status", S("stop"));
+                try {
+                    vm_.call_method(vs.obj, "onStatusChanged", {S("stop")});
+                } catch (tjs2::ThrowSignal& ts) {
+                    std::string msg = ts.v.asString();
+                    if (ts.v.isObj()) {
+                        Value m = vm_.get_property(ts.v, "message");
+                        if (!m.isVoid()) msg = m.asString();
+                    }
+                    log_line("VideoOverlay onStatusChanged exception: " + msg);
+                }
+            }
+        }
+    }
     // AsyncTrigger：派发上一帧 trigger() 排队的回调
     if (!pending_async_.empty()) {
         std::vector<Value> q;
@@ -1635,7 +1738,16 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
             }
         }
     }
-    for (auto& c : layer->children) render_layer(c, frame, lx, ly, opacity);
+    // AffineLayer/Sprite 的内部暂存子层 `_image`：其内容已由 onPaint 拷贝到父层自身，不再单独渲染（否则双绘/偏移翻倍）。
+    std::shared_ptr<tjs2::Object> scratch_child;
+    {
+        auto ii = o->props.find("_image");
+        if (ii != o->props.end() && ii->second.value.isObj()) scratch_child = ii->second.value.o;
+    }
+    for (auto& c : layer->children) {
+        if (scratch_child && c && c->tjs == scratch_child) continue;
+        render_layer(c, frame, lx, ly, opacity);
+    }
 }
 
 void KrkrHost::render(Frame& frame) {
@@ -1643,6 +1755,42 @@ void KrkrHost::render(Frame& frame) {
     frame.height = win_h_;
     frame.rgba.assign((size_t)win_w_ * win_h_ * 4, 0);
     for (size_t i = 3; i < frame.rgba.size(); i += 4) frame.rgba[i] = 255;
+    // KiriKiri 在绘制每个图层前触发 TJS 覆写的 onPaint（如 AffineLayer/Sprite 把 _image 拷贝到自身并更新位置/尺寸）。
+    {
+        std::function<void(const std::shared_ptr<KrkrLayer>&)> paint = [&](const std::shared_ptr<KrkrLayer>& l) {
+            if (!l || !l->tjs) return;
+            Value fn = vm_.get_property(Value::object(l->tjs), "onPaint");
+            if (std::getenv("VG_TRACE_PAINT")) {
+                std::fprintf(stderr, "[paint] id=%d fn=%d native=%d before left=%lld top=%lld w=%lld h=%lld vis=%lld op=%lld\n",
+                             l->id, (int)(fn.isObj() && fn.o->func != nullptr),
+                             (int)(fn.isObj() && fn.o->func && fn.o->func->is_native), (long long)prop_num(l->tjs, "left", 0),
+                             (long long)prop_num(l->tjs, "top", 0), (long long)prop_num(l->tjs, "width", 0),
+                             (long long)prop_num(l->tjs, "height", 0), (long long)prop_num(l->tjs, "visible", 1),
+                             (long long)prop_num(l->tjs, "opacity", 255));
+            }
+            if (fn.isObj() && fn.o->func) {
+                try {
+                    vm_.call(fn.o->func, Value::object(l->tjs), {});
+                } catch (tjs2::ThrowSignal& ts) {
+                    std::string msg = ts.v.asString();
+                    if (ts.v.isObj()) {
+                        Value m = vm_.get_property(ts.v, "message");
+                        if (!m.isVoid()) msg = m.asString();
+                    }
+                    log_line("onPaint exception: " + msg);
+                }
+            }
+            auto kids = l->children;
+            for (auto& c : kids) paint(c);
+        };
+        if (!root_layers_.empty()) {
+            auto roots = root_layers_;
+            for (auto& l : roots)
+                if (!l->parent) paint(l);
+        } else if (primary_layer_) {
+            paint(primary_layer_);
+        }
+    }
     if (!root_layers_.empty()) {
         auto roots = root_layers_;
         // 只渲染没有父图层的根层（已被 add 到其它层的根层由其父层递归绘制，避免重复混合）
@@ -1932,6 +2080,7 @@ void KrkrHost::shutdown() {
     timers_.clear();
     async_triggers_.clear();
     pending_async_.clear();
+    video_states_.clear();
     timer_next_.clear();
     timer_prev_enabled_.clear();
     wave_buffers_.clear();

@@ -1,0 +1,431 @@
+// Standalone WillPlus / AdvHD harness (read-only; overlay patch aware).
+// Usage: harness_advhd.exe <game_dir> [--frames N] [--auto-click K]
+//        [--start SCENE] [--shots f1,f2,...] [--dump-prefix P] [--out-dir DIR]
+//        [--selftest] [--patch-report] [--no-glyph] [--quiet-log]
+#include "vgemu/advhd_engine.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+#include "vgemu/engine.h"
+#include "vgemu/fsutil.h"
+#include "vgemu/overlay.h"
+
+namespace {
+
+std::string arg_utf8(const char* s) {
+    if (!s) return {};
+#ifdef _WIN32
+    int n = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+    if (n <= 1) return s;
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s, -1, w.data(), n);
+    int m = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (m <= 1) return s;
+    std::string out((size_t)m, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out.data(), m, nullptr, nullptr);
+    out.resize((size_t)m - 1);
+    return out;
+#else
+    return s;
+#endif
+}
+
+void put_be32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back((uint8_t)(v >> 24)); out.push_back((uint8_t)(v >> 16));
+    out.push_back((uint8_t)(v >> 8)); out.push_back((uint8_t)v);
+}
+uint32_t crc32_bytes(const uint8_t* p, size_t n) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(0u - (crc & 1u)));
+    }
+    return crc ^ 0xffffffffu;
+}
+void png_chunk(std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& data) {
+    put_be32(out, (uint32_t)data.size());
+    const size_t begin = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), data.begin(), data.end());
+    put_be32(out, crc32_bytes(out.data() + begin, out.size() - begin));
+}
+bool save_rgba_png(const std::string& path, int width, int height, const uint8_t* rgba) {
+    if (width <= 0 || height <= 0 || !rgba) return false;
+    std::vector<uint8_t> raw;
+    raw.reserve((size_t)height * ((size_t)width * 3 + 1));
+    for (int y = 0; y < height; ++y) {
+        raw.push_back(0);
+        for (int x = 0; x < width; ++x) {
+            const uint8_t* px = rgba + ((size_t)y * width + x) * 4;
+            raw.push_back(px[0]); raw.push_back(px[1]); raw.push_back(px[2]);
+        }
+    }
+    std::vector<uint8_t> z = {0x78, 0x01};
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t n = std::min<size_t>(65535, raw.size() - pos);
+        z.push_back(pos + n == raw.size() ? 1 : 0);
+        z.push_back((uint8_t)n); z.push_back((uint8_t)(n >> 8));
+        z.push_back((uint8_t)~n); z.push_back((uint8_t)(~n >> 8));
+        z.insert(z.end(), raw.begin() + pos, raw.begin() + pos + n);
+        pos += n;
+    }
+    uint32_t a = 1, b = 0;
+    for (uint8_t c : raw) { a = (a + c) % 65521; b = (b + a) % 65521; }
+    put_be32(z, (b << 16) | a);
+    std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+    std::vector<uint8_t> ihdr;
+    put_be32(ihdr, (uint32_t)width); put_be32(ihdr, (uint32_t)height);
+    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
+    png_chunk(out, "IHDR", ihdr);
+    png_chunk(out, "IDAT", z);
+    png_chunk(out, "IEND", {});
+    return vgemu::write_file_utf8(path, out.data(), out.size());
+}
+uint32_t frame_hash(const vgemu::Frame& f) {
+    uint32_t h = 2166136261u;
+    for (uint8_t c : f.rgba) { h ^= c; h *= 16777619u; }
+    return h;
+}
+uint32_t rd32le(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+// Read one archive member directly from disk (for format self-tests only).
+bool read_arc_member(const std::string& arc_path, const std::string& want_name, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> all;
+    if (!vgemu::read_file_utf8(arc_path, all)) return false;
+    if (all.size() < 16) return false;
+    uint32_t idx = rd32le(all.data() + 4);
+    if ((uint64_t)16 + idx > all.size()) return false;
+    vgemu::AdvhdArcInfo info;
+    if (!vgemu::advhd_arc_parse(all.data(), all.size(), all.size(), info)) return false;
+    for (const auto& e : info.entries) {
+        if (e.name == want_name) {
+            out.assign(all.begin() + e.offset, all.begin() + e.offset + e.size);
+            return true;
+        }
+    }
+    return false;
+}
+
+vgemu::SoftGlyphRaster make_unicode_glyph_raster() {
+#ifdef _WIN32
+    struct GdiState {
+        HDC dc = nullptr;
+        HFONT font = nullptr;
+        HBITMAP bmp = nullptr;
+        void* bits = nullptr;
+        int size = -1, w = 0, h = 0;
+    };
+    static GdiState st;
+    return [](uint32_t cp, int size, vgemu::SoftGlyph& out) -> bool {
+        if (cp == 0 || cp > 0xFFFF) return false;
+        if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
+        if (st.size != size || !st.bmp) {
+            if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
+            if (st.font) { DeleteObject(st.font); st.font = nullptr; }
+            const wchar_t* faces[] = {L"Microsoft YaHei", L"SimHei", L"MS Gothic", L"SimSun"};
+            for (const wchar_t* face : faces) {
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                      DEFAULT_PITCH, face);
+                if (st.font) break;
+            }
+            int tm_h = size;
+            if (st.font) {
+                TEXTMETRICW tm{};
+                HGDIOBJ of = SelectObject(st.dc, st.font);
+                GetTextMetricsW(st.dc, &tm);
+                SelectObject(st.dc, of);
+                if (tm.tmHeight > tm_h) tm_h = tm.tmHeight;
+            }
+            st.w = size + 4;
+            st.h = tm_h + 4;
+            BITMAPINFO bi;
+            std::memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = st.w;
+            bi.bmiHeader.biHeight = -st.h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            st.bmp = CreateDIBSection(st.dc, &bi, DIB_RGB_COLORS, &st.bits, nullptr, 0);
+            st.size = size;
+        }
+        if (!st.bmp) return false;
+        wchar_t wc[2] = {(wchar_t)cp, 0};
+        HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
+        HGDIOBJ oldfont = SelectObject(st.dc, st.font);
+        RECT rc = {0, 0, st.w, st.h};
+        HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        FillRect(st.dc, &rc, black);
+        SetBkMode(st.dc, TRANSPARENT);
+        SetTextColor(st.dc, RGB(255, 255, 255));
+        TextOutW(st.dc, 2, 2, wc, 1);
+        GdiFlush();
+        out.width = st.w;
+        out.height = st.h;
+        out.alpha.assign((size_t)st.w * (size_t)st.h, 0);
+        const uint8_t* px = (const uint8_t*)st.bits;
+        for (int i = 0; i < st.w * st.h; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
+        SelectObject(st.dc, oldfont);
+        SelectObject(st.dc, oldbmp);
+        return true;
+    };
+#else
+    return vgemu::SoftGlyphRaster();
+#endif
+}
+
+int run_selftest(const std::string& root) {
+    int pass = 0, fail = 0;
+    auto report = [&](const char* name, bool ok, const std::string& detail) {
+        std::printf("ADVHD_SELFTEST %-22s %s %s\n", name, ok ? "PASS" : "FAIL", detail.c_str());
+        if (ok) ++pass; else ++fail;
+    };
+    // 1) ROR2 involution on synthetic bytes
+    {
+        std::vector<uint8_t> in = {0x01, 0x80, 0xff, 0x7e, 0x00, 0x39};
+        std::vector<uint8_t> a, b;
+        vgemu::advhd_ror2(in.data(), in.size(), a);
+        b = a;
+        for (int k = 0; k < 3; ++k) { std::vector<uint8_t> t; vgemu::advhd_ror2(b.data(), b.size(), t); b.swap(t); }
+        report("ror2_roundtrip", a != in && b == in, "len=6");
+    }
+    // 2) ARC parse on Script.arc + zh-CN patch arcs
+    vgemu::AdvhdArcInfo script_info;
+    {
+        std::vector<uint8_t> bytes;
+        bool ok = vgemu::read_file_utf8(root + "/Script.arc", bytes);
+        std::string err;
+        bool parsed = ok && vgemu::advhd_arc_parse(bytes.data(), bytes.size(), bytes.size(), script_info, &err);
+        report("arc_script", parsed && script_info.entries.size() == 14,
+               "entries=" + std::to_string(script_info.entries.size()) + (parsed ? "" : " err=" + err));
+    }
+    {
+        std::vector<uint8_t> bytes;
+        bool ok = vgemu::read_file_utf8(root + "/zh-CN/RIO1.arc", bytes);
+        vgemu::AdvhdArcInfo info;
+        std::string err;
+        bool parsed = ok && vgemu::advhd_arc_parse(bytes.data(), bytes.size(), bytes.size(), info, &err);
+        report("arc_patch_rio1", parsed && info.entries.size() == 45, "entries=" + std::to_string(info.entries.size()));
+    }
+    // 3) WS2 decode of key scripts
+    {
+        struct Case { const char* arc; const char* name; int expect_ins; uint32_t expect_trailer; };
+        Case cases[] = {
+            {"Rio.arc", "start.ws2", 12, 0}, {"Rio.arc", "mainmenu.ws2", 33, 0}, {"Rio.arc", "FlagInit.ws2", 3, 0},
+            {"Rio.arc", "title.ws2", 6, 0}, {"Rio1.arc", "s0_01.ws2", 469, 0xd1}, {"Rio1.arc", "s0_02.ws2", 451, 9},
+        };
+        for (const auto& c : cases) {
+            std::vector<uint8_t> raw;
+            bool got = read_arc_member(root + "/" + c.arc, c.name, raw);
+            vgemu::AdvhdProgram prog;
+            std::string err;
+            bool ok = got && vgemu::advhd_ws2_decode(raw.data(), raw.size(), prog, &err);
+            bool match = ok && (int)prog.ins.size() == c.expect_ins && prog.trailer == c.expect_trailer;
+            char tbuf[64];
+            std::snprintf(tbuf, sizeof(tbuf), " trailer=0x%x", (unsigned)prog.trailer);
+            report((std::string("ws2_") + c.name).substr(0, 22).c_str(), match,
+                   "ins=" + std::to_string(prog.ins.size()) + tbuf + (ok ? "" : " err=" + prog.error));
+        }
+    }
+    // 4) PNA parse (Sys_Dialog.pna canvas 1280x190)
+    {
+        std::vector<uint8_t> raw;
+        bool got = read_arc_member(root + "/SysGraphic.arc", "Sys_Dialog.pna", raw);
+        vgemu::AdvhdPna pna;
+        std::string err;
+        bool ok = got && vgemu::advhd_pna_parse(raw.data(), raw.size(), pna, &err);
+        report("pna_sys_dialog", ok && pna.canvas_w == 1280 && pna.canvas_h == 190 && pna.parts.size() == 75,
+               "canvas=" + std::to_string(pna.canvas_w) + "x" + std::to_string(pna.canvas_h) + " parts=" +
+                   std::to_string(pna.parts.size()));
+    }
+    // 5) zh-CN .lng parse
+    {
+        std::vector<uint8_t> raw;
+        bool got = read_arc_member(root + "/zh-CN/RIO1.arc", "s0_01.lng", raw);
+        vgemu::AdvhdLng lng;
+        std::string err;
+        bool ok = got && vgemu::advhd_lng_parse(raw.data(), raw.size(), lng, &err);
+        char hbuf[64];
+        std::snprintf(hbuf, sizeof(hbuf), "header=0x%x", (unsigned)lng.header);
+        report("lng_s0_01", ok && lng.header == 0xd1 && lng.messages.size() == 71 && lng.keys.size() == 71,
+               std::string(hbuf) + " keys=" + std::to_string(lng.keys.size()) + " messages=" +
+                   std::to_string(lng.messages.size()) + " code_units=" + std::to_string(lng.code_units));
+    }
+    // 6) NameTable.txt UTF-16LE decode
+    {
+        std::vector<uint8_t> raw;
+        bool got = read_arc_member(root + "/zh-CN/Rio.arc", "NameTable.txt", raw);
+        std::string text = vgemu::advhd_utf16le_to_utf8(raw.data(), raw.size());
+        bool has = text.find("%LF") != std::string::npos && text.find("\t") != std::string::npos;
+        report("name_table", got && has, "bytes=" + std::to_string(raw.size()) + " chars=" + std::to_string(text.size()));
+    }
+    // 7) CP932 decode
+    {
+        std::string utf8 = vgemu::advhd_cp932_to_utf8(std::string("\x8F\x9C\x97\xEC", 4));
+        report("cp932_decode", utf8 == "\xE9\x99\xA4\xE9\x9C\x8A", "bytes=4");
+    }
+    std::printf("ADVHD_SELFTEST_SUMMARY pass=%d fail=%d\n", pass, fail);
+    return fail ? 1 : 0;
+}
+
+}  // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** wargv) {
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; ++i) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string s((size_t)n, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
+        s.resize((size_t)n - 1);
+        args.push_back(std::move(s));
+    }
+    std::vector<char*> argv;
+    for (auto& s : args) argv.push_back(s.data());
+    argc = (int)argv.size();
+#else
+int main(int argc, char** argv) {
+#endif
+    std::string root, dump_prefix, out_dir, start_scene;
+    int frames = 1200, auto_click = 0;
+    std::vector<int> shots, click_frames;
+    bool selftest = false, patch_report = false, quiet_log = false, no_glyph = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--frames") frames = std::atoi(next().c_str());
+        else if (a == "--auto-click") auto_click = std::atoi(next().c_str());
+        else if (a == "--start") start_scene = next();
+        else if (a == "--dump-prefix") dump_prefix = next();
+        else if (a == "--out-dir") out_dir = next();
+        else if (a == "--selftest") selftest = true;
+        else if (a == "--patch-report") patch_report = true;
+        else if (a == "--quiet-log") quiet_log = true;
+        else if (a == "--no-glyph") no_glyph = true;
+        else if (a == "--shots" || a == "--click-frames") {
+            bool clicks = a == "--click-frames";
+            std::string s = next();
+            size_t p = 0;
+            while (p < s.size()) {
+                size_t c = s.find(',', p);
+                std::string item = s.substr(p, c == std::string::npos ? std::string::npos : c - p);
+                if (!item.empty()) (clicks ? click_frames : shots).push_back(std::atoi(item.c_str()));
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+        } else if (a == "--click-range") {
+            // --click-range first,last,step  (deterministic confirm clicks)
+            std::string s = next();
+            int first = 0, last = 0, stepn = 1;
+            if (std::sscanf(s.c_str(), "%d,%d,%d", &first, &last, &stepn) == 3 && stepn > 0) {
+                for (int k = first; k <= last; k += stepn) click_frames.push_back(k);
+            }
+        } else if (a == "--help" || a == "-h") {
+            std::printf("usage: harness_advhd <game_dir> [--frames N] [--auto-click K] [--start SCENE] [--shots f1,f2]\n"
+                        "       [--dump-prefix P] [--out-dir DIR] [--selftest] [--patch-report] [--no-glyph] [--quiet-log]\n");
+            return 0;
+        } else if (root.empty()) root = a;
+    }
+    if (root.empty()) {
+        std::fprintf(stderr, "usage: harness_advhd <game_dir> [options]\n");
+        return 2;
+    }
+    std::string out_dir_local = out_dir;
+    if (out_dir_local.empty()) out_dir_local = dump_prefix.empty() ? std::string(".") : dump_prefix;
+    if (selftest) return run_selftest(root);
+
+    vgemu::GameSource src = vgemu::make_dir_source(root);
+    vgemu::AdvhdEngine eng;
+    if (!no_glyph) eng.set_glyph_raster(make_unicode_glyph_raster());
+    int probe = eng.probe(src);
+    std::printf("PROBE=%d\n", probe);
+    std::string err;
+    if (!eng.start(src, &err)) {
+        std::printf("START_FAIL %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("START_OK\n");
+    if (!start_scene.empty()) {
+        eng.debug_start_story(start_scene);
+        std::printf("DEBUG_START=%s\n", start_scene.c_str());
+    }
+    if (auto_click > 0) eng.debug_set_auto_click(auto_click);
+
+    std::vector<int> shot_hashes;
+    int steps_with_audio = 0, audio_peak = 0;
+    uint32_t prev_hash = 0;
+    int distinct_frames = 0;
+    bool exited = false;
+    for (int f = 1; f <= frames; ++f) {
+        vgemu::Frame frame;
+        vgemu::AudioChunk audio;
+        if (std::find(click_frames.begin(), click_frames.end(), f) != click_frames.end()) eng.debug_click();
+        bool rc = eng.step(frame, audio);
+        uint32_t h = frame.rgba.empty() ? 0 : frame_hash(frame);
+        if (h != prev_hash) { ++distinct_frames; prev_hash = h; }
+        if (!audio.pcm.empty()) {
+            int pk = 0;
+            for (int16_t s : audio.pcm) { int v = s < 0 ? -s : s; if (v > pk) pk = v; }
+            if (pk > 0) { ++steps_with_audio; if (pk > audio_peak) audio_peak = pk; }
+        }
+        for (int s : shots) {
+            if (s == f) {
+                std::string path = (dump_prefix.empty() ? ("shot_" + std::to_string(f)) : dump_prefix + "_" + std::to_string(f)) + ".png";
+                bool ok = save_rgba_png(path, frame.width, frame.height, frame.rgba.data());
+                std::printf("SHOT frame=%d path=%s %s hash=%08x\n", f, path.c_str(), ok ? "SAVED" : "FAIL", h);
+            }
+        }
+        if (!rc) { exited = true; std::printf("EXITED frame=%d\n", f); break; }
+    }
+    const auto& st = eng.stats();
+    std::printf("FRAMES=%d DISTINCT_FRAMES=%d EXITED=%d\n", frames, distinct_frames, exited ? 1 : 0);
+    std::printf("FINAL phase=%d scene=%s pc=%u messages_shown=%d speaker=[%s] text=[%s]\n", (int)eng.phase(), eng.scene().c_str(),
+                (unsigned)eng.pc(), eng.messages_shown(), eng.speaker().c_str(), eng.message_text().c_str());
+    std::printf("STATS arcs=%d patch_arcs=%d arc_entries=%d patch_entries=%d ws2_decoded=%d ws2_failed=%d ws2_ins=%d\n",
+                st.arcs, st.patch_arcs, st.arc_entries, st.patch_entries, st.ws2_decoded, st.ws2_failed, st.ws2_instructions);
+    std::printf("STATS images_req=%d decoded=%d failed=%d pna_decoded=%d pna_failed=%d cg_changes=%d messages=%d transitions=%d\n",
+                st.images_requested, st.images_decoded, st.images_failed, st.pna_decoded, st.pna_failed, st.cg_changes,
+                st.messages, st.transitions);
+    std::printf("STATS bgm_plays=%d se_plays=%d voice_plays=%d audio_decode_fail=%d\n", st.bgm_plays, st.se_plays,
+                st.voice_plays, st.audio_decode_fail);
+    std::printf("AUDIO_HARNESS steps_with_audio=%d peak=%d\n", steps_with_audio, audio_peak);
+    std::printf("PATCH lang_patch=%d name_table=%d name_table_applied=%d lng_files=%d lng_parsed=%d lng_messages=%d ptf_bytes=%d\n",
+                eng.language_patch_active() ? 1 : 0, st.name_table_entries, st.name_table_applied, st.lng_files, st.lng_parsed,
+                st.lng_messages_total, st.ptf_bytes);
+    std::printf("TITLE_SELECTION=%d\n", eng.title_selection());
+
+    if (!out_dir.empty()) {
+        vgemu::ensure_dir_utf8(out_dir);
+        std::string log = eng.log_text();
+        vgemu::write_file_utf8(out_dir + "/run.log", log.data(), log.size());
+        eng.debug_dump_overlay_audit(out_dir);
+    }
+    if (patch_report) {
+        std::string rep;
+        eng.debug_patch_report(rep);
+        std::printf("---- PATCH REPORT ----\n%s", rep.c_str());
+        if (!out_dir.empty()) vgemu::write_file_utf8(out_dir + "/patch_report.txt", rep.data(), rep.size());
+    }
+    if (!quiet_log) {
+        std::printf("---- LOG (tail) ----\n");
+        const std::string& log = eng.log_text();
+        size_t start = log.size() > 6000 ? log.size() - 6000 : 0;
+        std::printf("%s", log.substr(start).c_str());
+    }
+    return 0;
+}

@@ -316,9 +316,10 @@ static int cmd_hllfuncs(const std::string& dir, const std::string& libsub) {
         std::printf("hllfuncs: %s (%s)\n", err.c_str(), dir.c_str());
         return 1;
     }
-    for (const auto& lib : a.libs) {
+    for (size_t li = 0; li < a.libs.size(); li++) {
+        const auto& lib = a.libs[li];
         if (lib.name.find(libsub) == std::string::npos) continue;
-        std::printf("=== lib %s (%zu funcs)\n", lib.name.c_str(), lib.funcs.size());
+        std::printf("=== lib #%zu %s (%zu funcs)\n", li, lib.name.c_str(), lib.funcs.size());
         for (size_t i = 0; i < lib.funcs.size(); i++) {
             const HllFunc& f = lib.funcs[i];
             std::printf("  [%zu] %s ret=%d(", i, f.name.c_str(), f.ret.data);

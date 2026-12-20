@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <tuple>
 
@@ -463,6 +464,29 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
         char msg[96];
         std::snprintf(msg, sizeof msg, "[krkr] legacy XP3 content cipher: %s key=%02x", kind, (unsigned)pack_cipher.key);
         host_->log_line(msg);
+    }
+    // 调试：VG_DUMP_ALL_TJS=<dir> 将所有挂载包中的 .tjs/.ks 解密解码后转储（仅诊断，不影响运行）。
+    if (const char* dd = std::getenv("VG_DUMP_ALL_TJS")) {
+        for (size_t i = 0; i < packs_.size(); ++i) {
+            KrkrPackCipher c = pack_cipher;
+            for (size_t n = 0; n < packs_[i]->entries().size(); ++n) {
+                const Xp3Entry& entry = packs_[i]->entries()[n];
+                std::string ext = ext_of(entry.name);
+                bool is_script = (ext == "tjs" || ext == "ks");
+                bool want_bin = std::getenv("VG_DUMP_ALL_TLG") && (ext == "tlg" || ext == "png" || ext == "jpg");
+                if (!is_script && !want_bin) continue;
+                std::vector<uint8_t> raw;
+                if (!packs_[i]->read(n, raw, nullptr)) continue;
+                host_->decrypt_pack_entry(c, entry, raw);
+                std::string src = is_script ? tjs2::decode_script_text(raw)
+                                            : std::string((const char*)raw.data(), raw.size());
+                std::string safe = mounts_[i] + "__" + entry.name;
+                for (auto& ch : safe)
+                    if (ch == '/' || ch == '\\' || ch == ':' || ch == '>' || ch == '*' || ch == '?' || ch == '"' || ch == '|')
+                        ch = '_';
+                write_file_utf8(std::string(dd) + "/" + safe, src.data(), src.size());
+            }
+        }
     }
     // 甘神様の恋祭 汉化：chs.xp3 内使用 amakoi_cn/ 前缀的脚本/字体资源，按自动搜索路径挂接。
     for (size_t i = 0; i < packs_.size(); ++i) {

@@ -62,6 +62,20 @@ public:
     // 补丁覆盖审计：本实例启动以来实际命中的 .chs 覆盖资源（去重，按首次读取顺序）与字体补丁文件
     std::vector<std::string> patch_overlay_files() const;
     std::vector<std::string> patch_font_files() const;
+    // EVB 补丁覆盖层审计：容器 exe 路径（未挂载为空）与逐条清单 "READ|UNUSED\t<path>\t<size>\t<offset>"
+    std::string patch_evb_container() const;
+    std::vector<std::string> patch_evb_manifest() const;
+    // 在月/SSR 标题多按钮（真实素材 _mm00_start/continue/config/extra/quit）：id、中心坐标、当前面板
+    std::vector<std::string> title_button_ids() const;
+    bool title_button_center(const std::string& id, int& x, int& y) const;
+    std::string title_panel() const;  // "root" / "config" / "extra" / "continue"
+    // OMV 过场/特效动画（mov/<name>.omv → Ogg Theora）：手动触发/诊断（脚本 STAGE op 121 也会触发）
+    bool play_movie(const std::string& name);
+    int movie_event_count() const;
+    std::string current_movie() const;
+    int movie_frames_shown() const;
+    // g00 补丁覆盖自测：按引擎真实资源解析路径读取逻辑名并解码 cut0；返回 {"<used_path>\t<w>x<h>", ...}
+    std::vector<std::string> g00_patch_selftest();
 
 private:
     struct Impl;

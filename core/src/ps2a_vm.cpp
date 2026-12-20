@@ -4176,6 +4176,9 @@ bool Ps2aVm::handle_buttons(uint16_t cmd, int nargs) {
         return true;
     }
     if (cmd == 0x211) {
+        if (std::getenv("VG_TRACE_CHOICE") && button_groups[slot].exists && !button_groups[slot].buttons.empty())
+            std::fprintf(stderr, "[choice] release sys=%llu slot=%d n=%zu current=%d\n", (unsigned long long)sys_calls, slot,
+                         button_groups[slot].buttons.size(), button_groups[slot].current);
         button_groups[slot] = ButtonGroup{};
         return true;
     }
@@ -4207,6 +4210,9 @@ bool Ps2aVm::handle_buttons(uint16_t cmd, int nargs) {
     if (!btn) return true;  // 未知 id 静默忽略
     if (cmd == 0x213) {
         for (int i = 0; i < 4; ++i) btn->rect[i] = s32(peek_u32(12 + i * 4));
+        if (std::getenv("VG_TRACE_CHOICE"))
+            std::fprintf(stderr, "[choice] rect sys=%llu slot=%d id=%u rect=(%d,%d,%d,%d)\n", (unsigned long long)sys_calls, slot,
+                         btn->id, btn->rect[0], btn->rect[1], btn->rect[2], btn->rect[3]);
         return true;
     }
     if (cmd == 0x214) {
@@ -4351,6 +4357,9 @@ bool Ps2aVm::handle_button_input(uint16_t cmd, int nargs) {
             }
         }
     }
+    if (std::getenv("VG_TRACE_CHOICE") && result != 0xffffffffu)
+        std::fprintf(stderr, "[choice] select sys=%llu frame=%d slot=%d id=%u n=%zu current=%d pc=%#x\n",
+                     (unsigned long long)sys_calls, g_vg_frame, slot, result, g.buttons.size(), g.current, pc);
     sys_int[0] = result;
     return true;
 }

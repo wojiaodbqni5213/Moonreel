@@ -60,6 +60,8 @@ struct StructDef {
     int32_t ctor = -1;
     int32_t dtor = -1;
     std::vector<Var> members;
+    // AIN v11+: implemented interfaces as (interface struct no, vtable offset).
+    std::vector<std::pair<int32_t, int32_t>> ifaces;
 };
 
 struct SwitchDef {
@@ -301,6 +303,7 @@ inline int32_t float_to_bits(float f) {
 struct HArg {
     int32_t type = 0;
     int32_t raw = 0;       // scalar bits or heap slot
+    int32_t aux = 0;       // AIN v11+: T_HLL_FUNC (95) second value (object/env page)
     int32_t ref_page = -1; // for REF_INT/REF_FLOAT/REF_BOOL/REF_LONG: page slot
     int32_t ref_var = -1;  // var index in that page
 };
@@ -407,12 +410,25 @@ public:
     int32_t global_get(int v) { return heap[0].page->v[v]; }
     void global_set(int v, int32_t val) { heap[0].page->v[v] = val; }
 
+    int stack_underflows = 0;
+    void note_stack_underflow(const char* what);
     void push(int32_t v) { stack.push_back(v); }
     void pushf(float f) { stack.push_back(float_to_bits(f)); }
-    int32_t pop() { int32_t v = stack.back(); stack.pop_back(); return v; }
+    int32_t pop() {
+        if (stack.empty()) { note_stack_underflow("pop"); return 0; }
+        int32_t v = stack.back();
+        stack.pop_back();
+        return v;
+    }
     float popf() { return bits_to_float(pop()); }
-    int32_t peek(int n) { return stack[stack.size() - 1 - n]; }
-    void set_top(int n, int32_t v) { stack[stack.size() - 1 - n] = v; }
+    int32_t peek(int n) {
+        if (n < 0 || n >= (int32_t)stack.size()) { note_stack_underflow("peek"); return 0; }
+        return stack[stack.size() - 1 - n];
+    }
+    void set_top(int n, int32_t v) {
+        if (n < 0 || n >= (int32_t)stack.size()) { note_stack_underflow("set_top"); return; }
+        stack[stack.size() - 1 - n] = v;
+    }
     int32_t* pop_var();
     void push_var(int32_t page_slot, int32_t var) { push(page_slot); push(var); }
 
@@ -421,6 +437,7 @@ public:
     int32_t array_elem_type(int32_t a_type);
     int32_t array_rank_from_type(int32_t t);
     int32_t variable_initval(int32_t type);
+    int32_t var_init_typed(const Type& t);  // AIN v11+ aware (generic arrays / interfaces)
     int32_t vm_copy(int32_t val, int32_t type);
     int32_t copy_page_slot(int32_t slot);
     std::shared_ptr<Page> copy_page(const std::shared_ptr<Page>& src);
@@ -482,13 +499,26 @@ public:
     // HLL call
     void hll_call(int32_t libno, int32_t fno);
     bool hll_impl(int32_t libno, int32_t fno);  // in sys4_hll.cpp: returns true if implemented
+    bool hll_impl_v11(int32_t libno, int32_t fno);  // AIN v11+ libraries (Array, String, ...) in sys4_hll.cpp
     void hll_default_return(int32_t type);
+    // AIN v11+: third CALLHLL operand: bound generic type for T_HLL_PARAM (74/75).
+    int32_t hll_gen_type = -1;
+    // Invoke an AIN function synchronously from HLL (callbacks for Func:95 args).
+    // `this_slot` becomes the frame's struct page (may be -1). Returns the raw
+    // return values left on the stack in `out`.
+    bool hll_invoke(int32_t fno, int32_t this_slot, const std::vector<int32_t>& args, std::vector<int32_t>& out);
+    // Generic-array helpers shared with the HLL Array library (sys4_hll.cpp).
+    std::shared_ptr<Page> gen_array_ensure(int32_t slot, int32_t elem_type);
+    int32_t gen_elem_copy(int32_t val, int32_t elem_type);
+    int32_t gen_elem_init(int32_t elem_type);
 
     // HLL arg access (valid during hll_impl)
     std::vector<HArg> hargs;
     int32_t hret_type = 0;
     bool hret_set = false;
     int32_t hret_raw = 0;
+    int32_t hret_raw2 = 0;   // second value of a 2-valued return (ref HLL param pairs)
+    bool hret_pair = false;  // return pushes (hret_raw, hret_raw2)
     std::string hret_str;
     int32_t hret_slot = -1;
     // accessors

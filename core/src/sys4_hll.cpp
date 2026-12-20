@@ -252,6 +252,8 @@ bool contains_ci(const std::string& s, const char* needle) {
 
 // ================================================================ dispatcher
 bool Vm::hll_impl(int libno, int fno) {
+    // AIN v11+ (System4.2): generic Array / String libraries and friends.
+    if (ain.version >= 11 && hll_impl_v11(libno, fno)) return true;
     const std::string& lib = ain.libs[libno].name;
     const std::string& fn = ain.libs[libno].funcs[fno].name;
     HllState& s = *hs;
@@ -661,6 +663,22 @@ bool Vm::hll_impl(int libno, int fno) {
         lib == "AnteaterADVEngine") {
         auto A = [&](int i) -> int { return i < (int)hargs.size() ? hint(i) : 0; };
         if (fn == "Init") { ret_int(1); return true; }
+        // Screen effects / joypad flags / number formatting used by Rance7's title.
+        // Effect: report "not running" (same value the generic missing-HLL default produced).
+        if (fn == "Effect") { ret_int(0); return true; }
+        if (fn == "Joypad_ClearKeyDownFlag") { ret_void(); return true; }
+        if (fn == "IntToHankaku") {
+            // IntToHankaku(ref string s, int value, int figures, bool zeroPadding)
+            int32_t val = hargs.size() > 1 ? hint(1) : 0;
+            int figs = hargs.size() > 2 ? hint(2) : 0;
+            int zp = hargs.size() > 3 ? hint(3) : 0;
+            char buf[64];
+            if (zp && figs > 0) std::snprintf(buf, sizeof(buf), "%0*lld", std::min(figs, 18), (long long)val);
+            else std::snprintf(buf, sizeof(buf), "%d", val);
+            if (hargs.size() > 0) set_str(hargs[0].raw, std::string(buf));
+            ret_void();
+            return true;
+        }
         if (fn == "Update") {
             glk.unlock();
             wait_frames(1);
@@ -1275,6 +1293,830 @@ bool Vm::hll_impl(int libno, int fno) {
         return true;
     }
     (void)libno;
+    return false;
+}
+
+// ================================================================ AIN v11+ HLL (System4.2)
+namespace {
+size_t v11_char_width(const std::string& enc, unsigned char c) {
+    if (c < 0x80) return 1;
+    if (enc == "utf-8") {
+        if ((c & 0xE0) == 0xC0) return 2;
+        if ((c & 0xF0) == 0xE0) return 3;
+        if ((c & 0xF8) == 0xF0) return 4;
+        return 1;
+    }
+    return 2;  // GBK / CP932 lead byte
+}
+int v11_char_len(const std::string& s, const std::string& enc) {
+    int n = 0;
+    for (size_t i = 0; i < s.size();) {
+        size_t w = v11_char_width(enc, (unsigned char)s[i]);
+        if (i + w > s.size()) w = 1;
+        i += w;
+        n++;
+    }
+    return n;
+}
+size_t v11_byte_off(const std::string& s, const std::string& enc, int ci) {
+    if (ci <= 0) return 0;
+    size_t i = 0;
+    int n = 0;
+    while (i < s.size() && n < ci) {
+        size_t w = v11_char_width(enc, (unsigned char)s[i]);
+        if (i + w > s.size()) w = 1;
+        i += w;
+        n++;
+    }
+    return i;
+}
+int v11_char_index(const std::string& s, const std::string& enc, size_t bpos) {
+    int n = 0;
+    for (size_t i = 0; i < bpos && i < s.size();) {
+        size_t w = v11_char_width(enc, (unsigned char)s[i]);
+        if (i + w > s.size()) w = 1;
+        i += w;
+        n++;
+    }
+    return n;
+}
+}  // namespace
+
+bool Vm::hll_impl_v11(int libno, int fno) {
+    const std::string& lib = ain.libs[libno].name;
+    const std::string& fn = ain.libs[libno].funcs[fno].name;
+    const int32_t gen = hll_gen_type;
+    auto A = [&](int i) -> int32_t { return i < (int)hargs.size() ? hargs[i].raw : 0; };
+    auto Aaux = [&](int i) -> int32_t { return i < (int)hargs.size() ? hargs[i].aux : 0; };
+
+    // ------------------------------------------------------------ Array (generic array<T>)
+    if (lib == "Array") {
+        auto ensure = [&](int i) -> std::shared_ptr<Page> { return gen_array_ensure(A(i), gen); };
+        auto ensure_slot = [&](int32_t slot, int32_t g) -> std::shared_ptr<Page> { return gen_array_ensure(slot, g); };
+        auto elem_default = [&](Page* pg) -> int32_t {
+            int32_t et = pg ? pg->a_type : gen;
+            if (et == T_STRUCT || et == T_REF_STRUCT || et == T_IFACE) {
+                if (pg && pg->struct_type >= 0) return create_struct(pg->struct_type);
+                return 0;
+            }
+            return gen_elem_init(et);
+        };
+        auto ret_ref = [&](int32_t container_slot, int32_t idx, int32_t elem_val) {
+            hret_type = T_REF_HLL_PARAM;
+            if (gen == T_STRUCT || gen == T_REF_STRUCT || gen == T_DELEGATE || gen == T_REF_DELEGATE || gen == T_ARRAY || gen == T_REF_ARRAY || gen == T_IFACE) {
+                hret_raw = elem_val;
+                hret_pair = false;
+            } else {
+                hret_raw = container_slot;
+                hret_raw2 = idx;
+                hret_pair = true;
+            }
+            hret_set = true;
+        };
+        auto invoke = [&](int32_t cb_fno, int32_t cb_obj, const std::vector<int32_t>& args, std::vector<int32_t>& out) -> bool {
+            return hll_invoke(cb_fno, cb_obj, args, out);
+        };
+        auto eq_elem = [&](Page* pg, int32_t a, int32_t b) -> bool {
+            int32_t et = pg ? pg->a_type : gen;
+            if (et == T_STRING) return str(a) == str(b);
+            if (et == T_FLOAT) return bits_to_float(a) == bits_to_float(b);
+            return a == b;
+        };
+        auto lt_elem = [&](Page* pg, int32_t a, int32_t b) -> bool {
+            int32_t et = pg ? pg->a_type : gen;
+            if (et == T_STRING) return str(a) < str(b);
+            if (et == T_FLOAT) return bits_to_float(a) < bits_to_float(b);
+            return a < b;
+        };
+        // Argument layout of the 74 overloads: generic value passed as one raw value.
+        switch (fno) {
+            case 0: {  // Alloc(self, Numof, Numof2, Numof3, Numof4)
+                auto pg = ensure(0);
+                if (!pg) break;
+                int32_t n = A(1);
+                int32_t n2 = hargs.size() > 2 ? A(2) : -1;
+                if (n < 0) n = 0;
+                (void)n2;
+                pg->v.clear();
+                pg->v.resize((size_t)n);
+                for (int32_t k = 0; k < n; k++) pg->v[(size_t)k] = elem_default(pg.get());
+                break;
+            }
+            case 1: {  // Realloc(self, Numof)
+                auto pg = ensure(0);
+                if (!pg) break;
+                int32_t n = A(1);
+                if (n < 0) n = 0;
+                size_t old = pg->v.size();
+                pg->v.resize((size_t)n);
+                for (size_t k = old; k < (size_t)n; k++) pg->v[k] = elem_default(pg.get());
+                break;
+            }
+            case 2: {  // Realloc(self, Numof, Value)
+                auto pg = ensure(0);
+                if (!pg) break;
+                int32_t n = A(1), val = A(2);
+                if (n < 0) n = 0;
+                size_t old = pg->v.size();
+                pg->v.resize((size_t)n);
+                for (size_t k = old; k < (size_t)n; k++) pg->v[k] = gen_elem_copy(val, pg->a_type);
+                break;
+            }
+            case 3: {  // Duplicate(self, Src)
+                auto dst = ensure(0);
+                auto src = ensure_slot(A(1), gen);
+                if (!dst || !src) break;
+                dst->a_type = src->a_type;
+                dst->struct_type = src->struct_type;
+                dst->v.clear();
+                dst->v.reserve(src->v.size());
+                for (int32_t e : src->v) dst->v.push_back(gen_elem_copy(e, src->a_type));
+                break;
+            }
+            case 4:
+            case 5: {  // ShallowCopy(self) -> array
+                auto src = ensure(0);
+                int32_t ns = alloc_slot(1);
+                auto dst = std::make_shared<Page>();
+                dst->kind = 3;
+                dst->rank = 1;
+                dst->a_type = src ? src->a_type : gen;
+                dst->struct_type = src ? src->struct_type : -1;
+                if (src) dst->v = src->v;
+                heap[ns].page = dst;
+                hret_slot = ns;
+                hret_set = true;
+                break;
+            }
+            case 6: {  // Free(self)
+                auto pg = ensure(0);
+                if (pg) pg->v.clear();
+                break;
+            }
+            case 7: {  // PushBack(self, Value)
+                auto pg = ensure(0);
+                if (!pg) break;
+                pg->v.push_back(gen_elem_copy(A(1), pg->a_type));
+                break;
+            }
+            case 8: {  // PopBack(self)
+                auto pg = ensure(0);
+                if (pg && !pg->v.empty()) pg->v.pop_back();
+                break;
+            }
+            case 9: {  // EmplaceBack(self) -> ref T
+                auto pg = ensure(0);
+                if (!pg) { ret_ref(A(0), -1, 0); break; }
+                int32_t val = elem_default(pg.get());
+                pg->v.push_back(val);
+                ret_ref(A(0), (int32_t)pg->v.size() - 1, val);
+                break;
+            }
+            case 10: {  // Concat(self, Src)
+                auto dst = ensure(0);
+                auto src = ensure_slot(A(1), gen);
+                if (!dst || !src) break;
+                for (int32_t e : src->v) dst->v.push_back(gen_elem_copy(e, src->a_type));
+                break;
+            }
+            case 11: {  // Insert(self, Index, Value)
+                auto pg = ensure(0);
+                if (!pg) break;
+                int32_t idx = A(1), val = A(2);
+                if (idx < 0) idx = 0;
+                if (idx > (int32_t)pg->v.size()) idx = (int32_t)pg->v.size();
+                pg->v.insert(pg->v.begin() + idx, gen_elem_copy(val, pg->a_type));
+                break;
+            }
+            case 12: {  // Erase(self, Index) -> bool
+                auto pg = ensure(0);
+                int32_t idx = A(1);
+                if (pg && idx >= 0 && idx < (int32_t)pg->v.size()) { pg->v.erase(pg->v.begin() + idx); ret_bool(true); }
+                else ret_bool(false);
+                break;
+            }
+            case 13: {  // Erase(self, Func) -> bool
+                auto pg = ensure(0);
+                int32_t f = A(0 + 1), obj = Aaux(1);
+                if (pg) {
+                    for (size_t k = 0; k < pg->v.size(); k++) {
+                        std::vector<int32_t> out;
+                        if (invoke(f, obj, {pg->v[k]}, out) && !out.empty() && out[0]) {
+                            pg->v.erase(pg->v.begin() + (long)k);
+                            ret_bool(true);
+                            return true;
+                        }
+                    }
+                }
+                ret_bool(false);
+                break;
+            }
+            case 14: {  // Erase(self, Src) -> bool
+                auto pg = ensure(0);
+                int32_t s2 = A(1);
+                auto src = ensure_slot(s2, gen);
+                bool removed = false;
+                if (pg && src) {
+                    for (size_t k = 0; k < src->v.size(); k++) {
+                        for (size_t j = 0; j < pg->v.size(); j++) {
+                            if (&pg->v[j] != nullptr && pg->v[j] == src->v[k]) { pg->v.erase(pg->v.begin() + (long)j); removed = true; break; }
+                        }
+                    }
+                }
+                ret_bool(removed);
+                break;
+            }
+            case 15: {  // EraseAll(self, Func) -> bool
+                auto pg = ensure(0);
+                int32_t f = A(1), obj = Aaux(1);
+                bool any = false;
+                if (pg) {
+                    for (size_t k = 0; k < pg->v.size();) {
+                        std::vector<int32_t> out;
+                        if (invoke(f, obj, {pg->v[k]}, out) && !out.empty() && out[0]) { pg->v.erase(pg->v.begin() + (long)k); any = true; }
+                        else k++;
+                    }
+                }
+                ret_bool(any);
+                break;
+            }
+            case 16: {  // Remain(self, Func) -> array
+                auto pg = ensure(0);
+                int32_t f = A(1), obj = Aaux(1);
+                int32_t ns = alloc_slot(1);
+                auto dst = std::make_shared<Page>();
+                dst->kind = 3;
+                dst->rank = 1;
+                dst->a_type = pg ? pg->a_type : gen;
+                dst->struct_type = pg ? pg->struct_type : -1;
+                if (pg) {
+                    for (size_t k = 0; k < pg->v.size();) {
+                        std::vector<int32_t> out;
+                        if (invoke(f, obj, {pg->v[k]}, out) && !out.empty() && out[0]) dst->v.push_back(pg->v[k]);
+                        else k++;
+                    }
+                }
+                heap[ns].page = dst;
+                hret_slot = ns;
+                hret_set = true;
+                break;
+            }
+            case 17: {  // Numof(self)
+                Page* pg = page(A(0));
+                ret_int(pg && pg->kind == 3 ? (int32_t)pg->v.size() : 0);
+                break;
+            }
+            case 18: {  // Numof(self, Func)
+                auto pg = ensure(0);
+                int32_t f = A(1), obj = Aaux(1);
+                int cnt = 0;
+                if (pg) {
+                    for (size_t k = 0; k < pg->v.size(); k++) {
+                        std::vector<int32_t> out;
+                        if (invoke(f, obj, {pg->v[k]}, out) && !out.empty() && out[0]) cnt++;
+                    }
+                }
+                ret_int(cnt);
+                break;
+            }
+            case 19: {  // Empty(self)
+                Page* pg = page(A(0));
+                ret_bool(!pg || pg->kind != 3 || pg->v.empty());
+                break;
+            }
+            case 20: {  // All(self, Func)
+                auto pg = ensure(0);
+                int32_t f = A(1), obj = Aaux(1);
+                bool all = true;
+                if (pg) {
+                    for (size_t k = 0; k < pg->v.size(); k++) {
+                        std::vector<int32_t> out;
+                        if (!(invoke(f, obj, {pg->v[k]}, out) && !out.empty() && out[0])) { all = false; break; }
+                    }
+                }
+                ret_bool(all);
+                break;
+            }
+            case 21: {  // Any(self)
+                Page* pg = page(A(0));
+                ret_bool(pg && pg->kind == 3 && !pg->v.empty());
+                break;
+            }
+            case 22: {  // Any(self, Func)
+                auto pg = ensure(0);
+                int32_t f = A(1), obj = Aaux(1);
+                bool any = false;
+                if (pg) {
+                    for (size_t k = 0; k < pg->v.size(); k++) {
+                        std::vector<int32_t> out;
+                        if (invoke(f, obj, {pg->v[k]}, out) && !out.empty() && out[0]) { any = true; break; }
+                    }
+                }
+                ret_bool(any);
+                break;
+            }
+            case 23: {  // Fill(self, Value) -> int
+                auto pg = ensure(0);
+                if (!pg) { ret_int(0); break; }
+                int32_t val = A(1);
+                for (size_t k = 0; k < pg->v.size(); k++) pg->v[k] = gen_elem_copy(val, pg->a_type);
+                ret_int((int32_t)pg->v.size());
+                break;
+            }
+            case 24: {  // Fill(self, Index, Length, Value) -> int
+                auto pg = ensure(0);
+                if (!pg) { ret_int(0); break; }
+                int32_t i0 = A(1), len = A(2), val = A(3);
+                int n = 0;
+                if (i0 < 0) { len += i0; i0 = 0; }
+                for (int32_t k = i0; k < i0 + len && k < (int32_t)pg->v.size(); k++) { if (k >= 0) { pg->v[(size_t)k] = gen_elem_copy(val, pg->a_type); n++; } }
+                ret_int(n);
+                break;
+            }
+            case 25: {  // Copy(self, Src) -> int
+                auto dst = ensure(0);
+                auto src = ensure_slot(A(1), gen);
+                if (!dst || !src) { ret_int(0); break; }
+                int n = (int)std::min(dst->v.size(), src->v.size());
+                for (int k = 0; k < n; k++) dst->v[(size_t)k] = gen_elem_copy(src->v[(size_t)k], src->a_type);
+                ret_int(n);
+                break;
+            }
+            case 26: {  // Copy(self, DestIndex, Src) -> int
+                auto dst = ensure(0);
+                auto src = ensure_slot(A(2), gen);
+                int32_t di = A(1);
+                if (!dst || !src) { ret_int(0); break; }
+                int n = 0;
+                for (size_t k = 0; k < src->v.size() && di + (int32_t)k < (int32_t)dst->v.size(); k++) {
+                    if (di + (int32_t)k >= 0) { dst->v[(size_t)(di + (int32_t)k)] = gen_elem_copy(src->v[k], src->a_type); n++; }
+                }
+                ret_int(n);
+                break;
+            }
+            case 27: {  // Copy(self, Src, SrcIndex, Length) -> int
+                auto dst = ensure(0);
+                auto src = ensure_slot(A(1), gen);
+                int32_t si = A(2), len = A(3);
+                if (!dst || !src) { ret_int(0); break; }
+                int n = 0;
+                for (int32_t k = 0; k < len && si + k < (int32_t)src->v.size() && k < (int32_t)dst->v.size(); k++) {
+                    if (si + k >= 0) { dst->v[k] = gen_elem_copy(src->v[(size_t)(si + k)], src->a_type); n++; }
+                }
+                ret_int(n);
+                break;
+            }
+            case 28: {  // Copy(self, DestIndex, Src, SrcIndex, Length) -> int
+                auto dst = ensure(0);
+                auto src = ensure_slot(A(2), gen);
+                int32_t di = A(1), si = A(3), len = A(4);
+                if (!dst || !src) { ret_int(0); break; }
+                int n = 0;
+                for (int32_t k = 0; k < len && si + k < (int32_t)src->v.size(); k++) {
+                    int32_t dj = di + k;
+                    if (dj >= 0 && dj < (int32_t)dst->v.size() && si + k >= 0) { dst->v[(size_t)dj] = gen_elem_copy(src->v[(size_t)(si + k)], src->a_type); n++; }
+                }
+                ret_int(n);
+                break;
+            }
+            case 29: {  // Sort(self, Func)
+                auto pg = ensure(0);
+                int32_t f = A(1), obj = Aaux(1);
+                if (pg && pg->v.size() > 1) {
+                    std::stable_sort(pg->v.begin(), pg->v.end(), [&](int32_t a, int32_t b) {
+                        std::vector<int32_t> out;
+                        if (!invoke(f, obj, {a, b}, out) || out.empty()) return false;
+                        return out[0] < 0;
+                    });
+                }
+                hret_slot = A(0);
+                hret_set = true;
+                break;
+            }
+            case 30:  // Sort(self)
+            case 31:  // AscSort(self)
+            case 32:  // DescSort(self)
+            case 33:  // QuickSort(self)
+            case 34: {  // QuickSort(self, Func)
+                auto pg = ensure(0);
+                if (pg && pg->v.size() > 1) {
+                    if (fno == 34) {
+                        int32_t f = A(1), obj = Aaux(1);
+                        std::stable_sort(pg->v.begin(), pg->v.end(), [&](int32_t a, int32_t b) {
+                            std::vector<int32_t> out;
+                            if (!invoke(f, obj, {a, b}, out) || out.empty()) return false;
+                            return out[0] < 0;
+                        });
+                    } else {
+                        bool desc = fno == 32;
+                        std::stable_sort(pg->v.begin(), pg->v.end(), [&](int32_t a, int32_t b) { return desc ? lt_elem(pg.get(), b, a) : lt_elem(pg.get(), a, b); });
+                    }
+                }
+                if (fno != 33) { hret_slot = A(0); hret_set = true; }
+                break;
+            }
+            case 35: case 37: case 39: case 41: {  // Find variants -> int index (-1)
+                auto pg = ensure(0);
+                if (!pg) { ret_int(-1); break; }
+                int32_t begin = 0, end = (int32_t)pg->v.size();
+                if (fno == 37 || fno == 41) { begin = A(1); end = A(2); }
+                if (begin < 0) begin = 0;
+                if (end > (int32_t)pg->v.size()) end = (int32_t)pg->v.size();
+                int found = -1;
+                if (fno == 35 || fno == 37) {
+                    int32_t sv = (fno == 35) ? A(1) : A(3);
+                    for (int32_t k = begin; k < end; k++) if (eq_elem(pg.get(), pg->v[(size_t)k], sv)) { found = k; break; }
+                } else if (fno == 39) {
+                    int32_t f = A(1), obj = Aaux(1);
+                    for (int32_t k = begin; k < end; k++) { std::vector<int32_t> out; if (invoke(f, obj, {pg->v[(size_t)k]}, out) && !out.empty() && out[0]) { found = k; break; } }
+                } else {
+                    int32_t f = A(3), obj = Aaux(3);
+                    for (int32_t k = begin; k < end; k++) { std::vector<int32_t> out; if (invoke(f, obj, {pg->v[(size_t)k]}, out) && !out.empty() && out[0]) { found = k; break; } }
+                }
+                ret_int(found);
+                break;
+            }
+            case 36: case 38: case 40: case 42: {  // FindLast variants
+                auto pg = ensure(0);
+                if (!pg) { ret_int(-1); break; }
+                int32_t begin = 0, end = (int32_t)pg->v.size();
+                if (fno == 38 || fno == 42) { begin = A(1); end = A(2); }
+                if (begin < 0) begin = 0;
+                if (end > (int32_t)pg->v.size()) end = (int32_t)pg->v.size();
+                int found = -1;
+                if (fno == 36 || fno == 38) {
+                    int32_t sv = (fno == 36) ? A(1) : A(3);
+                    for (int32_t k = end - 1; k >= begin; k--) if (eq_elem(pg.get(), pg->v[(size_t)k], sv)) { found = k; break; }
+                } else if (fno == 40) {
+                    int32_t f = A(1), obj = Aaux(1);
+                    for (int32_t k = end - 1; k >= begin; k--) { std::vector<int32_t> out; if (invoke(f, obj, {pg->v[(size_t)k]}, out) && !out.empty() && out[0]) { found = k; break; } }
+                } else {
+                    int32_t f = A(3), obj = Aaux(3);
+                    for (int32_t k = end - 1; k >= begin; k--) { std::vector<int32_t> out; if (invoke(f, obj, {pg->v[(size_t)k]}, out) && !out.empty() && out[0]) { found = k; break; } }
+                }
+                ret_int(found);
+                break;
+            }
+            case 43: case 45: case 47: {  // LowerBound / UpperBound / BinarySearch (Search)
+                auto pg = ensure(0);
+                if (!pg) { ret_int(-1); break; }
+                int32_t sv = A(1);
+                int lo = 0, hi = (int)pg->v.size();
+                while (lo < hi) { int mid = (lo + hi) / 2; bool less = fno == 45 ? lt_elem(pg.get(), sv, pg->v[(size_t)mid]) || eq_elem(pg.get(), sv, pg->v[(size_t)mid]) : lt_elem(pg.get(), pg->v[(size_t)mid], sv); if (less) lo = mid + 1; else hi = mid; }
+                if (fno == 47) { ret_int(lo < (int)pg->v.size() && eq_elem(pg.get(), pg->v[(size_t)lo], sv) ? lo : -1); }
+                else ret_int(lo);
+                break;
+            }
+            case 44: case 46: case 48: {  // *Bound/BinarySearch (Func)
+                auto pg = ensure(0);
+                if (!pg) { ret_int(-1); break; }
+                int32_t f = A(1), obj = Aaux(1);
+                int lo = 0, hi = (int)pg->v.size();
+                while (lo < hi) {
+                    int mid = (lo + hi) / 2;
+                    std::vector<int32_t> out;
+                    int r = invoke(f, obj, {pg->v[(size_t)mid]}, out) && !out.empty() ? out[0] : 0;
+                    bool go_right = fno == 46 ? r <= 0 : r < 0;
+                    if (go_right) lo = mid + 1; else hi = mid;
+                }
+                if (fno == 48) {
+                    bool ok = false;
+                    if (lo < (int)pg->v.size()) { std::vector<int32_t> out; ok = invoke(f, obj, {pg->v[(size_t)lo]}, out) && !out.empty() && out[0] == 0; }
+                    ret_int(ok ? lo : -1);
+                } else ret_int(lo);
+                break;
+            }
+            case 49: {  // IsExist(self, Search)
+                auto pg = ensure(0);
+                bool found = false;
+                if (pg) { int32_t sv = A(1); for (auto& e : pg->v) if (eq_elem(pg.get(), e, sv)) { found = true; break; } }
+                ret_bool(found);
+                break;
+            }
+            case 50: {  // IsExist(self, Func)
+                auto pg = ensure(0);
+                int32_t f = A(1), obj = Aaux(1);
+                bool found = false;
+                if (pg) for (auto& e : pg->v) { std::vector<int32_t> out; if (invoke(f, obj, {e}, out) && !out.empty() && out[0]) { found = true; break; } }
+                ret_bool(found);
+                break;
+            }
+            case 51: {  // Where(self, Func) -> array
+                auto pg = ensure(0);
+                int32_t f = A(1), obj = Aaux(1);
+                int32_t ns = alloc_slot(1);
+                auto dst = std::make_shared<Page>();
+                dst->kind = 3;
+                dst->rank = 1;
+                dst->a_type = pg ? pg->a_type : gen;
+                dst->struct_type = pg ? pg->struct_type : -1;
+                if (pg) for (auto& e : pg->v) { std::vector<int32_t> out; if (invoke(f, obj, {e}, out) && !out.empty() && out[0]) dst->v.push_back(e); }
+                heap[ns].page = dst;
+                hret_slot = ns;
+                hret_set = true;
+                break;
+            }
+            case 52: {  // Reverse(self)
+                auto pg = ensure(0);
+                if (pg) std::reverse(pg->v.begin(), pg->v.end());
+                break;
+            }
+            case 53: {  // Shuffle(self, Seed)
+                auto pg = ensure(0);
+                if (pg && pg->v.size() > 1) {
+                    uint64_t sd = (uint64_t)(uint32_t)A(1);
+                    if (sd == 0) sd = 0x9E3779B97F4A7C15ull;
+                    for (size_t k = pg->v.size() - 1; k > 0; k--) {
+                        sd ^= sd >> 12; sd ^= sd << 25; sd ^= sd >> 27;
+                        size_t j = (size_t)((sd * 2685821657736338717ull) % (k + 1));
+                        std::swap(pg->v[k], pg->v[j]);
+                    }
+                }
+                break;
+            }
+            case 54: case 55: {  // Unique(self[, Func])
+                auto pg = ensure(0);
+                if (!pg) break;
+                int32_t f = fno == 55 ? A(1) : -1, obj = Aaux(1);
+                std::vector<int32_t> outv;
+                for (auto& e : pg->v) {
+                    bool dup = false;
+                    for (auto& p : outv) {
+                        if (f < 0) { if (eq_elem(pg.get(), e, p)) { dup = true; break; } }
+                        else { std::vector<int32_t> o2; if (invoke(f, obj, {e, p}, o2) && !o2.empty() && o2[0]) { dup = true; break; } }
+                    }
+                    if (!dup) outv.push_back(e);
+                }
+                pg->v.swap(outv);
+                break;
+            }
+            case 56: case 57: {  // At(self, Index) -> ref T
+                auto pg = ensure(0);
+                int32_t idx = A(1);
+                if (pg && idx >= 0 && idx < (int32_t)pg->v.size()) ret_ref(A(0), idx, pg->v[(size_t)idx]);
+                else ret_ref(A(0), -1, 0);
+                break;
+            }
+            case 58: case 59: case 60: case 61: {  // First(self[, Func]) -> ref T
+                auto pg = ensure(0);
+                int32_t f = (fno == 60 || fno == 61) ? A(1) : -1, obj = Aaux(1);
+                int found = -1;
+                if (pg) {
+                    for (size_t k = 0; k < pg->v.size(); k++) {
+                        if (f < 0) { found = (int)k; break; }
+                        std::vector<int32_t> out; if (invoke(f, obj, {pg->v[k]}, out) && !out.empty() && out[0]) { found = (int)k; break; }
+                    }
+                }
+                ret_ref(A(0), found, found >= 0 ? pg->v[(size_t)found] : 0);
+                break;
+            }
+            case 62: case 63: case 64: case 65: {  // Last(self[, Func]) -> ref T
+                auto pg = ensure(0);
+                int32_t f = (fno == 64 || fno == 65) ? A(1) : -1, obj = Aaux(1);
+                int found = -1;
+                if (pg) {
+                    for (int k = (int)pg->v.size() - 1; k >= 0; k--) {
+                        if (f < 0) { found = k; break; }
+                        std::vector<int32_t> out; if (invoke(f, obj, {pg->v[(size_t)k]}, out) && !out.empty() && out[0]) { found = k; break; }
+                    }
+                }
+                ret_ref(A(0), found, found >= 0 ? pg->v[(size_t)found] : 0);
+                break;
+            }
+            case 66: case 68: case 70: case 72: {  // Min/Max (Compare) → ref T
+                auto pg = ensure(0);
+                int32_t f = (fno == 68 || fno == 72) ? A(1) : -1, obj = Aaux(1);
+                bool is_max = fno == 70 || fno == 72;
+                int best = -1;
+                if (pg) {
+                    for (size_t k = 0; k < pg->v.size(); k++) {
+                        if (best < 0) { best = (int)k; continue; }
+                        bool take = false;
+                        if (f < 0) take = is_max ? lt_elem(pg.get(), pg->v[(size_t)best], pg->v[k]) : lt_elem(pg.get(), pg->v[k], pg->v[(size_t)best]);
+                        else { std::vector<int32_t> out; int r = invoke(f, obj, {pg->v[k], pg->v[(size_t)best]}, out) && !out.empty() ? out[0] : 0; take = is_max ? r > 0 : r < 0; }
+                        if (take) best = (int)k;
+                    }
+                }
+                ret_ref(A(0), best, best >= 0 ? pg->v[(size_t)best] : 0);
+                break;
+            }
+            case 67: case 69: case 71: case 73: {  // Min/Max with only min/max no ref callback variants
+                auto pg = ensure(0);
+                bool is_max = fno == 71 || fno == 73;
+                int best = -1;
+                if (pg) for (size_t k = 0; k < pg->v.size(); k++) {
+                    if (best < 0) { best = (int)k; continue; }
+                    bool take = is_max ? lt_elem(pg.get(), pg->v[(size_t)best], pg->v[k]) : lt_elem(pg.get(), pg->v[k], pg->v[(size_t)best]);
+                    if (take) best = (int)k;
+                }
+                ret_ref(A(0), best, best >= 0 ? pg->v[(size_t)best] : 0);
+                break;
+            }
+            default:
+                return false;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------ String
+    if (lib == "String") {
+        const std::string& enc = encoding;
+        auto self_s = [&]() -> std::string { return str(A(0)); };
+        auto arg_s = [&](int i) -> std::string { return A(i) >= 0 && A(i) < (int32_t)heap.size() && heap[(size_t)A(i)].str ? heap[(size_t)A(i)].str->s : std::string(); };
+        auto ret_native = [&](const std::string& native) { hret_type = T_STRING; hret_str = native; hret_set = true; };
+        auto self_mut = [&](const std::string& v) { if (A(0) > 0 && A(0) < (int32_t)heap.size() && heap[(size_t)A(0)].str) heap[(size_t)A(0)].str->s = v; };
+        switch (fno) {
+            case 0: {  // Int
+                std::string u = sys4_to_utf8(self_s(), enc);
+                ret_int(std::atoi(u.c_str()));
+                break;
+            }
+            case 1: {  // Float
+                std::string u = sys4_to_utf8(self_s(), enc);
+                ret_float((float)std::atof(u.c_str()));
+                break;
+            }
+            case 2: {  // Length (characters)
+                ret_int(v11_char_len(self_s(), enc));
+                break;
+            }
+            case 3: {  // LengthByte
+                ret_int((int32_t)self_s().size());
+                break;
+            }
+            case 4: {  // Empty
+                ret_bool(self_s().empty());
+                break;
+            }
+            case 5: {  // PushBack(self, Chara)
+                std::string sv = self_s();
+                int32_t cp = A(1);
+                std::string u = sys4_to_utf8(sv, enc);
+                // append UTF-8 encoding of code point cp
+                std::string nu = u;
+                uint32_t c = (uint32_t)cp;
+                if (c < 0x80) nu.push_back((char)c);
+                else if (c < 0x800) { nu.push_back((char)(0xC0 | (c >> 6))); nu.push_back((char)(0x80 | (c & 0x3F))); }
+                else if (c < 0x10000) { nu.push_back((char)(0xE0 | (c >> 12))); nu.push_back((char)(0x80 | ((c >> 6) & 0x3F))); nu.push_back((char)(0x80 | (c & 0x3F))); }
+                else { nu.push_back((char)(0xF0 | (c >> 18))); nu.push_back((char)(0x80 | ((c >> 12) & 0x3F))); nu.push_back((char)(0x80 | ((c >> 6) & 0x3F))); nu.push_back((char)(0x80 | (c & 0x3F))); }
+                self_mut(sys4_from_utf8(nu, enc));
+                break;
+            }
+            case 6: {  // PopBack(self)
+                std::string sv = self_s();
+                if (!sv.empty()) {
+                    int n = v11_char_len(sv, enc);
+                    self_mut(sv.substr(0, v11_byte_off(sv, enc, n - 1)));
+                }
+                break;
+            }
+            case 7: {  // Erase(self, Index, Length)
+                std::string sv = self_s();
+                int idx = A(1), len = A(2);
+                size_t a = v11_byte_off(sv, enc, idx), b = v11_byte_off(sv, enc, idx + len);
+                if (a < sv.size()) self_mut(sv.substr(0, a) + sv.substr(std::min(b, sv.size())));
+                break;
+            }
+            case 8: {  // Insert(self, Index, Text)
+                std::string sv = self_s();
+                size_t a = v11_byte_off(sv, enc, A(1));
+                if (a > sv.size()) a = sv.size();
+                self_mut(sv.substr(0, a) + arg_s(2) + sv.substr(a));
+                break;
+            }
+            case 9: {  // Find(self, Key)
+                const std::string sv = self_s();
+                const std::string key = arg_s(1);
+                size_t p = sv.find(key);
+                ret_int(p == std::string::npos ? -1 : v11_char_index(sv, enc, p));
+                break;
+            }
+            case 10: {  // FindLast(self, Key)
+                const std::string sv = self_s();
+                const std::string key = arg_s(1);
+                size_t p = sv.rfind(key);
+                ret_int(p == std::string::npos ? -1 : v11_char_index(sv, enc, p));
+                break;
+            }
+            case 11: {  // Contains
+                ret_bool(self_s().find(arg_s(1)) != std::string::npos);
+                break;
+            }
+            case 12: {  // StartsWith
+                const std::string sv = self_s(), t = arg_s(1);
+                ret_bool(sv.size() >= t.size() && sv.compare(0, t.size(), t) == 0);
+                break;
+            }
+            case 13: {  // EndsWith
+                const std::string sv = self_s(), t = arg_s(1);
+                ret_bool(sv.size() >= t.size() && sv.compare(sv.size() - t.size(), t.size(), t) == 0);
+                break;
+            }
+            case 19: {  // Replace(self, Key, Replacer)
+                const std::string sv = self_s(), key = arg_s(1), rep = arg_s(2);
+                std::string out;
+                if (key.empty()) out = sv;
+                else {
+                    size_t pos = 0;
+                    for (;;) {
+                        size_t p = sv.find(key, pos);
+                        if (p == std::string::npos) { out += sv.substr(pos); break; }
+                        out += sv.substr(pos, p - pos) + rep;
+                        pos = p + key.size();
+                    }
+                }
+                ret_native(out);
+                break;
+            }
+            case 21: {  // GetPart(self, Index)
+                const std::string sv = self_s();
+                size_t a = v11_byte_off(sv, enc, A(1));
+                ret_native(a < sv.size() ? sv.substr(a) : std::string());
+                break;
+            }
+            case 22: {  // GetPart(self, Index, Length)
+                const std::string sv = self_s();
+                size_t a = v11_byte_off(sv, enc, A(1)), b = v11_byte_off(sv, enc, A(1) + A(2));
+                if (a >= sv.size()) ret_native(std::string());
+                else ret_native(sv.substr(a, std::min(b, sv.size()) - a));
+                break;
+            }
+            case 27: {  // ToLower
+                std::string sv = self_s();
+                for (char& ch : sv) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+                ret_native(sv);
+                break;
+            }
+            case 28: {  // ToUpper
+                std::string sv = self_s();
+                for (char& ch : sv) if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+                ret_native(sv);
+                break;
+            }
+            case 29: {  // Trim
+                std::string sv = self_s();
+                const char* ws = " \t\r\n";
+                size_t a = sv.find_first_not_of(ws), b = sv.find_last_not_of(ws);
+                ret_native(a == std::string::npos ? std::string() : sv.substr(a, b - a + 1));
+                break;
+            }
+            case 30: {  // Trim(CharList)
+                std::string sv = self_s(), cs = arg_s(1);
+                if (cs.empty()) { ret_native(sv); break; }
+                std::vector<std::string> chars;
+                for (size_t i = 0; i < cs.size();) { size_t w = v11_char_width(enc, (unsigned char)cs[i]); if (i + w > cs.size()) w = 1; chars.push_back(cs.substr(i, w)); i += w; }
+                size_t a = 0, b = sv.size();
+                bool changed = true;
+                while (changed && a < b) {
+                    changed = false;
+                    for (auto& c : chars) {
+                        if (a + c.size() <= b && sv.compare(a, c.size(), c) == 0) { a += c.size(); changed = true; break; }
+                    }
+                }
+                changed = true;
+                while (changed && a < b) {
+                    changed = false;
+                    for (auto& c : chars) {
+                        if (b >= a + c.size() && sv.compare(b - c.size(), c.size(), c) == 0) { b -= c.size(); changed = true; break; }
+                    }
+                }
+                ret_native(sv.substr(a, b - a));
+                break;
+            }
+            case 31: {  // TrimStart(self)
+                std::string sv = self_s();
+                size_t a = sv.find_first_not_of(" \t\r\n");
+                ret_native(a == std::string::npos ? std::string() : sv.substr(a));
+                break;
+            }
+            case 32:   // TrimStart(self, CharList)
+            case 34: {  // TrimEnd(self, CharList)
+                std::string sv = self_s(), cs = arg_s(1);
+                std::vector<std::string> chars;
+                for (size_t i = 0; i < cs.size();) { size_t w = v11_char_width(enc, (unsigned char)cs[i]); if (i + w > cs.size()) w = 1; chars.push_back(cs.substr(i, w)); i += w; }
+                size_t a = 0, b = sv.size();
+                bool changed = true;
+                if (fno == 32) {
+                    while (changed && a < b) { changed = false; for (auto& c : chars) if (a + c.size() <= b && sv.compare(a, c.size(), c) == 0) { a += c.size(); changed = true; break; } }
+                } else {
+                    while (changed && a < b) { changed = false; for (auto& c : chars) if (b >= a + c.size() && sv.compare(b - c.size(), c.size(), c) == 0) { b -= c.size(); changed = true; break; } }
+                }
+                ret_native(sv.substr(a, b - a));
+                break;
+            }
+            case 33: {  // TrimEnd(self)
+                std::string sv = self_s();
+                size_t b = sv.find_last_not_of(" \t\r\n");
+                ret_native(b == std::string::npos ? std::string() : sv.substr(0, b + 1));
+                break;
+            }
+            default:
+                return false;
+        }
+        return true;
+    }
+    (void)Aaux;
+    (void)fn;
     return false;
 }
 

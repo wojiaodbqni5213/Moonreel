@@ -242,7 +242,7 @@ Value Vm::make_function_value(const std::shared_ptr<Function>& fn) {
 
 // TJS2 语义：从对象取出的函数成员会绑定 this 为取出的对象（存进数组/回调后调用仍保持该上下文）
 Value Vm::bind_member(Value v, const Value& thisv) {
-    if (v.isObj() && v.o->type_tag == "Function" && v.o->func && thisv.isObj() && !v.o->func->is_native) {
+    if (v.isObj() && v.o->type_tag == "Function" && v.o->func && thisv.isObj()) {
         if (!v.o->func->bound_this) {
             auto nf = std::make_shared<Function>(*v.o->func);
             nf->bound_this = thisv.o;
@@ -535,6 +535,19 @@ bool Vm::find_class_prop(const std::shared_ptr<Object>& cls, const std::string& 
 
 bool Vm::instance_get(const std::shared_ptr<Object>& inst, const std::string& name, Value* out, bool* found) {
     if (found) *found = false;
+    // A class property accessor with a setter overrides raw/native instance data fields
+    // (e.g. Sprite/AffineLayer `property left` wrapping the internal `_image` layer).
+    if (inst->cls && inst->cls->class_obj) {
+        Property* ap = nullptr;
+        std::shared_ptr<Object> aowner;
+        if (find_class_prop(inst->cls->class_obj, name, &ap, &aowner, true) && ap->kind == Property::Kind::Accessor &&
+            ap->setter) {
+            if (ap->getter) *out = call(ap->getter, Value::object(inst), {});
+            else *out = ap->value;
+            if (found) *found = true;
+            return true;
+        }
+    }
     auto it = inst->props.find(name);
     if (it != inst->props.end()) {
         const Property& p = it->second;
@@ -565,6 +578,20 @@ bool Vm::instance_get(const std::shared_ptr<Object>& inst, const std::string& na
 }
 
 bool Vm::instance_set(const std::shared_ptr<Object>& inst, const std::string& name, Value v) {
+    if (const char* ts = std::getenv("VG_TRACE_ASSIGN"))
+        if (!inst || name == ts)
+            std::fprintf(stderr, "[assign] %s type=%d cls=%s\n", name.c_str(), (int)v.t,
+                         inst ? inst->cls_name.c_str() : "(null)");
+    // Class accessor with a setter wins over raw/native instance data fields.
+    if (inst->cls && inst->cls->class_obj) {
+        Property* ap = nullptr;
+        std::shared_ptr<Object> aowner;
+        if (find_class_prop(inst->cls->class_obj, name, &ap, &aowner, true) && ap->kind == Property::Kind::Accessor &&
+            ap->setter) {
+            call(ap->setter, Value::object(inst), {v});
+            return true;
+        }
+    }
     auto it = inst->props.find(name);
     if (it != inst->props.end()) {
         if (it->second.kind == Property::Kind::Accessor) {
@@ -623,6 +650,15 @@ Value Vm::make_super_member(const std::shared_ptr<Object>& proxy, const std::str
                 return p->value;
             }
             return bind_member(p->value, Value::object(proxy->ref2));
+        }
+    }
+    // 基类是原生类（如 Layer）时，其字段（absolute/left/...）存于实例裸属性而非类定义：
+    // super.xxx 回退到实例裸属性，避免 TJS `property xxx{ setter { super.xxx = v } }` 自我递归。
+    if (proxy->ref2) {
+        auto raw = proxy->ref2->props.find(name);
+        if (raw != proxy->ref2->props.end()) {
+            if (missing) *missing = false;
+            return raw->second.value;
         }
     }
     return Value::void_();
@@ -759,6 +795,10 @@ Value Vm::get_member_index(const Value& base, const Value& idx) {
 void Vm::set_member(const Value& base, const std::string& name, Value v) {
     if (base.t != VT::Object || !base.o) return;
     auto& o = base.o;
+    if (const char* ts = std::getenv("VG_TRACE_ASSIGN"))
+        if (name == ts)
+            std::fprintf(stderr, "[set_member] %s type=%d cls=%s tag=%s isclass=%d\n", name.c_str(), (int)v.t,
+                         o->cls_name.c_str(), o->type_tag.c_str(), (int)o->is_class);
     if (o->type_tag == "Super") {
         // Prefer the base accessor instead of recursively calling a derived override.
         if (o->ref2 && o->ref1 && o->ref1->cls) {
@@ -772,7 +812,20 @@ void Vm::set_member(const Value& base, const std::string& name, Value v) {
                 break;
             }
         }
-        if (o->ref2) instance_set(o->ref2, name, std::move(v));
+        if (o->ref2) {
+            // 无基类 accessor：写入实例裸属性（直接落到原生字段），不再经 instance_set，
+            // 否则会再次命中派生类自身的同名 property setter 造成无限递归。
+            auto raw = o->ref2->props.find(name);
+            if (raw != o->ref2->props.end()) {
+                raw->second.kind = Property::Kind::Data;
+                raw->second.value = std::move(v);
+            } else {
+                Property np;
+                np.kind = Property::Kind::Data;
+                np.value = std::move(v);
+                o->ref2->props[name] = std::move(np);
+            }
+        }
         return;
     }
     if (o->type_tag == "Array") {
@@ -868,15 +921,31 @@ Value Vm::call(const std::shared_ptr<Function>& fn, const Value& thisval, std::v
     }
     if (fn->is_native) {
         if (!fn->native) return Value::void_();
+        if (const char* tn = std::getenv("VG_TRACE_NATIVE")) {
+            if (fn->name.find(tn) != std::string::npos) {
+                long long hid = -1;
+                Value tv0 = fn->bound_this ? Value::object(fn->bound_this) : thisval;
+                if (tv0.isObj() && tv0.o) {
+                    auto hi = tv0.o->props.find("host_id");
+                    if (hi != tv0.o->props.end()) hid = (long long)hi->second.value.asInt();
+                }
+                std::fprintf(stderr, "[native] %s args=%zu host_id=%lld\n", fn->name.c_str(), args.size(), hid);
+                std::fflush(stderr);
+            }
+        }
         // incontextof 绑定的原生函数：thisval 使用 bound_this（如 (Dictionary.assign incontextof waitUntil)(...)）
         Value tv = fn->bound_this ? Value::object(fn->bound_this) : thisval;
         return fn->native(*this, tv, args);
     }
     if (call_depth > 380) throw_error("call stack overflow");
     if (std::getenv("VG_TRACE_CALLS") && call_depth < 40) {
-        static const char* want = std::getenv("VG_TRACE_CALLS");
-        if (!*want || (fn->name.find(want) != std::string::npos))
-            std::fprintf(stderr, "[call] %s args=%zu\n", fn->name.c_str(), args.size());
+        const char* want = std::getenv("VG_TRACE_CALLS");
+        if (!*want || (fn->name.find(want) != std::string::npos)) {
+            std::fprintf(stderr, "[call] %s args=%zu this=%s d=%d\n", fn->name.c_str(), args.size(),
+                         thisval.isObj() && thisval.o ? thisval.o->cls_name.c_str() : "-", call_depth);
+            if (std::getenv("VG_TRACE_CALLS_STACK")) std::fprintf(stderr, "%s\n", stack_trace().c_str());
+            std::fflush(stderr);
+        }
     }
     Frame f;
     f.fn_name = fn->name.empty() ? "<anonymous>" : fn->name;
@@ -892,7 +961,6 @@ Value Vm::call(const std::shared_ptr<Function>& fn, const Value& thisval, std::v
     ++call_depth;
     Value ret;
     try {
-        Frame& cf = frames_.back();
         for (size_t i = 0; i < fn->params.size(); ++i) {
             // TJS2 可变参数 `name*`：把从该位置起的全部剩余实参收集为 Array 绑定到 name
             if (!fn->params[i].empty() && fn->params[i].back() == '*') {
@@ -900,19 +968,17 @@ Value Vm::call(const std::shared_ptr<Function>& fn, const Value& thisval, std::v
                 if (!pname.empty()) {
                     auto arr = make_array();
                     for (size_t j = i; j < args.size(); ++j) arr->arr.push_back(args[j]);
-                    cf.scope->vars[pname] = Value::object(arr);
+                    frames_.back().scope->vars[pname] = Value::object(arr);
                 }
                 break;
             }
             Value v = i < args.size() ? args[i] : Value::void_();
             if (v.isVoid() && i < fn->defaults.size() && fn->defaults[i]) {
-                try {
-                    v = eval(fn->defaults[i]);
-                } catch (ThrowSignal&) {
-                    throw;
-                }
+                // Default-argument expressions may construct objects/call functions, which
+                // push more frames and can reallocate frames_. Re-acquire back() afterwards.
+                v = eval(fn->defaults[i]);
             }
-            cf.scope->vars[fn->params[i]] = v;
+            frames_.back().scope->vars[fn->params[i]] = v;
         }
         exec_body(fn->body);
     } catch (ReturnSignal& r) {
@@ -1398,6 +1464,7 @@ Value Vm::eval_unary(const ExprPtr& e) {
     const std::string& op = e->text;
     if (op == "invalidate") {
         const ExprPtr& t = e->items[0];
+        if (std::getenv("VG_TRACE_ASSIGN")) std::fprintf(stderr, "[invalidate] %s\n", t ? t->text.c_str() : "(null)");
         Value v = lvalue_get(t);
         if (v.isObj() && v.o->cls) {
             bool found = false;
@@ -1536,16 +1603,18 @@ Value Vm::eval_call(const ExprPtr& e) {
         else if (cv.isObj() && cv.o->native) {
             std::vector<Value> args;
             eval_arg_list(e, 1, args);
-            Value tv = (!frames_.empty() && fr().this_obj) ? Value::object(fr().this_obj) : Value::object(global);
-            return cv.o->native(*this, tv, args);
+            // A bare/global call is not a method call: `this` is the global object.
+            // (Member-bound functions carry fn->bound_this, which call() prefers.)
+            return cv.o->native(*this, Value::object(global), args);
         } else {
             std::string cn = callee->kind == Expr::Kind::Ident ? callee->text
                               : callee->kind == Expr::Kind::Member ? ("member:" + callee->text)
                                                                    : std::string("expr");
             throw_error("not callable: " + cn + " type=" + type_of(cv) + " line=" + std::to_string(e->line));
         }
-        if (!frames_.empty() && fr().this_obj) thisval = Value::object(fr().this_obj);
-        else thisval = Value::object(global);
+        // TJS2: calling a plain function by bare name or through a variable uses the
+        // global object as `this`; method calls resolve through bind_member (bound_this).
+        thisval = Value::object(global);
     }
     std::vector<Value> args;
     eval_arg_list(e, 1, args);
@@ -1598,6 +1667,11 @@ bool Vm::is_instance_of(const Value& v, const Value& cls) {
 }
 
 std::shared_ptr<Object> Vm::make_instance(const std::shared_ptr<Object>& cls_obj, std::vector<Value> args) {
+    if (std::getenv("VG_TRACE_NEW")) {
+        std::fprintf(stderr, "[new] %s frames=%zu depth=%d\n", cls_obj ? cls_obj->cls_name.c_str() : "(null)",
+                     frames_.size(), call_depth);
+        std::fflush(stderr);
+    }
     auto inst = make_object(cls_obj->cls_name);
     inst->cls = cls_obj->cls;
     auto chain = class_chain(cls_obj);
@@ -1612,12 +1686,14 @@ std::shared_ptr<Object> Vm::make_instance(const std::shared_ptr<Object>& cls_obj
             Property np;
             np.kind = Property::Kind::Data;
             auto vi = c->cls->var_inits.find(kv.first);
-            if (vi != c->cls->var_inits.end() && vi->second && is_fresh_expr(vi->second)) {
-                try {
-                    np.value = eval_with_this(vi->second, inst);
-                } catch (...) {
-                    np.value = kv.second.value;
+            if (vi != c->cls->var_inits.end() && vi->second) {
+                if (std::getenv("VG_TRACE_NEW")) {
+                    std::fprintf(stderr, "[newinit] %s.%s kind=%d line=%d\n", cls_obj->cls_name.c_str(),
+                                 kv.first.c_str(), (int)vi->second->kind, vi->second->line);
+                    std::fflush(stderr);
                 }
+                // Instance member initializer: evaluated per instance with `this` = inst.
+                np.value = eval_with_this(vi->second, inst);
             } else {
                 np.value = kv.second.value;
             }
@@ -1694,7 +1770,11 @@ void Vm::exec_class(const StmtPtr& s) {
 
     for (auto& m : s->members) {
         if (m.kind == ClassMember::Kind::Var) {
-            Value v = m.init ? eval(m.init) : Value::void_();
+            // TJS2: static member initializers run at class definition time; instance member
+            // initializers are evaluated per instance when the object is constructed (with
+            // `this` bound to the new instance). Deferring them also avoids evaluating e.g.
+            // ChkGlobalFlagOn() inside ConfigWindow.tjs before sysReg exists.
+            Value v = (m.is_static && m.init) ? eval(m.init) : Value::void_();
             Property p;
             p.kind = Property::Kind::Data;
             p.value = v;

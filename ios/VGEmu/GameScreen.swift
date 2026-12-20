@@ -31,6 +31,8 @@ final class GameController: NSObject, ObservableObject {
     // 当前帧尺寸（session.frameWidth/frameHeight）：触屏坐标映射与虚拟鼠标范围都以它为准
     @Published private(set) var frameWidth: Int = 1280
     @Published private(set) var frameHeight: Int = 720
+    // 真实安全区（由全屏 GameMTKView 的 UIKit safeAreaInsets 上报；不依赖 GeometryReader + ignoresSafeArea）
+    @Published private(set) var safeInsets = EdgeInsets()
 
     // 虚拟鼠标（触摸屏没有鼠标：精确操作工具栏、右键、滚轮与「按住→拖动→松开」flick 手势）
     @Published var mouseEnabled = false
@@ -72,9 +74,12 @@ final class GameController: NSObject, ObservableObject {
 
     func start() {
         guard session == nil, !ended else { return }
+        VGLog.write("game.start.begin root=\(root) useCn=\(useCn)")
         VGLog.write("controller.start root=\(root)")
         guard let s = VGGameSession(root: root, useCnPatch: useCn) else {
             VGLog.write("controller.start: session init failed")
+            VGLog.write("game.error phase=session root=\(root) reason=无法创建游戏引擎（未识别的游戏目录）")
+            VGLog.write("game.start.fail root=\(root) stage=session")
             failed = true
             errorText = "无法创建游戏引擎（未识别的游戏目录？）"
             return
@@ -82,12 +87,17 @@ final class GameController: NSObject, ObservableObject {
         var err: NSString?
         VGLog.write("controller.start: calling startGame")
         let started = s.startGame(&err)
-        VGLog.write("controller.start: startGame returned \(started) err=\((err as String?) ?? "")")
+        let rawErr = (err as String?) ?? ""
+        VGLog.write("controller.start: startGame returned \(started) err=\(rawErr)")
         guard started else {
+            let mapped = ChineseError.map(rawErr.isEmpty ? "游戏启动失败" : rawErr)
+            VGLog.write("game.error phase=start root=\(root) reason=\(mapped)")
+            VGLog.write("game.start.fail root=\(root) stage=start")
             failed = true
-            errorText = ChineseError.map((err as String?) ?? "游戏启动失败")
+            errorText = mapped
             return
         }
+        VGLog.write("game.start.ok root=\(root) useCn=\(useCn)")
         session = s
         renderer?.session = s
         // 外置总输出增益（只衰减 / 静音，默认 100%）：在音频渲染回调内实时生效
@@ -140,9 +150,13 @@ final class GameController: NSObject, ObservableObject {
             var rate: Int32 = 44100
             var ch: Int32 = 2
             if !s.stepFrame(&rate, channels: &ch) {
-                VGLog.write("tick: stepFrame failed err=\(s.lastError)")
+                let raw = s.lastError
+                let mapped = ChineseError.map(raw)
+                VGLog.write("tick: stepFrame failed err=\(raw)")
+                VGLog.write("game.error phase=step root=\(root) ticks=\(tickCount) reason=\(mapped)")
+                VGLog.write("game.exit root=\(root) reason=step-failed ticks=\(tickCount)")
                 failed = true
-                errorText = ChineseError.map(s.lastError)
+                errorText = mapped
                 stop()
                 return
             }
@@ -159,11 +173,16 @@ final class GameController: NSObject, ObservableObject {
                 frameHeight = fh
                 clampVirtualPointer()
             }
+            if tickCount == 1 {
+                let firstSize = String(fw) + "x" + String(fh)
+                VGLog.write("game.firstframe root=\(root) size=\(firstSize) audio=\(s.audioSamples)")
+            }
             if tickCount <= 5 || tickCount % 120 == 0 {
                 VGLog.write("tick #\(tickCount) serial=\(s.frameSerial) size=\(s.frameWidth)x\(s.frameHeight) audio=\(s.audioSamples)")
             }
             if s.exited {
                 VGLog.write("tick: engine exited -> back to library")
+                VGLog.write("game.exit root=\(root) reason=engine-exited ticks=\(tickCount)")
                 ended = true
                 stop()
                 DispatchQueue.main.async { [weak self] in self?.onExit?() }
@@ -226,6 +245,18 @@ final class GameController: NSObject, ObservableObject {
     func noteUserInteraction() {
         lastInteraction = CACurrentMediaTime()
         assistAccum = 0
+    }
+
+    /// 由 GameMTKView.layoutSubviews / didMoveToWindow 上报全屏视图的真实安全区
+    func updateSafeInsets(_ insets: UIEdgeInsets) {
+        let next = EdgeInsets(top: insets.top, leading: insets.left, bottom: insets.bottom, trailing: insets.right)
+        if abs(next.top - safeInsets.top) < 0.5 &&
+            abs(next.leading - safeInsets.leading) < 0.5 &&
+            abs(next.bottom - safeInsets.bottom) < 0.5 &&
+            abs(next.trailing - safeInsets.trailing) < 0.5 {
+            return
+        }
+        safeInsets = next
     }
 
     // MARK: - 输入（主线程）
@@ -417,11 +448,36 @@ final class GameMTKView: MTKView {
     override func layoutSubviews() {
         super.layoutSubviews()
         updateDrawableSize()
+        reportSafeAreaIfNeeded()
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         updateDrawableSize()
+        reportSafeAreaIfNeeded()
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        reportSafeAreaIfNeeded()
+    }
+
+    // 上报真实安全区（刘海 / 灵动岛 / Home 指示条）：UIKit 的 safeAreaInsets 是权威值，
+    // 比 SwiftUI GeometryReader 在 ignoresSafeArea 组合下的读数可靠。
+    private var lastReportedInsets: UIEdgeInsets = UIEdgeInsets(top: -1, left: -1, bottom: -1, right: -1)
+
+    private func reportSafeAreaIfNeeded() {
+        let raw = window?.safeAreaInsets ?? safeAreaInsets
+        if abs(raw.top - lastReportedInsets.top) < 0.5 &&
+            abs(raw.left - lastReportedInsets.left) < 0.5 &&
+            abs(raw.bottom - lastReportedInsets.bottom) < 0.5 &&
+            abs(raw.right - lastReportedInsets.right) < 0.5 {
+            return
+        }
+        lastReportedInsets = raw
+        DispatchQueue.main.async { [weak self] in
+            self?.controller?.updateSafeInsets(raw)
+        }
     }
 
     private func updateDrawableSize() {
@@ -669,68 +725,69 @@ struct GameScreen: View {
         _controller = StateObject(wrappedValue: GameController(root: game.root, useCn: useCn))
     }
 
+    private var insets: EdgeInsets { controller.safeInsets }
+
     var body: some View {
-        GeometryReader { geo in
-            let insets = geo.safeAreaInsets
-            ZStack {
-                MetalGameView(controller: controller)
-                    .ignoresSafeArea()
-                if controller.failed {
-                    failureView
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-            // 右下角：右键菜单按钮（≥44×44pt，避让安全区）
-            .overlay(alignment: .bottomTrailing) {
-                if !controller.failed {
-                    OverlayIconButton(systemName: "ellipsis.circle.fill", size: 26,
-                                      tint: .white.opacity(0.72), label: "菜单（右键）") {
-                        controller.rightClick()
+        // 画面层与浮层都放在全屏 ZStack 内（.ignoresSafeArea 固定在根上，边界确定为整屏）；
+        // 浮层再用全屏 GameMTKView 上报的 UIKit safeAreaInsets 内缩，避免 GeometryReader+ignoresSafeArea
+        // 读出 0 inset 导致按钮压到刘海 / Home 指示条。
+        ZStack {
+            Color.black
+            GeometryReader { geo in
+                ZStack {
+                    MetalGameView(controller: controller)
+                    if controller.failed {
+                        failureView
                     }
-                    .padding(.trailing, insets.trailing + 12)
-                    .padding(.bottom, insets.bottom + 12)
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
             }
-            // 右上角：设置 + 虚拟鼠标开关（各 ≥44×44pt，避让安全区）
-            .overlay(alignment: .topTrailing) {
-                if !controller.failed {
-                    HStack(spacing: 4) {
-                        OverlayIconButton(systemName: "gearshape.fill", size: 22,
-                                          tint: .white.opacity(0.72), label: "设置") {
-                            showSettings = true
-                        }
-                        OverlayIconButton(systemName: controller.mouseEnabled ? "cursorarrow.rays" : "cursorarrow",
-                                          size: 24,
-                                          tint: controller.mouseEnabled ? Color.orange : Color.white.opacity(0.72),
-                                          label: controller.mouseEnabled ? "关闭虚拟鼠标" : "打开虚拟鼠标") {
-                            withAnimation(.easeOut(duration: 0.18)) { controller.toggleMouse() }
-                        }
+            // 右下角：右键菜单按钮（≥44×44pt，按真实安全区内缩）
+            if !controller.failed {
+                OverlayIconButton(systemName: "ellipsis.circle.fill", size: 26,
+                                  tint: .white.opacity(0.72), label: "菜单（右键）") {
+                    controller.rightClick()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(.trailing, insets.trailing + 12)
+                .padding(.bottom, insets.bottom + 12)
+            }
+            // 右上角：设置 + 虚拟鼠标开关（各 ≥44×44pt，按真实安全区内缩）
+            if !controller.failed {
+                HStack(spacing: 4) {
+                    OverlayIconButton(systemName: "gearshape.fill", size: 22,
+                                      tint: .white.opacity(0.72), label: "设置") {
+                        showSettings = true
                     }
-                    .padding(.trailing, insets.trailing + 12)
-                    .padding(.top, insets.top + 8)
+                    OverlayIconButton(systemName: controller.mouseEnabled ? "cursorarrow.rays" : "cursorarrow",
+                                      size: 24,
+                                      tint: controller.mouseEnabled ? Color.orange : Color.white.opacity(0.72),
+                                      label: controller.mouseEnabled ? "关闭虚拟鼠标" : "打开虚拟鼠标") {
+                        withAnimation(.easeOut(duration: 0.18)) { controller.toggleMouse() }
+                    }
                 }
-            }
-            // 左上角：关闭并返回游戏库（≥44×44pt，避让安全区）
-            .overlay(alignment: .topLeading) {
-                OverlayIconButton(systemName: "xmark.circle.fill", size: 26,
-                                  tint: .white.opacity(0.72), label: "关闭游戏并返回游戏库") {
-                    VGLog.write("close button tapped")
-                    controller.stop()
-                    dismiss()
-                }
-                .padding(.leading, insets.leading + 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .padding(.trailing, insets.trailing + 12)
                 .padding(.top, insets.top + 8)
             }
-            // 底部：虚拟鼠标面板（避让底部安全区）
-            .overlay(alignment: .bottom) {
-                if controller.mouseEnabled && !controller.failed {
-                    VirtualMousePanel(controller: controller)
-                        .padding(.leading, insets.leading + 8)
-                        .padding(.trailing, insets.trailing + 8)
-                        .padding(.bottom, max(insets.bottom, 8) + 6)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+            // 左上角：关闭并返回游戏库（≥44×44pt，按真实安全区内缩）
+            OverlayIconButton(systemName: "xmark.circle.fill", size: 26,
+                              tint: .white.opacity(0.72), label: "关闭游戏并返回游戏库") {
+                VGLog.write("game.close root=\(controller.root) useCn=\(controller.useCn)")
+                controller.stop()
+                dismiss()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.leading, insets.leading + 12)
+            .padding(.top, insets.top + 8)
+            // 底部：虚拟鼠标面板（按真实安全区内缩）
+            if controller.mouseEnabled && !controller.failed {
+                VirtualMousePanel(controller: controller)
+                    .padding(.leading, insets.leading + 8)
+                    .padding(.trailing, insets.trailing + 8)
+                    .padding(.bottom, max(insets.bottom, 8) + 6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .ignoresSafeArea()

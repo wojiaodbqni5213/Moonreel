@@ -1,6 +1,21 @@
 // VGEmu core — BGI/Ethornell (BURiKO ARC20) engine adapter.
 // The resource layer is deliberately overlay-first: every archive member and
 // every loose patch file is resolved through OverlaySource before use.
+//
+// Runtime layers implemented here (round 5):
+//   * ARC20 / BGI.hvl / DSC / BGI RAW / CompressedBG v1 image + BW/Ogg audio
+//   * BSI localization tables (data07000.arc: sc/tc/jp/en/kr._bsi) — the
+//     game's built-in multi-language text patch, looked up per message
+//   * BCS scenario VM (BurikoCompiledScriptVer1.00, 32-bit stack machine):
+//     executes real story scripts (e.g. riptrip_01) and drives message text,
+//     speaker names, background / sprite layers, BGM / SE / voice calls
+//   * BP (._bp system script) core interpreter: decoder for the full 8-bit
+//     opcode table, stack/frame/memory/arithmetic/branch/call subset,
+//     synthetic self-test and disassembly counters. The native selector
+//     surface of the retail engine is NOT reimplemented, so title._bp /
+//     ipl._bp are not executed end-to-end; the title menu below is an
+//     adapter that composes the game's real title button sheets and the
+//     real localized title logos.
 #pragma once
 
 #include <cstdint>
@@ -31,6 +46,24 @@ struct BgiStats {
     std::string game_title;
     std::string initial_resource;
     int hvl_ordered_archives = 0;
+    // ---- round 5 ----
+    std::string language;          // sc / tc / jp / en / kr
+    int localizations_loaded = 0;  // *_._bsi packs parsed
+    int text_localized = 0;        // message strings replaced by BSI table
+    int text_fallback = 0;         // message strings kept from the script
+    int bcs_instructions = 0;      // scenario VM instructions executed
+    int bcs_yields = 0;            // message yields
+    int bcs_unsupported = 0;       // unknown scenario opcodes encountered
+    int names_localized = 0;       // speaker names mapped through [name]
+    int layers_drawn = 0;          // layer compose operations
+    int images_evicted = 0;        // cache evictions
+    int bgm_tracks = 0;            // BGM loads/switches
+    int voices_decoded = 0;        // voice streams decoded
+    int se_decoded = 0;            // sound effects decoded
+    int movies_skipped = 0;        // .mpg / .bm movie calls (not played)
+    int bp_tests_run = 0;
+    int bp_decoded_ops = 0;
+    int bp_executed = 0;
 };
 
 struct BgiImage {
@@ -59,6 +92,40 @@ bool bgi_image_decode(const uint8_t* data, size_t size, BgiImage& out,
 // vs CP932 is chosen per string from bytes and the logical source layer.
 std::string bgi_decode_text(const uint8_t* bytes, size_t size, const std::string& source_layer);
 
+// One executed dialogue line (evidence / harness inspection).
+struct BgiMessageRecord {
+    std::string script;
+    int index = 0;            // 0-based ordinal of msg_::f_140 in the script
+    std::string speaker;
+    std::string original;     // text as stored in the scenario script (CP932)
+    std::string text;         // text actually shown (localized if available)
+    std::string lang;         // language pack that supplied `text`
+    bool localized = false;
+};
+
+// Clickable rectangle (title menu / language buttons / dialogs), in script coords.
+struct BgiHotZone {
+    std::string id;  // menu:start, lang:sc, dialog:yes ...
+    int x = 0, y = 0, w = 0, h = 0;
+};
+
+// BP (._bp) decoder / core interpreter summary.
+struct BgiBpResult {
+    bool ok = false;
+    std::string script;
+    int bytes = 0;
+    int header_size = 0;
+    int instructions = 0;      // decoded instructions (linear pass)
+    int code_end = 0;
+    int executed = 0;          // instructions executed by the core VM
+    int natives = 0;           // subop/native calls seen
+    int unsupported = 0;       // opcodes outside the core subset
+    bool stopped_on_unsupported = false;
+    bool stopped_on_budget = false;
+    std::string trace;         // first N executed instructions (mnemonic)
+    std::string error;
+};
+
 class BgiEngine : public IEngine {
 public:
     BgiEngine();
@@ -85,18 +152,30 @@ public:
                        OverlayReadProvenance* provenance = nullptr) const;
     std::string overlay_audit_text() const;
 
+    // ---- round 5 public helpers (harness / iOS bridge optional) ----
+    static const std::vector<std::string>& languages();
+    bool set_language(const std::string& lang);  // sc/tc/jp/en/kr; keeps title logo in sync
+    const std::string& language() const { return stats_.language; }
+    const std::vector<BgiMessageRecord>& message_log() const { return message_log_; }
+    std::vector<BgiHotZone> hotzones() const;
+    bool start_story(const std::string& script = "riptrip_01");
+    bool in_story() const;
+    bool story_done() const;
+    // BP (._bp) decoder + core VM: disassemble/count a real script, optionally
+    // execute it on the core subset (never touches the title adapter state).
+    BgiBpResult bp_inspect(const std::string& script, int budget = 20000, bool execute = true);
+    // Synthetic BP core self-test; returns number of failed checks.
+    static int bp_self_test(std::string* report = nullptr, int* checks_out = nullptr);
+
 private:
     struct Archive;
     struct Resource;
+    struct Impl;
     bool load_archives(std::string* err);
     void discover_resources();
-    void render_title();
-    void render_story();
     void log_line(const std::string& line);
-    void advance();
-    bool show_resource_image(const std::string& resource, bool clear_surface = true);
-    bool try_load_audio(const std::string& resource);
 
+    std::unique_ptr<Impl> impl_;
     GameSource src_;
     std::unique_ptr<OverlaySource> overlay_;
     std::vector<std::shared_ptr<Archive>> archives_;
@@ -105,16 +184,12 @@ private:
     BgiStats stats_;
     SoftSurface surface_;
     SoftGlyphRaster glyph_;
-    AudioChunk bgm_audio_;
-    size_t bgm_cursor_ = 0;
-    int pointer_x_ = 0, pointer_y_ = 0;
     int frame_no_ = 0;
-    int page_ = 0;
+    int pointer_x_ = 0, pointer_y_ = 0;
     bool confirm_down_ = false;
-    bool clicked_ = false;
-    bool waiting_click_ = true;
+    bool waiting_click_ = false;
     bool exited_ = false;
-    bool in_story_ = false;
+    std::vector<BgiMessageRecord> message_log_;
 };
 
 }  // namespace vgemu

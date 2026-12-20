@@ -122,7 +122,7 @@ int self_test() {
 
 int run_harness(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--self-test") return self_test();
-    std::string root, out_dir, shot_path; int frames = 180, shot_frame = -1; bool auto_click = false, audit = false;
+    std::string root, out_dir, shot_path, vm_report; int frames = 180, shot_frame = -1; bool auto_click = false, audit = false; int vm_steps = 0;
     std::vector<std::string> reads;
     std::vector<std::pair<std::string, std::string>> images;
     for (int i = 1; i < argc; ++i) {
@@ -131,6 +131,8 @@ int run_harness(int argc, char** argv) {
         else if (arg == "--frames" && i + 1 < argc) frames = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--auto") auto_click = true;
         else if (arg == "--audit") audit = true;
+        else if (arg == "--vm-steps" && i + 1 < argc) vm_steps = std::max(0, std::atoi(argv[++i]));
+        else if (arg == "--vm-report" && i + 1 < argc) vm_report = argv[++i];
         else if (arg == "--out" && i + 1 < argc) out_dir = argv[++i];
         else if (arg == "--read" && i + 1 < argc) reads.push_back(argv[++i]);
         else if (arg == "--image" && i + 1 < argc) {
@@ -138,7 +140,7 @@ int run_harness(int argc, char** argv) {
             if (colon == std::string::npos || colon == 0 || colon + 1 >= v.size()) return 2;
             images.emplace_back(v.substr(0, colon), v.substr(colon + 1));
         } else if (arg == "--shot" && i + 1 < argc) { if (!parse_shot(argv[++i], shot_frame, shot_path)) return 2; }
-        else { std::cerr << "Usage: harness_pac --root DIR [--frames N] [--auto] [--shot FRAME:PATH] [--out DIR] [--read NAME] [--image NAME:PATH] [--audit] | --self-test\n"; return 2; }
+        else { std::cerr << "Usage: harness_pac --root DIR [--frames N] [--auto] [--shot FRAME:PATH] [--out DIR] [--read NAME] [--image NAME:PATH] [--audit] [--vm-steps N] [--vm-report PATH] | --self-test\n"; return 2; }
     }
     if (root.empty()) { std::cerr << "--root required\n"; return 2; }
     PacEngine engine; std::string err; GameSource src = make_dir_source(root);
@@ -176,6 +178,36 @@ int run_harness(int argc, char** argv) {
         std::cout << "IMAGE_OK path=" << item.first << " layer=" << provenance.layer << " dimensions=" << image.width << "x" << image.height
                   << " origin=" << meta.x << "," << meta.y << " method=" << meta.method
                   << " incremental=" << (meta.incremental ? "yes" : "no") << " out=" << item.second << "\n";
+    }
+    if (vm_steps > 0 && engine.sv20_loaded()) {
+        Sv20Vm& vm = engine.sv20();
+        const uint32_t vs_entry_pc = vm.stats().entry_pc;
+        vm.reset(vs_entry_pc);
+        vm.run(vm_steps);
+        const Sv20Stats& vs = vm.stats();
+        std::cout << "SV20_RUN steps=" << vs.steps << " pc=0x" << std::hex << vs.pc << std::dec << " invokes=" << vs.invokes
+                  << " distinct=" << vs.distinct_invokes << " frames=" << vs.points << " halted=" << (vs.halted ? 1 : 0)
+                  << " reason=" << vs.halt_reason << "\n";
+        std::cout << "SV20_TEXT entries=" << vs.text_entries << " layer=" << vs.text_layer << " gbk=" << vs.text_gbk
+                  << " cp932=" << vs.text_cp932 << " decodeFailed=" << vs.text_decode_failed << "\n";
+        std::cout << "SV20_PRINTF count=" << vm.printf_log.size() << "\n";
+        for (const auto& l : vm.printf_log) std::cout << "SV20_PRINTF_LINE " << l << "\n";
+        for (const auto& e : vm.event_log) std::cout << "SV20_EVENT " << e << "\n";
+    }
+    if (!vm_report.empty() && engine.sv20_loaded()) {
+        const Sv20Vm& vm = engine.sv20(); const Sv20Stats& vs = vm.stats();
+        std::string r;
+        r += "sv20_loaded=1\n";
+        r += "script_bytes=" + std::to_string(vs.script_bytes) + " layer=" + vs.script_layer + " entry_pc=" + [&]{ char b[16]; std::snprintf(b, sizeof b, "0x%x", vs.entry_pc); return std::string(b); }() + " points=" + std::to_string(vs.points) + "\n";
+        r += "text_entries=" + std::to_string(vs.text_entries) + " text_layer=" + vs.text_layer + " gbk=" + std::to_string(vs.text_gbk) + " cp932=" + std::to_string(vs.text_cp932) + " decode_failed=" + std::to_string(vs.text_decode_failed) + " from_loose=" + std::to_string(vs.text_from_loose_patch) + "\n";
+        r += "mem_bytes=" + std::to_string(vs.mem_bytes) + " graphic_entries=" + std::to_string(vs.graphic_entries) + " file_entries=" + std::to_string(vs.file_entries) + "\n";
+        r += "TEXT_SAMPLE_BEGIN\n";
+        size_t n = vm.texts.size(); size_t step = n > 40 ? n / 20 : 1;
+        for (size_t i = 0; i < n; i += step) r += std::to_string(i) + "\t" + (vm.text_is_gbk((uint32_t)i) ? "gbk" : "cp932") + "\t" + vm.texts[i].substr(0, 120) + "\n";
+        r += "TEXT_SAMPLE_END\n";
+        const std::filesystem::path parent = std::filesystem::u8path(vm_report).parent_path();
+        if (!parent.empty()) ensure_dir_utf8(parent.u8string());
+        write_file_utf8(vm_report, r.data(), r.size());
     }
     Frame frame; AudioChunk audio; int shown = 0;
     for (int i = 0; i < frames; ++i) {

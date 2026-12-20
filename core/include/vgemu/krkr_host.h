@@ -177,6 +177,14 @@ private:
     std::vector<tjs2::Value> timers_;          // Timer 实例
     std::vector<tjs2::Value> async_triggers_;  // AsyncTrigger 实例
     std::vector<tjs2::Value> pending_async_;   // 已 trigger 待下一帧派发的 AsyncTrigger
+    // VideoOverlay（krmovie 插件）简化播放状态：open/play 后到 stop_at 触发 onStatusChanged("stop")
+    struct VideoState {
+        tjs2::Value obj;
+        uint64_t stop_at = 0;
+        bool playing = false;
+        bool stop_notified = false;
+    };
+    std::vector<VideoState> video_states_;
     std::map<int, uint64_t> timer_next_;       // timer id → 下次触发时间
     std::map<int, bool> timer_prev_enabled_;   // timer id → 上一帧 enabled（检测上升沿）
     int next_timer_id_ = 1;

@@ -93,7 +93,7 @@ struct VirtualMousePanel: View {
                 smallButton("快进F7") { controller.pressKey(7) }
             }
             Text(controller.holdLeft
-                 ? "左键按住中：在触控板上拖动（≥700ms 后拖 ≥64px）再点「松开」= flick 手势"
+                 ? "左键按住中：在触控板上拖动（≥700ms 后拖 ≥64px）再点「松开」= 甩动手势"
                  : "点「按住」锁住左键，再在触控板上拖动并松开，可触发游戏的手势/拖拽")
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.55))

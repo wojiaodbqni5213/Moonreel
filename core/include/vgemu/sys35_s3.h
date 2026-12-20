@@ -26,6 +26,9 @@
 #include "vgemu/sys35.h"
 #include "vgemu/sys35_impl.h"
 #include "vgemu/sys35_sact.h"
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace vgemu {
 
@@ -382,8 +385,8 @@ struct Sys35S3 {
         static const int tracks41[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 1};
         static const int tracks42[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 1};
         for (int i = 0; i < 100; i++) cd_track[i] = 0;
-        if (game_key == "rance41") { for (int i = 0; i < 18; i++) cd_track[i + 1] = tracks41[i]; }
-        else if (game_key == "rance42") { for (int i = 0; i < 19; i++) cd_track[i + 1] = tracks42[i]; }
+        if (game_key == "rance41") { for (size_t i = 0; i < sizeof(tracks41) / sizeof(tracks41[0]); i++) cd_track[i + 1] = tracks41[i]; }
+        else if (game_key == "rance42") { for (size_t i = 0; i < sizeof(tracks42) / sizeof(tracks42[0]); i++) cd_track[i + 1] = tracks42[i]; }
         else { for (int i = 1; i < 100; i++) cd_track[i] = i; }
         logf("[s3] CD playlist mapping enabled for game '%s'\n", game_key.c_str());
     }
@@ -419,7 +422,7 @@ struct Sys35S3 {
             if (I->audio) I->audio->note_decode(false, "music page " + std::to_string(page) + " track " + std::to_string(track));
         }
         if (music_plays <= 80 || !ok)
-            logf("[s3] S play_music page=%d -> track=%d file='%s' -> %s\n", page, track, last_music_file.c_str(), ok ? "playing" : "FAILED(FM/AMUS not rendered)");
+            logf("[s3] S play_music page=%d -> track=%d file='%s' -> %s\n", page, track, last_music_file.c_str(), ok ? "playing" : "FAILED(no playlist track; FM/AMUS synthesis not implemented)");
     }
 
     bool check_music() {
@@ -766,6 +769,58 @@ struct Sys35S3 {
         if (cp >= 0x2000 && cp <= 0x206F) return false;
         return true;
     }
+    // GAIJI.DAT (System3 external 16x16 bitmap glyphs): records of [cell, row, 32-byte 1bpp bitmap],
+    // valid when cell in 0x21..0x7e and row in 0x76..0x77; index = (row-0x76)*94 + (cell-0x21)
+    // -> Unicode PUA U+E000 + index (GAIJI_FIRST..GAIJI_LAST, 188 glyphs). The CN Rance 4.1/4.2 scripts
+    // use these for the date/time digits in the load list (e.g. U+E001.. month), so rendering them is
+    // required for the load-list metadata to be readable (reference: system3-sdl2 sys/ags.cpp + ags_text.cpp).
+    uint8_t gaiji[188][32] = {};
+    bool gaiji_loaded = false;
+    int gaiji_count = 0;
+    void load_gaiji() {
+        if (gaiji_loaded) return;
+        gaiji_loaded = true;
+        std::vector<uint8_t> f;
+        if (!read_file_utf8(root + "/GAIJI.DAT", f) || f.empty()) {
+            logf("[s3] GAIJI.DAT not present; PUA gaiji glyphs render blank\n");
+            return;
+        }
+        memset(gaiji, 0, sizeof(gaiji));
+        int n = 0;
+        size_t p = 0;
+        while (p + 2 <= f.size()) {
+            int cell = f[p], row = f[p + 1];
+            p += 2;
+            if (p + 32 > f.size()) break;
+            if (row >= 0x76 && row <= 0x77 && cell >= 0x21 && cell <= 0x7e) {
+                int idx = (row - 0x76) * 94 + (cell - 0x21);
+                if (idx >= 0 && idx < 188) { memcpy(gaiji[idx], &f[p], 32); n++; }
+            }
+            p += 32;
+        }
+        gaiji_count = n;
+        logf("[s3] GAIJI.DAT loaded: bytes=%d entries=%d\n", (int)f.size(), n);
+    }
+    void draw_gaiji_bitmap(uint32_t cp, int x, int y, int size, int screen, uint8_t color) {
+        int idx = (int)cp - 0xE000;
+        if (idx < 0 || idx >= 188) return;
+        load_gaiji();
+        const uint8_t* bmp = gaiji[idx];
+        if (size <= 0) size = 16;
+        for (int yy = 0; yy < size; yy++) {
+            int py = y + yy;
+            if (py < 0 || py >= SH) continue;
+            int ry = (yy * 16) / size;
+            uint8_t l = bmp[ry * 2], r = bmp[ry * 2 + 1];
+            for (int xx = 0; xx < size; xx++) {
+                int px = x + xx;
+                if (px < 0 || px >= SW) continue;
+                int rx = (xx * 16) / size;
+                uint8_t bit = rx < 8 ? (l & (0x80 >> rx)) : (r & (0x80 >> (rx - 8)));
+                if (bit) vram[screen][py][px] = color;
+            }
+        }
+    }
     void draw_codes_span(const std::vector<uint32_t>& codes, size_t from, size_t to) {
         int size = text_style.font_size > 0 ? text_style.font_size : 16;
         int screen = dest_screen;
@@ -774,6 +829,11 @@ struct Sys35S3 {
         if (to > codes.size()) to = codes.size();
         for (size_t i = from; i < to; i++) {
             uint32_t cp = codes[i];
+            if (cp >= 0xE000 && cp <= 0xE0BB) {
+                draw_gaiji_bitmap(cp, text_pos_x, text_pos_y, size, screen, color);
+                text_pos_x += size;
+                continue;
+            }
             if (cp >= 0xE000 && cp <= 0xEFFF) { text_pos_x += cp_is_wide(cp) ? size : size / 2; continue; }
             SoftGlyph gl;
             bool have = I->sact_glyph((uint32_t)cp, size, gl);
@@ -1046,8 +1106,16 @@ struct Sys35S3 {
                 else { utf.push_back((char)(0xE0 | (cp >> 12))); utf.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); utf.push_back((char)(0x80 | (cp & 0x3F))); }
             }
             int saved_x = text_pos_x, saved_y = text_pos_y;
+            int saved_size = text_style.font_size, saved_color = text_style.font_color;
             text_pos_x = w.sx + 2; text_pos_y = y;
+            // Menu lines use the menu style's font size/color (system3-sdl2 nact_window.cpp
+            // draw_menu_lines: ags->draw_text(..., menu_style.font_size, menu_style.font_color)),
+            // not the message text style. Required for the load list: text size is 24 there while
+            // menu size is 16, so drawing the date with the text size overflowed the 143 px panel.
+            text_style.font_size = menu_style.font_size;
+            text_style.font_color = menu_style.font_color;
             draw_text(utf);
+            text_style.font_size = saved_size; text_style.font_color = saved_color;
             text_pos_x = saved_x; text_pos_y = saved_y;
             y += menu_style.font_size + menu_style.line_space;
         }
@@ -1299,6 +1367,31 @@ struct Sys35S3 {
         snprintf(hb, sizeof(hb), "%08x_", h);
         dir += hb;
         return dir;
+    }
+    // Last-write time of a save slot file (ASLEEP_A..Z.DAT in save_dir()). Used by Y239 (system3-sdl2
+    // nact_sys3.cpp case 239: stat_save -> D01..D06), which the CN Rance 4.1/4.2 load list calls per slot
+    // to decide between "无记录" (month == 0) and the saved date/time.
+    bool save_mtime(int index, time_t* out) {
+        if (index < 1 || index > 26) return false;
+        std::string path = save_dir() + "ASLEEP_" + (char)('A' + (index - 1) % 26) + ".DAT";
+#ifdef _WIN32
+        int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        if (wn <= 0) return false;
+        std::wstring w((size_t)wn, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &w[0], wn);
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (!GetFileAttributesExW(w.c_str(), GetFileExInfoStandard, &fad)) return false;
+        ULARGE_INTEGER ull;
+        ull.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+        ull.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+        // FILETIME: 100 ns ticks since 1601-01-01 UTC -> Unix seconds since 1970-01-01
+        *out = (time_t)((ull.QuadPart - 116444736000000000ULL) / 10000000ULL);
+        return true;
+#else
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0) { *out = st.st_mtime; return true; }
+        return false;
+#endif
     }
     bool save_slot(int index) {
         std::string dir = save_dir();
@@ -1602,7 +1695,30 @@ struct Sys35S3 {
             if (lt) { var[1] = lt->tm_year + 1900; var[2] = lt->tm_mon + 1; var[3] = lt->tm_mday; var[4] = lt->tm_hour; var[5] = lt->tm_min; var[6] = lt->tm_sec; var[7] = lt->tm_wday + 1; }
             break;
         }
-        case 239: var[1] = var[2] = var[3] = var[4] = var[5] = var[6] = 0; break;
+        case 239: {
+            // Query the save file's mtime for slot `param` (1..26) into D01..D06 (var[1..6]).
+            // Missing/invalid slot -> all zero (the game's load list prints "无记录" when month var[2] == 0).
+            time_t mt = 0;
+            struct tm* lt = nullptr;
+            if (param >= 1 && param <= 26 && save_mtime(param, &mt)) {
+                static std::mutex mt_mu;
+                static struct tm mt_buf;
+                std::lock_guard<std::mutex> lk(mt_mu);
+#ifdef _WIN32
+                if (localtime_s(&mt_buf, &mt) == 0) lt = &mt_buf;
+#else
+                lt = localtime_r(&mt, &mt_buf);
+#endif
+            }
+            if (lt) {
+                var[1] = (uint16_t)(lt->tm_year + 1900); var[2] = (uint16_t)(lt->tm_mon + 1);
+                var[3] = (uint16_t)lt->tm_mday; var[4] = (uint16_t)lt->tm_hour;
+                var[5] = (uint16_t)lt->tm_min; var[6] = (uint16_t)lt->tm_sec;
+            } else {
+                var[1] = var[2] = var[3] = var[4] = var[5] = var[6] = 0;
+            }
+            break;
+        }
         case 240: draw_hankaku = param == 1; break;
         case 241: break;
         case 250: var[0] = 1; break;

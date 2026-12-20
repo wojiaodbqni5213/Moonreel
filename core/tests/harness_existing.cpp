@@ -26,6 +26,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <direct.h>
 #endif
 
 #include "vgemu/artemis_engine.h"
@@ -524,7 +525,7 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
                     const std::vector<ClickEv>& clicks, const std::vector<KeyEv>& keys,
                     const std::vector<ShotEv>& shots, bool auto_click, int maxw,
                     const std::string& story, bool seed, int text_tail,
-                    const std::vector<HoldEv>& holds) {
+                    const std::vector<HoldEv>& holds, bool no_cn, const std::string& save_dir) {
     GameSource src = make_dir_source(dir);
     auto eng = EngineRegistry::instance().create("cmvs");
     if (!eng) { std::printf("no cmvs engine registered\n"); return 1; }
@@ -532,7 +533,18 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
     int score = cmvs->probe(src);
     std::printf("engine=cmvs probe=%d story_override=%s\n", score, story.empty() ? "(none)" : story.c_str());
     if (!story.empty()) cmvs->set_story_override(story, seed);
-    cmvs->set_glyph_raster(make_glyph_raster());
+    if (no_cn) cmvs->set_cn_patch(false);
+    long long glyph_calls = 0, glyph_ok = 0;
+    {
+        GlyphRaster base = make_glyph_raster();
+        cmvs->set_glyph_raster([&glyph_calls, &glyph_ok, base](uint32_t code, int size, GlyphBitmap& out) -> bool {
+            ++glyph_calls;
+            if (!base) return false;
+            bool r = base(code, size, out);
+            if (r) ++glyph_ok;
+            return r;
+        });
+    }
     std::string err;
     auto t0 = std::chrono::steady_clock::now();
     if (!cmvs->start(src, &err)) {
@@ -544,6 +556,53 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
     Ps2aVm* vm = cmvs->vm();
     if (!vm) { std::printf("no vm\n"); return 1; }
     vm->auto_click = auto_click;
+    if (!save_dir.empty()) {
+        // 存档重定向到证据目录（不写游戏目录）：<savedir>/cmvs
+        std::string sd = save_dir;  // 调用方给每个游戏独立的目录（避免 system.dat 串用）
+#ifdef _WIN32
+        CreateDirectoryA(save_dir.c_str(), nullptr);
+        CreateDirectoryA(sd.c_str(), nullptr);
+#else
+        mkdir(save_dir.c_str(), 0755);
+        mkdir(sd.c_str(), 0755);
+#endif
+        vm->save_dir = sd;
+        std::printf("savedir=%s\n", sd.c_str());
+    }
+    if (const char* di = std::getenv("VG_DUMP_IMGS")) {
+        // 调试：把指定图像解码后写成 PNG（VG_DUMP_IMG_DIR 指定输出目录；逗号分隔名字）
+        const char* dd = std::getenv("VG_DUMP_IMG_DIR");
+        std::string dirp = dd ? dd : ".";
+        std::string list = di;
+        size_t p = 0;
+        while (p <= list.size()) {
+            size_t q = list.find(',', p);
+            std::string nm = list.substr(p, q == std::string::npos ? std::string::npos : q - p);
+            if (!nm.empty()) {
+                const Image* im = cmvs->fetch_image(nm);
+                if (im && im->width > 0 && im->height > 0) {
+                    Frame df;
+                    df.width = im->width;
+                    df.height = im->height;
+                    df.rgba.assign((size_t)df.width * df.height * 4, 255);
+                    for (size_t i = 0; i < (size_t)df.width * df.height; ++i) {
+                        const uint8_t* s = im->bgra.data() + i * 4;
+                        uint8_t* d = df.rgba.data() + i * 4;
+                        d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 255;
+                    }
+                    std::string fn = dirp + "/" + nm;
+                    for (auto& c : fn) if (c == '\\' || c == ':' || c == '/') c = '_';
+                    fn += ".png";
+                    bool w = write_png(fn, df);
+                    std::printf("[dump-img] %s %dx%d -> %s %s\n", nm.c_str(), im->width, im->height, fn.c_str(), w ? "ok" : "FAIL");
+                } else {
+                    std::printf("[dump-img] %s missing\n", nm.c_str());
+                }
+            }
+            if (q == std::string::npos) break;
+            p = q + 1;
+        }
+    }
     Frame f;
     AudioChunk audio;
     std::set<uint64_t> hashes;
@@ -551,7 +610,26 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
     int distinct = 0, ran = 0;
     size_t text_seen = 0;
     size_t pcm_total = 0, pcm_nonzero = 0;
+    // 存档往返测试状态（--savetest=F:SLOT[:GAP]）
+    bool savetest_active = false;
+    int save_frame = -1, save_slot_id = 0, save_gap = 240;
+    std::string saved_state;
+    uint64_t saved_hash = 0;
+    uint32_t saved_pc = 0;
+    int saved_slot = 0;
+    size_t saved_texts = 0;
+    if (const char* svt = std::getenv("VG_CMVS_SAVETEST")) {
+        int f = 0, sl = 0, gp = 240;
+        int nn = std::sscanf(svt, "%d:%d:%d", &f, &sl, &gp);
+        if (nn >= 2) {
+            savetest_active = true;
+            save_frame = f;
+            save_slot_id = sl;
+            if (nn >= 3 && gp > 0) save_gap = gp;
+        }
+    }
     for (ran = 0; ran < frames; ++ran) {
+        set_vg_debug_frame(ran);  // 让 VM 的调试日志（VG_TRACE_CHOICE 等）带帧号
         if (!auto_click) vm->auto_click = auto_click;
         for (const auto& c : clicks)
             if (c.frame == ran) {
@@ -581,6 +659,85 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
         }
         pcm_total += audio.pcm.size();
         for (int16_t s : audio.pcm) if (s) ++pcm_nonzero;
+        if (std::getenv("VG_DBG_BTNS")) {
+            // 调试：选择支/按钮组状态追踪
+            static std::string last_btn_sig;
+            std::string sig;
+            for (int gi = 0; gi < 6; ++gi) {
+                const auto& g = vm->button_groups[gi];
+                if (!g.exists || g.buttons.empty()) continue;
+                char b[64];
+                std::snprintf(b, sizeof(b), "g%d[obj=%d cur=%d n=%zu]:", gi, g.object, g.current, g.buttons.size());
+                sig += b;
+                for (const auto& bt : g.buttons) {
+                    std::snprintf(b, sizeof(b), " id=%u%s(%d,%d,%d,%d)", bt.id, bt.enabled ? "" : "x", bt.rect[0], bt.rect[1],
+                                  bt.rect[2], bt.rect[3]);
+                    sig += b;
+                }
+                sig += ";";
+            }
+            if (sig != last_btn_sig) {
+                last_btn_sig = sig;
+                if (!sig.empty()) std::printf("[btns] f=%d %s\n", ran, sig.c_str());
+            }
+        }
+        if (savetest_active) {
+            // 存档往返测试：SAVE_F 帧写档；SAVE_F+GAP 帧前的状态哈希对比 → 读档 → 比较恢复后的状态哈希
+            if (ran == save_frame) {
+                saved_state = vm->serialize_vm_state();
+                saved_hash = fnv1a((const uint8_t*)saved_state.data(), saved_state.size());
+                saved_pc = vm->pc;
+                saved_slot = vm->slot;
+                saved_texts = vm->text_log.size();
+                vm->captured_snapshot.clear();  // 直接 API 写档：用当前 VM 状态（脚本流程里由 0x2b2 预捕获）
+                bool wok = vm->write_save_slot(save_slot_id);
+                uint64_t fsz = 0;
+                std::string fpath = vm->save_dir + "/save" + (save_slot_id < 10 ? "00" : save_slot_id < 100 ? "0" : "") +
+                                    std::to_string(save_slot_id) + ".dat";
+                std::vector<uint8_t> fb;
+                if (read_file_utf8(fpath, fb)) fsz = fb.size();
+                std::printf("[savetest] f=%d SAVE slot=%d ok=%d file=%s bytes=%llu state_bytes=%zu hash=%016llx pc=%#x slot=%d texts=%zu\n",
+                            ran, save_slot_id, (int)wok, fpath.c_str(), (unsigned long long)fsz, saved_state.size(),
+                            (unsigned long long)saved_hash, saved_pc, saved_slot, saved_texts);
+            } else if (ran == save_frame + save_gap) {
+                std::string cur_state = vm->serialize_vm_state();
+                uint64_t cur_hash = fnv1a((const uint8_t*)cur_state.data(), cur_state.size());
+                bool lok = vm->load_save_slot(save_slot_id);
+                vm->snapshot_loaded = false;  // 非 0x2b5 路径调用：清掉给 run_system 的一次性标记
+                std::string after = vm->serialize_vm_state();
+                uint64_t after_hash = fnv1a((const uint8_t*)after.data(), after.size());
+                size_t doff = std::string::npos;
+                for (size_t k = 0; k < std::min(saved_state.size(), after.size()); ++k)
+                    if (saved_state[k] != after[k]) { doff = k; break; }
+                std::printf("[savetest] f=%d before-load state hash=%016llx pc=%#x slot=%d texts=%zu | LOAD ok=%d | after: hash=%016llx pc=%#x slot=%d texts=%zu state_equal=%d text_equal=%d pc_equal=%d saved_bytes=%zu after_bytes=%zu first_diff=%zd\n",
+                            ran, (unsigned long long)cur_hash, vm->pc, vm->slot, vm->text_log.size(), (int)lok,
+                            (unsigned long long)after_hash, vm->pc, vm->slot, vm->text_log.size(),
+                            (int)(after_hash == saved_hash), (int)(vm->text_log.size() == saved_texts), (int)(vm->pc == saved_pc),
+                            saved_state.size(), after.size(), doff == std::string::npos ? (ssize_t)-1 : (ssize_t)doff);
+            }
+        }
+        if (std::getenv("VG_DBG_TEXTS")) {
+            // 调试：文本对象变化追踪（每帧对比签名，变化即打印）
+            static std::vector<std::string> last_sig;
+            bool first = last_sig.empty();
+            if (first) last_sig.assign(12, std::string());
+            for (int ti = 0; ti < 12; ++ti) {
+                const TextObject& t = vm->texts[ti];
+                uint64_t h = 1469598103934665603ULL;
+                for (unsigned char c : t.raw) { h ^= c; h *= 1099511628211ULL; }
+                uint64_t hc = 1469598103934665603ULL;
+                for (unsigned char c : t.content) { hc ^= c; hc *= 1099511628211ULL; }
+                char sig[256];
+                std::snprintf(sig, sizeof(sig), "ex=%d vis=%d raw=%zu/%llx content=%zu/%llx runs=%zu glyphs=%zu pos=%d,%d area=%d,%d,%d,%d cur=%d,%d pen=%d,%d size=%d cn=%d",
+                              (int)t.exists, (int)t.visible, t.raw.size(), (unsigned long long)h, t.content.size(), (unsigned long long)hc,
+                              t.runs.size(), t.glyphs.size(), t.position[0], t.position[1], t.area[0], t.area[1], t.area[2], t.area[3],
+                              t.cursor[0], t.cursor[1], t.pen[0], t.pen[1], t.glyph_size, (int)t.cn);
+                if (last_sig[ti] != sig) {
+                    last_sig[ti] = sig;
+                    if (t.exists || !first) std::printf("[texts-chg] f=%d ti=%d %s\n", ran, ti, sig);
+                }
+            }
+        }
         double ratio = frame_nonblack_ratio(f);
         if (ratio > best_ratio) best_ratio = ratio;
         if (hashes.insert(fnv1a(f.rgba.data(), f.rgba.size())).second) ++distinct;
@@ -593,6 +750,7 @@ static int run_cmvs(const std::string& dir, int frames, const std::string& out,
                 std::chrono::duration<double, std::milli>(t2 - t1).count());
     std::printf("vm: pc=%#x slot=%d waiting=%d img=%s\n", vm->pc, vm->slot, (int)vm->waiting,
                 vm->img() ? vm->img()->name.c_str() : "-");
+    if (std::getenv("VG_DBG_TEXTS")) std::printf("[glyph] calls=%lld ok=%lld\n", glyph_calls, glyph_ok);
     if (std::getenv("VG_DUMP_RING")) ps2a_dump_ring(stderr);
     if (text_tail > 0) {
         std::printf("---- text_log tail (last %d of %zu) ----\n", text_tail, vm->text_log.size());
@@ -622,7 +780,7 @@ static int run_cli(int argc, char** argv) {
     std::vector<KeyEv> keys;
     std::vector<ShotEv> shots;
     std::vector<HoldEv> holds;
-    bool auto_click = false, seed = false;
+    bool auto_click = false, seed = false, no_cn = false;
     int maxw = 0, trace = 0, text_tail = 0;
     std::string story, save_dir;
     for (int i = 3; i < argc; ++i) {
@@ -649,6 +807,14 @@ static int run_cli(int argc, char** argv) {
         else if (a.rfind("--story=", 0) == 0) story = a.substr(8);
         else if (a.rfind("--savedir=", 0) == 0) save_dir = a.substr(10);
         else if (a == "--seed-slots") seed = true;
+        else if (a == "--no-cn") no_cn = true;
+        else if (a.rfind("--savetest=", 0) == 0) {
+#ifdef _WIN32
+            _putenv_s("VG_CMVS_SAVETEST", a.substr(11).c_str());
+#else
+            setenv("VG_CMVS_SAVETEST", a.substr(11).c_str(), 1);
+#endif
+        }
         else if (a.rfind("--text-tail=", 0) == 0) text_tail = std::atoi(a.c_str() + 12);
     }
     if (!save_dir.empty()) {
@@ -661,7 +827,7 @@ static int run_cli(int argc, char** argv) {
     if (cmd == "ons-run") return run_shell("ons", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
     if (cmd == "tyrano-run") return run_shell("tyrano", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
     if (cmd == "artemis-run") return run_artemis(dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
-    if (cmd == "cmvs-run") return run_cmvs(dir, frames, out, clicks, keys, shots, auto_click, maxw, story, seed, text_tail, holds);
+    if (cmd == "cmvs-run") return run_cmvs(dir, frames, out, clicks, keys, shots, auto_click, maxw, story, seed, text_tail, holds, no_cn, save_dir);
     std::cerr << "unknown command " << cmd << "\n";
     return 2;
 }

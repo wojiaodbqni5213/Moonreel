@@ -48,7 +48,11 @@ public:
         long long nonzero_frames = 0;   // output frames with any non-zero sample
         long long bgm_frames = 0;       // output frames where BGM was audible
         long long se_frames = 0;        // output frames where some SE was audible
-        long long peak = 0;             // peak absolute sample value seen
+        long long peak = 0;             // peak absolute sample value seen (after limiting)
+        long long preclip_peak = 0;     // peak absolute value of the raw BGM+SE sum before limiting
+        long long limited_blocks = 0;   // 16 ms mix blocks whose raw peak exceeded full scale
+        long long clipped_samples = 0;  // sample values (L/R) that exceeded [-32768,32767] before limiting
+        long long limited_frames = 0;   // output frames that were attenuated by the limiter
         int bgm_kind = 0;               // 0 none, 1 pcm, 2 mp3, 3 ogg
         int bgm_id = 0;
         int se_active = 0;

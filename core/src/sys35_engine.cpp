@@ -502,11 +502,41 @@ void Sys35Audio::mix(int frames, std::vector<int16_t>& out) {
     }
     long long nonzero = 0;
     int peak = 0;
+    int pre_peak = 0;
+    long long clipped = 0;
     int16_t* dst = out.data();
+    // Headroom limiter (fixes Rance5D BGM+SE overload, previously hard-clipped at +-32768):
+    // scan the raw sum of the block; if its peak exceeds 16-bit full scale, scale the whole
+    // block by 32767/max. This is a transparent peak limiter at 16 ms granularity: waveform
+    // shape of every channel is preserved (no per-sample clipping distortion), only the
+    // momentary gain is reduced. Blocks that already fit are passed through bit-exact.
+    int block_max = 0;
     for (int i = 0; i < frames; i++) {
         int l = accL[(size_t)i], r = accR[(size_t)i];
-        if (l < -32768) l = -32768; else if (l > 32767) l = 32767;
-        if (r < -32768) r = -32768; else if (r > 32767) r = 32767;
+        int al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+        if (al > block_max) block_max = al;
+        if (ar > block_max) block_max = ar;
+        if (al > 32767) clipped++;
+        if (ar > 32767) clipped++;
+    }
+    if (block_max > pre_peak) pre_peak = block_max;
+    const bool over = block_max > 32767;
+    const double gain = over ? 32767.0 / (double)block_max : 1.0;
+    if (over) {
+        p_->st.limited_blocks++;
+        p_->st.limited_frames += frames;
+    }
+    for (int i = 0; i < frames; i++) {
+        int l, r;
+        if (over) {
+            l = (int)lrint((double)accL[(size_t)i] * gain);
+            r = (int)lrint((double)accR[(size_t)i] * gain);
+        } else {
+            l = accL[(size_t)i];
+            r = accR[(size_t)i];
+        }
+        if (l < -32767) l = -32767; else if (l > 32767) l = 32767;
+        if (r < -32767) r = -32767; else if (r > 32767) r = 32767;
         dst[i * 2] = (int16_t)l;
         dst[i * 2 + 1] = (int16_t)r;
         if (l || r) {
@@ -521,6 +551,8 @@ void Sys35Audio::mix(int frames, std::vector<int16_t>& out) {
     if (bgm_aud > 0) p_->st.bgm_frames += bgm_aud;
     if (se_aud > 0) p_->st.se_frames += se_aud;
     if (peak > p_->st.peak) p_->st.peak = peak;
+    if (pre_peak > p_->st.preclip_peak) p_->st.preclip_peak = pre_peak;
+    p_->st.clipped_samples += clipped;
 }
 
 Sys35Audio::Stats Sys35Audio::stats() const {
@@ -3069,16 +3101,18 @@ void Sys35Engine::set_text_input(const std::string& s) {
 std::string Sys35Engine::audio_stats_text() const {
     const Impl& I = *impl_;
     std::string o;
-    char b[700];
+        char b[900];
     if (I.audio) {
         Sys35Audio::Stats a = I.audio->stats();
         snprintf(b, sizeof(b),
                  "audio.bgm_plays=%lld\naudio.bgm_stops=%lld\naudio.se_plays=%lld\naudio.se_stops=%lld\n"
                  "audio.decode_ok=%lld\naudio.decode_fail=%lld\naudio.mixed_frames=%lld\naudio.nonzero_frames=%lld\n"
                  "audio.bgm_frames=%lld\naudio.se_frames=%lld\naudio.peak=%lld\naudio.bgm_kind=%d\naudio.bgm_id=%d\n"
+                 "audio.preclip_peak=%lld\naudio.limited_blocks=%lld\naudio.clipped_samples=%lld\naudio.limited_frames=%lld\n"
                  "audio.bgm_name=%s\naudio.se_active=%d\naudio.last_error=%s\n",
                  a.bgm_plays, a.bgm_stops, a.se_plays, a.se_stops, a.decode_ok, a.decode_fail, a.mixed_frames,
-                 a.nonzero_frames, a.bgm_frames, a.se_frames, a.peak, a.bgm_kind, a.bgm_id, a.bgm_name.c_str(),
+                 a.nonzero_frames, a.bgm_frames, a.se_frames, a.peak, a.bgm_kind, a.bgm_id,
+                 a.preclip_peak, a.limited_blocks, a.clipped_samples, a.limited_frames, a.bgm_name.c_str(),
                  a.se_active, a.last_error.c_str());
         o += b;
     } else {
@@ -3282,7 +3316,7 @@ std::string Sys35Engine::s3_selftest(const std::string& which) {
                  ok_save ? 1 : 0, ok_load ? 1 : 0, fsz, vdiff, tdiff, tsdiff, vsdiff, style_ok ? 1 : 0, pc_ok ? 1 : 0,
                  S.page, (unsigned)S.addr, S.current_music, ok_meta ? 1 : 0, meta, meta2);
         out = b;
-        S.menu_style.font_size = (int)meta;
+        // (menu_style.font_size stays as restored by load_slot; meta is only the RND/var[0] metadata word)
     } else if (which == "loadslot") {
         // Cross-process persistence check: load slot A written by an earlier run.
         uint16_t r = 1;
@@ -3301,6 +3335,25 @@ std::string Sys35Engine::s3_selftest(const std::string& which) {
         for (int i = 0; i < Sys35S3::MAX_VAR; i++) sum = sum * 131u + S.var[i];
         snprintf(b, sizeof(b), "OK setvar var5=%u var6=%u var_sum=%08x tvar3='%s' page=%d addr=0x%x", S.var[5], S.var[6], sum, S.tvar[2].c_str(), S.page, (unsigned)S.addr);
         out = b;
+    } else if (which == "gaiji") {
+        S.load_gaiji();
+        snprintf(b, sizeof(b), "OK gaiji entries=%d loaded=%d", S.gaiji_count, S.gaiji_loaded ? 1 : 0);
+        out = b;
+    } else if (which == "save239") {
+        // Y239 metadata probe: mtime of save slots into var[1..6] (D01..D06), as the load list does.
+        uint16_t sv[8];
+        memcpy(sv, S.var, sizeof(sv));
+        std::string res;
+        for (int slot = 1; slot <= 2; slot++) {
+            S.exec_y(239, slot);
+            char t[160];
+            snprintf(t, sizeof(t), "slot%d: %04d-%02d-%02d %02d:%02d:%02d%s", slot, S.var[1], S.var[2], S.var[3], S.var[4], S.var[5], S.var[6],
+                     S.var[2] ? "" : " (no record)");
+            if (!res.empty()) res += " | ";
+            res += t;
+        }
+        memcpy(S.var, sv, sizeof(sv));
+        out = "OK save239 " + res;
     } else if (which == "savedir") {
         out = S.save_dir();
     } else if (which == "stats" || which == "status") {

@@ -6,6 +6,7 @@
 #include "vgemu/siglus_engine.h"
 #include "vgemu/audio.h"
 #include "vgemu/fsutil.h"
+#include "vgemu/ogv_video.h"
 #include "vgemu/siglus_format.h"
 
 #include <algorithm>
@@ -158,6 +159,10 @@ bool read_resource(const GameSource& src, const std::string& raw, Bytes& out) {
                 std::string stem = b.substr(0, dot);
                 add_raw(stem + ".chs");
                 add_raw(siglus::lower_ascii(stem) + ".chs");
+                // 补丁可能以同名 .g01 提供覆盖/修订版 g00（如在月 EVB 汉化补丁 g00/_mj_SE*.g01）；
+                // 补丁优先：存在时先读 .g01，再回退原版 .g00。
+                add_raw(stem + ".g01");
+                add_raw(siglus::lower_ascii(stem) + ".g01");
             } else if (ext == ".chs") {
                 add_raw(b);
                 return;
@@ -193,7 +198,9 @@ bool read_resource(const GameSource& src, const std::string& raw, Bytes& out) {
     for (const auto& p : bases)
         if (src.read_file(p, out)) {
             std::string lo = siglus::lower_ascii(p);
-            if (lo.size() >= 4 && lo.compare(lo.size() - 4, 4, ".chs") == 0) {
+            const bool is_chs = lo.size() >= 4 && lo.compare(lo.size() - 4, 4, ".chs") == 0;
+            const bool is_g01 = lo.size() >= 4 && lo.compare(lo.size() - 4, 4, ".g01") == 0;
+            if (is_chs || is_g01) {
                 auto& hits = chs_hit_list();
                 if (std::find(hits.begin(), hits.end(), p) == hits.end()) hits.push_back(p);
             }
@@ -205,10 +212,238 @@ std::vector<std::string>& chs_hit_list() {
     static std::vector<std::string> v;
     return v;
 }
+std::vector<std::string>& evb_hit_list();
+}  // namespace
+
+// ---------- EVB（Enigma Virtual Box）只读虚拟文件系统层 ----------
+// 用途：把游戏目录里自带的“EVB 封装汉化补丁 exe”当作最高优先级补丁资源只读挂载
+// （Scene.chs→Scene.pck、Gameexe.chs→Gameexe.dat、g00/*.g01、dat 字体）。只解析容器内嵌的
+// VFS 表并用 fseek/fread 读取内嵌文件；不执行该 exe、不写入/改动游戏目录、不触碰任何授权/认证。
+// 树解析与开源 evbunpack（mos9527，Apache-2.0）的 pe_external_tree 格式一致。
+struct EvbEntry {
+    std::string path;      // 容器内相对路径（原始大小写）
+    uint64_t offset = 0;   // 数据在容器文件中的偏移
+    uint64_t stored = 0;   // 存储大小
+    uint64_t original = 0; // 原始大小（!= stored 表示压缩，当前样本均为未压缩）
+    mutable bool read_hit = false;
+    mutable uint64_t read_bytes = 0;
+};
+struct EvbVfs {
+    std::string exe_path;   // 容器 exe 路径（UTF-8）
+    std::FILE* fp = nullptr;
+    uint64_t file_len = 0;
+    uint64_t magic_off = 0;
+    uint32_t format_entries = 0;    // VFS 表内文件节点
+    uint32_t format_folders = 0;
+    std::vector<EvbEntry> entries;
+    std::unordered_map<std::string, size_t> index;  // 小写相对路径 → entries 下标
+    std::vector<std::string> warnings;
+    ~EvbVfs() { if (fp) std::fclose(fp); }
+
+    bool pread(uint64_t off, void* buf, size_t n) const {
+        if (!fp || off > file_len || uint64_t(n) > file_len - off) return false;
+#ifdef _WIN32
+        if (_fseeki64(fp, (__int64)off, SEEK_SET) != 0) return false;
+#else
+        if (fseeko(fp, (off_t)off, SEEK_SET) != 0) return false;
+#endif
+        return std::fread(buf, 1, n, fp) == n;
+    }
+    static std::string norm_key(std::string s) {
+        std::replace(s.begin(), s.end(), '\\', '/');
+        while (!s.empty() && s[0] == '/') s.erase(0, 1);
+        while (!s.empty() && s.back() == '/') s.pop_back();
+        return siglus::lower_ascii(s);
+    }
+    // 解析 main 节点之后的一张 VFS 表。成功返回 true 并填充 entries/index。
+    bool parse_at(uint64_t magic) {
+        static const char kMagic[4] = {'E', 'V', 'B', '\0'};
+        uint8_t hdr[80];
+        if (!pread(magic, hdr, sizeof hdr)) return false;
+        if (std::memcmp(hdr, kMagic, 4) != 0) return false;
+        const uint32_t main_size = siglus::le32(hdr + 64);
+        const uint32_t main_objects = siglus::le32(hdr + 76);
+        if (main_size < 16 || main_size > 256u * 1024 * 1024 || main_objects == 0 || main_objects > 65536) return false;
+        uint64_t abs_offset = magic + 80 + main_size - 12;  // 与 evbunpack 的 abs_offset 定义一致
+        struct Node { uint32_t hdr_size = 0, objects = 0; std::string name; uint8_t type = 0; uint64_t offset = 0, stored = 0, original = 0; };
+        std::vector<Node> nodes;
+        nodes.reserve(4096);
+        uint64_t cur = magic + 79;  // 与 evbunpack 一致：读完 main 节点后回退 1 字节再读首个子节点
+        uint32_t max_objects = 0, current = 0;
+        const uint32_t kMaxNodes = 100000;
+        while (nodes.size() < kMaxNodes) {
+            uint8_t hb[16];
+            if (!pread(cur, hb, sizeof hb)) break;
+            cur += 16;
+            Node nd;
+            nd.hdr_size = siglus::le32(hb);
+            nd.objects = siglus::le32(hb + 12);
+            // 文件名：UTF-16LE，以 0x0000 结尾；随后 1 字节类型
+            std::vector<uint8_t> nb;
+            bool name_ok = true;
+            for (;;) {
+                uint8_t pair[2];
+                if (nb.size() > 1024 || !pread(cur, pair, 2)) { name_ok = false; break; }
+                cur += 2;
+                if (pair[0] == 0 && pair[1] == 0) break;
+                nb.push_back(pair[0]); nb.push_back(pair[1]);
+            }
+            if (!name_ok) break;
+            uint8_t tb = 0;
+            if (!pread(cur, &tb, 1)) break;
+            cur += 1;
+            nd.type = tb;
+            nd.name = siglus::utf16le(nb.data(), nb.size() / 2);
+            if (tb == 2) {  // FILE：可选文件节点 53 字节（2s, orig, 4s, 3×8s, 15s, stored）
+                uint8_t fb[53];
+                if (!pread(cur, fb, sizeof fb)) break;
+                cur += 53;
+                nd.original = siglus::le32(fb + 2);
+                nd.stored = siglus::le32(fb + 49);  // 2s, orig, 4s, 3×8s, 15s, stored（共 53 字节）
+                nd.offset = abs_offset;
+                abs_offset += nd.stored;
+                ++current;
+            } else if (tb == 3) {  // FOLDER：跳过 25 字节
+                if (cur + 25 > file_len) break;
+                cur += 25;
+                max_objects += nd.objects;
+                ++current;
+            } else {
+                break;  // 非文件/目录节点：表结束
+            }
+            nodes.push_back(std::move(nd));
+            if (current > max_objects && max_objects > 0) break;
+        }
+        if (nodes.size() < 2) return false;
+        // 按 evbunpack traverse_next_node 的 DFS 语义还原相对路径
+        std::vector<EvbEntry> found;
+        size_t idx = 0;
+        bool bad = false;
+        std::function<void(uint32_t, const std::string&)> level = [&](uint32_t count, const std::string& prefix) {
+            for (uint32_t k = 0; k < count && !bad; ++k) {
+                if (idx >= nodes.size()) { bad = true; return; }
+                Node& nd = nodes[idx++];
+                if (nd.type == 3) {
+                    std::string nm = nd.name;
+                    if (nm == "%DEFAULT FOLDER%") nm.clear();
+                    if (nm.empty()) { level(nd.objects, prefix); continue; }
+                    if (nm.find("..") != std::string::npos || nm.find('/') != std::string::npos || nm.find('\\') != std::string::npos || nm.find(':') != std::string::npos) { bad = true; return; }
+                    level(nd.objects, prefix + nm + "/");
+                } else if (nd.type == 2) {
+                    if (nd.name.empty() || nd.name == "." || nd.name == ".." || nd.name.find('/') != std::string::npos ||
+                        nd.name.find('\\') != std::string::npos || nd.name.find(':') != std::string::npos) { bad = true; return; }
+                    EvbEntry e;
+                    e.path = prefix + nd.name;
+                    e.offset = nd.offset; e.stored = nd.stored; e.original = nd.original;
+                    found.push_back(std::move(e));
+                } else { bad = true; return; }
+            }
+        };
+        level(main_objects, "");
+        if (bad || idx != nodes.size() || found.empty()) return false;
+        entries = std::move(found);
+        index.clear();
+        format_entries = format_folders = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            index[norm_key(entries[i].path)] = i;
+            ++format_entries;
+        }
+        magic_off = magic;
+        return true;
+    }
+    bool open(const std::string& path_utf8) {
+        exe_path = path_utf8;
+        fp = open_file_utf8(path_utf8, "rb");
+        if (!fp) return false;
+        if (!file_size_utf8(path_utf8, file_len) || file_len < 1024) { std::fclose(fp); fp = nullptr; return false; }
+        // 在文件中查找 EVB\0 魔数（文件体积可达百 MB，分块扫描 + 3 字节重叠）
+        const size_t kChunk = 1u << 20;
+        std::vector<uint8_t> buf(kChunk + 8);
+        uint64_t pos = 0;
+        bool ok = false;
+        while (pos < file_len && !ok) {
+            size_t want = size_t(std::min<uint64_t>(kChunk + 3, file_len - pos));
+            if (!pread(pos, buf.data(), want)) break;
+            for (size_t i = 0; i + 4 <= want;) {
+                if (buf[i] == 'E' && buf[i + 1] == 'V' && buf[i + 2] == 'B' && buf[i + 3] == 0) {
+                    if (parse_at(pos + i)) { ok = true; break; }
+                    i += 4;
+                } else {
+                    ++i;
+                }
+            }
+            if (want <= 3) break;
+            pos += want - 3;
+        }
+        if (!ok) {
+            std::fclose(fp); fp = nullptr;
+            entries.clear(); index.clear();
+        }
+        return ok;
+    }
+    bool has(const std::string& rel) const { return index.count(norm_key(rel)) != 0; }
+    // 只读读取一个内嵌文件；compressed 置 true 表示命中但为 aPLib 分块压缩（当前实现不展开）。
+    bool read(const std::string& rel, Bytes& out, bool* compressed = nullptr) const {
+        if (compressed) *compressed = false;
+        auto it = index.find(norm_key(rel));
+        if (it == index.end()) return false;
+        const EvbEntry& e = entries[it->second];
+        if (e.original != e.stored) { if (compressed) *compressed = true; return false; }
+        if (e.stored > 512ull * 1024 * 1024) return false;
+        out.resize(size_t(e.stored));
+        if (e.stored && !pread(e.offset, out.data(), size_t(e.stored))) { out.clear(); return false; }
+        e.read_hit = true;
+        e.read_bytes += e.stored;
+        return true;
+    }
+};
+namespace {
+std::vector<std::string>& evb_hit_list() {
+    static std::vector<std::string> v;
+    return v;
+}
+
+// Siglus OMV 过场/特效动画容器（mov/*.omv）→ 标准 Ogg Theora 页流。
+// 布局：0xa8 字节头 + 28 字节/条的 Ogg 页索引表 + 数据区。
+// 索引记录：u32 序号, u32 标志(0x100 普通页 / 0x101 末页), u32 页长, u32 相对数据区偏移, u32 序号, u32 4, u32 4*序号。
+// 数据区起点 D = 文件内首个 "OggS"（表后对齐位置）；按记录顺序拼接各页即得 Ogg Theora 流（无音轨；
+// 实测 在月/SSR 的 ef_*/SR_* 共 6 个样本 100% 页以 OggS 开头、拼接后恰好到文件尾）。
+bool omv_to_ogv(const Bytes& raw, Bytes& ogv, std::string& info) {
+    if (raw.size() < 0xb0 || siglus::le32(raw.data()) != 0xa8) return false;
+    struct Rec { uint32_t size, off; };
+    std::vector<Rec> recs;
+    size_t pos = 0xa8;
+    while (pos + 28 <= raw.size() && recs.size() < 200000) {
+        const uint8_t* p = raw.data() + pos;
+        uint32_t idx = siglus::le32(p), size = siglus::le32(p + 8), off = siglus::le32(p + 12), idx2 = siglus::le32(p + 16);
+        if (idx != recs.size() || idx2 > idx) break;  // idx2 偶有回退（flags=0 的过渡页，如 ef_sun01 第 7 条）
+        recs.push_back({size, off});
+        pos += 28;
+    }
+    if (recs.empty()) return false;
+    size_t d = 0;
+    for (size_t i = pos; i + 4 <= raw.size(); ++i)
+        if (raw[i] == 'O' && raw[i + 1] == 'g' && raw[i + 2] == 'g' && raw[i + 3] == 'S') { d = i; break; }
+    if (!d) return false;
+    size_t total = 0;
+    for (const auto& r : recs) {
+        if (r.size < 4 || uint64_t(d) + r.off + r.size > raw.size()) return false;
+        if (std::memcmp(raw.data() + d + r.off, "OggS", 4) != 0) return false;
+        total += r.size;
+    }
+    ogv.clear();
+    ogv.reserve(total);
+    for (const auto& r : recs) ogv.insert(ogv.end(), raw.begin() + long(d + r.off), raw.begin() + long(d + r.off + r.size));
+    char buf[128];
+    std::snprintf(buf, sizeof buf, "pages=%zu ogv_bytes=%zu data_base=0x%zx", recs.size(), ogv.size(), d);
+    info = buf;
+    return true;
+}
 }  // namespace
 
 struct SiglusEngine::Impl {
     GameSource source;
+    std::shared_ptr<EvbVfs> evb;  // 最高优先级补丁资源：EVB 封装的汉化补丁 exe（只读）
     siglus::Key key = siglus::rewrite_key;
     siglus::Archive archive;
     std::vector<std::string> cfg;
@@ -326,6 +561,22 @@ struct SiglusEngine::Impl {
     int title_frames = 0;
     int title_anim_total = 36;
     int title_anim_done_frames = 0;
+    // ---------- 标题多按钮 / 菜单面板（在月/SSR：真实按钮素材 _mm00_start/continue/config/extra/quit） ----------
+    struct TitleButton { std::string id; std::string asset; };
+    std::vector<TitleButton> title_buttons;
+    std::vector<std::array<int, 4>> title_btn_rect;  // 每个按钮 x,y,w,h
+    int title_focus = 0;
+    int title_panel = 0;        // 0=根菜单 1=CONFIG 2=EXTRA 3=CONTINUE
+    std::string game_name;      // Gameexe GAMENAME（EVB 汉化 Gameexe.chs 给出中文名）
+    bool quit_requested = false;
+    // ---------- 过场/特效动画（mov/*.omv：OMV 索引 → Ogg Theora 页流 → OgvVideoFile） ----------
+    std::unique_ptr<OgvVideoFile> movie;
+    Image movie_img;            // 当前视频帧（BGRA）
+    std::string movie_name;
+    int movie_tick = 0;
+    int movie_frames_shown = 0;
+    int movie_events = 0;
+    Bytes movie_raw, movie_ogv;
     // wipe/转场覆盖层
     int wipe_frames = 0, wipe_total = 0;
     int wipe_white = 0;           // 0=黑 1=白
@@ -590,7 +841,59 @@ struct SiglusEngine::Impl {
         return read_resource(source, n, b);
     }
 
+    // 查找并挂载 EVB 补丁覆盖层：扫描游戏根目录的 *.exe（只读打开），认 EVB\0 魔数且 VFS 含
+    // Scene.chs/Gameexe.chs 的容器，包装 source 的 read_file/file_size 让 EVB 资源最高优先。
+    void attach_evb_overlay() {
+        evb.reset();
+        evb_hit_list().clear();
+        if (source.root.empty() || !source.read_file) return;
+        std::vector<DirEntry> ents;
+        if (!list_dir_utf8(source.root, ents)) return;
+        struct Cand { std::string name; uint64_t size; };
+        std::vector<Cand> cands;
+        for (const auto& de : ents) {
+            if (de.is_dir) continue;
+            std::string lo = siglus::lower_ascii(de.name);
+            if (lo.size() < 5 || lo.compare(lo.size() - 4, 4, ".exe") != 0) continue;
+            if (lo == "siglusengine.exe") continue;  // 原版宿主 exe，不是补丁容器
+            uint64_t sz = 0;
+            if (!file_size_utf8(source.root + "/" + de.name, sz) || sz < 256 * 1024) continue;
+            cands.push_back({de.name, sz});
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.size > b.size; });
+        for (const auto& c : cands) {
+            auto v = std::make_shared<EvbVfs>();
+            if (!v->open(source.root + "/" + c.name)) continue;
+            if (!v->has("Scene.chs") && !v->has("Gameexe.chs") && !v->has("Scene.pck") && !v->has("Gameexe.dat")) continue;
+            evb = v;
+            note("EVB patch layer: %s (%zu entries, magic@0x%llx, read-only VFS)", v->exe_path.c_str(),
+                 v->entries.size(), (unsigned long long)v->magic_off);
+            break;
+        }
+        if (!evb) return;
+        GameSource base = source;
+        std::shared_ptr<EvbVfs> ev = evb;
+        source.read_file = [base, ev](const std::string& rel, Bytes& out) -> bool {
+            bool comp = false;
+            if (ev->read(rel, out, &comp)) {
+                auto it = ev->index.find(EvbVfs::norm_key(rel));
+                const std::string& p = ev->entries[it->second].path;
+                auto& hits = evb_hit_list();
+                std::string tag = "EVB:" + p;
+                if (std::find(hits.begin(), hits.end(), tag) == hits.end()) hits.push_back(tag);
+                return true;
+            }
+            return base.read_file ? base.read_file(rel, out) : false;
+        };
+        source.file_size = [base, ev](const std::string& rel, uint64_t& size) -> bool {
+            auto it = ev->index.find(EvbVfs::norm_key(rel));
+            if (it != ev->index.end()) { size = ev->entries[it->second].original; return true; }
+            return base.file_size ? base.file_size(rel, size) : false;
+        };
+    }
     bool load_game() {
+        chs_hit_list().clear();
+        attach_evb_overlay();
         Bytes pack;
         if (!source.read_file("Scene.chs", pack) && !source.read_file("Scene.pck", pack)) {
             error = "Scene.chs/Scene.pck not found";
@@ -674,9 +977,14 @@ struct SiglusEngine::Impl {
             title_variant = 2;  // 在月之彼岸邂逅 / 月彼 SSR
             set_layer(title_layers, 0, "_mm_bg00", 0, 0);
             set_layer(title_layers, 1, "_mm00_base", 0, 0);
-            if (auto b = image("_mm00_start", 0)) {
-                title_layers[2] = {b, W / 2 - b->image.width / 2, H - b->image.height - H / 5, 0, 0};
+            // 真实标题按钮（各 357x96：cut0 常态 / cut1 高亮）：初めから / 続きから / 環境設定 / エクストラ / 終了
+            title_buttons.clear();
+            for (const auto& b : std::vector<std::pair<std::string, std::string>>{
+                     {"start", "_mm00_start"}, {"continue", "_mm00_continue"}, {"config", "_mm00_config"},
+                     {"extra", "_mm00_extra"}, {"quit", "_mm00_quit"}}) {
+                if (resource_exists(b.second)) title_buttons.push_back({b.first, b.second});
             }
+            layout_title_buttons();
         } else {
             // 未知新作：仅保留标题提示文字
             title_variant = 1;
@@ -684,6 +992,8 @@ struct SiglusEngine::Impl {
         new_abi = title_variant != 0;
         profile = new_abi ? 1 : 0;
         tw_enabled = new_abi;
+        game_name = cfg_get(cfg, "GAMENAME", "");
+        if (!game_name.empty()) note("GAMENAME = %s", game_name.c_str());
         // 字体补丁：Gameexe.chs 的 FONT_FILE.* 指定随附字体（終のステラ汉化：dat/SourceHanSansCN-Medium.otf，
         // CONFIG.FONT.NAME="思源黑体 CN Medium"）。私有加载进本进程，不安装到系统；默认字体族采用补丁配置。
         if (new_abi) {
@@ -1128,6 +1438,7 @@ struct SiglusEngine::Impl {
     }
     void unbind_stage_obj(const StageObj& o) {
         if (o.name.empty()) return;
+        if (!movie_name.empty() && o.name == movie_name) { stop_movie(); return; }
         if (o.tag == "bg" && bg_name == o.name) show_bg("");
         else if (o.tag == "chr" && sprite_name == o.name) show_sprite("");
         else if (o.tag == "cg" && cg_name == o.name) show_cg("");
@@ -1203,6 +1514,9 @@ struct SiglusEngine::Impl {
             case 13: case 68: o.scale_y = val_i; break;
             case 23: case 72: o.alpha = std::clamp(val_i, 0, 255); refresh_stage_obj(o); break;
             case 55: o.order = val_i; break;
+            case 121:  // SET_MOVIE：STAGE.BACK[-1][id][121]("ef_bath01",1,0,0) → 播放 mov/<name>.omv 过场/特效动画
+                if (has_s && !val_s.empty()) { o.name = val_s; o.tag = "movie"; start_movie(val_s); }
+                break;
             default: break;
         }
         if (op == 1 && has_s) { std::string t = classify_asset(val_s); if (!t.empty()) { o.name = val_s; o.tag = t; refresh_stage_obj(o); } }
@@ -1699,7 +2013,7 @@ struct SiglusEngine::Impl {
                 const Layer& l = kv.second;
                 int dx = 0, dy = 0;
                 uint8_t op = 255;
-                if (title_variant != 0) {
+                if (title_variant == 1) {
                     if (kv.first == 1) dy = int((1.0 - ease) * 36.0);
                     else if (kv.first == 2) {
                         int phase = (title_frames / 9) & 1;
@@ -1710,8 +2024,51 @@ struct SiglusEngine::Impl {
                 if (op == 255) canvas.blit_bgra(l.cut->image, l.x + dx, l.y + dy);
                 else canvas.blit_bgra(l.cut->image, l.x + dx, l.y + dy, op);
             }
-            // 标题提示文字（用当前字体绘制，便于验证字体切换真实改变输出）
-            if (title_variant == 0) {
+            if (title_variant == 2) {
+                // 汉化补丁 Gameexe.chs 的 GAMENAME（中文）显示于标题上方
+                if (!game_name.empty()) {
+                    int tw = std::min(W - 80, 1100);
+                    draw_text(game_name, (W - tw) / 2, 26, tw, 44, 32, 1);
+                }
+                // 标题多按钮：真实素材（cut0 常态 / cut1 高亮）
+                for (size_t i = 0; i < title_buttons.size() && i < title_btn_rect.size(); ++i) {
+                    const auto& r = title_btn_rect[i];
+                    auto p = image(title_buttons[i].asset, 1, true);
+                    if (!p) p = image(title_buttons[i].asset, 0, true);
+                    if (!p) continue;
+                    int dy = (int(i) == title_focus) ? -2 : 0;
+                    canvas.blit_bgra(p->image, r[0], r[1] + dy, 255);
+                }
+                int tw = std::min(W - 40, 1000);
+                draw_text("↑↓ ←→ 选择　·　Enter / 点击 确认　·　F9 切换字体", (W - tw) / 2, H - 40, tw, 34, 20, 1);
+                if (title_panel != 0) {
+                    // 菜单面板（CONFIG / EXTRA / CONTINUE）：半透明遮罩 + 文本
+                    canvas.fill_rect(0, 0, W, H, 0, 0, 0, 186);
+                    int pw = std::min(W - 240, 1040), ph = 380, px = (W - pw) / 2, py = (H - ph) / 2;
+                    canvas.fill_rect(px - 4, py - 4, pw + 8, ph + 8, 236, 200, 120, 255);
+                    canvas.fill_rect(px, py, pw, ph, 18, 28, 48, 246);
+                    std::string pt = title_panel == 1 ? "環境設定  CONFIG" : title_panel == 2 ? "エクストラ  EXTRA" : "続きから  CONTINUE";
+                    draw_text(pt, px + 40, py + 26, pw - 80, 52, 38, 1);
+                    std::vector<std::string> lines;
+                    if (title_panel == 1) {
+                        lines.push_back("字体 FONT : " + face);
+                        lines.push_back("画面 SCREEN : " + std::to_string(W) + " x " + std::to_string(H));
+                        lines.push_back(std::string("BGM : ") + (bgm_name.empty() ? "-" : bgm_name));
+                        lines.push_back("F9 / action 9 : 切换字体（外置设置以游戏内优先）");
+                        lines.push_back("Esc / Enter : 返回标题");
+                    } else if (title_panel == 2) {
+                        lines.push_back("画廊 / 鉴赏 GALLERY：本引擎尚未实现（如实）");
+                        lines.push_back("CG 鉴赏 / 音乐鉴赏 / 场景回想 未接入");
+                        lines.push_back("Esc / Enter : 返回标题");
+                    } else {
+                        lines.push_back("未找到 VGSG1 存档（savedata/vgemu_slot0.sav）");
+                        lines.push_back("进行游戏并保存后，可从标题「続きから」继续");
+                        lines.push_back("Esc / Enter : 返回标题");
+                    }
+                    for (size_t i = 0; i < lines.size(); ++i)
+                        draw_text(lines[i], px + 48, py + 100 + int(i) * 52, pw - 96, 48, 30, 1);
+                }
+            } else if (title_variant == 0) {
                 draw_text("按 Enter / 点击开始故事　·　action 9 切换字体", 360, 688, 760, 36, 22, 1);
             } else {
                 int tw = std::min(W - 40, 800);
@@ -1726,6 +2083,9 @@ struct SiglusEngine::Impl {
             if (l.dw > 0 && l.dh > 0) canvas.blit_bgra_scaled(l.cut->image, l.x, l.y, l.dw, l.dh, l.opacity);
             else canvas.blit_bgra(l.cut->image, l.x, l.y, l.opacity);
         }
+        // OMV 过场/特效动画全屏叠加（mov/*.omv → Ogg Theora 帧）
+        if (movie && movie_img.width > 0 && !movie_img.bgra.empty())
+            canvas.blit_bgra_scaled(movie_img, 0, 0, W, H, 255);
         if (!text.empty() || !name.empty()) {
             if (frame_cut && frame_cut->image.height > 0) {
                 canvas.blit_bgra(frame_cut->image, 0, msg_y, 255);
@@ -1780,6 +2140,101 @@ struct SiglusEngine::Impl {
         pages.clear(); page_index = 0; text.clear(); name.clear(); pending_text.clear(); dirty = true;
         shown_cps = 0;
         wait_mode = false;
+    }
+
+    // ---------- 标题多按钮 / 菜单面板（在月/SSR） ----------
+    void layout_title_buttons() {
+        title_btn_rect.clear();
+        if (title_buttons.empty()) return;
+        const int bw = 357, bh = 96, gap = 12;
+        int n = int(title_buttons.size());
+        int total = n * bw + (n - 1) * gap;
+        int x0 = std::max(0, (W - total) / 2);
+        int y0 = std::clamp(H - bh - H / 12, 96, std::max(96, H - bh - 8));
+        for (int i = 0; i < n; ++i) title_btn_rect.push_back({x0 + i * (bw + gap), y0, bw, bh});
+    }
+    std::string title_panel_name() const {
+        switch (title_panel) { case 1: return "config"; case 2: return "extra"; case 3: return "continue"; default: return "root"; }
+    }
+    void activate_title_button(int idx) {
+        if (idx < 0 || idx >= int(title_buttons.size())) return;
+        const std::string id = title_buttons[size_t(idx)].id;
+        title_focus = idx;
+        note("title: activate button [%s]", id.c_str());
+        if (id == "start") { begin_story_from_title(); return; }
+        if (id == "quit") { quit_requested = true; note("title: quit requested"); return; }
+        if (id == "config") { title_panel = 1; dirty = true; return; }
+        if (id == "extra") { title_panel = 2; dirty = true; return; }
+        if (id == "continue") {
+            // 続きから：尝试读取本引擎自有存档 savedata/vgemu_slot0.sav（不触碰原生存档）
+            std::string sp = source.root + "/savedata/vgemu_slot0.sav";
+            title_panel = 3; dirty = true;
+            if (load_state(sp)) { title_panel = 0; title = false; confirm = false; dirty = true; }
+            else note("title: continue - no VGSG1 save at savedata/vgemu_slot0.sav");
+            return;
+        }
+    }
+    void title_input(int key) {
+        if (title_panel != 0) {
+            if (key == 0 || key == 1 || key == 13 || key == 32) { title_panel = 0; dirty = true; }
+            return;
+        }
+        int n = int(title_buttons.size());
+        if (n <= 0) { if (key == 0 || key == 13 || key == 32 || key == 1) confirm = true; return; }
+        if (key == 2 || key == 4) { title_focus = (title_focus + n - 1) % n; dirty = true; return; }
+        if (key == 3 || key == 5) { title_focus = (title_focus + 1) % n; dirty = true; return; }
+        if (key == 0 || key == 13 || key == 32) {
+            int pick = title_focus;
+            for (size_t i = 0; i < title_btn_rect.size(); ++i) {
+                const auto& r = title_btn_rect[i];
+                if (pointer_x >= r[0] && pointer_x < r[0] + r[2] && pointer_y >= r[1] && pointer_y < r[1] + r[3]) { pick = int(i); break; }
+            }
+            activate_title_button(pick);
+        }
+    }
+    // ---------- OMV 过场/特效动画（mov/*.omv） ----------
+    bool start_movie(const std::string& n) {
+        stop_movie(false);
+        if (n.empty() || n.size() > 64) return false;
+        for (char c : n)
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+        Bytes raw, ogv;
+        std::string info;
+        if (!read_resource(source, "mov/" + n + ".omv", raw)) { note("movie missing: mov/%s.omv", n.c_str()); return false; }
+        if (!omv_to_ogv(raw, ogv, info)) { note("movie: mov/%s.omv not a valid OMV container (%zu bytes)", n.c_str(), raw.size()); return false; }
+        auto dec = std::make_unique<OgvVideoFile>();
+        std::string e;
+        if (!dec->open(ogv, &e)) { note("movie: OgvVideoFile open failed: %s (%s)", e.c_str(), info.c_str()); return false; }
+        dec->decode_next();
+        movie_img = {};
+        movie_img.width = dec->width(); movie_img.height = dec->height(); movie_img.has_alpha = false;
+        if (dec->width() > 0 && dec->height() > 0)
+            movie_img.bgra.assign(dec->frame_bgra(), dec->frame_bgra() + size_t(dec->width()) * size_t(dec->height()) * 4);
+        movie = std::move(dec);
+        movie_name = n; movie_tick = 0; movie_frames_shown = 1; ++movie_events;
+        movie_raw.swap(raw); movie_ogv.swap(ogv);
+        note("movie play [%s] (%s, %dx%d fps=%.1f omv=%zu bytes)", n.c_str(), info.c_str(), movie->width(), movie->height(), movie->fps(), movie_raw.size());
+        dirty = true;
+        return true;
+    }
+    void stop_movie(bool log_it = true) {
+        if (!movie) return;
+        if (log_it) note("movie stop [%s] frames=%d", movie_name.c_str(), movie_frames_shown);
+        movie.reset(); movie_img = {}; movie_name.clear(); movie_raw.clear(); movie_ogv.clear(); movie_tick = 0;
+        dirty = true;
+    }
+    void step_movie() {
+        if (!movie) return;
+        if (++movie_tick < 2) return;  // 30fps 视频对应 2 步/帧
+        movie_tick = 0;
+        if (movie->decode_next()) {
+            movie_img.width = movie->width(); movie_img.height = movie->height(); movie_img.has_alpha = false;
+            movie_img.bgra.assign(movie->frame_bgra(), movie->frame_bgra() + size_t(movie->width()) * size_t(movie->height()) * 4);
+            ++movie_frames_shown; dirty = true;
+        } else {
+            note("movie end [%s] frames=%d", movie_name.c_str(), movie_frames_shown);
+            stop_movie(false);
+        }
     }
 
     void begin_story_from_title() {
@@ -1998,6 +2453,7 @@ bool SiglusEngine::step(Frame& frame, AudioChunk& audio) {
         if (p_->title) {
             ++p_->title_frames;
             if (p_->title_variant != 0) p_->dirty = true;  // 标题动画/按钮呼吸需要逐帧重绘
+            p_->step_movie();
             p_->draw();
             p_->canvas.to_frame(frame);
             p_->mix(audio);
@@ -2065,6 +2521,7 @@ bool SiglusEngine::step(Frame& frame, AudioChunk& audio) {
         // 记录新 ABI 未覆盖问题（不重复刷屏）
         if (p_->new_warned == 0) { p_->new_warned = 1; p_->note("stopped: %s (scene=%s pc=%zu)", p_->error.c_str(), p_->scene_name.c_str(), p_->pc); }
     }
+    p_->step_movie();  // OMV 过场/特效动画推进（30fps：每 2 步一帧）
     p_->draw();
     p_->canvas.to_frame(frame);
     p_->mix(audio);
@@ -2074,6 +2531,8 @@ bool SiglusEngine::step(Frame& frame, AudioChunk& audio) {
 void SiglusEngine::input(int key, bool down) {
     if (!down) return;
     if (key == 9) { p_->cycle_font_impl(); return; }
+    // 在月/SSR 标题：真实多按钮导航（↑↓←→ 移动焦点，Enter/点击 激活，Esc 关闭面板）
+    if (p_->title && p_->title_variant == 2 && !p_->title_buttons.empty()) { p_->title_input(key); return; }
     if (key == 8) { p_->auto_click = true; return; }
     if (p_->waiting_sel) {
         // 选择支：确认键选当前高亮项；若指针落在某选项矩形内则按点击位置选择。
@@ -2095,6 +2554,14 @@ void SiglusEngine::input(int key, bool down) {
 void SiglusEngine::set_pointer(int x, int y) {
     p_->pointer_x = x;
     p_->pointer_y = y;
+    if (p_->title && p_->title_variant == 2 && p_->title_panel == 0) {
+        for (size_t i = 0; i < p_->title_btn_rect.size(); ++i) {
+            const auto& r = p_->title_btn_rect[i];
+            if (x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3] && p_->title_focus != int(i)) {
+                p_->title_focus = int(i); p_->dirty = true;
+            }
+        }
+    }
 }
 
 std::string SiglusEngine::last_error() const { return p_->error; }
@@ -2121,7 +2588,46 @@ void SiglusEngine::set_auto_click(bool enabled) {
     p_->auto_click = enabled;
     if (!enabled) p_->confirm = false;
 }
-bool SiglusEngine::exited() const { return p_->dead; }
+bool SiglusEngine::exited() const { return p_->dead || p_->quit_requested; }
+std::vector<std::string> SiglusEngine::title_button_ids() const {
+    std::vector<std::string> r;
+    if (p_->title_variant == 2)
+        for (const auto& b : p_->title_buttons) r.push_back(b.id);
+    return r;
+}
+bool SiglusEngine::title_button_center(const std::string& id, int& x, int& y) const {
+    for (size_t i = 0; i < p_->title_buttons.size() && i < p_->title_btn_rect.size(); ++i) {
+        if (p_->title_buttons[i].id != id) continue;
+        const auto& r = p_->title_btn_rect[i];
+        x = r[0] + r[2] / 2; y = r[1] + r[3] / 2;
+        return true;
+    }
+    return false;
+}
+std::string SiglusEngine::title_panel() const { return p_->title_panel_name(); }
+bool SiglusEngine::play_movie(const std::string& name) { return p_->start_movie(name); }
+int SiglusEngine::movie_event_count() const { return p_->movie_events; }
+std::string SiglusEngine::current_movie() const { return p_->movie_name; }
+int SiglusEngine::movie_frames_shown() const { return p_->movie_frames_shown; }
+std::vector<std::string> SiglusEngine::g00_patch_selftest() {
+    std::vector<std::string> r;
+    if (!p_->evb) return r;
+    for (const auto& e : p_->evb->entries) {
+        const std::string& path = e.path;
+        if (path.rfind("g00/", 0) != 0 || path.size() < 8) continue;
+        std::string lo = siglus::lower_ascii(path);
+        std::string ext = lo.substr(lo.size() - 4);
+        if (ext != ".g01" && ext != ".chs" && ext != ".g00") continue;
+        std::string stem = path.substr(4, path.size() - 8);  // 去掉 "g00/" 与扩展名
+        Bytes b;
+        G00Cut cut;
+        // 走引擎真实查找路径：请求 g00/<stem>.g00 → read_resource 依次尝试 .chs / .g01 / .g00（EVB 优先）
+        bool ok = read_resource(p_->source, "g00/" + stem + ".g00", b) && siglus::g00(std::move(b), 0, cut);
+        r.push_back(std::string(ok ? "OK\t" : "FAIL\t") + path + "\t" +
+                    (ok ? std::to_string(cut.image.width) + "x" + std::to_string(cut.image.height) : std::string("-")));
+    }
+    return r;
+}
 bool SiglusEngine::showing_title() const { return p_->title; }
 std::string SiglusEngine::current_scene_name() const { return p_->scene_name; }
 std::string SiglusEngine::current_text() const {
@@ -2158,8 +2664,20 @@ void SiglusEngine::redraw(Frame& frame) {
     p_->draw();
     p_->canvas.to_frame(frame);
 }
-std::vector<std::string> SiglusEngine::patch_overlay_files() const { return chs_hit_list(); }
+std::vector<std::string> SiglusEngine::patch_overlay_files() const {
+    std::vector<std::string> r = chs_hit_list();
+    for (const auto& s : evb_hit_list()) r.push_back(s);
+    return r;
+}
 std::vector<std::string> SiglusEngine::patch_font_files() const { return p_->loaded_priv_fonts; }
+std::string SiglusEngine::patch_evb_container() const { return p_->evb ? p_->evb->exe_path : std::string(); }
+std::vector<std::string> SiglusEngine::patch_evb_manifest() const {
+    std::vector<std::string> r;
+    if (!p_->evb) return r;
+    for (const auto& e : p_->evb->entries)
+        r.push_back(std::string(e.read_hit ? "READ" : "UNUSED") + "\t" + e.path + "\t" + std::to_string(e.original) + "\t" + std::to_string(e.offset));
+    return r;
+}
 REGISTER_ENGINE(SiglusEngine, "siglus", "SiglusEngine")
 
 }  // namespace vgemu

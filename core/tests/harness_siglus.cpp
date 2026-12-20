@@ -162,6 +162,7 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
     std::set<uint64_t> frame_hashes;
     frame_hashes.insert(fnv1a(frame));
     int texts = 0, bg_sw = 0, chr_sw = 0, cg_sw = 0, bgm_sw = 0, scene_sw = 0, choice_event_base = engine.choice_event_count();
+    int movie_sw = 0; std::string last_movie;
     int choice_seen = 0, saved_choice = 0;
     int saved_bg = 0, saved_chr = 0, saved_cg = 0, saved_text = 0;
     bool sl_saved = false, sl_done = false, sl_equal = false; int sl_hold_frame = -1; uint64_t sl_hash = 0;
@@ -219,6 +220,10 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
             last_bgm = engine.current_bgm(); ++bgm_sw;
             std::printf("bgm #%d -> [%s] (f=%d)\n", bgm_sw, last_bgm.c_str(), f);
         }
+        if (engine.current_movie() != last_movie) {
+            last_movie = engine.current_movie();
+            if (!last_movie.empty()) { ++movie_sw; std::printf("movie #%d -> [%s] (f=%d)\n", movie_sw, last_movie.c_str(), f); }
+        }
         if (engine.in_choices()) {
             int ev = engine.choice_event_count() - choice_event_base;
             if (ev != choice_seen && saved_choice < 4) {
@@ -274,11 +279,11 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
     bool ok = left_title && texts > 0;
     std::printf("summary: mode=frames frames=%d canvas=%dx%d scene=%s texts=%d bg_switches=%d sprite_switches=%d "
                 "cg_switches=%d bgm_switches=%d scene_switches=%d scene_hops=%d choices=%d transitions=%d distinct=%d typing_frames=%d "
-                "saveload_state_equal=%d tw=%d exited=%d error=[%s] result=%s\n",
+                "saveload_state_equal=%d tw=%d movies=%d movie_events=%d exited=%d error=[%s] result=%s\n",
                 frames, frame.width, frame.height, engine.current_scene_name().c_str(), texts, bg_sw, chr_sw, cg_sw,
                 bgm_sw, scene_sw, scene_hops, choices_total, transitions, distinct, typing_seen,
                 sl_equal ? 1 : (saveload_at > 0 ? 0 : -1), engine.typewriter_enabled() ? 1 : 0,
-                engine.exited() ? 1 : 0, engine.last_error().c_str(), ok ? "OK" : "FAIL");
+                movie_sw, engine.movie_event_count(), engine.exited() ? 1 : 0, engine.last_error().c_str(), ok ? "OK" : "FAIL");
     return ok ? 0 : 6;
 }
 
@@ -407,6 +412,9 @@ int main(int argc, char** argv) {
     int max_msgs = 40;
     int select_index = 0, saveload_at = -1, title_wait = 0;
     std::string saveload_path;
+    std::string title_test, movie_test;
+    int movie_frames = 90;
+    bool g01_selftest = false;
     std::vector<Shot> shots;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -425,6 +433,10 @@ int main(int argc, char** argv) {
             if (c != std::string::npos) { saveload_at = std::atoi(v.substr(0, c).c_str()); saveload_path = v.substr(c + 1); }
             else { saveload_at = std::atoi(v.c_str()); saveload_path = out + "/state.sav"; }
         }
+        else if (a.rfind("--title-test=", 0) == 0) title_test = a.substr(13);
+        else if (a.rfind("--movie=", 0) == 0) movie_test = a.substr(8);
+        else if (a.rfind("--movie-frames=", 0) == 0) movie_frames = std::atoi(a.substr(15).c_str());
+        else if (a == "--g01-selftest") g01_selftest = true;
         else if (a == "--no-auto") auto_on = false;
         else if (a == "--no-tw") tw_off = true;
         else if (a.rfind("--shot=", 0) == 0) {
@@ -443,6 +455,90 @@ int main(int argc, char** argv) {
     std::printf("start=OK id=%s display=%s canvas=%dx%d\n", engine.id(), engine.display_name(),
                 engine.canvas_width(), engine.canvas_height());
     if (!font.empty()) engine.set_font_face(font);
+    // ---- 专项自测：g00 补丁覆盖（EVB .g01/.chs 走引擎真实查找路径 + 解码 cut0）----
+    if (g01_selftest) {
+        auto r = engine.g00_patch_selftest();
+        size_t ok = 0, fail = 0, g01 = 0;
+        std::string dump = "status\tentry\tdims\n";
+        for (const auto& l : r) {
+            dump += l; dump += "\n";
+            if (l.rfind("OK\t", 0) == 0) ++ok; else ++fail;
+            if (l.find(".g01\t") != std::string::npos) ++g01;
+        }
+        write_file_utf8(out + "/g01_selftest.tsv", dump.data(), dump.size());
+        std::printf("g01_selftest: total=%zu g01=%zu ok=%zu fail=%zu file=%s/g01_selftest.tsv\n", r.size(), g01, ok, fail, out.c_str());
+        auto ov2 = engine.patch_overlay_files();
+        std::printf("g01_selftest: overlay_hit_list=%zu (g01_hits listed below)\n", ov2.size());
+        for (const auto& s : ov2) if (s.find(".g01") != std::string::npos) std::printf("g01_hit: %s\n", s.c_str());
+        return (fail == 0 && ok > 0) ? 0 : 6;
+    }
+    // ---- 专项自测：标题多按钮（键盘/指针/面板）----
+    if (!title_test.empty()) {
+        Frame fr; AudioChunk au;
+        auto pump = [&]() { engine.step(fr, au); };
+        pump(); pump();
+        std::string ids;
+        for (const auto& id : engine.title_button_ids()) { ids += (ids.empty() ? "" : ",") + id; }
+        std::printf("title: buttons=%zu [%s] panel=%s showing=%d\n", engine.title_button_ids().size(), ids.c_str(),
+                    engine.title_panel().c_str(), engine.showing_title() ? 1 : 0);
+        for (const auto& id : engine.title_button_ids()) {
+            int cx = 0, cy = 0;
+            if (engine.title_button_center(id, cx, cy)) std::printf("title_button: %s center=(%d,%d)\n", id.c_str(), cx, cy);
+        }
+        write_png(out + "/title_root.png", fr);
+        std::string target = title_test;
+        bool by_key = false;
+        if (target.rfind("key:", 0) == 0) { by_key = true; target = target.substr(4); }
+        int ti = -1;
+        auto idv = engine.title_button_ids();
+        for (size_t i = 0; i < idv.size(); ++i) if (idv[i] == target) ti = int(i);
+        if (ti < 0) { std::printf("title: unknown button [%s]\n", target.c_str()); return 6; }
+        if (by_key) {
+            for (int k = 0; k < ti; ++k) { engine.input(3, true); pump(); }  // ↓ 移动焦点
+            write_png(out + "/title_hover_" + target + ".png", fr);
+            std::printf("title: keyboard down x%d -> focus index=%d, sending Enter\n", ti, ti);
+            engine.input(0, true); pump();
+        } else {
+            int cx = 0, cy = 0;
+            engine.title_button_center(target, cx, cy);
+            engine.set_pointer(cx, cy); pump(); pump();
+            write_png(out + "/title_hover_" + target + ".png", fr);
+            std::printf("title: pointer click [%s] at (%d,%d)\n", target.c_str(), cx, cy);
+            engine.input(0, true); pump();
+        }
+        std::printf("title: after activate [%s] showing_title=%d panel=%s scene=%s exited=%d\n", target.c_str(),
+                    engine.showing_title() ? 1 : 0, engine.title_panel().c_str(), engine.current_scene_name().c_str(),
+                    engine.exited() ? 1 : 0);
+        write_png(out + "/title_after_" + target + ".png", fr);
+        if (target != "start" && target != "quit" && engine.showing_title()) {
+            engine.input(1, true); pump(); pump();  // Esc 关闭面板
+            std::printf("title: after Esc panel=%s showing_title=%d\n", engine.title_panel().c_str(), engine.showing_title() ? 1 : 0);
+            write_png(out + "/title_back_root.png", fr);
+        }
+        return 0;
+    }
+    // ---- 专项自测：OMV 过场/特效动画（mov/<name>.omv → Ogg Theora）----
+    if (!movie_test.empty()) {
+        Frame fr; AudioChunk au;
+        engine.step(fr, au); engine.step(fr, au);       // 标题首帧
+        if (engine.showing_title()) { engine.input(0, true); engine.step(fr, au); }  // 进入正文（动画叠加在正文画面上）
+        bool okp = engine.play_movie(movie_test);
+        std::printf("movie: play [%s] ok=%d\n", movie_test.c_str(), okp ? 1 : 0);
+        uint64_t last = 0; int changes = 0;
+        int shot_mid = movie_frames / 2;
+        for (int f = 0; f < movie_frames; ++f) {
+            engine.step(fr, au);
+            uint64_t h = fnv1a(fr);
+            if (f == 0) { last = h; write_png(out + "/movie_" + movie_test + "_f000.png", fr); }
+            else if (h != last) { ++changes; last = h; }
+            if (f == shot_mid) write_png(out + "/movie_" + movie_test + "_mid.png", fr);
+            if (f == movie_frames - 1) write_png(out + "/movie_" + movie_test + "_end.png", fr);
+        }
+        std::printf("movie: after %d frames current=[%s] events=%d frames_shown=%d frame_changes=%d canvas=%dx%d\n",
+                    movie_frames, engine.current_movie().c_str(), engine.movie_event_count(), engine.movie_frames_shown(),
+                    changes, fr.width, fr.height);
+        return okp && changes > 0 ? 0 : 6;
+    }
     int rc = 6;
     if (frames >= 0) rc = run_frames(engine, out, frames, auto_on, tw_off, shots, max_msgs, select_index, saveload_at, saveload_path, title_wait);
     else rc = run_legacy(engine, out, max_confirms, shots);
@@ -452,6 +548,31 @@ int main(int argc, char** argv) {
         std::printf("patch: overlay_hits=%zu font_files=%zu face=%s\n", ov.size(), ff.size(), engine.current_font_face().c_str());
         for (const auto& s : ov) std::printf("patch_overlay: %s\n", s.c_str());
         for (const auto& s : ff) std::printf("patch_font: %s\n", s.c_str());
+        // EVB 只读补丁覆盖层审计：完整清单（READ/UNUSED × size/offset）落盘便于验收核对
+        std::string evb = engine.patch_evb_container();
+        auto manifest = engine.patch_evb_manifest();
+        if (!evb.empty()) {
+            std::string dump = "status\tpath\tsize\toffset\n";
+            size_t rd = 0; uint64_t rd_bytes = 0, total = 0;
+            for (const auto& l : manifest) {
+                dump += l; dump += "\n";
+                if (l.rfind("READ\t", 0) == 0) ++rd;
+                size_t a = l.find('\t'), b = l.find('\t', a + 1);
+                if (a != std::string::npos && b != std::string::npos) {
+                    uint64_t sz = std::strtoull(l.c_str() + b + 1, nullptr, 10);
+                    total += sz; if (l.rfind("READ\t", 0) == 0) rd_bytes += sz;
+                }
+            }
+            std::string mf = out + "/evb_manifest.tsv";
+            write_file_utf8(mf, dump.data(), dump.size());
+            std::printf("patch_evb: container=%s entries=%zu read=%zu unused=%zu read_bytes=%llu total_bytes=%llu manifest=%s\n",
+                        evb.c_str(), manifest.size(), rd, manifest.size() - rd,
+                        (unsigned long long)rd_bytes, (unsigned long long)total, mf.c_str());
+            for (const auto& l : manifest)
+                if (l.rfind("UNUSED\t", 0) == 0) { std::printf("patch_evb_unused: %s\n", l.c_str() + 7); break; }
+        } else {
+            std::printf("patch_evb: none\n");
+        }
     }
     return rc;
 }

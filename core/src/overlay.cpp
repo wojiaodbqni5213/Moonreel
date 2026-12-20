@@ -133,7 +133,8 @@ std::string decode_utf16(const uint8_t* bytes, size_t size, bool little) {
 
 bool decode_codepage(const uint8_t* bytes, size_t size, TextEncoding enc, std::string& out) {
 #ifdef _WIN32
-    UINT cp = enc == TextEncoding::Gbk ? 936u : enc == TextEncoding::Cp932 ? 932u : 950u;
+    UINT cp = enc == TextEncoding::Gbk ? 936u : enc == TextEncoding::Cp932 ? 932u
+             : enc == TextEncoding::Gb18030 ? 54936u : 950u;
     if (size > (size_t)INT_MAX) return false;
     int wide_len = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, (const char*)bytes, (int)size, nullptr, 0);
     if (wide_len <= 0 && size) return false;
@@ -145,7 +146,8 @@ bool decode_codepage(const uint8_t* bytes, size_t size, TextEncoding enc, std::s
     if (utf8_len && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), wide_len, out.data(), utf8_len, nullptr, nullptr) != utf8_len) return false;
     return true;
 #else
-    const char* name = enc == TextEncoding::Gbk ? "GBK" : enc == TextEncoding::Cp932 ? "CP932" : "BIG5";
+    const char* name = enc == TextEncoding::Gbk ? "GBK" : enc == TextEncoding::Cp932 ? "CP932"
+                     : enc == TextEncoding::Gb18030 ? "GB18030" : "BIG5";
     iconv_t cd = iconv_open("UTF-8", name);
     if (cd == (iconv_t)-1) return false;
     size_t cap = size * 4 + 16;
@@ -176,7 +178,7 @@ int encoding_score(const std::string& utf8, TextEncoding enc) {
         else { cp = a & 0x07; cp = (cp << 6) | (p[i++] & 0x3F); cp = (cp << 6) | (p[i++] & 0x3F); cp = (cp << 6) | (p[i++] & 0x3F); }
         if (cp >= 0x3040 && cp <= 0x30FF) score += enc == TextEncoding::Cp932 ? 5 : -1;
         else if (cp >= 0x4E00 && cp <= 0x9FFF) score += enc == TextEncoding::Gbk ? 3 : enc == TextEncoding::Big5 ? 2 : 1;
-        else if (cp >= 0xFF61 && cp <= 0xFF9F) score += enc == TextEncoding::Cp932 ? 4 : -1;
+        else if (cp >= 0xFF61 && cp <= 0xFF9F) score += enc == TextEncoding::Cp932 ? 1 : -1;
         else if ((cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x3000 && cp <= 0x303F)) score += 1;
     }
     return score;
@@ -211,6 +213,7 @@ const char* text_encoding_name(TextEncoding e) {
     case TextEncoding::Gbk: return "GBK";
     case TextEncoding::Cp932: return "CP932";
     case TextEncoding::Big5: return "Big5";
+    case TextEncoding::Gb18030: return "GB18030";
     default: return "unknown";
     }
 }
@@ -260,8 +263,180 @@ std::string decode_text_to_utf8(const uint8_t* bytes, size_t size, TextEncoding*
         return decode_utf16(bytes + start, size - start, e == TextEncoding::Utf16LE);
     }
     std::string out;
-    if ((e == TextEncoding::Gbk || e == TextEncoding::Cp932 || e == TextEncoding::Big5) && decode_codepage(bytes, size, e, out)) return out;
+    if ((e == TextEncoding::Gbk || e == TextEncoding::Cp932 || e == TextEncoding::Big5 || e == TextEncoding::Gb18030) && decode_codepage(bytes, size, e, out)) return out;
     return std::string((const char*)bytes, size);
+}
+
+namespace {
+
+bool decode_utf16_strict(const uint8_t* bytes, size_t size, bool little, std::string& out, std::string* err) {
+    auto fail = [err](const char* msg) { if (err) *err = msg; return false; };
+    if (size & 1) return fail("odd UTF-16 byte length");
+    size_t start = 0;
+    if (size >= 2) {
+        uint16_t b0 = little ? (uint16_t)(bytes[0] | (bytes[1] << 8)) : (uint16_t)((bytes[0] << 8) | bytes[1]);
+        if (b0 == 0xFEFF) start = 2;
+    }
+    out.clear();
+    out.reserve(size);
+    size_t i = start;
+    while (i < size) {
+        uint32_t u = little ? (uint32_t)bytes[i] | ((uint32_t)bytes[i + 1] << 8)
+                            : ((uint32_t)bytes[i] << 8) | bytes[i + 1];
+        i += 2;
+        if (u >= 0xD800 && u <= 0xDBFF) {
+            if (i + 1 >= size) return fail("truncated UTF-16 surrogate pair");
+            uint32_t lo = little ? (uint32_t)bytes[i] | ((uint32_t)bytes[i + 1] << 8)
+                                 : ((uint32_t)bytes[i] << 8) | bytes[i + 1];
+            if (lo < 0xDC00 || lo > 0xDFFF) return fail("unpaired high surrogate in UTF-16 input");
+            i += 2;
+            u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+        } else if (u >= 0xDC00 && u <= 0xDFFF) {
+            return fail("unpaired low surrogate in UTF-16 input");
+        }
+        append_utf8(out, u);
+    }
+    return true;
+}
+
+std::string normalize_encoding_token(const std::string& name) {
+    std::string out;
+    for (unsigned char c : name) {
+        if (c == '-' || c == '_' || c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        out.push_back((char)std::tolower(c));
+    }
+    return out;
+}
+
+}  // namespace
+
+bool text_encoding_from_name(const std::string& name, TextEncoding& out) {
+    std::string t = normalize_encoding_token(name);
+    if (t.empty() || t == "auto" || t == "detect" || t == "automatic") { out = TextEncoding::Unknown; return true; }
+    if (t == "utf8") { out = TextEncoding::Utf8; return true; }
+    if (t == "utf16le" || t == "utf16" || t == "ucs2le" || t == "ucs2") { out = TextEncoding::Utf16LE; return true; }
+    if (t == "utf16be" || t == "ucs2be") { out = TextEncoding::Utf16BE; return true; }
+    if (t == "gbk" || t == "cp936" || t == "gb2312" || t == "gbk936") { out = TextEncoding::Gbk; return true; }
+    if (t == "gb18030") { out = TextEncoding::Gb18030; return true; }
+    if (t == "cp932" || t == "shiftjis" || t == "sjis" || t == "windows31j" || t == "ms932" || t == "cp943") { out = TextEncoding::Cp932; return true; }
+    if (t == "big5" || t == "cp950" || t == "big5hkscs") { out = TextEncoding::Big5; return true; }
+    return false;
+}
+
+const char* text_encoding_canonical_name(TextEncoding encoding) {
+    switch (encoding) {
+    case TextEncoding::Utf8: return "UTF-8";
+    case TextEncoding::Utf16LE: return "UTF-16LE";
+    case TextEncoding::Utf16BE: return "UTF-16BE";
+    case TextEncoding::Gbk: return "GBK";
+    case TextEncoding::Gb18030: return "GB18030";
+    case TextEncoding::Cp932: return "CP932";
+    case TextEncoding::Big5: return "BIG5";
+    default: return "auto";
+    }
+}
+
+bool decode_text_strict(const uint8_t* bytes, size_t size, TextEncoding encoding,
+                        std::string& out_utf8, std::string* err) {
+    auto fail = [err, &out_utf8](const std::string& msg) { out_utf8.clear(); if (err) *err = msg; return false; };
+    out_utf8.clear();
+    if (!bytes && size) return fail("null text buffer");
+    if (encoding == TextEncoding::Unknown) return fail("no concrete text encoding selected (auto is not allowed for strict decode)");
+    if (size == 0) { if (err) err->clear(); return true; }
+    switch (encoding) {
+    case TextEncoding::Utf8: {
+        if (!valid_utf8(bytes, size)) return fail("invalid UTF-8 byte sequence");
+        size_t start = size >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+        out_utf8.assign((const char*)bytes + start, size - start);
+        if (err) err->clear();
+        return true;
+    }
+    case TextEncoding::Utf16LE:
+        if (!decode_utf16_strict(bytes, size, true, out_utf8, err)) return false;
+        if (err) err->clear();
+        return true;
+    case TextEncoding::Utf16BE:
+        if (!decode_utf16_strict(bytes, size, false, out_utf8, err)) return false;
+        if (err) err->clear();
+        return true;
+    case TextEncoding::Gbk:
+    case TextEncoding::Gb18030:
+    case TextEncoding::Cp932:
+    case TextEncoding::Big5: {
+        if (decode_codepage(bytes, size, encoding, out_utf8)) { if (err) err->clear(); return true; }
+        return fail(std::string("invalid or unrepresentable ") + text_encoding_canonical_name(encoding) + " byte sequence");
+    }
+    default: break;
+    }
+    return fail("unsupported text encoding");
+}
+
+TextEncoding detect_text_encoding_strict(const uint8_t* p, size_t n, TextEncoding preferred, std::string* err) {
+    if (!p && n) { if (err) *err = "null text buffer"; return TextEncoding::Unknown; }
+    if (n == 0) { if (err) err->clear(); return TextEncoding::Unknown; }
+    auto strict_ok = [p, n](TextEncoding e) {
+        std::string tmp;
+        return decode_text_strict(p, n, e, tmp, nullptr);
+    };
+    if (preferred != TextEncoding::Unknown && strict_ok(preferred)) { if (err) err->clear(); return preferred; }
+    // BOM 优先（内容合法性由严格解码阶段校验；这里直接归因于 BOM 指示的编码）
+    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) { if (err) err->clear(); return TextEncoding::Utf8; }
+    if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) { if (err) err->clear(); return TextEncoding::Utf16LE; }
+    if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF) { if (err) err->clear(); return TextEncoding::Utf16BE; }
+    if (n >= 4) {
+        size_t even0 = 0, odd0 = 0;
+        for (size_t i = 0; i < n; ++i) if (p[i] == 0) (i & 1 ? odd0 : even0)++;
+        if (odd0 * 3 > n / 2 && even0 * 8 < n / 2 && strict_ok(TextEncoding::Utf16LE)) { if (err) err->clear(); return TextEncoding::Utf16LE; }
+        if (even0 * 3 > n / 2 && odd0 * 8 < n / 2 && strict_ok(TextEncoding::Utf16BE)) { if (err) err->clear(); return TextEncoding::Utf16BE; }
+    }
+    if (valid_utf8(p, n)) { if (err) err->clear(); return TextEncoding::Utf8; }
+    Candidate candidates[4];
+    size_t count = 0;
+    for (TextEncoding e : {TextEncoding::Cp932, TextEncoding::Gbk, TextEncoding::Big5, TextEncoding::Gb18030}) {
+        std::string decoded;
+        if (decode_codepage(p, n, e, decoded)) candidates[count++] = {e, std::move(decoded), 0};
+    }
+    if (!count) { if (err) *err = "bytes are not strictly decodable as UTF-8/UTF-16/CP932/GBK/Big5/GB18030"; return TextEncoding::Unknown; }
+    for (size_t i = 0; i < count; ++i) candidates[i].score = encoding_score(candidates[i].text, candidates[i].enc);
+    size_t best = 0;
+    for (size_t i = 1; i < count; ++i) {
+        if (candidates[i].score > candidates[best].score) best = i;
+        else if (candidates[i].score == candidates[best].score && candidates[i].enc == TextEncoding::Gbk) best = i;
+    }
+    if (err) err->clear();
+    return candidates[best].enc;
+}
+
+bool decode_text_auto_strict(const uint8_t* bytes, size_t size, TextEncoding preferred,
+                             std::string& out_utf8, TextEncoding* used, std::string* err) {
+    out_utf8.clear();
+    if (used) *used = TextEncoding::Unknown;
+    if (!bytes && size) { if (err) *err = "null text buffer"; return false; }
+    if (size == 0) { if (err) err->clear(); return true; }
+    if (preferred != TextEncoding::Unknown) {
+        std::string derr;
+        if (decode_text_strict(bytes, size, preferred, out_utf8, &derr)) {
+            if (used) *used = preferred;
+            if (err) err->clear();
+            return true;
+        }
+        if (used) *used = preferred;
+        if (err) *err = std::string("text is not valid ") + text_encoding_canonical_name(preferred) + ": " + derr;
+        return false;
+    }
+    std::string derr;
+    TextEncoding detected = detect_text_encoding_strict(bytes, size, TextEncoding::Unknown, &derr);
+    if (detected == TextEncoding::Unknown) {
+        if (err) *err = derr.empty() ? std::string("unable to detect text encoding") : derr;
+        return false;
+    }
+    if (used) *used = detected;
+    if (!decode_text_strict(bytes, size, detected, out_utf8, &derr)) {
+        if (err) *err = std::string("strict decode failed for detected encoding ") + text_encoding_canonical_name(detected) + ": " + derr;
+        return false;
+    }
+    if (err) err->clear();
+    return true;
 }
 
 struct OverlaySource::Impl {

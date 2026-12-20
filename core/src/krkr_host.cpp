@@ -42,6 +42,8 @@ void KrkrBitmap::fill(uint32_t color) {
 
 // ============================================================ 工具
 
+#include "krkr_tlg.inc"
+
 namespace {
 
 inline KrkrHost* host_of(Vm& vm) { return static_cast<KrkrHost*>(vm.userdata); }
@@ -136,6 +138,23 @@ void KrkrHost::wave_status(const std::shared_ptr<Object>& owner, const char* sta
     if (prop_str(owner, "_wave_status") == status) return;
     set_prop(owner.get(), "_wave_status", S(status));
     fire_event(owner, "onStatusChanged", {S(status)});
+    // KiriKiri ActionNotify：把状态变化也派发给构造时传入的 owner.action(ev)（如 AttentionVoice）。
+    Value ao = vm_.get_property(Value::object(owner), "_vg_action_owner");
+    if (ao.isObj() && ao.o && ao.o != owner) {
+        Value act = vm_.get_property(ao, "action");
+        if (act.isObj() && act.o->func) {
+            auto ev = vm_.make_dict();
+            auto put = [&](const char* k, Value v) { ev->dict[k] = v; ev->dict_order.push_back(k); };
+            put("type", S("onStatusChanged"));
+            put("status", S(status));
+            put("target", Value::object(owner));
+            try {
+                vm_.call_method(ao, "action", {Value::object(ev)});
+            } catch (tjs2::ThrowSignal& ts) {
+                log_line("sound action(ev) exception: " + ts.v.asString());
+            }
+        }
+    }
 }
 
 void KrkrHost::mix_audio(unsigned elapsed_ms, AudioChunk& audio) {
@@ -203,7 +222,31 @@ void KrkrHost::mix_audio(unsigned elapsed_ms, AudioChunk& audio) {
         }
     }
     // Script callbacks may open/close buffers; do not call them during iteration.
-    for (auto& ev : events) fire_event(ev.owner, ev.method, std::move(ev.args));
+    for (auto& ev : events) {
+        std::string method = ev.method ? ev.method : "";
+        Value arg0 = ev.args.empty() ? Value::void_() : ev.args[0];
+        fire_event(ev.owner, method, ev.args);
+        if (method == "onStatusChanged" && arg0.t == tjs2::VT::String) {
+            Value ao = vm_.get_property(Value::object(ev.owner), "_vg_action_owner");
+            if (ao.isObj() && ao.o && ao.o != ev.owner) {
+                Value act = vm_.get_property(ao, "action");
+                if (act.isObj() && act.o->func) {
+                    auto evd = vm_.make_dict();
+                    evd->dict["type"] = S("onStatusChanged");
+                    evd->dict_order.push_back("type");
+                    evd->dict["status"] = arg0;
+                    evd->dict_order.push_back("status");
+                    evd->dict["target"] = Value::object(ev.owner);
+                    evd->dict_order.push_back("target");
+                    try {
+                        vm_.call_method(ao, "action", {Value::object(evd)});
+                    } catch (tjs2::ThrowSignal& ts) {
+                        log_line("sound action(ev) exception: " + ts.v.asString());
+                    }
+                }
+            }
+        }
+    }
     if (!mix.empty()) {
         audio.sample_rate = krkr_audio_rate;
         audio.channels = 2;
@@ -241,6 +284,17 @@ bool KrkrHost::decode_image(const uint8_t* data, size_t size, Image& out, std::s
         return png_decode(data, size, out, err);
     if (is_webp(data, size)) return webp_decode(data, size, out, err);
     if (size >= 2 && data[0] == 0xFF && data[1] == 0xD8) return jpeg_decode(data, size, out, err);
+    if (size >= 12 && data[0] == 'T' && data[1] == 'L' && data[2] == 'G') {
+        std::string terr;
+        if (tlg_detail::tlg_decode(data, size, out, &terr)) return true;
+        if (err) *err = "TLG: " + terr;
+        return false;
+    }
+    if (std::getenv("VG_TRACE_IMG")) {
+        std::fprintf(stderr, "[img] unknown format size=%zu head=", size);
+        for (size_t i = 0; i < size && i < 24; ++i) std::fprintf(stderr, "%02x", data[i]);
+        std::fprintf(stderr, "\n");
+    }
     if (err) *err = "unknown image format";
     return false;
 }
@@ -1177,7 +1231,8 @@ void KrkrHost::register_natives() {
             if (s == 0) s = 1;
             s ^= s << 13; s ^= s >> 17; s ^= s << 5;
             set_prop(tv.o.get(), "_state", I((int64_t)s));
-            return Value::integer((int64_t)(int32_t)s);
+            // TJS2 random32() returns an unsigned 32-bit value (0..4294967295), not a sign-extended int32.
+            return Value::integer((int64_t)s);
         });
         vm_.define_native_method(rg_cls, "random", [](Vm&, const Value& tv, std::vector<Value>&) {
             if (!tv.isObj()) return Value::real(0.0);
@@ -1517,7 +1572,10 @@ void KrkrHost::register_natives() {
     });
     vm_.define_native_method(st_obj, "isExistentStorage", [](Vm& v, const Value&, std::vector<Value>& a) {
         if (a.empty()) return Value::integer(0);
-        return Value::integer(host_of(v)->storage_exists(a[0].asString()) ? 1 : 0);
+        bool ok = host_of(v)->storage_exists(a[0].asString());
+        if (std::getenv("VG_TRACE_VIDEO") && a[0].asString().find(".mpg") != std::string::npos)
+            std::fprintf(stderr, "[storages] isExistentStorage('%s')=%d\n", a[0].asString().c_str(), (int)ok);
+        return Value::integer(ok ? 1 : 0);
     });
     vm_.define_native_method(st_obj, "getLocalName", [](Vm& v, const Value&, std::vector<Value>& a) {
         if (a.empty()) return Value::str("");

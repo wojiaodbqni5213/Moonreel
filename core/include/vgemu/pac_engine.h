@@ -10,6 +10,7 @@
 #include "vgemu/audio.h"
 #include "vgemu/engine.h"
 #include "vgemu/overlay.h"
+#include "vgemu/pac_sv20.h"
 #include "vgemu/soft_surface.h"
 
 namespace vgemu {
@@ -104,6 +105,10 @@ public:
                        OverlayReadProvenance* provenance = nullptr) const;
     bool preview_image(const std::string& path, Image& image, PacImageInfo* info = nullptr,
                        OverlayReadProvenance* provenance = nullptr);
+    // Sv20 script VM (SCRIPT.SRC) loaded through the same layered overlay.
+    Sv20Vm& sv20() { return *sv20_; }
+    const Sv20Vm& sv20() const { return *sv20_; }
+    bool sv20_loaded() const { return sv20_ && sv20_->stats().loaded; }
 
 private:
     struct ArchiveLayer;
@@ -132,6 +137,7 @@ private:
     bool clicked_ = false;
     bool in_gallery_ = false;
     bool exited_ = false;
+    std::unique_ptr<Sv20Vm> sv20_;
 };
 
 }  // namespace vgemu

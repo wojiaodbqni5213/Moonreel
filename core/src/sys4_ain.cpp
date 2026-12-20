@@ -285,7 +285,12 @@ bool ain_parse(const std::vector<uint8_t>& b, Ain& a, std::string* err) {
                 if (ver >= 11) {
                     int32_t ni = r.i32();
                     if (ni < 0 || ni > 10000) { r.ok = false; break; }
-                    r.skip((size_t)8 * ni);
+                    s.ifaces.resize((size_t)ni);
+                    for (int q = 0; q < ni && r.ok; q++) {
+                        int32_t iid = r.i32();
+                        int32_t off = r.i32();
+                        s.ifaces[(size_t)q] = {iid, off};
+                    }
                 }
                 s.ctor = r.i32();
                 s.dtor = r.i32();

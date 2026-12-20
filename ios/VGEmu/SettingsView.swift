@@ -36,6 +36,7 @@ struct SettingsView: View {
                 textAssistSection
                 launchSection
                 inputSection
+                diagnosticsSection
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -210,7 +211,7 @@ struct SettingsView: View {
         } header: {
             Text("补丁与启动")
         } footer: {
-            Text("仅作为没有单独选择过的游戏的默认启动方式。详情页可以为单个游戏选择汉化补丁或原版资源；游戏内补丁选项优先。")
+            Text("仅作为没有单独选择过的游戏的默认启动方式。详情页可以为单个游戏选择汉化补丁或原版资源，并设置每游戏的文本编码/字体外置辅助（仅记录偏好）；游戏内补丁与字体设置优先。")
         }
     }
 
@@ -224,6 +225,23 @@ struct SettingsView: View {
             Text("输入")
         } footer: {
             Text("点按、长按、拖动、滑动和双指手势仍由游戏画面处理。默认拖动只移动指针，不抢占游戏内点击。")
+        }
+    }
+
+    private var diagnosticsSection: some View {
+        Section {
+            NavigationLink {
+                DiagnosticsView()
+            } label: {
+                Label("诊断与日志", systemImage: "doc.text.magnifyingglass")
+            }
+            .accessibilityLabel("打开诊断与日志")
+            Text("查看 App 版本与构建、最近启动和引擎面包屑、每游戏外置辅助记录，并可导出 VGLog 文本。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            Text("诊断")
+        } footer: {
+            Text("日志只保存在本机 Documents/vgemu.log；导出与分享由你主动发起。")
         }
     }
 }

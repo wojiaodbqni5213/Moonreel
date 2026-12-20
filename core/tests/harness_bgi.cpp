@@ -1,5 +1,14 @@
-// Standalone BGI/Ethornell format/runtime harness.
-// Usage: harness_bgi.exe <game_dir> [--frames N] [--dump-prefix path]
+// Standalone BGI/Ethornell format/runtime harness (round 5).
+// Usage: harness_bgi.exe <game_dir> [options]
+//   --frames N --dump-prefix P      legacy frame loop (Enter at frames 1..2)
+//   --inspect NAME                  read resource through overlay + decode summary
+//   --dump-image NAME PATH          decode one BGI image to PNG
+//   --lang xx                       select language pack (sc/tc/jp/en/kr)
+//   --demo-dir DIR --demo-count N   scripted title/story tour saving PNGs
+//   --save-test                     (with --demo) quick-save/Load round trip
+//   --bp-test                       synthetic BP (._bp) core VM self-test
+//   --bp-inspect NAME [budget] [exec]  decode/count real BP script (exec = trace VM)
+//   --encoding-test                 per-string BGI/legacy encoding tests
 #include "vgemu/bgi_engine.h"
 
 #include <algorithm>
@@ -115,7 +124,26 @@ int run_encoding_test() {
     std::printf("ENCODING_TEST_SUMMARY total=7 failed=%d\n", failed);
     return failed ? 1 : 0;
 }
+
+const vgemu::BgiHotZone* find_zone(const std::vector<vgemu::BgiHotZone>& z, const std::string& id) {
+    for (const auto& x : z) if (x.id == id) return &x;
+    return nullptr;
 }
+void print_stats(const vgemu::BgiEngine& engine, const char* tag) {
+    const auto& s = engine.stats();
+    std::printf("%s lang=%s scenes=%d messages=%d localized=%d fallback=%d names_localized=%d bcs_instructions=%d bcs_yields=%d bcs_unsupported=%d voices=%d se=%d bgm_tracks=%d movies_skipped=%d images_decoded=%d images_failed=%d images_evicted=%d layers_drawn=%d localizations_loaded=%d bp_tests=%d bp_decoded=%d bp_executed=%d story_done=%d exited=%d\n",
+                tag, s.language.c_str(), s.scenes, s.messages, s.text_localized, s.text_fallback, s.names_localized,
+                s.bcs_instructions, s.bcs_yields, s.bcs_unsupported, s.voices_decoded, s.se_decoded, s.bgm_tracks,
+                s.movies_skipped, s.images_decoded, s.images_failed, s.images_evicted, s.layers_drawn,
+                s.localizations_loaded, s.bp_tests_run, s.bp_decoded_ops, s.bp_executed, engine.story_done() ? 1 : 0,
+                engine.exited() ? 1 : 0);
+}
+void print_zone(const char* tag, const vgemu::BgiHotZone* z) {
+    if (!z) { std::printf("%s MISSING\n", tag); return; }
+    std::printf("%s id=%s x=%d y=%d w=%d h=%d center=%d,%d\n", tag, z->id.c_str(), z->x, z->y, z->w, z->h,
+                z->x + z->w / 2, z->y + z->h / 2);
+}
+}  // namespace
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t** wargv) {
@@ -132,24 +160,44 @@ int main(int argc, char** argv) {
 #endif
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--encoding-test") == 0) return run_encoding_test();
+        if (std::strcmp(argv[i], "--bp-test") == 0) {
+            std::string rep; int checks = 0;
+            const int failed = vgemu::BgiEngine::bp_self_test(&rep, &checks);
+            std::printf("%sBP_TEST checks=%d failed=%d\n", rep.c_str(), checks, failed);
+            return failed ? 1 : 0;
+        }
     }
     if (argc < 2) {
-        std::fprintf(stderr, "usage: harness_bgi <game_dir> [--frames N] [--dump-prefix path]\n");
+        std::fprintf(stderr, "usage: harness_bgi <game_dir> [options]\n");
         return 2;
     }
     const std::string root = arg_utf8(argv[1]);
     int max_frames = 120, frames = 0;
-    std::string dump_prefix;
+    std::string dump_prefix, lang, demo_dir, demo_script;
+    int demo_count = 0;
+    bool save_test = false, demo_all = false;
     std::vector<std::string> inspect;
     std::vector<std::pair<std::string, std::string>> dump_images;
+    std::vector<std::pair<std::string, std::pair<int, bool>>> bp_inspects;  // name -> (budget, exec)
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) max_frames = std::max(1, std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--dump-prefix") == 0 && i + 1 < argc) dump_prefix = arg_utf8(argv[++i]);
+        else if (std::strcmp(argv[i], "--lang") == 0 && i + 1 < argc) lang = arg_utf8(argv[++i]);
         else if (std::strcmp(argv[i], "--inspect") == 0 && i + 1 < argc) inspect.push_back(arg_utf8(argv[++i]));
         else if (std::strcmp(argv[i], "--dump-image") == 0 && i + 2 < argc) {
             const std::string image_name = arg_utf8(argv[++i]);
             const std::string image_path = arg_utf8(argv[++i]);
             dump_images.emplace_back(image_name, image_path);
+        } else if (std::strcmp(argv[i], "--demo-dir") == 0 && i + 1 < argc) demo_dir = arg_utf8(argv[++i]);
+        else if (std::strcmp(argv[i], "--demo-count") == 0 && i + 1 < argc) demo_count = std::max(1, std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--script") == 0 && i + 1 < argc) demo_script = arg_utf8(argv[++i]);
+        else if (std::strcmp(argv[i], "--save-test") == 0) save_test = true;
+        else if (std::strcmp(argv[i], "--demo-all") == 0) demo_all = true;
+        else if (std::strcmp(argv[i], "--bp-inspect") == 0 && i + 1 < argc) {
+            std::string name = arg_utf8(argv[++i]); int budget = 20000; bool exec = false;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') budget = std::atoi(argv[++i]);
+            if (i + 1 < argc && std::strcmp(argv[i + 1], "exec") == 0) { exec = true; ++i; }
+            bp_inspects.push_back({name, {budget, exec}});
         }
     }
     vgemu::GameSource src = vgemu::make_dir_source(root);
@@ -161,6 +209,15 @@ int main(int argc, char** argv) {
     std::printf("START OK title=%s archives=%d entries=%d scripts=%d hvl_archives=%d size=%dx%d\n",
                 engine.stats().game_title.c_str(), engine.stats().archives, engine.stats().entries,
                 engine.stats().scripts, engine.stats().hvl_ordered_archives, engine.stats().width, engine.stats().height);
+    if (!lang.empty()) { if (!engine.set_language(lang)) { std::printf("LANG invalid: %s\n", lang.c_str()); return 2; } }
+    std::printf("LANG %s\n", engine.language().c_str());
+    for (const auto& item : bp_inspects) {
+        const vgemu::BgiBpResult r = engine.bp_inspect(item.first, item.second.first, item.second.second);
+        std::printf("BP_INSPECT script=%s ok=%d bytes=%d header=%d code_end=%d instructions=%d natives=%d executed=%d unsupported=%d stopped_unsupported=%d stopped_budget=%d error=[%s]\n",
+                    item.first.c_str(), r.ok ? 1 : 0, r.bytes, r.header_size, r.code_end, r.instructions, r.natives,
+                    r.executed, r.unsupported, r.stopped_on_unsupported ? 1 : 0, r.stopped_on_budget ? 1 : 0, r.error.c_str());
+        if (!r.trace.empty()) std::printf("BP_TRACE_BEGIN\n%sBP_TRACE_END\n", r.trace.c_str());
+    }
     for (const auto& name : inspect) {
         std::vector<uint8_t> raw; vgemu::OverlayReadProvenance origin;
         if (!engine.read_resource(name, raw, &origin)) { std::printf("INSPECT %s read=MISS\n", name.c_str()); continue; }
@@ -175,22 +232,6 @@ int main(int argc, char** argv) {
             std::printf("INSPECT_IMAGE %s status=OK size=%dx%d bpp=%d alpha_range=%d..%d\n", name.c_str(), image.width, image.height, image.bpp, alpha_min, alpha_max);
         } else
             std::printf("INSPECT_IMAGE %s status=UNSUPPORTED reason=%s\n", name.c_str(), image_error.c_str());
-        if (raw.size() >= 16 && std::memcmp(raw.data(), "DSC FORMAT 1.00\0", 16) == 0) {
-            std::vector<uint8_t> unpacked; std::string de;
-            if (vgemu::bgi_dsc_decode(raw.data(), raw.size(), unpacked, &de)) {
-                std::printf("INSPECT_DECODE %s status=OK bytes=%zu\n", name.c_str(), unpacked.size());
-                vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
-                std::string text = vgemu::decode_text_to_utf8(unpacked.data(), unpacked.size(), &used, vgemu::TextEncoding::Cp932);
-                size_t shown = 0;
-                for (unsigned char c : text) {
-                    if (c == 0) break;
-                    std::putchar(c);
-                    if (++shown >= 300) break;
-                }
-                std::putchar('\n');
-                std::printf("INSPECT_ENCODING %s encoding=%s\n", name.c_str(), vgemu::text_encoding_name(used));
-            } else std::printf("INSPECT_DECODE %s status=FAIL reason=%s\n", name.c_str(), de.c_str());
-        }
     }
     for (const auto& item : dump_images) {
         std::vector<uint8_t> raw; vgemu::OverlayReadProvenance origin;
@@ -204,6 +245,101 @@ int main(int argc, char** argv) {
         std::printf("DUMP_IMAGE %s status=%s path=%s size=%dx%d bpp=%d\n", item.first.c_str(), ok ? "OK" : "WRITE_FAIL",
                     item.second.c_str(), image.width, image.height, image.bpp);
     }
+    if (!demo_dir.empty()) {
+        vgemu::Frame frame; vgemu::AudioChunk audio;
+        auto step_save = [&](const std::string& name) -> bool {
+            const bool ok = engine.step(frame, audio);
+            if (!name.empty()) save_frame(demo_dir + "/" + name, frame);
+            return ok;
+        };
+        // 1) title in every language (real logo resources).
+        engine.set_pointer(0, 0);
+        for (const char* l : {"sc", "tc", "jp", "en", "kr"}) {
+            engine.set_language(l);
+            step_save(std::string("title_") + l + ".png");
+            std::printf("DEMO title lang=%s status=%s\n", l, engine.status_text().c_str());
+        }
+        engine.set_language("sc"); step_save("");
+        // 2) hover highlight on START.
+        auto zones = engine.hotzones();
+        const vgemu::BgiHotZone* zs = find_zone(zones, "menu:start");
+        print_zone("ZONE menu:start", zs);
+        for (const auto& z : zones) if (z.id == "menu:load" || z.id == "menu:exit" || z.id == "menu:config" || z.id.rfind("lang:", 0) == 0) print_zone("ZONE", &z);
+        if (zs) { engine.set_pointer(zs->x + zs->w / 2, zs->y + zs->h / 2); step_save("title_hover_start.png"); }
+        // 3) language button click: tc then back to sc.
+        if (const auto* zt = find_zone(engine.hotzones(), "lang:tc")) {
+            engine.set_pointer(zt->x + zt->w / 2, zt->y + zt->h / 2); step_save("title_hover_lang_tc.png");
+            engine.input(0, true); engine.input(0, false); step_save("title_after_click_tc.png");
+            std::printf("DEMO lang_click_tc -> lang=%s\n", engine.language().c_str());
+            if (const auto* zsc = find_zone(engine.hotzones(), "lang:sc")) {
+                engine.set_pointer(zsc->x + zsc->w / 2, zsc->y + zsc->h / 2);
+                engine.input(0, true); engine.input(0, false); step_save("");
+                std::printf("DEMO lang_click_sc -> lang=%s\n", engine.language().c_str());
+            }
+        }
+        // 4) EXIT confirmation dialog (SGDialog990000_<lang>) then cancel with Back.
+        if (const auto* ze = find_zone(engine.hotzones(), "menu:exit")) {
+            engine.set_pointer(ze->x + ze->w / 2, ze->y + ze->h / 2);
+            engine.input(0, true); engine.input(0, false); step_save("title_exit_confirm.png");
+            std::printf("DEMO exit_confirm status=%s\n", engine.status_text().c_str());
+            engine.input(1, true); engine.input(1, false); step_save("title_exit_cancelled.png");
+            std::printf("DEMO exit_cancelled status=%s\n", engine.status_text().c_str());
+        }
+        // 5) click START.
+        zones = engine.hotzones();
+        zs = find_zone(zones, "menu:start");
+        if (zs || !demo_script.empty()) {
+            bool ok = false;
+            if (!demo_script.empty()) {
+                ok = engine.start_story(demo_script); step_save("");
+            } else {
+                engine.set_pointer(zs->x + zs->w / 2, zs->y + zs->h / 2);
+                engine.input(0, true); engine.input(0, false);
+                ok = step_save("");
+            }
+            std::printf("DEMO start_click ok=%d in_story=%d status=%s\n", ok ? 1 : 0, engine.in_story() ? 1 : 0, engine.status_text().c_str());
+            std::string saved_text; int saved_index = -1; bool did_save = false, did_load = false;
+            const int total_clicks = demo_all ? 2000 : demo_count;
+            for (int i = 0; i < total_clicks; ++i) {
+                if (i > 0) {
+                    engine.input(0, true); engine.input(0, false);
+                    step_save("");
+                }
+                if (!engine.in_story()) {
+                    std::printf("DEMO reached END after clicks=%d messages=%d story_done=%d status=%s\n", i,
+                                engine.stats().messages, engine.story_done() ? 1 : 0, engine.status_text().c_str());
+                    save_frame(demo_dir + "/story_end_title.png", frame);
+                    break;
+                }
+                int idx = engine.message_log().empty() ? -1 : engine.message_log().back().index;
+                char nm[64]; std::snprintf(nm, sizeof nm, "story_%03d.png", idx < 0 ? 0 : idx);
+                if (!demo_all || idx < 10 || (idx % 20) == 0) save_frame(demo_dir + "/" + nm, frame);
+                std::printf("DEMO msg n=%d idx=%d in_story=%d speaker=[%s] text=[%s]\n", i, idx, engine.in_story() ? 1 : 0,
+                            engine.current_speaker().c_str(), engine.current_message().c_str());
+                if (save_test && !did_save && i == 3) {
+                    saved_text = engine.current_message(); saved_index = idx;
+                    engine.input(2, true); engine.input(2, false);  // quick save slot 0
+                    did_save = true; std::printf("DEMO quick_save idx=%d\n", idx);
+                }
+                if (save_test && did_save && !did_load && i == 5) {
+                    engine.input(1, true); engine.input(1, false); step_save("title_after_back.png");
+                    std::printf("DEMO back_to_title in_story=%d status=%s\n", engine.in_story() ? 1 : 0, engine.status_text().c_str());
+                    if (const auto* zl = find_zone(engine.hotzones(), "menu:load")) {
+                        engine.set_pointer(zl->x + zl->w / 2, zl->y + zl->h / 2);
+                        engine.input(0, true); engine.input(0, false); step_save("story_after_load.png");
+                    }
+                    const bool match = engine.in_story() && engine.current_message() == saved_text;
+                    std::printf("SAVE_TEST saved_idx=%d now_idx=%d in_story=%d match=%d text=[%s]\n", saved_index,
+                                engine.message_log().empty() ? -1 : engine.message_log().back().index, engine.in_story() ? 1 : 0,
+                                match ? 1 : 0, engine.current_message().c_str());
+                    did_load = true;
+                }
+            }
+        }
+        print_stats(engine, "DEMO_STATS");
+        std::printf("LOG BEGIN\n%sLOG END\n", engine.log_text().c_str());
+        return 0;
+    }
     std::printf("OVERLAY AUDIT BEGIN\n%sOVERLAY AUDIT END\n", engine.overlay_audit_text().c_str());
     vgemu::Frame frame; vgemu::AudioChunk audio;
     int audio_chunks = 0; size_t audio_samples = 0; uint64_t distinct = 1469598103934665603ULL;
@@ -216,10 +352,11 @@ int main(int argc, char** argv) {
         if (frames == 2) engine.input(0, false);
         if (frames == 3 && !dump_prefix.empty()) save_frame(dump_prefix + "_story.png", frame);
     }
-    std::printf("SUMMARY frames=%d scenes=%d messages=%d images=%d image_fail=%d audio_rate=%d audio_channels=%d audio_chunks=%d audio_samples=%zu distinct=%016llx exited=%d\n",
-                frames, engine.stats().scenes, engine.stats().messages, engine.stats().images_decoded,
-                engine.stats().images_failed, engine.stats().sample_rate, engine.stats().channels, audio_chunks,
-                audio_samples, (unsigned long long)distinct, engine.exited() ? 1 : 0);
+    std::printf("SUMMARY frames=%d images=%d image_fail=%d audio_rate=%d audio_channels=%d audio_chunks=%d audio_samples=%zu distinct=%016llx in_story=%d story_done=%d exited=%d\n",
+                frames, engine.stats().images_decoded, engine.stats().images_failed, engine.stats().sample_rate,
+                engine.stats().channels, audio_chunks, audio_samples, (unsigned long long)distinct,
+                engine.in_story() ? 1 : 0, engine.story_done() ? 1 : 0, engine.exited() ? 1 : 0);
+    print_stats(engine, "STATS");
     std::printf("STATUS %s\nLOG BEGIN\n%sLOG END\n", engine.status_text().c_str(), engine.log_text().c_str());
     return 0;
 }
