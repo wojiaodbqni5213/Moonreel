@@ -45,10 +45,10 @@ using namespace vgemu;
 //   - 全程只读，不写游戏目录。
 // ---------------------------------------------------------------------------
 
-// std::string(UTF-8) → NSString；非法 UTF-8 诊断串用 Latin-1 保底，避免 nil 吞掉诊断。
+// std::string(UTF-8) → NSString；按长度转换（保留内嵌 NUL 之后的诊断/调用栈），非法 UTF-8 用 Latin-1 保底。
 static NSString *VGStringFromUTF8(const std::string &s) {
     if (s.empty()) return @"";
-    NSString *str = [NSString stringWithUTF8String:s.c_str()];
+    NSString *str = [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
     if (str) return str;
     NSString *lossy = [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSISOLatin1StringEncoding];
     return lossy ?: @"";
@@ -296,7 +296,8 @@ extern "C" void VGApplyFontSettings(void) {
         GameSource src = make_dir_source(_root);
         std::string err;
         if (!_holder->start(src, &err)) {
-            _lastError = [NSString stringWithUTF8String:err.c_str()] ?: @"游戏启动失败";
+            _lastError = VGStringFromUTF8(err);
+            if (_lastError.length == 0) _lastError = @"游戏启动失败";
             if (errorOut) *errorOut = _lastError;
             return NO;
         }
@@ -335,7 +336,8 @@ extern "C" void VGApplyFontSettings(void) {
         _audio = AudioChunk{};
         if (!_holder->step(_frame, _audio)) {
             std::string e = _holder->last_error();
-            _lastError = [NSString stringWithUTF8String:e.c_str()] ?: @"游戏运行失败";
+            _lastError = VGStringFromUTF8(e);
+            if (_lastError.length == 0) _lastError = @"游戏运行失败";
             return NO;
         }
     } catch (const std::exception &e) {

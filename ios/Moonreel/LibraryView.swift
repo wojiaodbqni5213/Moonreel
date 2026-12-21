@@ -619,8 +619,40 @@ final class LibraryModel: ObservableObject {
         }
     }
 
-    /// 导入已解压好的游戏文件夹（文档选择器以 asCopy=true 返回，通常是 App 临时目录里的副本；
-    /// 若不在沙盒内则按需要申请 security-scoped 并复制）。整个过程在后台队列，不阻塞主线程。
+    /// 在所选文件夹内（最多 maxDepth 层）查找可识别的游戏目录：对每个候选目录调用 core 的 VGScanLibrary（扫描其直接子目录）。
+    static func discoverGameDirs(under url: URL, maxDepth: Int = 3) -> [URL] {
+        let fm = FileManager.default
+        var found: [URL] = []
+        var visited = 0
+        func visit(_ dir: URL, _ depth: Int) {
+            if visited > 400 { return }
+            visited += 1
+            let raw = VGScanLibrary(dir.path)
+            var gamePaths: [String] = []
+            for d in raw {
+                if let p = d["path"] as? String {
+                    let sp = URL(fileURLWithPath: p).standardizedFileURL.path
+                    if !gamePaths.contains(sp) { gamePaths.append(sp) }
+                }
+            }
+            for p in gamePaths where !found.contains(where: { $0.path == p }) {
+                found.append(URL(fileURLWithPath: p, isDirectory: true))
+            }
+            if depth >= maxDepth { return }
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return }
+            for item in items {
+                let p = item.standardizedFileURL.path
+                if gamePaths.contains(where: { p == $0 || p.hasPrefix($0 + "/") }) { continue }
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue { visit(item, depth + 1) }
+            }
+        }
+        visit(url, 0)
+        return found
+    }
+
+    /// 导入已解压好的游戏文件夹（文件夹选择器以 asCopy=false 返回 security-scoped URL，后台复制/移动进库）。
+    /// 若所选目录本身不是游戏（例如选中了包含多个游戏的上级目录），递归查找其中的游戏目录并逐个导入。
     func importFolder(_ url: URL) {
         if importing {
             VGLog.write("import: folder ignored busy name=\(url.lastPathComponent)")
@@ -651,28 +683,47 @@ final class LibraryModel: ObservableObject {
                 }
                 try fm.createDirectory(atPath: root, withIntermediateDirectories: true)
                 let rootURL = URL(fileURLWithPath: root, isDirectory: true)
-                let raw = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let stem = (raw.isEmpty || raw.hasPrefix(".")) ? "未命名游戏" : String(raw.prefix(120))
-                var target = rootURL.appendingPathComponent(stem, isDirectory: true)
-                var index = 2
-                while fm.fileExists(atPath: target.path) {
-                    target = rootURL.appendingPathComponent("\(stem)_\(index)", isDirectory: true)
-                    index += 1
+                let candidates = LibraryModel.discoverGameDirs(under: url)
+                let sources = candidates.isEmpty ? [url] : candidates
+                VGLog.write("import: folder scan name=\(folderName) candidates=\(sources.count) paths=\(sources.prefix(4).map { $0.lastPathComponent }.joined(separator: ","))")
+                var imported: [String] = []
+                var firstError: Error?
+                for src in sources {
+                    let rawName = src.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let stem = (rawName.isEmpty || rawName.hasPrefix(".")) ? "未命名游戏" : String(rawName.prefix(120))
+                    var target = rootURL.appendingPathComponent(stem, isDirectory: true)
+                    var index = 2
+                    while fm.fileExists(atPath: target.path) {
+                        target = rootURL.appendingPathComponent("\(stem)_\(index)", isDirectory: true)
+                        index += 1
+                    }
+                    VGLog.write("import: folder copy begin name=\(src.lastPathComponent) sandboxLocal=\(sandboxLocal) -> \(target.path)")
+                    DispatchQueue.main.async { self.importProgress = "正在复制文件夹 \(src.lastPathComponent)…" }
+                    do {
+                        do {
+                            // 沙盒内（asCopy/tmp）的源目录可原子移动；外部目录 move 失败则复制
+                            try fm.moveItem(at: src, to: target)
+                        } catch {
+                            try fm.copyItem(at: src, to: target)
+                        }
+                        imported.append(target.lastPathComponent)
+                        VGLog.write("import: folder copied \(src.lastPathComponent) -> \(target.lastPathComponent)")
+                    } catch {
+                        if firstError == nil { firstError = error }
+                        VGLog.write("import: folder copy fail name=\(src.lastPathComponent) reason=\(ChineseError.map(error))")
+                    }
                 }
-                VGLog.write("import: folder copy begin name=\(folderName) sandboxLocal=\(sandboxLocal) top=\(children.count) -> \(target.path)")
-                DispatchQueue.main.async { self.importProgress = "正在复制文件夹 \(folderName)…" }
-                do {
-                    // asCopy 的副本通常与库目录同卷，move 为原子且无需复制整份数据
-                    try fm.moveItem(at: url, to: target)
-                } catch {
-                    try fm.copyItem(at: url, to: target)
-                }
-                VGLog.write("import: folder done name=\(folderName) -> \(target.lastPathComponent)")
+                guard !imported.isEmpty else { throw firstError ?? LayeredImport.Failure.invalid("没有可导入的文件夹") }
+                VGLog.write("import: folder done count=\(imported.count) names=\(imported.prefix(6).joined(separator: ","))")
                 DispatchQueue.main.async {
                     self.importing = false
                     self.reload()
-                    let before = self.games.contains { $0.root == target.path }
-                    self.showNotice(before ? "导入完成：" + stem : "导入完成，未识别出游戏目录：" + stem)
+                    if imported.count == 1 {
+                        let ok = self.games.contains { $0.root.hasSuffix("/" + imported[0]) }
+                        self.showNotice(ok ? "导入完成：" + imported[0] : "导入完成，未识别出游戏目录：" + imported[0])
+                    } else {
+                        self.showNotice("导入完成：新增 " + String(imported.count) + " 个游戏文件夹")
+                    }
                 }
             } catch {
                 let mapped = ChineseError.map(error)

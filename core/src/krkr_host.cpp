@@ -1969,7 +1969,13 @@ void KrkrHost::register_natives() {
             size_t cut = 0; int lines = 0;
             while (cut < st.size() && lines < 3) { if (st[cut] == '\n') ++lines; ++cut; }
             st.resize(cut);
-            v.raise("Scripts.execStorage: storage not found: " + name + " [len=" + std::to_string(name.size()) +
+            // 存储名可能含 NUL/控制字符（旧版 NSString 转换会在 NUL 截断，导致日志只剩前缀）：转义后再报告
+            std::string safeName;
+            for (unsigned char c : name) {
+                if (c >= 0x20 && c != 0x7f) safeName += (char)c;
+                else { char buf[8]; std::snprintf(buf, sizeof(buf), "\\x%02x", c); safeName += buf; }
+            }
+            v.raise("Scripts.execStorage: storage not found: [" + safeName + "] [len=" + std::to_string(name.size()) +
                     (st.empty() ? "" : " | " + st) + "]");
             return Value::void_();
         }
@@ -1996,7 +2002,12 @@ void KrkrHost::register_natives() {
             size_t cut = 0; int lines = 0;
             while (cut < st.size() && lines < 3) { if (st[cut] == '\n') ++lines; ++cut; }
             st.resize(cut);
-            v.raise("Scripts.evalStorage: storage not found: " + name + " [len=" + std::to_string(name.size()) +
+            std::string safeName;
+            for (unsigned char c : name) {
+                if (c >= 0x20 && c != 0x7f) safeName += (char)c;
+                else { char buf[8]; std::snprintf(buf, sizeof(buf), "\\x%02x", c); safeName += buf; }
+            }
+            v.raise("Scripts.evalStorage: storage not found: [" + safeName + "] [len=" + std::to_string(name.size()) +
                     (st.empty() ? "" : " | " + st) + "]");
             return Value::void_();
         }
