@@ -369,10 +369,11 @@ final class LibraryModel: ObservableObject {
         var out: [LibraryItem] = []
         var cov: [String: UIImage] = [:]
         for d in raw {
-            guard let title = d["title"] as? String, let path = d["path"] as? String else { continue }
+            guard let rawTitle = d["title"] as? String, let path = d["path"] as? String else { continue }
+            let title = VGPerGameAssist.customTitle(for: path) ?? rawTitle
             let engine = d["engine"] as? String ?? ""
             out.append(LibraryItem(title: title, root: path, engine: engine))
-            if let img = CoverStore.shared.image(for: path) { cov[path] = img }
+            if !VGPerGameAssist.isCoverHidden(for: path), let img = CoverStore.shared.image(for: path) { cov[path] = img }
         }
         games = out
         covers = cov
@@ -1611,6 +1612,9 @@ struct LibraryView: View {
     @State private var activeGame: ActiveGame?
     @State private var showArchivePicker = false
     @State private var showFolderPicker = false
+    @State private var showFolderGuide = false
+    @State private var settingsGame: LibraryItem?
+    @State private var titleEditGame: LibraryItem?
     @State private var showSettings = false
     @State private var showDiagnostics = false
     @State private var coverTarget: LibraryItem?
@@ -1854,6 +1858,22 @@ struct LibraryView: View {
             Button("确定") { let password = passwordInput; passwordInput = ""; model.retryWithPassword(password) }
             Button("取消", role: .cancel) { passwordInput = ""; model.cancelPassword() }
         } message: { Text("输入压缩包密码后重试（支持 zip / rar / 7z 加密）。") }
+        .sheet(item: $settingsGame, onDismiss: { model.reload(); model.objectWillChange.send() }) { game in
+            GameSettingsView(game: game)
+        }
+        .sheet(item: $titleEditGame) { game in
+            EditTitleView(game: game) { newTitle in
+                VGPerGameAssist.setCustomTitle(newTitle, for: game.root)
+                model.reload()
+                model.showNotice(newTitle == nil ? "已恢复默认标题" : "标题已更新")
+            }
+        }
+        .sheet(isPresented: $showFolderGuide) {
+            FolderImportGuideView(onContinue: {
+                showFolderGuide = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showFolderPicker = true }
+            }, onCancel: { showFolderGuide = false })
+        }
         .onOpenURL { model.importArchive($0) }
         .onAppear { model.reload() }
     }
@@ -1993,7 +2013,7 @@ struct LibraryView: View {
                                 .background(Color(red: 0.74, green: 0.34, blue: 0.25), in: Capsule())
                         }
                         .buttonStyle(.plain).accessibilityLabel("导入压缩包")
-                        Button { showFolderPicker = true } label: {
+                        Button { showFolderGuide = true } label: {
                             Label("导入文件夹", systemImage: "folder")
                                 .font(.subheadline.weight(.semibold)).foregroundStyle(Color(red: 0.56, green: 0.23, blue: 0.17))
                                 .padding(.horizontal, 12).frame(minHeight: 44)
@@ -2048,6 +2068,27 @@ struct LibraryView: View {
                     LazyVGrid(columns: gridColumns, spacing: 20) {
                         ForEach(games) { game in
                             WarmGameCard(game: game, cover: model.covers[game.root], patch: model.patchInfo[game.root] ?? PatchInventory(entries: []), useCn: GameLaunchMode.useCn(for: game.root), favorite: VGSettings.isFavorite(game.root), onLaunch: { launch(game) }, onSelect: { selectedGame = game }, onToggleFavorite: { VGSettings.setFavorite(!VGSettings.isFavorite(game.root), root: game.root); model.objectWillChange.send() })
+                                .contextMenu {
+                                    Button { settingsGame = game } label: { Label("此游戏的设置…", systemImage: "slider.horizontal.3") }
+                                    Button {
+                                        VGSettings.setFavorite(!VGSettings.isFavorite(game.root), root: game.root)
+                                        model.objectWillChange.send()
+                                    } label: {
+                                        Label(VGSettings.isFavorite(game.root) ? "取消收藏" : "收藏",
+                                              systemImage: VGSettings.isFavorite(game.root) ? "star.slash" : "star")
+                                    }
+                                    Button { titleEditGame = game } label: { Label("编辑标题…", systemImage: "pencil") }
+                                    Button {
+                                        let hidden = VGPerGameAssist.isCoverHidden(for: game.root)
+                                        VGPerGameAssist.setCoverHidden(!hidden, for: game.root)
+                                        model.reload()
+                                    } label: {
+                                        Label(VGPerGameAssist.isCoverHidden(for: game.root) ? "显示封面" : "隐藏封面", systemImage: "eye.slash")
+                                    }
+                                    Button { showDiagnostics = true } label: { Label("报告问题…", systemImage: "exclamationmark.bubble") }
+                                    Divider()
+                                    Button(role: .destructive) { deleteTarget = game } label: { Label("从游戏库移除", systemImage: "trash") }
+                                }
                         }
                     }
                 }
@@ -2108,7 +2149,7 @@ struct LibraryView: View {
                     Button("导入压缩包") { showArchivePicker = true }
                         .buttonStyle(.borderedProminent)
                         .frame(minHeight: 44)
-                    Button("导入文件夹") { showFolderPicker = true }
+                    Button("导入文件夹") { showFolderGuide = true }
                         .buttonStyle(.bordered)
                         .frame(minHeight: 44)
                 }

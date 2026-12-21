@@ -35,6 +35,9 @@ enum VGSettingsKey {
     static let gameEncodingPrefix = "vgemu.game.textEncoding."
     static let gameFontPrefix = "vgemu.game.fontAssist."
     static let gameFontFilePrefix = "vgemu.game.fontFile."
+    // 每游戏外观覆盖（长按菜单「编辑标题 / 隐藏封面」，仅影响游戏库显示，不改游戏目录）
+    static let gameTitlePrefix = "vgemu.game.title."
+    static let gameHideCoverPrefix = "vgemu.game.hideCover."
     // R8 全局兜底外置辅助（仅单游戏未显式设置时生效；SettingsView「文本编码与字体」绑定）
     static let defaultEncoding = "vgemu.setting.defaultEncoding"       // VGTextEncodingAssist 原始值，0=不干预
     static let defaultFontFile = "vgemu.setting.defaultFontFile"       // 全局外置字体绝对路径（FontAssist 目录）
@@ -604,6 +607,42 @@ enum VGPerGameAssist {
         return VGFontFileStore.displayName(forPath: validFontFilePath(for: root))
     }
 
+    // MARK: - 每游戏外观覆盖（编辑标题 / 隐藏封面）
+
+    static func customTitle(for root: String) -> String? {
+        guard !root.isEmpty else { return nil }
+        guard let raw = defaults.string(forKey: VGSettingsKey.gameTitlePrefix + root) else { return nil }
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    static func setCustomTitle(_ title: String?, for root: String) {
+        guard !root.isEmpty else { return }
+        let key = VGSettingsKey.gameTitlePrefix + root
+        let old = customTitle(for: root) ?? ""
+        let trimmed = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: key)
+            VGLog.write("game.title.set root=\(root) value=default previous=\(old)")
+        } else {
+            let v = String(trimmed.prefix(80))
+            defaults.set(v, forKey: key)
+            VGLog.write("game.title.set root=\(root) value=\(v) previous=\(old)")
+        }
+    }
+
+    static func isCoverHidden(for root: String) -> Bool {
+        guard !root.isEmpty else { return false }
+        return defaults.bool(forKey: VGSettingsKey.gameHideCoverPrefix + root)
+    }
+
+    static func setCoverHidden(_ hidden: Bool, for root: String) {
+        guard !root.isEmpty else { return }
+        let key = VGSettingsKey.gameHideCoverPrefix + root
+        if hidden { defaults.set(true, forKey: key) } else { defaults.removeObject(forKey: key) }
+        VGLog.write("game.cover.set root=\(root) hidden=\(hidden)")
+    }
+
     // MARK: - 全局兜底（设置页「外置编码与字体」；仅单游戏未显式设置时生效）
 
     static func defaultEncoding() -> VGTextEncodingAssist {
@@ -796,6 +835,8 @@ enum VGPerGameAssist {
         defaults.removeObject(forKey: VGSettingsKey.gameEncodingPrefix + root)
         defaults.removeObject(forKey: VGSettingsKey.gameFontPrefix + root)
         defaults.removeObject(forKey: VGSettingsKey.gameFontFilePrefix + root)
+        defaults.removeObject(forKey: VGSettingsKey.gameTitlePrefix + root)
+        defaults.removeObject(forKey: VGSettingsKey.gameHideCoverPrefix + root)
         VGLog.write("game.assist.clear root=\(root) scope=game")
     }
 
