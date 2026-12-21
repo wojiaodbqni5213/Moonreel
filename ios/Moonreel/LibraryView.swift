@@ -1894,6 +1894,13 @@ struct LibraryView: View {
         return "试试更换筛选条件或搜索关键词。"
     }
 
+    private var emptyEngineHintText: String {
+        let total = String(LibraryItem.supportedEngineIDs.count)
+        let names = LibraryItem.supportedEngineIDs.prefix(6).map { LibraryItem.displayName(forEngine: $0) }
+        let preview = names.joined(separator: " · ")
+        return "支持 " + total + " 个引擎：" + preview + " 等；导入后自动识别引擎。"
+    }
+
     private func emptyView(_ games: [LibraryItem]) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "books.vertical").font(.system(size: 48, weight: .light)).foregroundStyle(Color(red: 0.73, green: 0.48, blue: 0.38))
@@ -1903,7 +1910,7 @@ struct LibraryView: View {
                 Button("导入第一部游戏") { showImporter = true }
                     .buttonStyle(.borderedProminent)
                     .frame(minHeight: 44)
-                Text("支持 " + String(LibraryItem.supportedEngineIDs.count) + " 个引擎：" + LibraryItem.supportedEngineIDs.prefix(6).map { LibraryItem.displayName(forEngine: $0) }.joined(separator: " · ") + " 等；导入后自动识别引擎。")
+                Text(emptyEngineHintText)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
