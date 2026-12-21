@@ -222,6 +222,7 @@ enum LayeredImport {
     // Return false for existing non-7z importers (including multipart RAR).
     static func run(_ selection: [URL], root: URL, passwords: [Int: String], progress: @escaping (String) -> Void) throws -> Bool {
         if selection.isEmpty { return false }
+        VGLog.write("import: layered enter count=\(selection.count) names=\(selection.prefix(4).map { $0.lastPathComponent }.joined(separator: ","))")
         let split = selection.contains { part($0) != nil }
         if !split && selection.count != 1 { return false }
         let scoped = selection.filter { $0.startAccessingSecurityScopedResource() }
@@ -257,7 +258,10 @@ enum LayeredImport {
             if head.isEmpty && ImportSource.isNotDownloaded(first) {
                 throw Failure.iCloud("「" + first.lastPathComponent + "」尚未从 iCloud 下载到本机，请先在「文件」App 中打开/下载该文件后重试")
             }
-            if !split && !head.starts(with: magic) { return false }
+            if !split && !head.starts(with: magic) {
+                VGLog.write("import: layered skip non-7z name=\(first.lastPathComponent) head=\(head.prefix(4).map { String(format: "%02x", $0) }.joined())")
+                return false
+            }
             VGLog.write("import: layered start name=\(selectionName) parts=\(urls.count) split=\(split ? "yes" : "no") source=\(sourceKind.rawValue)")
             progress("正在准备导入 · " + selectionName + "（" + sourceKind.title + "）")
             let fm = FileManager.default

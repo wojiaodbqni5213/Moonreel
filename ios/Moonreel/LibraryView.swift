@@ -448,7 +448,13 @@ final class LibraryModel: ObservableObject {
 
     /// 导入压缩包（支持分卷：把所有 part 一起传入，拷贝到同一临时目录后由 unrar 自动切卷）
     func importArchives(_ urls: [URL], password: String = "") {
-        if importing || urls.isEmpty { return }
+        let reqNames = urls.prefix(6).map { $0.lastPathComponent }.joined(separator: ",")
+        if importing {
+            VGLog.write("import: archives ignored busy count=\(urls.count) names=\(reqNames)")
+            return
+        }
+        if urls.isEmpty { return }
+        VGLog.write("import: archives requested count=\(urls.count) names=\(reqNames)")
         importing = true
         status = nil
         notice = nil
@@ -494,15 +500,25 @@ final class LibraryModel: ObservableObject {
             let tmpDir = fm.temporaryDirectory.appendingPathComponent("VGImport-\(UUID().uuidString)")
             try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
             var localURLs: [URL] = []
+            VGLog.write("import: legacy prep count=\(urls.count) names=\(urls.prefix(6).map { $0.lastPathComponent }.joined(separator: ","))")
             for u in urls {
+                // 文档选择器以 asCopy=true 返回的 URL 已在 App 沙盒（tmp/Documents）内：直接使用，不再二次拷贝
+                if ImportAccess.isSandboxLocal(u) {
+                    localURLs.append(u)
+                    VGLog.write("import: legacy use-local name=\(u.lastPathComponent) path=\(u.path)")
+                    continue
+                }
                 let scoped = u.startAccessingSecurityScopedResource()
                 let dst = tmpDir.appendingPathComponent(u.lastPathComponent)
+                VGLog.write("import: copy begin name=\(u.lastPathComponent) scoped=\(scoped)")
                 do {
                     try fm.copyItem(at: u, to: dst)
                     localURLs.append(dst)
+                    VGLog.write("import: copy done name=\(u.lastPathComponent)")
                 } catch {
                     // 拷贝失败（例如已在沙盒内）则直接使用原路径
                     localURLs.append(u)
+                    VGLog.write("import: copy fail name=\(u.lastPathComponent) reason=\(ChineseError.map(error))")
                 }
                 if scoped { u.stopAccessingSecurityScopedResource() }
             }
@@ -566,6 +582,72 @@ final class LibraryModel: ObservableObject {
                     let statusText = ChineseError.importStatusText(rawValue: st.rawValue)
                     let detailText = msg.contains(statusText) ? msg : (statusText + "：" + msg)
                     self.status = detailText.hasPrefix("导入失败") ? detailText : ("导入失败：" + detailText)
+                }
+            }
+        }
+    }
+
+    /// 导入已解压好的游戏文件夹（文档选择器以 asCopy=true 返回，通常是 App 临时目录里的副本；
+    /// 若不在沙盒内则按需要申请 security-scoped 并复制）。整个过程在后台队列，不阻塞主线程。
+    func importFolder(_ url: URL) {
+        if importing {
+            VGLog.write("import: folder ignored busy name=\(url.lastPathComponent)")
+            return
+        }
+        importing = true
+        status = nil
+        notice = nil
+        passwordError = nil
+        needPassword = nil
+        let folderName = url.lastPathComponent
+        importProgress = "正在导入文件夹 \(folderName)…"
+        VGLog.write("import: folder requested name=\(folderName) path=\(url.path)")
+        let root = libraryRoot
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            let sandboxLocal = ImportAccess.isSandboxLocal(url)
+            let scoped = sandboxLocal ? false : url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+                    throw LayeredImport.Failure.invalid("所选项目不是文件夹：" + folderName)
+                }
+                let children = (try? fm.contentsOfDirectory(atPath: url.path)) ?? []
+                guard !children.isEmpty else {
+                    throw LayeredImport.Failure.invalid("所选文件夹为空：" + folderName)
+                }
+                try fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+                let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+                let raw = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let stem = (raw.isEmpty || raw.hasPrefix(".")) ? "未命名游戏" : String(raw.prefix(120))
+                var target = rootURL.appendingPathComponent(stem, isDirectory: true)
+                var index = 2
+                while fm.fileExists(atPath: target.path) {
+                    target = rootURL.appendingPathComponent("\(stem)_\(index)", isDirectory: true)
+                    index += 1
+                }
+                VGLog.write("import: folder copy begin name=\(folderName) sandboxLocal=\(sandboxLocal) top=\(children.count) -> \(target.path)")
+                DispatchQueue.main.async { self.importProgress = "正在复制文件夹 \(folderName)…" }
+                do {
+                    // asCopy 的副本通常与库目录同卷，move 为原子且无需复制整份数据
+                    try fm.moveItem(at: url, to: target)
+                } catch {
+                    try fm.copyItem(at: url, to: target)
+                }
+                VGLog.write("import: folder done name=\(folderName) -> \(target.lastPathComponent)")
+                DispatchQueue.main.async {
+                    self.importing = false
+                    self.reload()
+                    let before = self.games.contains { $0.root == target.path }
+                    self.showNotice(before ? "导入完成：" + stem : "导入完成，未识别出游戏目录：" + stem)
+                }
+            } catch {
+                let mapped = ChineseError.map(error)
+                VGLog.write("import-fail folder name=\(folderName) reason=\(mapped)")
+                DispatchQueue.main.async {
+                    self.importing = false
+                    self.status = "导入失败：" + mapped
                 }
             }
         }
@@ -1444,7 +1526,8 @@ struct LibraryView: View {
     @State private var selectedGame: LibraryItem?
     @State private var pendingDetailAction: LibraryDetailFollowUp?
     @State private var activeGame: ActiveGame?
-    @State private var showImporter = false
+    @State private var showArchivePicker = false
+    @State private var showFolderPicker = false
     @State private var showSettings = false
     @State private var showDiagnostics = false
     @State private var coverTarget: LibraryItem?
@@ -1636,8 +1719,30 @@ struct LibraryView: View {
                 DiagnosticsView(showsDoneButton: true)
             }
         }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.importTypes, allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result, !urls.isEmpty { model.importArchives(urls) }
+        .sheet(isPresented: $showArchivePicker) {
+            ImportDocumentPicker(contentTypes: Self.importTypes, allowsMultipleSelection: true, asCopy: true,
+                                 onPick: { urls in
+                                     showArchivePicker = false
+                                     VGLog.write("import: picker archives count=\(urls.count) names=\(urls.prefix(6).map { $0.lastPathComponent }.joined(separator: ","))")
+                                     model.importArchives(urls)
+                                 },
+                                 onCancel: {
+                                     showArchivePicker = false
+                                     VGLog.write("import: picker archives cancel")
+                                 })
+        }
+        .sheet(isPresented: $showFolderPicker) {
+            ImportDocumentPicker(contentTypes: [.folder], allowsMultipleSelection: false, asCopy: true,
+                                 onPick: { urls in
+                                     showFolderPicker = false
+                                     guard let first = urls.first else { return }
+                                     VGLog.write("import: picker folder picked name=\(first.lastPathComponent)")
+                                     model.importFolder(first)
+                                 },
+                                 onCancel: {
+                                     showFolderPicker = false
+                                     VGLog.write("import: picker folder cancel")
+                                 })
         }
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { item in
@@ -1797,13 +1902,22 @@ struct LibraryView: View {
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button { showImporter = true } label: {
-                        Label("导入游戏", systemImage: "plus")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                            .padding(.horizontal, 14).frame(minHeight: 44)
-                            .background(Color(red: 0.74, green: 0.34, blue: 0.25), in: Capsule())
+                    HStack(spacing: 8) {
+                        Button { showArchivePicker = true } label: {
+                            Label("导入压缩包", systemImage: "plus")
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                .padding(.horizontal, 12).frame(minHeight: 44)
+                                .background(Color(red: 0.74, green: 0.34, blue: 0.25), in: Capsule())
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("导入压缩包")
+                        Button { showFolderPicker = true } label: {
+                            Label("导入文件夹", systemImage: "folder")
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(Color(red: 0.56, green: 0.23, blue: 0.17))
+                                .padding(.horizontal, 12).frame(minHeight: 44)
+                                .background(Color.white.opacity(0.85), in: Capsule())
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("导入文件夹")
                     }
-                    .buttonStyle(.plain).accessibilityLabel("导入游戏")
                 }
                 if section != .statistics {
                     if let last = lastPlayedGame, section == .all || section == .recent {
@@ -1907,9 +2021,14 @@ struct LibraryView: View {
             Text(emptyTitle(games)).font(.title3.weight(.semibold))
             Text(emptyMessage(games)).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
             if model.games.isEmpty {
-                Button("导入第一部游戏") { showImporter = true }
-                    .buttonStyle(.borderedProminent)
-                    .frame(minHeight: 44)
+                HStack(spacing: 12) {
+                    Button("导入压缩包") { showArchivePicker = true }
+                        .buttonStyle(.borderedProminent)
+                        .frame(minHeight: 44)
+                    Button("导入文件夹") { showFolderPicker = true }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: 44)
+                }
                 Text(emptyEngineHintText)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
