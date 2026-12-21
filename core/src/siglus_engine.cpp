@@ -3404,7 +3404,7 @@ struct SiglusEngine::Impl {
         std::string text; int time_ms = 0;
         for (size_t k = 1; k < a.size(); ++k) {
             if ((a[k].form == 20 || a[k].form == 23) && a[k].s.size() > 1 &&
-                (a[k].s.find('「') != std::string::npos || a[k].s.find("【") != std::string::npos || a[k].s.find("NLI") != std::string::npos)) {
+                (a[k].s.find("「") != std::string::npos || a[k].s.find("【") != std::string::npos || a[k].s.find("NLI") != std::string::npos)) {
                 text = a[k].s; break;
             }
             if (a[k].form != 20 && a[k].form != 23 && a[k].i > 0 && time_ms == 0) time_ms = int(a[k].i);
