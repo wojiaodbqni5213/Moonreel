@@ -2069,7 +2069,7 @@ struct LibraryView: View {
                         ForEach(games) { game in
                             WarmGameCard(game: game, cover: model.covers[game.root], patch: model.patchInfo[game.root] ?? PatchInventory(entries: []), useCn: GameLaunchMode.useCn(for: game.root), favorite: VGSettings.isFavorite(game.root), onLaunch: { launch(game) }, onSelect: { selectedGame = game }, onToggleFavorite: { VGSettings.setFavorite(!VGSettings.isFavorite(game.root), root: game.root); model.objectWillChange.send() })
                                 .contextMenu {
-                                    Button { settingsGame = game } label: { Label("此游戏的设置…", systemImage: "slider.horizontal.3") }
+                                    Button { settingsGame = game } label: { Label("游戏设置…", systemImage: "slider.horizontal.3") }
                                     Button {
                                         VGSettings.setFavorite(!VGSettings.isFavorite(game.root), root: game.root)
                                         model.objectWillChange.send()
@@ -2077,17 +2077,17 @@ struct LibraryView: View {
                                         Label(VGSettings.isFavorite(game.root) ? "取消收藏" : "收藏",
                                               systemImage: VGSettings.isFavorite(game.root) ? "star.slash" : "star")
                                     }
-                                    Button { titleEditGame = game } label: { Label("编辑标题…", systemImage: "pencil") }
+                                    Button { titleEditGame = game } label: { Label("修改显示标题…", systemImage: "pencil") }
                                     Button {
                                         let hidden = VGPerGameAssist.isCoverHidden(for: game.root)
                                         VGPerGameAssist.setCoverHidden(!hidden, for: game.root)
                                         model.reload()
                                     } label: {
-                                        Label(VGPerGameAssist.isCoverHidden(for: game.root) ? "显示封面" : "隐藏封面", systemImage: "eye.slash")
+                                        Label(VGPerGameAssist.isCoverHidden(for: game.root) ? "恢复封面" : "隐藏封面", systemImage: VGPerGameAssist.isCoverHidden(for: game.root) ? "eye" : "eye.slash")
                                     }
-                                    Button { showDiagnostics = true } label: { Label("报告问题…", systemImage: "exclamationmark.bubble") }
+                                    Button { showDiagnostics = true } label: { Label("诊断与日志…", systemImage: "doc.text.magnifyingglass") }
                                     Divider()
-                                    Button(role: .destructive) { deleteTarget = game } label: { Label("从游戏库移除", systemImage: "trash") }
+                                    Button(role: .destructive) { deleteTarget = game } label: { Label("移出游戏库", systemImage: "trash") }
                                 }
                         }
                     }

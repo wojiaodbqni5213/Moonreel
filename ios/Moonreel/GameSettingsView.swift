@@ -1,8 +1,13 @@
-// Moonreel iOS — 每游戏设置（参考 Hitode 的「此游戏的设置…」）与长按菜单辅助视图
-// 说明：全部为外置辅助（游戏内/游戏自带设置优先，不写游戏目录）。只改游戏库显示与启动辅助。
+// Moonreel iOS — 游戏设置（暖色卡片/胶囊风格，长按游戏卡片进入）与「修改显示标题」「导入游戏文件夹」引导
+// 全部为外置辅助：游戏内/游戏自带设置优先，不写游戏目录；仅影响 Moonreel 的显示与启动辅助。
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+
+private let moonreelAccent = Color(red: 0.74, green: 0.34, blue: 0.25)
+private let moonreelInk = Color(red: 0.27, green: 0.17, blue: 0.12)
+private let moonreelPaper = Color(red: 0.99, green: 0.96, blue: 0.91)
+private let moonreelWarm = Color(red: 1.0, green: 0.90, blue: 0.78)
 
 struct GameSettingsView: View {
     let game: LibraryItem
@@ -35,35 +40,40 @@ struct GameSettingsView: View {
     }
 
     private var selectedScaleMode: VGDisplayScaleMode { VGDisplayScaleMode(rawValue: displayScaleMode) ?? .fit }
-    private var selectedFilter: VGScaleFilter { VGScaleFilter(rawValue: scaleFilter) ?? .auto }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("字体预览").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        sampleRow("MS Gothic", "「……また、夏が来るね」")
-                        sampleRow("MS 明朝", "「……夏が来るね、きっと。」")
-                        sampleRow("中文字体", "「……夏天又要来了。」")
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "textformat").foregroundStyle(moonreelAccent)
+                            Text(game.title).font(.subheadline.weight(.semibold)).foregroundStyle(moonreelInk).lineLimit(1)
+                            Spacer()
+                            Text(game.engineName).font(.caption2.weight(.semibold)).foregroundStyle(moonreelAccent)
+                        }
+                        Text("「……また、次の夏に会おう。」").font(.body).foregroundStyle(moonreelInk)
+                        Text("「……下一个夏天，我们再见面吧。」").font(.body).foregroundStyle(moonreelInk)
                     }
-                    .padding(.vertical, 4)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        LinearGradient(colors: [moonreelWarm, Color(red: 0.98, green: 0.86, blue: 0.76)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: RoundedRectangle(cornerRadius: 14)
+                    )
                 } header: {
-                    Text("预览")
+                    Text("字形预览")
                 } footer: {
-                    Text("预览仅为示意；实际字形由引擎文本与下方外置字体方案润色（游戏内显式字体始终优先）。")
+                    Text("仅作字形示意；实际显示由引擎文本与外置字体方案共同决定，游戏内显式字体始终优先。")
                 }
 
                 Section {
-                    if let name = fontFileName {
-                        LabeledContent("当前字体文件", value: name)
-                    } else {
-                        LabeledContent("当前字体文件", value: "未设置")
-                    }
+                    LabeledContent("已选字体", value: fontFileName ?? "跟随游戏")
                     Button {
                         showFontImporter = true
                     } label: {
-                        Label("导入字体文件…", systemImage: "folder.badge.plus")
+                        Label("选择字体文件…", systemImage: "folder.badge.plus")
                     }
                     if fontFile != nil {
                         Button(role: .destructive) {
@@ -71,13 +81,13 @@ struct GameSettingsView: View {
                             fontFile = nil
                             fontMessage = nil
                         } label: {
-                            Label("移除字体文件", systemImage: "trash")
+                            Label("清除已选字体", systemImage: "xmark.circle")
                         }
                     }
                     if let message = fontMessage {
-                        Text(message).font(.caption).foregroundStyle(.red)
+                        Text(message).font(.caption).foregroundStyle(moonreelAccent)
                     }
-                    Picker("字体方案", selection: $fontAssist) {
+                    Picker("字体映射", selection: $fontAssist) {
                         ForEach(VGFontAssist.allCases) { item in
                             Text(item.title).tag(item)
                         }
@@ -92,14 +102,14 @@ struct GameSettingsView: View {
                     }
                     .onChange(of: glyphSmoothing) { _ in VGSettings.notifyChange() }
                 } header: {
-                    Text("字体文件")
+                    Text("字体与字形")
                 } footer: {
-                    Text("导入的 TTF / OTF / TTC 只复制到 App 文档目录 FontAssist/，不写入游戏目录；作为 iOS 字形回退与启动前辅助，游戏内/游戏自带字体优先。")
+                    Text("TTF / OTF / TTC 只复制到 Moonreel 的 Documents/FontAssist/，不会写入游戏目录；作为字形回退与启动前外置辅助，游戏内或补丁自带字体优先。")
                 }
 
                 Section {
                     LabeledContent("引擎", value: game.engineName)
-                    LabeledContent("主程序", value: "原生引擎（不运行 Windows exe）")
+                    LabeledContent("主程序", value: "Moonreel 原生引擎")
                     Picker("文本编码", selection: $encodingAssist) {
                         ForEach(VGTextEncodingAssist.allCases) { item in
                             Text(item.title).tag(item)
@@ -108,16 +118,16 @@ struct GameSettingsView: View {
                     .onChange(of: encodingAssist) { value in
                         VGPerGameAssist.setEncoding(value, for: game.root)
                     }
-                    Toggle("汉化优先（关闭则原版）", isOn: $useCn)
+                    Toggle("优先使用汉化脚本", isOn: $useCn)
                         .onChange(of: useCn) { value in
                             GameLaunchMode.setUseCn(value, for: game.root)
                             VGSettings.notifyChange()
                         }
-                    LabeledContent("存档", value: "由引擎管理（通常位于游戏目录 savedata）")
-                    Text("在线编码/字体仅作为外置兜底；游戏自带的汉化补丁与字体总是优先。光盘镜像、运行其他 exe 等 Windows 兼容层能力 Moonreel 原生引擎不适用。")
+                    LabeledContent("存档", value: "由引擎管理（通常在游戏目录内）")
+                    Text("编码/字体只是外置兜底，游戏自带汉化与字体始终优先。Moonreel 使用原生引擎重写，不运行 Windows exe，因此没有光盘镜像或「运行其他程序」入口。")
                         .font(.caption2).foregroundStyle(.secondary)
                 } header: {
-                    Text("运行")
+                    Text("启动与运行")
                 }
 
                 Section {
@@ -142,17 +152,17 @@ struct GameSettingsView: View {
                     .onChange(of: scaleFilter) { _ in VGSettings.notifyChange() }
                     Toggle("超分辨率辅助", isOn: $superResolution)
                         .onChange(of: superResolution) { _ in VGSettings.notifyChange() }
-                    Text("这些为全局外置画面设置（与「设置 → 画面」共用）；修改后实时生效，不改变游戏内设置。")
+                    Text("缩放/滤镜为全局外置画面设置（与「设置 → 画面」共用），调整后即时生效，不改游戏内设置。")
                         .font(.caption2).foregroundStyle(.secondary)
                 } header: {
-                    Text("画面")
+                    Text("画面与滤镜")
                 }
 
                 Section {
                     Button(role: .destructive) {
                         resetGameDefaults()
                     } label: {
-                        Label("恢复此游戏的默认设置", systemImage: "arrow.counterclockwise")
+                        Label("重置本游戏外置设置", systemImage: "arrow.counterclockwise")
                     }
                     Button {
                         dismiss()
@@ -160,10 +170,11 @@ struct GameSettingsView: View {
                         Label("完成", systemImage: "checkmark")
                     }
                 } footer: {
-                    Text("游戏目录：\(game.root)\n「恢复默认」只清除此游戏的编码、字体、标题/封面显示与启动模式覆盖，不改动游戏目录与全局画面设置。")
+                    Text("游戏目录：\(game.root)\n「重置」只清除此游戏的编码、字体、显示标题/封面与启动方式覆盖，不影响游戏目录与全局画面设置。")
                 }
             }
-            .navigationTitle("此游戏的设置")
+            .tint(moonreelAccent)
+            .navigationTitle("游戏设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
@@ -184,13 +195,6 @@ struct GameSettingsView: View {
                                      },
                                      onCancel: { showFontImporter = false })
             }
-        }
-    }
-
-    private func sampleRow(_ label: String, _ sample: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(label).font(.caption2).foregroundStyle(.secondary).frame(width: 72, alignment: .leading)
-            Text(sample).font(.body).lineLimit(1).minimumScaleFactor(0.7)
         }
     }
 
@@ -230,9 +234,9 @@ struct EditTitleView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
-                    Text("编辑标题")
+                    Text("显示标题")
                 } footer: {
-                    Text("仅修改游戏库中显示的标题，不改游戏文件名或游戏目录。")
+                    Text("只改变 Moonreel 游戏库里显示的名字，不会重命名游戏文件或文件夹。")
                 }
                 Section {
                     Button(role: .destructive) {
@@ -243,7 +247,8 @@ struct EditTitleView: View {
                     }
                 }
             }
-            .navigationTitle("编辑标题")
+            .tint(moonreelAccent)
+            .navigationTitle("修改显示标题")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
@@ -266,33 +271,70 @@ struct FolderImportGuideView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                Label("选择游戏文件夹", systemImage: "folder.badge.plus")
-                    .font(.title3.weight(.semibold))
-                Text("在「文件」里进入游戏文件夹（能看到 data.xp3 / script.bin 等文件），点右上角「打开」；也可以直接选择上层文件夹（如 galgame），Moonreel 会自动递归查找其中可识别的游戏目录（类似批量导入）。")
-                    .font(.footnote)
-                Text("LiveContainer 用户请先返回 LiveContainer，长按 Moonreel → 设置，打开「使用 LiveContainer 的包名」，再重新启动 Moonreel，否则可能在「文件」里点「打开」后没有反应。")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.62, green: 0.28, blue: 0.20))
-                Text("导入只会把游戏文件夹复制进 Moonreel 的 Documents/Library，不会修改原文件夹；选中的目录若本身不是游戏，会在最多 3 层内查找游戏目录。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    dismiss()
-                    onContinue()
-                } label: {
-                    Label("打开「文件」选择文件夹", systemImage: "folder")
-                        .frame(maxWidth: .infinity, minHeight: 44)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.title2)
+                            .foregroundStyle(moonreelAccent)
+                        Text("从「文件」添加游戏文件夹")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(moonreelInk)
+                    }
+                    .padding(.top, 6)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("怎么选").font(.subheadline.weight(.semibold)).foregroundStyle(moonreelInk)
+                        Text("· 进入游戏文件夹（能看到 data.xp3、script.bin 等文件）后点右上角「打开」；\n· 也可以直接选择上层文件夹（例如 galgame），Moonreel 会在最多 3 层内自动查找可识别的游戏目录并批量加入。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.white.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("LiveContainer 用户请看这里", systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(moonreelAccent)
+                        Text("请先回到 LiveContainer，长按 Moonreel 图标并进入它的设置，启用「使用 LiveContainer 的包名」，然后再重新打开 Moonreel。未启用时，系统文件选择器里的「打开」可能没有任何反应。")
+                            .font(.footnote)
+                            .foregroundStyle(moonreelInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(moonreelWarm, in: RoundedRectangle(cornerRadius: 14))
+
+                    Text("Moonreel 只会把选中的游戏文件夹复制到自己的 Documents/Library，不会修改原文件夹。")
+                        .font(.caption2).foregroundStyle(.secondary)
+
+                    Button {
+                        dismiss()
+                        onContinue()
+                    } label: {
+                        Label("选择游戏文件夹", systemImage: "folder")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(moonreelAccent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 6)
+
+                    Button("取消") {
+                        dismiss()
+                        onCancel()
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                 }
-                .buttonStyle(.borderedProminent)
-                Button("取消") {
-                    dismiss()
-                    onCancel()
-                }
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(22)
             }
-            .padding(22)
-            .navigationTitle("导入文件夹")
+            .background(moonreelPaper.ignoresSafeArea())
+            .navigationTitle("添加游戏文件夹")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
