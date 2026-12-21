@@ -1100,6 +1100,7 @@ bool KrkrHost::read_storage(const std::string& raw, std::vector<uint8_t>& out) {
 }
 
 bool KrkrHost::storage_exists(const std::string& name) {
+    if (name.empty()) return false;
     auto evb_exists = [&](const std::string& nm) -> bool {
         if (evb_index_.empty() || nm.empty()) return false;
         size_t mi = 0, ei = 0;
@@ -1964,7 +1965,12 @@ void KrkrHost::register_natives() {
         std::vector<uint8_t> raw;
         if (std::getenv("VG_TRACE_SCRIPT")) std::fprintf(stderr, "[script] execStorage %s\n", name.c_str());
         if (!h->read_storage(name, raw)) {
-            v.raise("Scripts.execStorage: storage not found: " + name);
+            std::string st = v.stack_trace();
+            size_t cut = 0; int lines = 0;
+            while (cut < st.size() && lines < 3) { if (st[cut] == '\n') ++lines; ++cut; }
+            st.resize(cut);
+            v.raise("Scripts.execStorage: storage not found: " + name + " [len=" + std::to_string(name.size()) +
+                    (st.empty() ? "" : " | " + st) + "]");
             return Value::void_();
         }
         std::string src = krkr_preprocess_tjs(tjs2::decode_script_text(raw), h->tjs_preproc_vars_);
@@ -1986,7 +1992,12 @@ void KrkrHost::register_natives() {
         std::vector<uint8_t> raw;
         if (std::getenv("VG_TRACE_SCRIPT")) std::fprintf(stderr, "[script] evalStorage %s\n", name.c_str());
         if (!h->read_storage(name, raw)) {
-            v.raise("Scripts.evalStorage: storage not found: " + name);
+            std::string st = v.stack_trace();
+            size_t cut = 0; int lines = 0;
+            while (cut < st.size() && lines < 3) { if (st[cut] == '\n') ++lines; ++cut; }
+            st.resize(cut);
+            v.raise("Scripts.evalStorage: storage not found: " + name + " [len=" + std::to_string(name.size()) +
+                    (st.empty() ? "" : " | " + st) + "]");
             return Value::void_();
         }
         std::string src = krkr_preprocess_tjs(tjs2::decode_script_text(raw), h->tjs_preproc_vars_);

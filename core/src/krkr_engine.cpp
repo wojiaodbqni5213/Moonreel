@@ -401,22 +401,23 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
     };
     // 根目录所有 *.xp3 都挂载（不少游戏把立绘/事件/语音拆成 char.xp3/parts.xp3/voice01.xp3 等），
     // 优先级：data < 其它基础包/附加包装 < patch* < chs*（后挂载覆盖先挂载）。
-    std::vector<std::pair<int, std::string>> root_packs;
+    // 注意：mount 必须使用磁盘上的真实文件名大小写（iOS/APFS 区分大小写；过去用 low 会打不开 Data.XP3 之类）。
+    struct RootPack { int prio; std::string low; std::string actual; };
+    std::vector<RootPack> root_packs;
     std::vector<DirEntry> root_entries;
     if (list_dir_utf8(src.root, root_entries)) {
         for (const auto& de : root_entries) {
             if (de.is_dir) continue;
             std::string low = lower_copy(de.name);
             if (low.size() <= 4 || low.substr(low.size() - 4) != ".xp3") continue;
-            root_packs.emplace_back(krkr_priority(de.name), low);
+            root_packs.push_back({krkr_priority(de.name), low, de.name});
         }
     }
-    std::stable_sort(root_packs.begin(), root_packs.end(), [](const std::pair<int, std::string>& a,
-                                                              const std::pair<int, std::string>& b) {
-        if (a.first != b.first) return a.first < b.first;
-        return a.second < b.second;
+    std::stable_sort(root_packs.begin(), root_packs.end(), [](const RootPack& a, const RootPack& b) {
+        if (a.prio != b.prio) return a.prio < b.prio;
+        return a.low < b.low;
     });
-    for (const auto& rp : root_packs) mount(rp.second);
+    for (const auto& rp : root_packs) mount(rp.actual);
     // 兼容旧布局：语音/附加资源包常放在子目录（如 sys/voice01.xp3 ... sys/voice07.xp3）
     for (int i = 1; i <= 20; ++i) {
         char buf[64];
@@ -424,6 +425,23 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
         mount(buf);
     }
     for (const char* sub : {"sys/se.xp3", "sys/bgm.xp3", "sys/patch.xp3", "sys/patch2.xp3", "sys/data.xp3"}) mount(sub);
+    // 部分重打包把补丁放在一级子目录（如 升级补丁/patch.xp3、patch/chs.xp3）：只挂载 patch*/chs* 的 .xp3，按高优先级追加。
+    for (const auto& de : root_entries) {
+        if (!de.is_dir) continue;
+        std::vector<DirEntry> subs;
+        if (!list_dir_utf8(src.root + "/" + de.name, subs)) continue;
+        std::vector<std::string> subpacks;
+        for (const auto& se : subs) {
+            if (se.is_dir) continue;
+            std::string low = lower_copy(se.name);
+            if (low.size() <= 4 || low.substr(low.size() - 4) != ".xp3") continue;
+            if (low.rfind("patch", 0) == 0 || low.rfind("chs", 0) == 0) subpacks.push_back(se.name);
+        }
+        std::sort(subpacks.begin(), subpacks.end(), [](const std::string& a, const std::string& b) {
+            return lower_copy(a) < lower_copy(b);
+        });
+        for (const auto& sp : subpacks) mount(de.name + "/" + sp);
+    }
     uint64_t loose_size = 0;
     if (packs_.empty() && !file_size_utf8(src.root + "/startup.tjs", loose_size)) {
         err_ = "未找到可用的 XP3 资源包（data.xp3 等）";

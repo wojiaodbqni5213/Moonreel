@@ -354,6 +354,13 @@ final class LibraryModel: ObservableObject {
                 try? FileManager.default.removeItem(atPath: libraryRoot + "/" + n)
             }
         }
+        // 清理上次会话遗留的稳定导入副本（tmp/VGStable-*；系统也可能已回收）
+        let tmpDir = FileManager.default.temporaryDirectory
+        if let items = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+            for item in items where item.lastPathComponent.hasPrefix("VGStable-") {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
         reload()
     }
 
@@ -470,8 +477,33 @@ final class LibraryModel: ObservableObject {
         let root = libraryRoot
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
+            // 文档选择器 asCopy 返回的副本位于 tmp/com.moonreel.app-Inbox/，可能被系统回收（例如等待输入密码较久后重试）。
+            // 进入后台导入的第一步就是把它复制到本 App 的稳定临时目录，后续重试/分层解压只使用稳定副本。
+            var workURLs = urls
+            let needsStable = urls.contains { $0.path.contains("/tmp/") || $0.path.contains("-Inbox/") }
+            if needsStable {
+                do {
+                    let stableDir = fm.temporaryDirectory.appendingPathComponent("VGStable-\(UUID().uuidString)", isDirectory: true)
+                    try fm.createDirectory(at: stableDir, withIntermediateDirectories: true)
+                    var stabilized: [URL] = []
+                    for u in urls {
+                        let dst = stableDir.appendingPathComponent(u.lastPathComponent)
+                        try fm.copyItem(at: u, to: dst)
+                        stabilized.append(dst)
+                    }
+                    workURLs = stabilized
+                    let mainStable = (LibraryModel.volumeMain(workURLs) ?? workURLs[0]).path
+                    VGLog.write("import: stable copies=\(workURLs.count) dir=\(stableDir.lastPathComponent) names=\(workURLs.prefix(6).map { $0.lastPathComponent }.joined(separator: ","))")
+                    DispatchQueue.main.async {
+                        self.lastArchiveURLs = workURLs
+                        self.lastArchive = mainStable
+                    }
+                } catch {
+                    VGLog.write("import: stable copy fail reason=\(ChineseError.map(error))")
+                }
+            }
             do {
-                if try LayeredImport.run(urls, root: URL(fileURLWithPath: root), passwords: credentials, progress: { message in
+                if try LayeredImport.run(workURLs, root: URL(fileURLWithPath: root), passwords: credentials, progress: { message in
                     DispatchQueue.main.async { self.importProgress = message }
                 }) {
                     DispatchQueue.main.async {
@@ -486,7 +518,7 @@ final class LibraryModel: ObservableObject {
                     self.importing = false
                     self.passwordDepth = depth
                     self.passwordError = credentials.isEmpty ? "第 \(depth) 层需要密码" : "第 \(depth) 层密码不符或文件损坏"
-                    self.needPassword = urls[0].path
+                    self.needPassword = workURLs[0].path
                 }
                 return
             } catch {
@@ -500,8 +532,8 @@ final class LibraryModel: ObservableObject {
             let tmpDir = fm.temporaryDirectory.appendingPathComponent("VGImport-\(UUID().uuidString)")
             try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
             var localURLs: [URL] = []
-            VGLog.write("import: legacy prep count=\(urls.count) names=\(urls.prefix(6).map { $0.lastPathComponent }.joined(separator: ","))")
-            for u in urls {
+            VGLog.write("import: legacy prep count=\(workURLs.count) names=\(workURLs.prefix(6).map { $0.lastPathComponent }.joined(separator: ","))")
+            for u in workURLs {
                 // 文档选择器以 asCopy=true 返回的 URL 已在 App 沙盒（tmp/Documents）内：直接使用，不再二次拷贝
                 if ImportAccess.isSandboxLocal(u) {
                     localURLs.append(u)
@@ -523,7 +555,7 @@ final class LibraryModel: ObservableObject {
                 if scoped { u.stopAccessingSecurityScopedResource() }
             }
             // 只选了一个分卷 part 时，尝试把同目录下的其它 part 也拷进来（能读到该目录时才有效）
-            if localURLs.count == 1, let only = urls.first {
+            if localURLs.count == 1, let only = workURLs.first {
                 let name = only.lastPathComponent.lowercased()
                 if let r = name.range(of: "part[0-9]+", options: .regularExpression) {
                     let prefix = String(name[..<r.lowerBound])
@@ -569,7 +601,7 @@ final class LibraryModel: ObservableObject {
                     }
                 case .needPassword, .badPassword:
                     // 弹出密码框（记住上次的压缩包列表，用户输入后重试）
-                    self.needPassword = urls.first?.path ?? archivePath
+                    self.needPassword = workURLs.first?.path ?? archivePath
                     self.passwordError = (st == .badPassword) ? "密码不正确，请重试" : nil
                 default:
                     let raw = (err as String?) ?? ""
@@ -1732,7 +1764,7 @@ struct LibraryView: View {
                                  })
         }
         .sheet(isPresented: $showFolderPicker) {
-            ImportDocumentPicker(contentTypes: [.folder], allowsMultipleSelection: false, asCopy: true,
+            ImportDocumentPicker(contentTypes: [.folder], allowsMultipleSelection: false, asCopy: false,
                                  onPick: { urls in
                                      showFolderPicker = false
                                      guard let first = urls.first else { return }
