@@ -366,7 +366,7 @@ struct VGPresentRate: Equatable {
     }
 
     func differs(from range: CAFrameRateRange) -> Bool {
-        abs(range.minimum - minimum) > 0.05 || abs(range.maximum - maximum) > 0.05 || abs(range.preferred - preferred) > 0.05
+        abs(range.minimum - minimum) > 0.05 || abs(range.maximum - maximum) > 0.05 || abs((range.preferred ?? preferred) - preferred) > 0.05
     }
 }
 

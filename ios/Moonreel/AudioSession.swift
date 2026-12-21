@@ -39,12 +39,17 @@ enum VGAudioSessionSupport {
             ok = false
             message += " 类别设置失败：" + String(describing: error)
         }
-        // setPreferredSampleRate / setPreferredIOBufferDuration 返回 Bool（系统是否接受请求）
-        if !session.setPreferredSampleRate(preferredSampleRate) {
-            message += " 首选采样率未接受"
+        // setPreferredSampleRate / setPreferredIOBufferDuration 在 Swift 中为 throws、返回 Void
+        // （实际是否接受以系统 session 的 sampleRate / ioBufferDuration 为准）
+        do {
+            try session.setPreferredSampleRate(preferredSampleRate)
+        } catch {
+            message += " 首选采样率未接受：" + String(describing: error)
         }
-        if !session.setPreferredIOBufferDuration(preferredIOBufferDuration) {
-            message += " 首选IO缓冲未接受"
+        do {
+            try session.setPreferredIOBufferDuration(preferredIOBufferDuration)
+        } catch {
+            message += " 首选IO缓冲未接受：" + String(describing: error)
         }
         do {
             try session.setActive(true)
