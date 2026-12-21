@@ -141,6 +141,10 @@ void print_stats(const vgemu::BgiEngine& engine, const char* tag) {
                 tag, s.chapters_completed, s.chapters_total, s.current_chapter.c_str(), s.saves_written, s.saves_loaded,
                 s.save_slots_found, s.otf_fonts_loaded, s.font_face.c_str(), s.glyphs_rasterized, s.halfwidth_chars,
                 s.kinsoku_moves, s.bp_selectors_abi, s.bp_selector_calls);
+    std::printf("%s_CFG present=%d enc=[%s] enc_src=%s decode_override=%d decode_fallback=%d font_src=%s font=[%s] font_applied=%d external_raster=%d\n",
+                tag, s.cfg_present ? 1 : 0, s.cfg_encoding.c_str(), s.cfg_encoding_source.c_str(), s.cfg_decode_override,
+                s.cfg_decode_fallback, s.cfg_font_source.c_str(), s.cfg_font_path.c_str(), s.cfg_font_applied ? 1 : 0,
+                s.external_raster ? 1 : 0);
 }
 void print_zone(const char* tag, const vgemu::BgiHotZone* z) {
     if (!z) { std::printf("%s MISSING\n", tag); return; }
@@ -180,8 +184,10 @@ int main(int argc, char** argv) {
     std::string dump_prefix, lang, demo_dir, demo_script, save_dir;
     int demo_count = 0;
     bool save_test = false, demo_all = false, disk_write = false, disk_load = false, no_auto_next = false, no_shots = false;
+    bool disk3_write = false, disk3_load = false;
     std::vector<std::string> inspect;
     std::vector<std::pair<std::string, std::string>> dump_images;
+    std::vector<std::pair<std::string, std::string>> extracts;
     std::vector<std::pair<std::string, std::pair<int, bool>>> bp_inspects;  // name -> (budget, exec)
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) max_frames = std::max(1, std::atoi(argv[++i]));
@@ -192,6 +198,10 @@ int main(int argc, char** argv) {
             const std::string image_name = arg_utf8(argv[++i]);
             const std::string image_path = arg_utf8(argv[++i]);
             dump_images.emplace_back(image_name, image_path);
+        } else if (std::strcmp(argv[i], "--extract") == 0 && i + 2 < argc) {
+            const std::string res_name = arg_utf8(argv[++i]);
+            const std::string res_path = arg_utf8(argv[++i]);
+            extracts.emplace_back(res_name, res_path);
         } else if (std::strcmp(argv[i], "--demo-dir") == 0 && i + 1 < argc) demo_dir = arg_utf8(argv[++i]);
         else if (std::strcmp(argv[i], "--demo-count") == 0 && i + 1 < argc) demo_count = std::max(1, std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--script") == 0 && i + 1 < argc) demo_script = arg_utf8(argv[++i]);
@@ -200,6 +210,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--save-dir") == 0 && i + 1 < argc) save_dir = arg_utf8(argv[++i]);
         else if (std::strcmp(argv[i], "--disk-write") == 0) disk_write = true;
         else if (std::strcmp(argv[i], "--disk-load") == 0) disk_load = true;
+        else if (std::strcmp(argv[i], "--disk3-write") == 0) disk3_write = true;
+        else if (std::strcmp(argv[i], "--disk3-load") == 0) disk3_load = true;
         else if (std::strcmp(argv[i], "--no-auto-next") == 0) no_auto_next = true;
         else if (std::strcmp(argv[i], "--no-shots") == 0) no_shots = true;
         else if (std::strcmp(argv[i], "--bp-inspect") == 0 && i + 1 < argc) {
@@ -224,11 +236,16 @@ int main(int argc, char** argv) {
     if (no_auto_next) engine.set_auto_chapters(false);
     for (const auto& item : bp_inspects) {
         const vgemu::BgiBpResult r = engine.bp_inspect(item.first, item.second.first, item.second.second);
-        std::printf("BP_INSPECT script=%s ok=%d bytes=%d header=%d code_end=%d instructions=%d natives=%d selector_known=%d executed=%d unsupported=%d stopped_unsupported=%d stopped_budget=%d error=[%s]\n",
+        std::printf("BP_INSPECT script=%s ok=%d bytes=%d header=%d code_end=%d instructions=%d natives=%d selector_known=%d executed=%d unsupported=%d stopped_unsupported=%d stopped_budget=%d clean_ret=%d yielded=%d loops=%d threads=%d calls=%d rets=%d yields_seen=%d modules=%d modules_called=%d sentences=%d namespaces=%d messages=%d utf8_mode=%d error=[%s]\n",
                     item.first.c_str(), r.ok ? 1 : 0, r.bytes, r.header_size, r.code_end, r.instructions, r.natives, r.selector_known,
-                    r.executed, r.unsupported, r.stopped_on_unsupported ? 1 : 0, r.stopped_on_budget ? 1 : 0, r.error.c_str());
+                    r.executed, r.unsupported, r.stopped_on_unsupported ? 1 : 0, r.stopped_on_budget ? 1 : 0,
+                    r.halted_clean ? 1 : 0, r.yielded ? 1 : 0, r.loops_detected, r.threads_started,
+                    r.code_calls, r.code_rets, r.yields_seen, r.modules_loaded, r.modules_called, r.sentences_registered,
+                    r.namespaces_registered, r.messages_seen, r.native_utf8_mode, r.error.c_str());
         if (!r.selector_hits.empty()) std::printf("BP_SELECTOR_HITS script=%s hits=%s\n", item.first.c_str(), r.selector_hits.c_str());
         if (!r.trace.empty()) std::printf("BP_TRACE_BEGIN\n%sBP_TRACE_END\n", r.trace.c_str());
+        if (!r.tail.empty()) std::printf("BP_TAIL script=%s tail=%s\n", item.first.c_str(), r.tail.c_str());
+        if (!r.observations.empty()) std::printf("BP_OBSERVATIONS_BEGIN script=%s\n%sBP_OBSERVATIONS_END\n", item.first.c_str(), r.observations.c_str());
     }
     for (const auto& name : inspect) {
         std::vector<uint8_t> raw; vgemu::OverlayReadProvenance origin;
@@ -256,6 +273,66 @@ int main(int argc, char** argv) {
         const bool ok = save_rgba_png(item.second, image.width, image.height, image.rgba.data());
         std::printf("DUMP_IMAGE %s status=%s path=%s size=%dx%d bpp=%d\n", item.first.c_str(), ok ? "OK" : "WRITE_FAIL",
                     item.second.c_str(), image.width, image.height, image.bpp);
+    }
+    for (const auto& item : extracts) {
+        std::vector<uint8_t> raw; vgemu::OverlayReadProvenance origin;
+        if (!engine.read_resource(item.first, raw, &origin)) { std::printf("EXTRACT %s status=MISS\n", item.first.c_str()); continue; }
+        const bool ok = vgemu::write_file_utf8(item.second, raw.data(), raw.size());
+        std::printf("EXTRACT %s status=%s bytes=%zu layer=%s path=%s\n", item.first.c_str(), ok ? "OK" : "WRITE_FAIL", raw.size(), origin.layer.c_str(), item.second.c_str());
+    }
+    if (disk3_write || disk3_load) {
+        // Round 7: 3-slot disk save round trip (slot 0/1/2 saved at messages
+        // idx 2/3/4 in one process, loaded back in a fresh process).
+        vgemu::Frame frame; vgemu::AudioChunk audio;
+        if (disk3_write) {
+            const std::string script = demo_script.empty() ? "riptrip_01" : demo_script;
+            if (!engine.start_story(script)) { std::printf("DISK3_WRITE start_story FAIL\n"); return 1; }
+            engine.step(frame, audio);
+            bool all_ok = true;
+            for (int s = 0; s < 3; ++s) {
+                int guard = 0;
+                while (engine.in_story() && guard++ < 2000) {
+                    if (!engine.message_log().empty() && engine.message_log().back().index >= 2 + s) break;
+                    engine.input(0, true); engine.input(0, false); engine.step(frame, audio);
+                }
+                if (engine.message_log().empty()) { all_ok = false; break; }
+                const int idx = engine.message_log().back().index;
+                const bool saved = engine.save_to_slot(s);
+                std::printf("DISK3_WRITE slot=%d saved=%d idx=%d speaker=[%s] text=[%s]\n", s, saved ? 1 : 0, idx,
+                            engine.current_speaker().c_str(), engine.current_message().c_str());
+                all_ok = all_ok && saved;
+            }
+            for (const auto& sl : engine.save_slots())
+                std::printf("DISK3_SLOT slot=%d exists=%d script=%s idx=%d layers=%d bytes=%llu path=%s\n", sl.slot,
+                            sl.exists ? 1 : 0, sl.script.c_str(), sl.message_index, sl.layers,
+                            (unsigned long long)sl.bytes, sl.path.c_str());
+            print_stats(engine, "DISK3_WRITE_STATS");
+            return all_ok ? 0 : 1;
+        } else {
+            bool all_ok = true;
+            for (const auto& sl : engine.save_slots())
+                std::printf("DISK3_PROBE slot=%d exists=%d script=%s idx=%d bytes=%llu path=%s\n", sl.slot,
+                            sl.exists ? 1 : 0, sl.script.c_str(), sl.message_index, (unsigned long long)sl.bytes, sl.path.c_str());
+            for (int s = 0; s < 3; ++s) {
+                const bool ok = engine.load_from_slot(s);
+                const bool stepped = engine.step(frame, audio);
+                const int idx = engine.message_log().empty() ? -1 : engine.message_log().back().index;
+                const std::string text = engine.current_message();
+                const std::string spk = engine.current_speaker();
+                bool next_ok = false; int next_idx = -1;
+                if (ok && engine.in_story()) {
+                    engine.input(0, true); engine.input(0, false); engine.step(frame, audio);
+                    next_idx = engine.message_log().empty() ? -1 : engine.message_log().back().index;
+                    next_ok = next_idx == idx + 1;
+                }
+                std::printf("DISK3_LOAD slot=%d ok=%d stepped=%d in_story=%d idx=%d next_ok=%d next_idx=%d speaker=[%s] text=[%s]\n",
+                            s, ok ? 1 : 0, stepped ? 1 : 0, engine.in_story() ? 1 : 0, idx, next_ok ? 1 : 0, next_idx,
+                            spk.c_str(), text.c_str());
+                all_ok = all_ok && ok && next_ok;
+            }
+            print_stats(engine, "DISK3_LOAD_STATS");
+            return all_ok ? 0 : 1;
+        }
     }
     if (disk_write || disk_load) {
         vgemu::Frame frame; vgemu::AudioChunk audio;

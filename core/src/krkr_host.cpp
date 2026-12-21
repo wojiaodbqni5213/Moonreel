@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/zip.h"  // is_valid_utf8
 #include "vgemu/jpeg.h"
 #include "vgemu/png.h"
 #include "vgemu/webp.h"
@@ -74,6 +75,12 @@ std::string prop_str(const std::shared_ptr<Object>& o, const char* name, const s
     auto it = o->props.find(name);
     if (it == o->props.end()) return def;
     return it->second.value.asString();
+}
+
+Value prop_val(const std::shared_ptr<Object>& o, const char* name) {
+    if (!o) return Value::void_();
+    auto it = o->props.find(name);
+    return it != o->props.end() ? it->second.value : Value::void_();
 }
 
 void set_prop(Object* o, const char* name, Value v) {
@@ -654,31 +661,6 @@ std::string krkr_rewrite_array_calls(const std::string& line) {
     return out;
 }
 
-// TJS2 `x \= y`（整数除法复合赋值）改写：`x = __vg_idiv(x, y)`（仅简单标识符左侧；Parser 暂不识别 \= token）。
-std::string krkr_rewrite_intdiv_assign(const std::string& line) {
-    size_t p = line.find("\\=");
-    if (p == std::string::npos) return line;
-    // 找左侧标识符
-    size_t le = p;
-    while (le > 0 && (line[le - 1] == ' ' || line[le - 1] == '\t')) --le;
-    size_t lb = le;
-    while (lb > 0 && (std::isalnum((unsigned char)line[lb - 1]) || line[lb - 1] == '_' || line[lb - 1] == '$')) --lb;
-    if (lb == le) return line;
-    if (lb > 0 && (line[lb - 1] == '.' || line[lb - 1] == '$')) return line;  // 成员/复杂左值不改写
-    std::string lhs = line.substr(lb, le - lb);
-    if (std::isdigit((unsigned char)lhs[0])) return line;
-    size_t end = p + 2;
-    while (end < line.size() && line[end] != ';' && line[end] != '\r' && line[end] != '\n') {
-        if (line[end] == '/' && end + 1 < line.size() && line[end + 1] == '/') break;
-        ++end;
-    }
-    std::string rhs = line.substr(p + 2, end - (p + 2));
-    while (!rhs.empty() && (rhs.front() == ' ' || rhs.front() == '\t')) rhs.erase(rhs.begin());
-    while (!rhs.empty() && (rhs.back() == ' ' || rhs.back() == '\t')) rhs.pop_back();
-    if (rhs.empty()) return line;
-    return line.substr(0, lb) + lhs + " = __vg_idiv(" + lhs + ", " + rhs + ")" + line.substr(end);
-}
-
 // TJS2 嵌套类 `class X extends Layer{}` 写在父类体内的 `extends Layer` 需显式走 global：
 // 父类上下文里 `Layer` 会先解析到继承链上同名构造器函数而不是类对象（原生类 Layer/Sprite）。
 std::string krkr_rewrite_extends(const std::string& line) {
@@ -831,7 +813,8 @@ std::string krkr_preprocess_tjs(const std::string& src, std::map<std::string, do
                     out += "LoadScript(\"SystemWindow.tjs\");\n";
                 if (line.find("LoadScript(\"SystemWindow.tjs\")") != std::string::npos) skip_line = true;
                 if (!skip_line) {
-                    std::string ol = krkr_rewrite_extends(krkr_rewrite_amp_lvalue(krkr_rewrite_intdiv_assign(krkr_rewrite_array_calls(line))));
+                    // `\=` 已由 tjs2 词法/语法/求值原生支持（含 `x \= 2 if (cond);` 后缀 if），不再做文本改写。
+                    std::string ol = krkr_rewrite_extends(krkr_rewrite_amp_lvalue(krkr_rewrite_array_calls(line)));
                     // Godlike 启动选项小窗（BootSetup.tjs，需交互）在无头验证时跳过，直接显示主窗口并执行 begin.tjs。
                     size_t bp = ol.find("if(CONFIG.bootSettingWindow)");
                     if (bp != std::string::npos) ol.replace(bp, std::strlen("if(CONFIG.bootSettingWindow)"), "if(false)");
@@ -1320,6 +1303,138 @@ void KrkrHost::fire_event(const std::shared_ptr<Object>& obj, const std::string&
 
 // ============================================================ 原生类注册
 
+namespace {
+
+// Scripts.clone：Array/Dictionary 递归深拷贝（其它对象/函数保持引用）
+Value krkr_deep_clone(Vm& v, const Value& src, int depth = 0) {
+    if (depth > 64 || !src.isObj() || !src.o) return src;
+    auto& so = src.o;
+    if (so->type_tag == "Array") {
+        auto a = v.make_array();
+        a->arr.reserve(so->arr.size());
+        for (auto& el : so->arr) a->arr.push_back(krkr_deep_clone(v, el, depth + 1));
+        return Value::object(a);
+    }
+    if (so->type_tag == "Dictionary") {
+        auto d = v.make_dict();
+        for (auto& k : so->dict_order) {
+            auto it = so->dict.find(k);
+            if (d->dict.find(k) == d->dict.end()) d->dict_order.push_back(k);
+            d->dict[k] = it != so->dict.end() ? krkr_deep_clone(v, it->second, depth + 1) : Value::void_();
+        }
+        for (auto& kv : so->dict) {
+            if (std::find(d->dict_order.begin(), d->dict_order.end(), kv.first) != d->dict_order.end()) continue;
+            d->dict_order.push_back(kv.first);
+            d->dict[kv.first] = krkr_deep_clone(v, kv.second, depth + 1);
+        }
+        return Value::object(d);
+    }
+    return src;
+}
+
+// Scripts.equalStruct：Array 逐元素 / Dictionary 按键值（顺序无关）的结构相等
+bool krkr_equal_struct(const Value& a, const Value& b, int depth = 0) {
+    if (depth > 64) return true;
+    if (a.t != b.t) {
+        if (a.isNum() && b.isNum()) return a.asReal() == b.asReal();
+        if ((a.t == tjs2::VT::String || a.t == tjs2::VT::Octet) && (b.t == tjs2::VT::String || b.t == tjs2::VT::Octet)) return a.asString() == b.asString();
+        return false;
+    }
+    switch (a.t) {
+        case tjs2::VT::Void: return true;
+        case tjs2::VT::Int: return a.i == b.i;
+        case tjs2::VT::Real: return a.r == b.r;
+        case tjs2::VT::String: case tjs2::VT::Octet: return a.s == b.s;
+        case tjs2::VT::Object: break;
+    }
+    if (!a.o || !b.o) return a.o == b.o;
+    if (a.o.get() == b.o.get()) return true;
+    auto& ao = a.o;
+    auto& bo = b.o;
+    if (ao->type_tag == "Array" && bo->type_tag == "Array") {
+        if (ao->arr.size() != bo->arr.size()) return false;
+        for (size_t i = 0; i < ao->arr.size(); ++i)
+            if (!krkr_equal_struct(ao->arr[i], bo->arr[i], depth + 1)) return false;
+        return true;
+    }
+    if (ao->type_tag == "Dictionary" && bo->type_tag == "Dictionary") {
+        if (ao->dict.size() != bo->dict.size()) return false;
+        for (auto& kv : ao->dict) {
+            auto it = bo->dict.find(kv.first);
+            if (it == bo->dict.end()) return false;
+            if (!krkr_equal_struct(kv.second, it->second, depth + 1)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// 收集 container 的键（Array: 整数下标；Dictionary: 插入顺序键；其它对象: 成员名）
+void krkr_collect_keys(const Value& container, std::vector<Value>& keys) {
+    if (!container.isObj() || !container.o) return;
+    auto& o = container.o;
+    if (o->type_tag == "Array") {
+        for (size_t i = 0; i < o->arr.size(); ++i) keys.push_back(Value::integer((int64_t)i));
+    } else if (o->type_tag == "Dictionary") {
+        for (auto& k : o->dict_order) keys.push_back(Value::str(k));
+        for (auto& kv : o->dict)
+            if (std::find(o->dict_order.begin(), o->dict_order.end(), kv.first) == o->dict_order.end())
+                keys.push_back(Value::str(kv.first));
+    } else {
+        auto has_key = [&keys](const std::string& nm) {
+            for (auto& k : keys)
+                if (k.t == tjs2::VT::String && k.s == nm) return true;
+            return false;
+        };
+        for (auto& kv : o->props) keys.push_back(Value::str(kv.first));
+        if (o->cls && o->cls->class_obj) {
+            std::function<void(const std::shared_ptr<Object>&)> walk = [&](const std::shared_ptr<Object>& c) {
+                if (!c) return;
+                for (auto& kv : c->props)
+                    if (!has_key(kv.first)) keys.push_back(Value::str(kv.first));
+                if (c->cls)
+                    for (auto& b : c->cls->bases) walk(b);
+            };
+            walk(o->cls->class_obj);
+        }
+    }
+}
+
+Value krkr_keys_value(Vm& v, const Value& container) {
+    auto arr = v.make_array();
+    krkr_collect_keys(container, arr->arr);
+    return Value::object(arr);
+}
+
+// 旧 KAG EX 的 csvParser.dll 语义复刻（自有实现）：逗号/制表符 CSV 行解析与逐行回调。
+std::vector<std::string> krkr_csv_split_line(const std::string& line, char sep) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool inq = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+        if (inq) {
+            if (c == '"') {
+                if (i + 1 < line.size() && line[i + 1] == '"') { cur.push_back('"'); ++i; }
+                else inq = false;
+            } else {
+                cur.push_back(c);
+            }
+        } else if (c == '"' && cur.empty()) {
+            inq = true;
+        } else if (c == sep) {
+            out.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    out.push_back(cur);
+    return out;
+}
+
+}  // namespace
+
 void KrkrHost::register_natives() {
     // TJS2 标准 Math.RandomGenerator（Utility.tjs: var RANDOM = new Math.RandomGenerator(); randomize/random32）
     {
@@ -1679,6 +1794,45 @@ void KrkrHost::register_natives() {
         set_prop(d.get(), "deviceName", S("DISPLAY1"));
         return Value::object(d);
     });
+    // 旧 KAG EX（krkr2）脚本常见的附加 System API：无头/沙箱环境下给出安全默认值
+    vm_.define_native_method(sys_obj, "readRegValue", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::str("");  // 注册表项不存在
+    });
+    vm_.define_native_method(sys_obj, "writeRegValue", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::integer(0);
+    });
+    vm_.define_native_method(sys_obj, "expandEnvString", [](Vm&, const Value&, std::vector<Value>& a) {
+        return a.empty() ? Value::str("") : Value::str(a[0].asString());
+    });
+    vm_.define_native_method(sys_obj, "flush", [](Vm&, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(sys_obj, "breathe", [](Vm&, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(sys_obj, "getCursorPos", [](Vm& v, const Value&, std::vector<Value>&) {
+        auto d = v.make_dict();
+        set_prop(d.get(), "x", I(host_of(v)->mouse_x_));
+        set_prop(d.get(), "y", I(host_of(v)->mouse_y_));
+        return Value::object(d);
+    });
+    vm_.define_native_method(sys_obj, "getSystemMetrics", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::integer(0);
+    });
+    vm_.define_native_method(sys_obj, "addFont", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::integer(1);
+    });
+    vm_.define_native_method(sys_obj, "waitForAppLock", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::integer(1);
+    });
+    vm_.define_native_method(sys_obj, "confirm", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::integer(0);
+    });
+    vm_.define_native_method(sys_obj, "commandExecute", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::integer(0);
+    });
+    vm_.define_native_method(sys_obj, "touchImages", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::void_();
+    });
+    vm_.define_native_method(sys_obj, "setIconicPreview", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::void_();
+    });
     set_prop(sys_obj.get(), "exePath", S(root_ + "/"));
     set_prop(sys_obj.get(), "exeName", S("krkr.exe"));
     set_prop(sys_obj.get(), "title", S("VGEmu KiriKiri"));
@@ -1752,6 +1906,53 @@ void KrkrHost::register_natives() {
     });
     vm_.define_native_method(st_obj, "selectFile", [](Vm& v, const Value&, std::vector<Value>&) { return Value::str(""); });
     vm_.define_native_method(st_obj, "searchCD", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    // 旧 KAG EX（krkr2 / fstat.dll 系）常用 Storages 附加 API
+    vm_.define_native_method(st_obj, "extractStorageExt", [](Vm&, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::str("");
+        std::string n = norm_slashes(a[0].asString());
+        size_t dot = n.find_last_of('.');
+        size_t sl = n.find_last_of('/');
+        if (dot == std::string::npos || (sl != std::string::npos && dot < sl)) return Value::str("");
+        return Value::str(n.substr(dot));  // 含点：".ks"
+    });
+    vm_.define_native_method(st_obj, "getStorageName", [](Vm&, const Value&, std::vector<Value>& a) {
+        return a.empty() ? Value::str("") : Value::str(norm_slashes(a[0].asString()));
+    });
+    vm_.define_native_method(st_obj, "getFullPath", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::str("");
+        std::string n = norm_slashes(a[0].asString());
+        if (n.find(':') != std::string::npos || (!n.empty() && n[0] == '/')) return Value::str(n);
+        std::string root = norm_slashes(host_of(v)->root_);
+        if (!root.empty() && root.back() != '/') root += '/';
+        return Value::str(root + n);
+    });
+    vm_.define_native_method(st_obj, "isExistentDirectory", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        std::vector<DirEntry> ents;
+        return Value::integer(list_dir_utf8(a[0].asString(), ents) ? 1 : 0);
+    });
+    vm_.define_native_method(st_obj, "dirlist", [](Vm& v, const Value&, std::vector<Value>& a) {
+        auto arr = v.make_array();
+        if (a.empty()) return Value::object(arr);
+        std::vector<DirEntry> ents;
+        if (list_dir_utf8(a[0].asString(), ents)) {
+            for (auto& de : ents) arr->arr.push_back(Value::str(de.name));
+        }
+        return Value::object(arr);
+    });
+    vm_.define_native_method(st_obj, "getTime", [](Vm&, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(st_obj, "getLastModifiedFileTime", [](Vm&, const Value&, std::vector<Value>&) { return Value::integer(0); });
+    vm_.define_native_method(st_obj, "diffOrigIsExistentStorage", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::integer(0);
+        return Value::integer(host_of(v)->storage_exists(a[0].asString()) ? 1 : 0);
+    });
+    vm_.define_native_method(st_obj, "clearStorageCaches", [](Vm&, const Value&, std::vector<Value>&) { return Value::void_(); });
+    vm_.define_native_method(st_obj, "createDirectory", [](Vm&, const Value&, std::vector<Value>&) { return Value::integer(1); });
+    vm_.define_native_method(st_obj, "copyFile", [](Vm&, const Value&, std::vector<Value>&) { return Value::integer(1); });
+    vm_.define_native_method(st_obj, "moveFile", [](Vm&, const Value&, std::vector<Value>&) { return Value::integer(1); });
+    vm_.define_native_method(st_obj, "deleteFile", [](Vm&, const Value&, std::vector<Value>&) { return Value::integer(1); });
+    vm_.define_native_method(st_obj, "truncateFile", [](Vm&, const Value&, std::vector<Value>&) { return Value::integer(1); });
+    vm_.define_native_method(st_obj, "selectDirectory", [](Vm&, const Value&, std::vector<Value>&) { return Value::str(""); });
     vm_.set_global("Storages", Value::object(st_obj));
 
     // ---------------- Scripts ----------------
@@ -1821,7 +2022,135 @@ void KrkrHost::register_natives() {
         return ret;
     });
     vm_.define_native_method(scr_obj, "dump", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    // Scripts.foreach(container, callback, *extra)：回调 (key, value, container, *extra)
+    vm_.define_native_method(scr_obj, "foreach", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.size() < 2 || !a[0].isObj() || !a[0].o) return Value::void_();
+        Value fn = a[1];
+        if (!(fn.isObj() && (fn.o->func || fn.o->native))) return Value::void_();
+        std::vector<Value> keys;
+        krkr_collect_keys(a[0], keys);
+        auto& o = a[0].o;
+        bool is_arr = o->type_tag == "Array";
+        bool is_dict = o->type_tag == "Dictionary";
+        for (auto& k : keys) {
+            Value val;
+            if (is_arr) {
+                int64_t idx = k.asInt();
+                val = (idx >= 0 && (size_t)idx < o->arr.size()) ? o->arr[(size_t)idx] : Value::void_();
+            } else if (is_dict) {
+                auto it = o->dict.find(k.asString());
+                val = it != o->dict.end() ? it->second : Value::void_();
+            } else {
+                Value pv = v.get_property(a[0], k.asString());
+                val = pv;
+            }
+            std::vector<Value> args;
+            args.push_back(k);
+            args.push_back(val);
+            args.push_back(a[0]);
+            for (size_t i = 2; i < a.size(); ++i) args.push_back(a[i]);
+            if (fn.o->func) v.call(fn.o->func, Value::object(v.global), std::move(args));
+            else fn.o->native(v, Value::object(v.global), args);
+        }
+        return Value::void_();
+    });
+    vm_.define_native_method(scr_obj, "getObjectKeys", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::object(v.make_array());
+        return krkr_keys_value(v, a[0]);
+    });
+    vm_.define_native_method(scr_obj, "getObjectCount", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty() || !a[0].isObj() || !a[0].o) return Value::integer(0);
+        auto& o = a[0].o;
+        if (o->type_tag == "Array") return Value::integer((int64_t)o->arr.size());
+        if (o->type_tag == "Dictionary") return Value::integer((int64_t)o->dict.size());
+        std::vector<Value> keys;
+        krkr_collect_keys(a[0], keys);
+        return Value::integer((int64_t)keys.size());
+    });
+    vm_.define_native_method(scr_obj, "clone", [](Vm& v, const Value&, std::vector<Value>& a) {
+        if (a.empty()) return Value::void_();
+        return krkr_deep_clone(v, a[0]);
+    });
+    vm_.define_native_method(scr_obj, "equalStruct", [](Vm&, const Value&, std::vector<Value>& a) {
+        if (a.size() < 2) return Value::integer(0);
+        return Value::integer(krkr_equal_struct(a[0], a[1]) ? 1 : 0);
+    });
+    vm_.define_native_method(scr_obj, "getObjectContext", [](Vm& v, const Value&, std::vector<Value>& a) {
+        (void)v;
+        if (a.empty() || !a[0].isObj() || !a[0].o->func) return Value::void_();
+        auto b = a[0].o->func->bound_this;
+        return b ? Value::object(b) : Value::void_();
+    });
+    vm_.define_native_method(scr_obj, "getClassNames", [](Vm& v, const Value&, std::vector<Value>& a) {
+        auto arr = v.make_array();
+        if (a.empty() || !a[0].isObj() || !a[0].o) return Value::object(arr);
+        auto& o = a[0].o;
+        if (o->cls && o->cls->class_obj) {
+            std::function<void(const std::shared_ptr<Object>&)> walk = [&](const std::shared_ptr<Object>& c) {
+                if (!c) return;
+                std::string nm = !c->cls_name.empty() ? c->cls_name : (c->cls ? c->cls->name : "");
+                if (!nm.empty()) {
+                    bool dup = false;
+                    for (auto& e : arr->arr) if (e.asString() == nm) { dup = true; break; }
+                    if (!dup) arr->arr.push_back(Value::str(nm));
+                }
+                if (c->cls)
+                    for (auto& b : c->cls->bases) walk(b);
+            };
+            walk(o->cls->class_obj);
+        } else {
+            if (!o->cls_name.empty()) arr->arr.push_back(Value::str(o->cls_name));
+            if (!o->type_tag.empty() && o->type_tag != o->cls_name) arr->arr.push_back(Value::str(o->type_tag));
+        }
+        return Value::object(arr);
+    });
+    vm_.define_native_method(scr_obj, "getTraceString", [](Vm& v, const Value&, std::vector<Value>&) {
+        return Value::str(v.stack_trace());
+    });
+    vm_.define_native_method(scr_obj, "setEvalErrorLog", [](Vm&, const Value&, std::vector<Value>&) {
+        return Value::integer(0);
+    });
+    vm_.define_native_method(scr_obj, "setCallMissing", [](Vm& v, const Value&, std::vector<Value>& a) {
+        (void)v;
+        (void)a;
+        return Value::void_();
+    });
     vm_.set_global("Scripts", Value::object(scr_obj));
+
+    // Dictionary/Array 实例方法形式的 Scripts 辅助（KAG EX 的 `infolist.getObjectKeys()` 等）
+    if (Value dict_cls = vm_.get_property(Value::object(vm_.global), "Dictionary"); dict_cls.isObj() && dict_cls.o) {
+        vm_.define_native_method(dict_cls.o, "getObjectKeys", [](Vm& v, const Value& tv, std::vector<Value>&) {
+            return krkr_keys_value(v, tv);
+        });
+        vm_.define_native_method(dict_cls.o, "getObjectCount", [](Vm&, const Value& tv, std::vector<Value>&) {
+            if (!tv.isObj() || !tv.o) return Value::integer(0);
+            return Value::integer(tv.o->type_tag == "Dictionary" ? (int64_t)tv.o->dict.size() : (int64_t)tv.o->arr.size());
+        });
+        vm_.define_native_method(dict_cls.o, "foreach", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+            // dict.foreach(function(key, value, dict, *extra) ... [, extra...])
+            Value scripts = v.get_property(Value::object(v.global), "Scripts");
+            std::vector<Value> args;
+            args.push_back(tv);
+            for (auto& x : a) args.push_back(x);
+            return v.call_method(scripts, "foreach", args);
+        });
+    }
+    if (Value arr_cls = vm_.get_property(Value::object(vm_.global), "Array"); arr_cls.isObj() && arr_cls.o) {
+        vm_.define_native_method(arr_cls.o, "getObjectKeys", [](Vm& v, const Value& tv, std::vector<Value>&) {
+            return krkr_keys_value(v, tv);
+        });
+        vm_.define_native_method(arr_cls.o, "getObjectCount", [](Vm&, const Value& tv, std::vector<Value>&) {
+            if (!tv.isObj() || !tv.o) return Value::integer(0);
+            return Value::integer((int64_t)tv.o->arr.size());
+        });
+        vm_.define_native_method(arr_cls.o, "foreach", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+            Value scripts = v.get_property(Value::object(v.global), "Scripts");
+            std::vector<Value> args;
+            args.push_back(tv);
+            for (auto& x : a) args.push_back(x);
+            return v.call_method(scripts, "foreach", args);
+        });
+    }
 
     // ---------------- Plugins ----------------
     auto plg_obj = vm_.make_object("Plugins");
@@ -1908,6 +2237,104 @@ void KrkrHost::register_natives() {
 
     // ---------------- 基础图形类：Bitmap / Layer / Window ----------------
     // 这些类较复杂，放到 register_graphics() 里（同文件下方定义）
+    // 旧 KAG EX 的 CSV 解析插件（csvParser.dll）常用接口：CSVParser(owner, separator)
+    {
+        auto csv_cls = vm_.define_native_class("CSVParser", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+            set_prop(tv.o.get(), "owner", a.size() > 0 ? a[0] : Value::void_());
+            int sep = a.size() > 1 ? (int)a[1].asInt() : ',';
+            if (sep <= 0) sep = ',';
+            set_prop(tv.o.get(), "separator", I(sep));
+            set_prop(tv.o.get(), "currentLineNumber", I(0));
+            set_prop(tv.o.get(), "_vg_lines", Value::object(v.make_array()));
+            set_prop(tv.o.get(), "_vg_pos", I(0));
+            return Value::void_();
+        });
+        auto csv_load = [](Vm& v, const Value& tv, const std::string& filename, bool utf8) -> bool {
+            auto* h = host_of(v);
+            std::vector<uint8_t> raw;
+            if (!h->read_storage(filename, raw)) return false;
+            std::string text;
+            if (utf8 && is_valid_utf8(std::string(raw.begin(), raw.end()))) {
+                text.assign(raw.begin(), raw.end());
+                if (text.size() >= 3 && (uint8_t)text[0] == 0xEF && (uint8_t)text[1] == 0xBB && (uint8_t)text[2] == 0xBF)
+                    text.erase(0, 3);
+            } else {
+                text = tjs2::decode_script_text(raw);
+            }
+            int sep = (int)prop_num(tv.o, "separator", ',');
+            if (sep <= 0) sep = ',';
+            auto lines = v.make_array();
+            size_t pos = 0;
+            int line_no = 0;
+            while (pos <= text.size()) {
+                size_t nl = text.find('\n', pos);
+                std::string line = nl == std::string::npos ? text.substr(pos) : text.substr(pos, nl - pos);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                ++line_no;
+                if (!line.empty()) {
+                    auto row = v.make_array();
+                    for (auto& cell : krkr_csv_split_line(line, (char)sep)) row->arr.push_back(Value::str(cell));
+                    lines->dict["line_" + std::to_string(lines->arr.size())] = Value::integer(line_no);
+                    lines->dict_order.push_back("line_" + std::to_string(lines->arr.size()));
+                    lines->arr.push_back(Value::object(row));
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            set_prop(tv.o.get(), "_vg_lines", Value::object(lines));
+            set_prop(tv.o.get(), "_vg_pos", I(0));
+            return true;
+        };
+        auto csv_call_doline = [](Vm& v, const Value& tv, const Value& columns, int line_no) {
+            Value cb = v.get_property(tv, "doLine");
+            Value receiver = tv;
+            if (!(cb.isObj() && (cb.o->func || cb.o->native))) {
+                Value owner = prop_val(tv.o, "owner");
+                if (owner.isObj()) {
+                    cb = v.get_property(owner, "doLine");
+                    receiver = owner;
+                }
+            }
+            if (cb.isObj() && cb.o->func) {
+                v.call(cb.o->func, receiver, {columns, Value::integer(line_no)});
+            } else if (cb.isObj() && cb.o->native) {
+                std::vector<Value> args{columns, Value::integer(line_no)};
+                cb.o->native(v, receiver, args);
+            }
+        };
+        vm_.define_native_method(csv_cls, "parseStorage", [csv_load, csv_call_doline](Vm& v, const Value& tv, std::vector<Value>& a) {
+            if (a.empty()) return Value::void_();
+            bool utf8 = a.size() > 1 && a[1].truthy();
+            csv_load(v, tv, a[0].asString(), utf8);
+            Value lines = prop_val(tv.o, "_vg_lines");
+            if (!lines.isObj() || !lines.o) return Value::void_();
+            for (size_t i = 0; i < lines.o->arr.size(); ++i) {
+                auto ln = lines.o->dict.find("line_" + std::to_string(i));
+                int line_no = ln != lines.o->dict.end() ? (int)ln->second.asInt() : (int)i + 1;
+                set_prop(tv.o.get(), "currentLineNumber", I(line_no));
+                csv_call_doline(v, tv, lines.o->arr[i], line_no);
+            }
+            return Value::void_();
+        });
+        vm_.define_native_method(csv_cls, "initStorage", [csv_load](Vm& v, const Value& tv, std::vector<Value>& a) {
+            if (a.empty()) return Value::integer(0);
+            bool utf8 = a.size() > 1 && a[1].truthy();
+            return Value::integer(csv_load(v, tv, a[0].asString(), utf8) ? 1 : 0);
+        });
+        vm_.define_native_method(csv_cls, "getNextLine", [](Vm& v, const Value& tv, std::vector<Value>&) {
+            Value lines = prop_val(tv.o, "_vg_lines");
+            if (!lines.isObj() || !lines.o) return Value::void_();
+            int64_t pos = (int64_t)prop_num(tv.o, "_vg_pos", 0);
+            if (pos < 0 || (size_t)pos >= lines.o->arr.size()) return Value::void_();
+            auto ln = lines.o->dict.find("line_" + std::to_string(pos));
+            int line_no = ln != lines.o->dict.end() ? (int)ln->second.asInt() : (int)pos + 1;
+            set_prop(tv.o.get(), "currentLineNumber", I(line_no));
+            set_prop(tv.o.get(), "_vg_pos", I(pos + 1));
+            return lines.o->arr[(size_t)pos];
+        });
+        vm_.define_native_method(csv_cls, "closeStorage", [](Vm&, const Value&, std::vector<Value>&) { return Value::void_(); });
+        vm_.set_global("CSVParser", Value::object(csv_cls));
+    }
     register_graphics_natives();
 }
 

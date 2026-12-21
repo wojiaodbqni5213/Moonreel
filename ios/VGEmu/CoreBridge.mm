@@ -24,8 +24,32 @@
 #include "vgemu/krkrz_engine.h"
 #include "vgemu/sys35.h"
 #include "vgemu/sys4.h"
+#include "vgemu/yuris_engine.h"
+#include "vgemu/renpy_engine.h"
+#include "vgemu/haison_engine.h"
 
 using namespace vgemu;
+
+// 第七轮新引擎（yuris / renpy / haison）：iOS 侧在探测前兜底登记。
+// core 的 REGISTER_ENGINE 若已登记则直接跳过；若尚未补上也不会导致 iOS 无法识别。
+// EngineRegistry::add 对同 id 做覆盖更新，不产生重复项。
+static void VGEnsureRound7EnginesRegistered(void) {
+    EngineRegistry &reg = EngineRegistry::instance();
+    std::vector<std::string> ids = reg.ids();
+    auto has = [&ids](const char *id) {
+        for (const auto &x : ids) if (x == id) return true;
+        return false;
+    };
+    if (!has("yuris")) {
+        reg.add("yuris", "Yu-Ris (YS)", []() -> std::unique_ptr<IEngine> { return std::make_unique<YurisEngine>(); });
+    }
+    if (!has("renpy")) {
+        reg.add("renpy", "Ren'Py", []() -> std::unique_ptr<IEngine> { return std::make_unique<RenpyEngine>(); });
+    }
+    if (!has("haison")) {
+        reg.add("haison", "ESCUDE Haison", []() -> std::unique_ptr<IEngine> { return std::make_unique<HaisonEngine>(); });
+    }
+}
 
 extern "C" void VGApplyFontSettings(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -54,6 +78,9 @@ extern "C" void VGApplyFontSettings(void) {
     BgiEngine *_bgi;
     PacEngine *_pac;
     AdvhdEngine *_advhd;
+    YurisEngine *_yuris;
+    RenpyEngine *_renpy;
+    HaisonEngine *_haison;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -69,7 +96,9 @@ extern "C" void VGApplyFontSettings(void) {
     self = [super init];
     if (!self) return nil;
     _root = std::string(root.UTF8String ?: "");
-    // 遍历已注册引擎按 probe 选最佳（cmvs / krkr / ons / tyrano）
+    // 第七轮：确保新引擎在注册表中（core 已 REGISTER_ENGINE 时为无操作）
+    VGEnsureRound7EnginesRegistered();
+    // 遍历已注册引擎按 probe 选最佳（cmvs / krkr / ons / tyrano / 第七轮新引擎）
     GameSource src = make_dir_source(_root);
     std::string best_id;
     int best = 0;
@@ -103,6 +132,9 @@ extern "C" void VGApplyFontSettings(void) {
     _bgi = dynamic_cast<BgiEngine *>(_holder.get());
     _pac = dynamic_cast<PacEngine *>(_holder.get());
     _advhd = dynamic_cast<AdvhdEngine *>(_holder.get());
+    _yuris = dynamic_cast<YurisEngine *>(_holder.get());
+    _renpy = dynamic_cast<RenpyEngine *>(_holder.get());
+    _haison = dynamic_cast<HaisonEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
@@ -121,6 +153,9 @@ extern "C" void VGApplyFontSettings(void) {
     if (_bgi) _bgi->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_pac) _pac->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_advhd) _advhd->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_yuris) _yuris->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_renpy) _renpy->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_haison) _haison->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_krkrz) {
         SoftGlyphRaster base = make_ios_soft_glyph_raster();
         _krkrz->set_glyph_raster([base](uint32_t cp, int size, KrkrzEngine::Glyph &g) -> bool {
@@ -160,6 +195,8 @@ extern "C" void VGApplyFontSettings(void) {
         if (_siglus) _siglus->set_auto_click(false);
         if (_sys35) _sys35->set_auto_click(false);
         if (_sys4) _sys4->set_auto_click(false);
+        if (_yuris) _yuris->set_auto_click(false);
+        if (_renpy) _renpy->set_auto_click(false);
         if (_artemis) {
             _artemis->set_auto_click(false);
             _artemis->set_wait_skippable(true);  // 交互式触屏：点击可跳过计时等待（与桌面默认一致）
@@ -209,7 +246,8 @@ extern "C" void VGApplyFontSettings(void) {
            (_tyrano && _tyrano->exited()) || (_generic && _generic->exited()) || (_cs2 && _cs2->exited()) ||
            (_siglus && _siglus->exited()) || (_sys35 && _sys35->exited()) || (_sys4 && _sys4->exited()) ||
            (_krkrz && _krkrz->exited()) || (_artemis && _artemis->exited()) ||
-           (_bgi && _bgi->exited()) || (_pac && _pac->exited()) || (_advhd && _advhd->exited());
+           (_bgi && _bgi->exited()) || (_pac && _pac->exited()) || (_advhd && _advhd->exited()) ||
+           (_yuris && _yuris->exited()) || (_renpy && _renpy->exited()) || (_haison && _haison->exited());
 }
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
@@ -231,6 +269,9 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_bgi) _bgi->set_pointer(x, y);
     else if (_pac) _pac->set_pointer(x, y);
     else if (_advhd) _advhd->set_pointer(x, y);
+    else if (_yuris) _yuris->set_pointer(x, y);
+    else if (_renpy) _renpy->set_pointer(x, y);
+    else if (_haison) _haison->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
@@ -247,6 +288,9 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_bgi) _bgi->input(action, down);
     else if (_pac) _pac->input(action, down);
     else if (_advhd) _advhd->input(action, down);
+    else if (_yuris) _yuris->input(action, down);
+    else if (_renpy) _renpy->input(action, down);
+    else if (_haison) _haison->input(action, down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);
@@ -269,7 +313,7 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_artemis) {
         (void)key;
     }
-    else if (_bgi || _pac || _advhd) {
+    else if (_bgi || _pac || _advhd || _yuris || _renpy || _haison) {
         (void)key;
     }
 }

@@ -100,8 +100,10 @@ class Box {
 var box = new Box();
 box.amount = 12;
 check("getter/setter", box.amount, 12);
-with (dict) { alpha = alpha + 1; }
-check("with assignment", dict.alpha, 8);
+// TJS2 `with`: only the `.name` shorthand reads/writes the with object; bare identifiers
+// resolve through the this-proxy (local -> this -> global), not through `with`.
+with (dict) { .alpha = .alpha + 1; }
+check("with dot shorthand assignment", dict.alpha, 8);
 var methodContext = %[];
 methodContext.base = 10;
 var contextual = (function(v) { return this.base + v; } incontextof methodContext);
@@ -115,6 +117,12 @@ function captureForwarded(a, b) { forwarded = a + b; }
 function forwardCurrent(*) { captureForwarded(...); }
 forwardCurrent(9, 4);
 check("ellipsis omitted args", forwarded, 13);
+// 裸 `*` 实参只展开命名参数之后的未命名实参（KAG 的 callHook(tag, *) / func(*)）。
+function unnamedFirst(a) { return a; }
+function forwardUnnamed(tag, *) { return unnamedFirst(*); }
+check("bare asterisk forwards unnamed args only", forwardUnnamed("ignoredTag", 42), 42);
+function forwardAllViaBareStar(*) { return unnamedFirst(*); }
+check("bare asterisk without named star forwards all", forwardAllViaBareStar(77), 77);
 
 // catch/finally, rethrow, and exceptions thrown by a finally block.
 var caught = "", finalized = 0, rethrown = "";
@@ -177,6 +185,87 @@ class SyntheticOnceTimer extends Timer {
 var onceTimer = new SyntheticOnceTimer();
 onceTimer.interval = 16;
 onceTimer.enabled = true;
+
+// R7 regressions: TJS2 this-proxy identifier resolution (local -> this -> global) and the
+// `.name` with-shorthand (GenericFlip.tjs `with (GenericFlip) { .Types = []; ... }` pattern).
+class WithCtx {
+    var x = 1;
+    function bump(d) {
+        with (d) {
+            x = x + 10;          // bare x -> this.x (not d.x)
+            .alpha = .alpha + 1; // `.name` -> with object d
+        }
+        return x;
+    }
+}
+var wctx = new WithCtx();
+var wdict = %[x: 999, alpha: 4];
+check("with bare ident stays on this", wctx.bump(wdict), 11);
+check("with does not shadow bare ident", wdict.x, 999);
+check("with dot shorthand read/write", wdict.alpha, 5);
+
+class FlipBase {
+    function flipFrame() { return 7; }
+}
+with (FlipBase) {
+    .Types = [];
+    .Entries = %[];
+    var self = FlipBase;
+    .Entry = function(elm) { Types.unshift(elm.type); Entries[elm.type] = elm; } incontextof self;
+    .Count = function() { return Types.count; } incontextof self;
+}
+FlipBase.Entry(%[type: "amovie", cls: 1]);
+FlipBase.Entry(%[type: "mpg", cls: 2]);
+check("static array via incontextof self", FlipBase.Types.join(","), "mpg,amovie");
+check("static dictionary write", FlipBase.Entries["amovie"].cls, 1);
+check("class usable after with block", FlipBase.Count(), 2);
+
+var globalShared = null;
+class ProxyOwner {
+    var mine = 0;
+    function ProxyOwner() { globalShared = "set-in-ctor"; mine = 1; }
+    function write() { globalShared = "updated"; mine = 2; undeclaredHere = 5; return globalShared; }
+    function readShared() { return globalShared; }
+}
+var po = new ProxyOwner();
+check("ctor assignment goes to existing global", globalShared, "set-in-ctor");
+check("method assignment goes to existing global", po.write(), "updated");
+check("method bare read falls back to global", po.readShared(), "updated");
+check("member assignment stays on this", po.mine, 2);
+check("undeclared method assignment kept on this", po.undeclaredHere, 5);
+check("global not polluted by undeclared method write", typeof global.undeclaredHere, "undefined");
+
+// R7 extra: KAG EX (krkr2 scripts) syntax/semantics regressions.
+var gi = 0;
+gi = (const)[ 1, 2, (const)%[ "a", 10, "b", 20 ] ];
+check("const inline array/dict", gi[0] + gi[1] + gi[2].a + gi[2].b, 33);
+var d2 = %[ "k1", 5, "k2", 7 ];
+check("dictionary comma pairs", d2.k1 + d2.k2, 12);
+var lv = 1;
+lv &&= 0; check("logical and assign", lv, 0);
+lv = 0; lv ||= 1; check("logical or assign", lv, 1);
+var idv = 7; idv \= 2; check("backslash assign", idv, 3);
+var pf = 0; pf = 5 if (false); check("postfix if false", pf, 0);
+pf = 5 if (true); check("postfix if true", pf, 5);
+check("char code operator", #'A', 65);
+check("char from code operator", $65 + "", "A");
+var ev = ("function(x) { return x + 1; }")!;
+check("eval operator returns function", ev(41), 42);
+var who = "world";
+check("interpolated string", @"hello ${who}!", "hello world!");
+class RawPropHost {
+    var v = 3;
+    property val { getter { return v * 2; } setter(x) { v = x; } }
+    function rawGet() { return &val; }
+}
+var rph = new RawPropHost();
+var p1 = rph.rawGet();
+check("raw property object type", p1 instanceof "Property", 1);
+check("deref property getter", *p1, 6);
+*p1 = 10;
+check("deref property setter", rph.v, 10);
+var pctx = (&rph.val incontextof rph);
+check("incontextof property getter", *pctx, 20);
 )TJS";
 
     try {

@@ -10,12 +10,16 @@
 #include <string>
 #include <vector>
 
+#include "vgemu/game_config.h"
+
 namespace vgemu {
 namespace cs2 {
 
 // ---------------- 文本 ----------------
 // CatSystem2 文本可能是 UTF-8（原版）或 GBK/CP932（汉化/日文原版）。自动识别并转 UTF-8。
 std::string decode_text_bytes(const uint8_t* p, size_t n, const char** enc_out = nullptr);
+// R7-09: 外置编码辅助（vgemu_config.json / VGEMU_TEXT_ENCODING）。cfg 生命周期由 Cs2Engine 持有；nullptr=清除。
+void set_text_config(const VgemuConfig* cfg);
 
 // 汉化 v_code → 32 位名称密钥（CRC-32 变体，初值 0xffffffff，无终异或）
 uint32_t name_key_from_vcode(const std::string& vcode);

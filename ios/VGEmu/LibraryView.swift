@@ -26,6 +26,9 @@ struct LibraryItem: Identifiable, Hashable {
         case "bgi": return "BGI / Ethornell"
         case "pac": return "CRYSTALiA PAC"
         case "advhd": return "WillPlus / AdvHD"
+        case "yuris": return "Yu-Ris"
+        case "renpy": return "Ren'Py"
+        case "haison": return "Haison"
         case "": return "未识别引擎"
         default: return engine.uppercased()
         }
@@ -47,6 +50,9 @@ struct LibraryItem: Identifiable, Hashable {
         case "bgi": return Color(red: 0.36, green: 0.62, blue: 0.70)
         case "pac": return Color(red: 0.90, green: 0.52, blue: 0.30)
         case "advhd": return Color(red: 0.45, green: 0.66, blue: 0.42)
+        case "yuris": return Color(red: 0.58, green: 0.40, blue: 0.82)
+        case "renpy": return Color(red: 0.20, green: 0.68, blue: 0.50)
+        case "haison": return Color(red: 0.62, green: 0.36, blue: 0.46)
         default: return Color(red: 0.55, green: 0.55, blue: 0.60)
         }
     }

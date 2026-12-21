@@ -80,6 +80,7 @@ struct Property {
     enum class Kind { Data, Accessor } kind = Kind::Data;
     Value value;
     std::shared_ptr<Function> getter, setter;
+    bool raw_override = false;  // `&name = v`（TJS_IGNOREPROP）写入的实例数据，优先于类 accessor
 };
 
 struct Function {
@@ -115,6 +116,10 @@ struct Object {
     // 宿主对象句柄（KrkrEngine 的 Layer/Window 等）
     intptr_t host_id = 0;
     std::shared_ptr<Object> ref1, ref2;  // 通用辅助引用（super 代理：ref1=当前类对象，ref2=this）
+    // Property 对象（type_tag=="Property"）：`&obj.member` / `&ident` 原始读取得到的属性闭包。
+    // ref1=存储所属对象；ref2=incontextof 绑定的 objthis（空则用 ref1）；native_name=成员名；
+    // prop_getter/prop_setter=accessor 快照（无快照时按 native_name 读写数据成员）。
+    std::shared_ptr<Function> prop_getter, prop_setter;
 };
 
 struct Scope {
@@ -152,6 +157,10 @@ public:
     Value eval_file(const std::string& path);
     // 在指定对象的上下文中求值一个表达式（KAG 的 exp="..." / 属性实体 &expr）
     Value eval_expr_in(const std::string& code, const std::shared_ptr<Object>& this_obj);
+    // TJS2 `expr!`（VM_EVAL）：把字符串作为表达式/脚本在当前 this 上下文求值并返回结果值
+    Value eval_eval_string(const std::string& code);
+    // TJS2 插值字符串 @"...${expr}..." 展开
+    std::string interpolate_string(const std::string& text);
 
     // 调用函数（脚本函数或原生函数）
     Value call(const std::shared_ptr<Function>& fn, const Value& thisval, std::vector<Value> args);
@@ -194,6 +203,7 @@ private:
         std::shared_ptr<Scope> scope;
         std::shared_ptr<Object> this_obj;
         std::vector<Value> args;                       // 当前函数实参（... 用）
+        size_t unnamed_args_base = 0;                  // 裸 `*` 展开起点：命名参数之后（function f(a, *)）
         std::shared_ptr<Object> cur_class_obj;         // 当前方法所属类对象（super 用）
         std::vector<std::shared_ptr<Object>> with_objs;
         bool is_script_top = false;                    // 顶层脚本帧（var/function 定义到全局对象）
@@ -246,6 +256,10 @@ private:
     Value bind_member(Value v, const Value& thisv);
     Value lvalue_get(const ExprPtr& e);
     void lvalue_set(const ExprPtr& e, Value v);
+    Value raw_get(const ExprPtr& t);             // `&lvalue` 读取：忽略属性访问器
+    void raw_set(const ExprPtr& t, Value v);     // `&lvalue = v` 写入：忽略属性访问器
+    Value property_get(const std::shared_ptr<Object>& po);       // `*prop` 读取属性闭包
+    void property_set(const std::shared_ptr<Object>& po, Value v);  // `*prop = v` 写入属性闭包
     Value eval_with_this(const ExprPtr& e, const std::shared_ptr<Object>& this_obj);
     Value eval_script_body(const std::vector<StmtPtr>& body);
     Value call_value(const Value& callee, const std::vector<ExprPtr>& arg_exprs, size_t first_arg);
@@ -255,7 +269,7 @@ private:
 
     // 内建对象表
     std::shared_ptr<Object> array_methods_, dict_methods_, string_methods_, math_obj_, date_methods_,
-        regexp_methods_, exception_class_, function_methods_;
+        regexp_methods_, exception_class_, function_methods_, array_class_, dict_class_;
     void init_builtins();
     void throw_error(const std::string& msg);
     void register_array_methods();

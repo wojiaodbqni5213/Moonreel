@@ -78,6 +78,16 @@ struct BgiStats {
     int kinsoku_moves = 0;         // punctuation pushed to the next line by wrap
     int bp_selectors_abi = 0;      // selectors with known argc/outputs contract in the ABI table
     int bp_selector_calls = 0;     // stubbed native selector invocations during traces
+    // ---- round 7 ----
+    bool cfg_present = false;      // vgemu_config.json parsed at start
+    std::string cfg_encoding;      // explicit text encoding name ("" = auto)
+    std::string cfg_encoding_source = "auto";  // auto | config | env
+    std::string cfg_font_source = "none";      // none | config | env
+    std::string cfg_font_path;     // resolved external font file path ("" = none)
+    bool cfg_font_applied = false; // external font became the default glyph raster
+    int cfg_decode_override = 0;   // strings decoded through the explicit config encoding
+    int cfg_decode_fallback = 0;   // explicit encoding strict failures that used the built-in detector
+    bool external_raster = false;  // platform injected set_glyph_raster() before start
 };
 
 struct BgiImage {
@@ -151,7 +161,23 @@ struct BgiBpResult {
     bool stopped_on_unsupported = false;
     bool stopped_on_budget = false;
     std::string trace;         // first N executed instructions (mnemonic)
+    std::string tail;          // last executed instructions "addr:op[/sub]" (ring, round 7)
     std::string selector_hits; // "group:sub xN known=1 ..." sorted by count
+    bool halted_clean = false; // reached ret with empty call stack (round 7)
+    bool yielded = false;      // stopped at a modelled wait/yield native (round 7)
+    int loops_detected = 0;    // backward/self branches taken (polling loops)
+    int threads_started = 0;   // 80:44 LoadProgramThread calls (round 7)
+    // ---- round 7: end-to-end BP execution evidence ----
+    int code_calls = 0;        // BP->BP call instructions executed
+    int code_rets = 0;         // BP->BP ret instructions executed
+    int yields_seen = 0;       // 80:5c/80:5f cooperative waits reached
+    int modules_loaded = 0;    // 80:40/80:44 module loads (recorded, entry stubbed)
+    int modules_called = 0;    // pseudo module handles invoked via call()
+    int sentences_registered = 0;  // 81:d8 sentence-table registrations accepted
+    int namespaces_registered = 0; // 80:da string namespaces registered
+    int messages_seen = 0;     // 0x79 message() + b0:80 ShowMessage texts
+    int native_utf8_mode = -1; // 81:00 argument observed (-1 = never called)
+    std::string observations;  // newline separated evidence: modules, file queries, tables, messages
     std::string error;
 };
 

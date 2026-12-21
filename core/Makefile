@@ -10,7 +10,7 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Ithird_party/libwebp/src -It
 LDFLAGS  ?= -lgdi32 -lpowrprof -municode
 
 BUILD    := build
-SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/hxv4.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp src/image_io.cpp src/soft_surface.cpp src/nsa.cpp src/ons_engine.cpp src/tyrano_engine.cpp src/pfs.cpp src/artemis_engine.cpp src/mp4_video.cpp src/ogv_video.cpp src/generic_engine.cpp src/cs2_format.cpp src/cs2_engine.cpp src/siglus_format.cpp src/siglus_engine.cpp src/sys35_ain.cpp src/sys35_ald.cpp src/sys35_cg.cpp src/sys35_engine.cpp src/sys35_vm.cpp src/sys35_vm2.cpp src/sys35_vm3.cpp src/sys4_ain.cpp src/sys4_archive.cpp src/sys4_vm.cpp src/sys4_hll.cpp src/sys4_engine.cpp src/krkrz_names.cpp src/krkrz_psb.cpp src/krkrz_engine.cpp src/overlay.cpp src/bgi_engine.cpp src/pac_engine.cpp src/evb.cpp src/game_config.cpp src/chihanapack.cpp src/advhd_engine.cpp src/sys35_fm.cpp
+SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/hxv4.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp src/image_io.cpp src/soft_surface.cpp src/nsa.cpp src/ons_engine.cpp src/tyrano_engine.cpp src/pfs.cpp src/artemis_engine.cpp src/mp4_video.cpp src/ogv_video.cpp src/generic_engine.cpp src/cs2_format.cpp src/cs2_engine.cpp src/siglus_format.cpp src/siglus_engine.cpp src/sys35_ain.cpp src/sys35_ald.cpp src/sys35_cg.cpp src/sys35_engine.cpp src/sys35_vm.cpp src/sys35_vm2.cpp src/sys35_vm3.cpp src/sys4_ain.cpp src/sys4_archive.cpp src/sys4_vm.cpp src/sys4_hll.cpp src/sys4_engine.cpp src/krkrz_names.cpp src/krkrz_psb.cpp src/krkrz_engine.cpp src/overlay.cpp src/bgi_engine.cpp src/pac_engine.cpp src/evb.cpp src/game_config.cpp src/chihanapack.cpp src/advhd_engine.cpp src/sys35_fm.cpp src/yuris_engine.cpp src/renpy_engine.cpp src/haison_engine.cpp
 CSRC     := third_party/stb_vorbis.c third_party/miniz.c
 HDR      := $(wildcard include/vgemu/*.h) $(wildcard third_party/ymfm/*.h)
 # 第三方解压库：7-Zip LZMA SDK（7z/xz）与 unrar 7.0.9（rar，RARDLL 接口）
@@ -36,11 +36,17 @@ TEST_SRC := tests/test_core.cpp
 TEST_OBJ := $(BUILD)/test_core.o
 SYNTH_TEST_SRC := tests/harness_tjs2_synth.cpp
 SYNTH_TEST_OBJ := $(BUILD)/harness_tjs2_synth.o
+YURIS_TEST_SRC := tests/harness_yuris.cpp
+YURIS_TEST_OBJ := $(BUILD)/harness_yuris.o
+RENPY_TEST_SRC := tests/harness_renpy.cpp
+RENPY_TEST_OBJ := $(BUILD)/harness_renpy.o
+HAISON_TEST_SRC := tests/harness_haison.cpp
+HAISON_TEST_OBJ := $(BUILD)/harness_haison.o
 PLAYER_SRC := tools/player_win32.cpp
 PLAYER_OBJ := $(BUILD)/player_win32.o
 PLAYER_LDFLAGS ?= -lgdi32 -lwinmm -lshell32 -lcomdlg32 -lpowrprof -municode -mwindows
 
-all: $(BUILD)/vgtest.exe $(BUILD)/vgplayer.exe $(BUILD)/harness_tjs2_synth.exe
+all: $(BUILD)/vgtest.exe $(BUILD)/vgplayer.exe $(BUILD)/harness_tjs2_synth.exe $(BUILD)/harness_yuris.exe $(BUILD)/harness_renpy.exe $(BUILD)/harness_haison.exe
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -88,6 +94,15 @@ $(BUILD)/test_core.o: $(TEST_SRC) $(HDR) | $(BUILD)
 $(SYNTH_TEST_OBJ): $(SYNTH_TEST_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(YURIS_TEST_OBJ): $(YURIS_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(RENPY_TEST_OBJ): $(RENPY_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(HAISON_TEST_OBJ): $(HAISON_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD)/player_win32.o: $(PLAYER_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -98,6 +113,15 @@ $(BUILD)/vgplayer.exe: $(OBJ) $(PLAYER_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(PLAYER_LDFLAGS)
 
 $(BUILD)/harness_tjs2_synth.exe: $(OBJ) $(SYNTH_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD)/harness_yuris.exe: $(OBJ) $(YURIS_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS) -lshell32
+
+$(BUILD)/harness_renpy.exe: $(OBJ) $(RENPY_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+$(BUILD)/harness_haison.exe: $(OBJ) $(HAISON_TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
 clean:

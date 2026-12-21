@@ -50,9 +50,12 @@ public:
         long long se_frames = 0;        // output frames where some SE was audible
         long long peak = 0;             // peak absolute sample value seen (after limiting)
         long long preclip_peak = 0;     // peak absolute value of the raw BGM+SE sum before limiting
-        long long limited_blocks = 0;   // 16 ms mix blocks whose raw peak exceeded full scale
-        long long clipped_samples = 0;  // sample values (L/R) that exceeded [-32768,32767] before limiting
-        long long limited_frames = 0;   // output frames that were attenuated by the limiter
+        long long limited_blocks = 0;   // mix blocks in which the smooth limiter was active
+        long long clipped_samples = 0;  // pre-limiter L/R samples that exceeded [-32768,32767]
+        long long limited_frames = 0;   // output frames attenuated by the limiter (gain < 1)
+        long long limited_samples = 0;  // alias of limited_frames (per-sample count, kept for clarity)
+        long long hard_clips = 0;       // output samples that still had to be clamped (target: 0)
+        int limiter_min_gain_permille = 1000;  // lowest limiter gain reached (1000 = unity)
         int bgm_kind = 0;               // 0 none, 1 pcm, 2 mp3, 3 ogg
         int bgm_id = 0;
         int se_active = 0;

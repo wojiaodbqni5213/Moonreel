@@ -215,6 +215,16 @@ int TyranoEngine::probe(const GameSource& src) const {
 bool TyranoEngine::read_text_file(const std::string& rel, std::string& out) const {
     std::vector<uint8_t> bytes;
     if (!read_rel(src_, rel, bytes)) return false;
+    if (game_cfg_.text.has_encoding) {
+        std::string dec, derr; TextEncoding used = TextEncoding::Unknown;
+        if (game_config_decode_text(game_cfg_, bytes.data(), bytes.size(), dec, &used, &derr)) {
+            std::fprintf(stderr, "[vgemu_config] text decoded as %s: %s\n", text_encoding_name(used), rel.c_str());
+            out.swap(dec); return true;
+        }
+        // 显式编码严格失败：不换别的编码悄悄解，记录诊断后返回空（由调用方报脚本不可读）
+        // 说明：game_config_decode_text 已写 stderr "[vgemu_config] ..."
+        return false;
+    }
     out.assign(bytes.begin(), bytes.end());
     if (out.size() >= 3 && (uint8_t)out[0] == 0xEF && (uint8_t)out[1] == 0xBB && (uint8_t)out[2] == 0xBF)
         out.erase(0, 3);
@@ -266,6 +276,14 @@ bool TyranoEngine::load_config() {
 bool TyranoEngine::start(const GameSource& src, std::string* err) {
     src_ = src;
     reset_state();
+    // R7-09: per-game 外置配置（json > env > auto）。
+    if (!load_vgemu_config(src.root, game_cfg_)) { err_ = "vgemu_config: " + game_cfg_.error; if (err) *err = err_; return false; }
+    for (const auto& n : game_cfg_.notes) log_line("[vgemu_config] " + n);
+    if (game_cfg_.text.has_font_file) {
+        std::string fp, fe;
+        if (game_config_resolve_font(game_cfg_, src.root, fp, &fe)) log_line("[vgemu_config] font_file=" + fp + " (字体族覆盖由平台字形光栅/宿主消费；[font] 标签仍优先)");
+        else log_line("[vgemu_config] font ignored: " + fe);
+    }
     load_config();
     stats_.width = width_;
     stats_.height = height_;

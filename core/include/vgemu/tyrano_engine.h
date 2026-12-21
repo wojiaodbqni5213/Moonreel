@@ -21,6 +21,7 @@
 #include "vgemu/engine.h"
 #include "vgemu/pb3.h"
 #include "vgemu/soft_surface.h"
+#include "vgemu/game_config.h"
 
 namespace vgemu {
 
@@ -247,6 +248,7 @@ private:
 
     std::unordered_map<std::string, int> vars_;
     std::unordered_map<std::string, int> unsupported_seen_;
+    VgemuConfig game_cfg_;  // R7-09: vgemu_config.json + 外置 env（编码/字体辅助）
 };
 
 }  // namespace vgemu

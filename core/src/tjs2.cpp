@@ -4,12 +4,20 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <sstream>
 
 #include "vgemu/zip.h"  // cp932_to_utf8
+#include "vgemu/game_config.h"  // game_config_decode_text（外置编码）
 
 namespace vgemu {
 namespace tjs2 {
+
+namespace {
+const VgemuConfig* g_script_text_cfg = nullptr;
+}
+
+void set_script_text_config(const VgemuConfig* cfg) { g_script_text_cfg = cfg; }
 
 // ---------------------------------------------------------------- 文本解码
 
@@ -48,6 +56,21 @@ std::string decode_script_text(const std::vector<uint8_t>& raw) {
     }
     if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
         return std::string((const char*)raw.data() + 3, raw.size() - 3);
+    }
+    // 外置编码（game_config / VGEMU_TEXT_ENCODING）：脚本自身 BOM 优先；无 BOM 时按显式编码严格解码，
+    // 失败不回退其它编码（返回原串并输出一次诊断）。
+    if (g_script_text_cfg && g_script_text_cfg->text.has_encoding) {
+        std::string out, derr;
+        TextEncoding used = TextEncoding::Unknown;
+        if (game_config_decode_text(*g_script_text_cfg, raw.data(), raw.size(), out, &used, &derr))
+            return out;
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr, "[vgemu_config] script text strict decode failed (%s): %s\n",
+                         g_script_text_cfg->text.encoding_name.c_str(), derr.c_str());
+        }
+        return std::string((const char*)raw.data(), raw.size());
     }
     std::string s((const char*)raw.data(), raw.size());
     if (is_valid_utf8(s)) return s;
@@ -291,7 +314,7 @@ std::vector<Token> Lexer::tokenize() {
             out.push_back(read_number());
             continue;
         }
-        if (std::isalpha((unsigned char)c) || c == '_' || c == '$' || (unsigned char)c >= 0x80) {
+        if (std::isalpha((unsigned char)c) || c == '_' || (unsigned char)c >= 0x80) {
             out.push_back(read_ident());
             continue;
         }
@@ -321,12 +344,13 @@ std::vector<Token> Lexer::tokenize() {
         }
         struct Op { const char* s; Tok k; };
         static const Op ops[] = {
-            {"<->", Tok::Swap}, {"...", Tok::Ellipsis}, {">>>=", Tok::UShrAssign}, {"===", Tok::StrictEq}, {"=>", Tok::FatArrow}, {"!==", Tok::StrictNe}, {"<<=", Tok::ShlAssign},
+            {"<->", Tok::Swap}, {"...", Tok::Ellipsis}, {">>>=", Tok::UShrAssign}, {"===", Tok::StrictEq}, {"=>", Tok::Comma}, {"!==", Tok::StrictNe}, {"<<=", Tok::ShlAssign},
             {">>=", Tok::ShrAssign}, {">>>", Tok::UShr}, {"++", Tok::PlusPlus}, {"--", Tok::MinusMinus},
+            {"&&=", Tok::LogAndAssign}, {"||=", Tok::LogOrAssign},
             {"&&", Tok::AmpAmp}, {"||", Tok::PipePipe}, {"<<", Tok::Shl}, {">>", Tok::Shr}, {"<=", Tok::Le},
             {">=", Tok::Ge}, {"==", Tok::Eq}, {"!=", Tok::Ne}, {"+=", Tok::PlusAssign}, {"-=", Tok::MinusAssign},
             {"*=", Tok::StarAssign}, {"/=", Tok::SlashAssign}, {"%=", Tok::PercentAssign}, {"&=", Tok::AmpAssign},
-            {"|=", Tok::PipeAssign}, {"^=", Tok::CaretAssign},
+            {"|=", Tok::PipeAssign}, {"^=", Tok::CaretAssign}, {"\\=", Tok::BackslashAssign},
         };
         bool matched = false;
         for (const auto& op : ops) {
@@ -367,6 +391,7 @@ std::vector<Token> Lexer::tokenize() {
             case '>': k = Tok::Gt; break;
             case '=': k = Tok::Assign; break;
             case '#': k = Tok::Hash; break;
+            case '$': k = Tok::Dollar; break;
             case '\\': k = Tok::Backslash; break;
             default:
                 throw TjsError{std::string("无法识别的字符: ") + c, t.line};
@@ -471,6 +496,7 @@ StmtPtr Parser::parse_var_decl(bool need_semi) {
     s->line = peek().line;
     for (;;) {
         const Token& id = expect(Tok::Ident, "变量名");
+        skip_optional_type();
         ExprPtr init;
         if (match(Tok::Assign)) init = parse_assign();
         s->decls.emplace_back(id.text, init);
@@ -651,6 +677,7 @@ std::vector<std::string> Parser::parse_params(std::vector<ExprPtr>* defaults) {
             if (check(Tok::Amp)) next();  // 引用参数 &x（暂按值传递）
             const Token& id = expect(Tok::Ident, "参数名");
             std::string pname = id.text;
+            skip_optional_type();  // TJS2 可选参数类型注解 `a : int`
             // TJS2 可变参数：name* 收集从该位置起的所有剩余实参为 Array（在 Vm::call 里绑定）
             if (match(Tok::Star)) pname += "*";
             out.push_back(pname);
@@ -671,9 +698,19 @@ StmtPtr Parser::parse_func_decl() {
     s->kind = Stmt::Kind::FuncDecl;
     s->line = peek().line;
     s->name = expect(Tok::Ident, "函数名").text;
-    s->params = parse_params(&s->param_defaults);
+    // TJS2 允许省略空参数表：function lockMotion { ... }
+    if (check(Tok::LParen)) s->params = parse_params(&s->param_defaults);
+    skip_optional_type();  // 可选返回类型注解
     s->body = parse_block_body();
     return s;
+}
+
+void Parser::skip_optional_type() {
+    // TJS2 variable_type: `: 类型名`（void/int/real/string/octet 或任意符号），运行期忽略类型
+    if (check(Tok::Colon) && is_name_token(peek(1).kind)) {
+        next();
+        next();
+    }
 }
 
 void Parser::parse_property_body(ClassMember& m) {
@@ -688,11 +725,13 @@ void Parser::parse_property_body(ClassMember& m) {
         if (match(Tok::KwGetter)) {
             m.has_getter = true;
             if (match(Tok::LParen)) expect(Tok::RParen, "')'");
+            skip_optional_type();
             m.getter_body = parse_block_body();
         } else if (match(Tok::KwSetter)) {
             m.has_setter = true;
             if (match(Tok::LParen)) {
                 m.setter_param = expect(Tok::Ident, "参数名").text;
+                skip_optional_type();
                 expect(Tok::RParen, "')'");
             }
             m.setter_body = parse_block_body();
@@ -714,6 +753,7 @@ std::vector<ClassMember> Parser::parse_class_body() {
         if (match(Tok::KwVar) || match(Tok::KwConst)) {
             m.kind = ClassMember::Kind::Var;
             m.name = expect(Tok::Ident, "成员变量名").text;
+            skip_optional_type();
             if (match(Tok::Assign)) m.init = parse_assign();
             while (match(Tok::Comma)) {
                 ClassMember m2;
@@ -721,6 +761,7 @@ std::vector<ClassMember> Parser::parse_class_body() {
                 m2.is_static = m.is_static;
                 m2.line = peek().line;
                 m2.name = expect(Tok::Ident, "成员变量名").text;
+                skip_optional_type();
                 if (match(Tok::Assign)) m2.init = parse_assign();
                 out.push_back(std::move(m2));
             }
@@ -729,7 +770,9 @@ std::vector<ClassMember> Parser::parse_class_body() {
         } else if (match(Tok::KwFunction)) {
             m.kind = ClassMember::Kind::Function;
             m.name = expect(Tok::Ident, "方法名").text;
-            m.params = parse_params(&m.param_defaults);
+            // TJS2 允许省略空参数表：function setGain { ... }
+            if (check(Tok::LParen)) m.params = parse_params(&m.param_defaults);
+            skip_optional_type();
             m.body = parse_block_body();
             out.push_back(std::move(m));
         } else if (match(Tok::KwProperty)) {
@@ -879,6 +922,23 @@ ExprPtr Parser::parse_expr() {
         b->items.push_back(parse_assign());
         e = b;
     }
+    // TJS2 后缀 if：`expr if cond`（krkrz T_IF：先求 cond，真则求 expr 并返回其值，否则返回 void）。
+    // 例：`close() if (autoclose > 0);`、`x \= 2 if (align == 0);`。
+    if (check(Tok::KwIf)) {
+        int line = next().line;
+        ExprPtr cond = parse_expr();
+        auto t = std::make_shared<Expr>();
+        t->kind = Expr::Kind::Ternary;
+        t->text = "if";
+        t->line = line;
+        t->items.push_back(cond);
+        t->items.push_back(e);
+        auto vd = std::make_shared<Expr>();
+        vd->kind = Expr::Kind::Null;
+        vd->line = line;
+        t->items.push_back(vd);
+        return t;
+    }
     return e;
 }
 
@@ -898,7 +958,8 @@ ExprPtr Parser::parse_assign() {
     }
     bool is_assign = k == Tok::Assign || k == Tok::PlusAssign || k == Tok::MinusAssign || k == Tok::StarAssign ||
                      k == Tok::SlashAssign || k == Tok::PercentAssign || k == Tok::AmpAssign || k == Tok::PipeAssign ||
-                     k == Tok::CaretAssign || k == Tok::ShlAssign || k == Tok::ShrAssign || k == Tok::UShrAssign;
+                     k == Tok::CaretAssign || k == Tok::ShlAssign || k == Tok::ShrAssign || k == Tok::UShrAssign ||
+                     k == Tok::BackslashAssign || k == Tok::LogAndAssign || k == Tok::LogOrAssign;
     if (is_assign) {
         int line = peek().line;
         next();
@@ -1003,6 +1064,14 @@ ExprPtr Parser::parse_unary() {
             return e;
         }
     }
+    // TJS2 常量内联字面量：`(const)[ ... ]` / `(const)%[ ... ]`（运行期等价于普通内联数组/字典）
+    if (k == Tok::LParen && (peek(1).kind == Tok::KwConst || (peek(1).kind == Tok::Ident && peek(1).text == "const")) &&
+        peek(2).kind == Tok::RParen) {
+        next();
+        next();
+        next();
+        return parse_array_or_dict();
+    }
     if (k == Tok::LParen && peek(1).kind == Tok::Ident &&
         (peek(1).text == "int" || peek(1).text == "real" || peek(1).text == "string") && peek(2).kind == Tok::RParen) {
         next();
@@ -1016,7 +1085,7 @@ ExprPtr Parser::parse_unary() {
         return e;
     }
     if (k == Tok::Bang || k == Tok::Tilde || k == Tok::Minus || k == Tok::Plus || k == Tok::PlusPlus ||
-        k == Tok::MinusMinus || k == Tok::Hash || k == Tok::Amp || k == Tok::Star) {
+        k == Tok::MinusMinus || k == Tok::Hash || k == Tok::Dollar || k == Tok::Amp || k == Tok::Star) {
         Token op = next();
         auto e = std::make_shared<Expr>();
         e->kind = Expr::Kind::Unary;
@@ -1236,6 +1305,7 @@ ExprPtr Parser::parse_func_expr() {
     e->kind = Expr::Kind::FuncExpr;
     e->line = peek().line;
     if (check(Tok::LParen)) e->params = parse_params(&e->param_defaults);  // function { } 可省略参数表
+    skip_optional_type();
     e->body = parse_block_body();
     return e;
 }
@@ -1250,6 +1320,7 @@ ExprPtr Parser::parse_array_or_dict() {
         e->line = line;
         if (!check(Tok::RBracket)) {
             for (;;) {
+                // TJS2 dic_elm: `expr , expr`（键/值表达式对）或 `symbol : expr`；扩展兼容 `expr => expr`。
                 ExprPtr key = parse_assign();
                 if (match(Tok::Colon)) {
                     // TJS2：%[ ident: value ] 的标识符键按字面字符串处理
@@ -1260,11 +1331,18 @@ ExprPtr Parser::parse_array_or_dict() {
                         ks->line = key->line;
                         key = ks;
                     }
-                } else if (!match(Tok::FatArrow)) {
-                    error("字典字面量需要 ':' 或 '=>'");
+                    e->items.push_back(key);
+                    e->items.push_back(parse_assign());
+                } else if (match(Tok::FatArrow)) {
+                    e->items.push_back(key);
+                    e->items.push_back(parse_assign());
+                } else if (match(Tok::Comma)) {
+                    // 键/值对：key_expr , value_expr（key 为求值后的表达式）
+                    e->items.push_back(key);
+                    e->items.push_back(parse_assign());
+                } else {
+                    error("字典字面量需要 ','、':' 或 '=>'");
                 }
-                e->items.push_back(key);
-                e->items.push_back(parse_assign());
                 if (!match(Tok::Comma)) break;
                 if (check(Tok::RBracket)) break;
             }

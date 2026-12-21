@@ -1486,6 +1486,15 @@ bool ArtemisEngine::append_script(const std::string& name, std::string* err) {
     std::vector<uint8_t> raw;
     if (!pfs_read(name, raw, err)) return false;
     std::string text((const char*)raw.data(), raw.size());
+    if (game_cfg_.text.has_encoding) {
+        std::string dec, derr; TextEncoding used = TextEncoding::Unknown;
+        if (game_config_decode_text(game_cfg_, raw.data(), raw.size(), dec, &used, &derr)) {
+            text.swap(dec); stats_.encoding = text_encoding_name(used);
+            log_line(std::string("[vgemu_config] ast decoded as ") + text_encoding_name(used) + ": " + name);
+        } else {
+            log_line("[vgemu_config] ast decode failed (" + derr + "): " + name);
+        }
+    }
     LuaVal top;
     std::string perr;
     if (!artemis_parse_lua(text, top, &perr)) {
@@ -1981,6 +1990,14 @@ void ArtemisEngine::draw_mw_face() {
 bool ArtemisEngine::start(const GameSource& src, std::string* err) {
     src_ = src;
     reset_state();
+    // R7-09: per-game 外置配置（json > env > auto）。非法配置报诊断并停止原生启动。
+    if (!load_vgemu_config(src.root, game_cfg_)) { err_ = "vgemu_config: " + game_cfg_.error; if (err) *err = err_; return false; }
+    for (const auto& n : game_cfg_.notes) log_line("[vgemu_config] " + n);
+    if (game_cfg_.text.has_font_file) {
+        std::string fp, fe;
+        if (game_config_resolve_font(game_cfg_, src.root, fp, &fe)) log_line("[vgemu_config] font_file=" + fp + " (由平台字形光栅/宿主消费，字体表 list_*.tbl 仍优先)");
+        else log_line("[vgemu_config] font ignored: " + fe);
+    }
     std::string pfs_path = src.root;
     if (!pfs_path.empty() && pfs_path.back() != '/' && pfs_path.back() != '\\') pfs_path.push_back('/');
     pfs_path += "root.pfs";
@@ -3213,6 +3230,23 @@ void ArtemisEngine::enter_title() {
     ctrl_held_ = false;
     if (!title_bgm_name_.empty()) start_bgm(title_bgm_name_);
     log_line("title: enter screen '" + title_ + "' frame " + std::to_string(frame_no_));
+    if (std::getenv("VG_DBG_ART_UI")) {
+        for (const auto& kv : title_parts_) {
+            const UiPart& p = kv.second;
+            log_line("title part: " + p.name + " file=" + p.file + " com=" + p.com + " exec=" + p.exec + " rect=" +
+                     std::to_string(p.x) + "," + std::to_string(p.y) + "," + std::to_string(p.w) + "," +
+                     std::to_string(p.h) + " clip=" + (p.has_clip ? "1" : "0"));
+        }
+        std::string pgs;
+        for (const auto& kv : pages_) pgs += kv.first + "(" + std::to_string(kv.second.size()) + ") ";
+        log_line("ui pages: " + pgs);
+        for (const auto& kv : adv_parts_) {
+            const UiPart& p = kv.second;
+            log_line("adv part: " + p.name + " file=" + p.file + " com=" + p.com + " exec=" + p.exec + " p1=" + p.p1 +
+                     " rect=" + std::to_string(p.x) + "," + std::to_string(p.y) + "," + std::to_string(p.w) + "," +
+                     std::to_string(p.h));
+        }
+    }
 }
 
 void ArtemisEngine::start_game_from_title() {
@@ -3978,6 +4012,26 @@ void ArtemisEngine::open_overlay(int which, int param) {
         extra_sel_ = 0;
         extra_page_ = 1;
         log_line("ui: open EXTRA mode=" + std::to_string(param) + " frame " + std::to_string(frame_no_));
+    }
+    if (std::getenv("VG_DBG_ART_UI") && ui_overlay_ != 0) {
+        std::string tn;
+        if (ui_overlay_ == 1) tn = "ui_load";
+        else if (ui_overlay_ == 2) tn = "ui_save";
+        else if (ui_overlay_ == 3) tn = "ui_config" + std::to_string(ui_page_);
+        else if (ui_overlay_ == 4) tn = "ui_backlog";
+        else if (ui_overlay_ == 5) tn = "ui_menu";
+        else if (ui_overlay_ == 6) tn = "ui_yesno";
+        else if (ui_overlay_ == 7) tn = extra_mode_ == 1 ? "ui_cgmode" : (extra_mode_ == 2 ? "ui_scene" : "ui_bgmmode");
+        auto pit = pages_.find(tn);
+        if (pit != pages_.end()) {
+            for (const auto& kv : pit->second) {
+                const UiPart& p = kv.second;
+                log_line("ov part[" + tn + "]: " + p.name + " file=" + p.file + " com=" + p.com + " exec=" + p.exec +
+                         " p1=" + p.p1 + " p2=" + p.p2 + " p3=" + p.p3 + " p4=" + p.p4 + " def=" + p.def +
+                         " rect=" + std::to_string(p.x) + "," + std::to_string(p.y) + "," + std::to_string(p.w) + "," +
+                         std::to_string(p.h));
+            }
+        }
     }
 }
 

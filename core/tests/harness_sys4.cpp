@@ -480,6 +480,7 @@ struct KeyEv { int frame; int action; };
 static int cmd_run(const std::string& dir, int argc, char** argv) {
     int max_frames = 600;
     bool auto_click = false, trace = false, quiet = false, pace = false;
+    bool show_stack = false;
     int64_t insn_limit = 0;
     int maxhll = 25, maxmissing = 40;
     std::vector<Shot> shots;
@@ -492,6 +493,7 @@ static int cmd_run(const std::string& dir, int argc, char** argv) {
         else if (a == "--trace") trace = true;
         else if (a == "--quiet") quiet = true;
         else if (a == "--pace") pace = true;
+        else if (a == "--stack") show_stack = true;
         else if (a.rfind("--insn-limit=", 0) == 0) insn_limit = std::atoll(a.c_str() + 13);
         else if (a.rfind("--maxhll=", 0) == 0) maxhll = std::atoi(a.c_str() + 9);
         else if (a.rfind("--missing=", 0) == 0) maxmissing = std::atoi(a.c_str() + 10);
@@ -543,6 +545,8 @@ static int cmd_run(const std::string& dir, int argc, char** argv) {
         }
         bool got = eng.step(frame, audio);
         if (pace && !eng.exited()) eng.wait_vm_idle(5000);
+        if (show_stack && eng.vm() && (quiet || f <= 5 || f % 120 == 0))
+            std::printf("STACK f=%d %s\n", f, eng.vm()->dump_var_info().c_str());
         ran = f;
         if (got) {
             for (const auto& sh : shots)

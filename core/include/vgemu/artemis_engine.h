@@ -22,6 +22,7 @@
 #include "vgemu/pfs.h"
 #include "vgemu/soft_surface.h"
 #include "vgemu/audio.h"
+#include "vgemu/game_config.h"
 
 namespace vgemu {
 
@@ -443,6 +444,7 @@ private:
     std::string title_, cur_script_, err_, status_, log_;
     ArtemisStats stats_;
     std::set<std::string> unsupported_;
+    VgemuConfig game_cfg_;  // R7-09: vgemu_config.json + 外置 env（编码/字体辅助）
 };
 
 // 暴露给测试器的 .ast 解析入口（返回顶层 LuaVal）

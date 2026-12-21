@@ -14,6 +14,7 @@
 #include "vgemu/engine.h"
 #include "vgemu/pb3.h"
 #include "vgemu/ps2a_vm.h"
+#include "vgemu/game_config.h"
 
 namespace vgemu {
 
@@ -140,6 +141,8 @@ private:
     BgmRequest bgm_req_;
     AudioTrack bgm_ready_;
     bool bgm_ready_flag_ = false;
+    VgemuConfig game_cfg_;        // R7-09: vgemu_config.json + 外置 env（编码/字体辅助）
+    std::string cfg_note_;        // 配置诊断（编码/字体来源；"" = 默认）
 };
 
 }  // namespace vgemu

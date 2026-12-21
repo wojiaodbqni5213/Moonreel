@@ -24,6 +24,7 @@
 #include "vgemu/fsutil.h"
 #include "vgemu/sys35.h"
 #include "vgemu/sys35_fm.h"
+#include "vgemu/game_config.h"
 
 #ifndef MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
@@ -48,29 +49,55 @@ static LONG CALLBACK sys35_veh(EXCEPTION_POINTERS* ep) {
 // ---------------------------------------------------------------------------
 // GDI glyph raster (Windows harness only; iOS provides its own CoreText raster)
 // ---------------------------------------------------------------------------
-static SoftGlyphRaster make_unicode_glyph_raster() {
+static SoftGlyphRaster make_unicode_glyph_raster(const std::string& font_path = std::string(),
+                                                  const std::string& font_family = std::string()) {
 #ifdef _WIN32
+    // External per-game font (vgemu_config.json text.font_file / VGEMU_FONT_FILE): register it as a
+    // private GDI font and prefer its family name for the core's glyph raster. Games' own fonts and
+    // the built-in face list remain the fallback when no external font is configured.
+    std::wstring override_face;
+    if (!font_path.empty()) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, font_path.c_str(), (int)font_path.size(), nullptr, 0);
+        if (n > 0) {
+            std::wstring wp((size_t)n, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, font_path.c_str(), (int)font_path.size(), &wp[0], n);
+            int added = AddFontResourceExW(wp.c_str(), FR_PRIVATE, nullptr);
+            std::fprintf(stderr, "[sys35] font_file private GDI font: %s (AddFontResourceEx=%d)\n", font_path.c_str(), added);
+        }
+    }
+    if (!font_family.empty()) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, font_family.c_str(), (int)font_family.size(), nullptr, 0);
+        if (n > 0) {
+            override_face.resize((size_t)n);
+            MultiByteToWideChar(CP_UTF8, 0, font_family.c_str(), (int)font_family.size(), &override_face[0], n);
+        }
+    }
     struct GdiState {
         HDC dc = nullptr;
         HFONT font = nullptr;
         HBITMAP bmp = nullptr;
         void* bits = nullptr;
         int size = -1, w = 0, h = 0;
+        std::wstring face;
     };
     static GdiState st;
-    return [](uint32_t cp, int size, SoftGlyph& out) -> bool {
+    return [override_face](uint32_t cp, int size, SoftGlyph& out) -> bool {
         if (cp == 0 || cp > 0xFFFF) return false;
         if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
-        if (st.size != size || !st.bmp) {
+        if (st.size != size || !st.bmp || st.face != override_face) {
             if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
             if (st.font) { DeleteObject(st.font); st.font = nullptr; }
-            const wchar_t* faces[] = {L"Microsoft YaHei", L"SimHei", L"MS Gothic", L"SimSun"};
-            for (const wchar_t* face : faces) {
+            std::vector<std::wstring> names;
+            if (!override_face.empty()) names.push_back(override_face);
+            names.push_back(L"Microsoft YaHei"); names.push_back(L"SimHei");
+            names.push_back(L"MS Gothic"); names.push_back(L"SimSun");
+            for (const std::wstring& face : names) {
                 st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                      DEFAULT_PITCH, face);
+                                      DEFAULT_PITCH, face.c_str());
                 if (st.font) break;
             }
+            st.face = override_face;
             int tm_h = size;
             if (st.font) {
                 TEXTMETRICW tm{};
@@ -256,6 +283,9 @@ int main(int argc, char** argv) {
     std::string audio_wav_path;
     bool fm_demo = false; int fm_max_ms = 0;
     std::string fm_mml, fm_mml_file, fm_wav, fm_out;
+    int amus_info_page = 0, amus_render_page = 0, amus_render_ms = 0;
+    std::string amus_wav, amus_out;
+    bool no_amus_fm = false;
     int test_order = 0;
     for (int i = 2; i < argc; i++) {
         std::string a = arg(i);
@@ -301,6 +331,22 @@ int main(int argc, char** argv) {
             fm_wav = a.substr(9);
         } else if (a.rfind("--fm-out=", 0) == 0) {
             fm_out = a.substr(9);
+        } else if (a == "--amus-info") {
+            amus_info_page = 1;
+        } else if (a.rfind("--amus-info=", 0) == 0) {
+            amus_info_page = atoi(a.c_str() + 12); if (amus_info_page <= 0) amus_info_page = 1;
+        } else if (a.rfind("--amus-render=", 0) == 0) {
+            std::string v = a.substr(14);
+            size_t c = v.find(',');
+            if (c != std::string::npos) { amus_render_page = atoi(v.substr(0, c).c_str()); amus_render_ms = atoi(v.substr(c + 1).c_str()); }
+            else amus_render_page = atoi(v.c_str());
+            if (amus_render_page <= 0) amus_render_page = 1;
+        } else if (a.rfind("--amus-wav=", 0) == 0) {
+            amus_wav = a.substr(11);
+        } else if (a.rfind("--amus-out=", 0) == 0) {
+            amus_out = a.substr(11);
+        } else if (a == "--no-amus-fm") {
+            no_amus_fm = true;
         }
     }
     std::sort(tests.begin(), tests.end(), [](const SchedTest& a, const SchedTest& b) { return a.frame != b.frame ? a.frame < b.frame : a.order < b.order; });
@@ -351,8 +397,125 @@ int main(int argc, char** argv) {
         std::printf("[sys35] probe=%d %s\n", probe, probe > 0 ? "(sys35 candidate)" : "(not sys35)");
         return 0;
     }
+    // AMUS.DAT standalone diagnostics / rendering (no engine start needed): --amus-info[=PAGE], --amus-render=PAGE[,MS]
+    if (amus_info_page > 0 || amus_render_page > 0) {
+        std::vector<uint8_t> amus_raw;
+        std::string amus_path;
+        {
+            std::vector<DirEntry> ents;
+            if (list_dir_utf8(dir, ents)) {
+                for (auto& e : ents) {
+                    if (e.is_dir) continue;
+                    std::string l = e.name;
+                    for (char& ch : l) ch = (char)tolower((unsigned char)ch);
+                    if (l == "amus.dat") { amus_path = dir + "/" + e.name; break; }
+                }
+            }
+        }
+        bool got = !amus_path.empty() && read_file_utf8(amus_path, amus_raw);
+        int npages = got ? s35_amus_page_count(amus_raw.data(), amus_raw.size()) : 0;
+        std::printf("[amus] file='%s' bytes=%d pages=%d\n", amus_path.c_str(), got ? (int)amus_raw.size() : 0, npages);
+        bool ok_all = got && npages > 0;
+        if (amus_info_page > 0) {
+            S35AmusStats st;
+            bool ok = got && s35_amus_inspect_page(amus_raw.data(), amus_raw.size(), amus_info_page, &st);
+            std::printf("[amus] info page=%d ok=%d pages=%d tracks=%d used=%d tempo=%d tick_us=%d loop_ms=%d notes=%d unknown=%d err=%s\n",
+                        amus_info_page, ok ? 1 : 0, st.pages, st.tracks, st.tracks_used, st.tempo, st.tick_us, st.loop_ms,
+                        st.note_events, st.unknown_cmds, st.error.c_str());
+            for (auto& ti : st.track_info)
+                std::printf("[amus] track=%d notes=%d rests=%d midi=%d..%d unknown=%d loop_ms=%d fm_ch=%d\n",
+                            ti.track, ti.notes, ti.rests, ti.midi_min, ti.midi_max, ti.unknown, ti.loop_ms, ti.fm_channel);
+            ok_all = ok_all && ok;
+        }
+        if (amus_render_page > 0) {
+            S35Sound snd;
+            S35AmusStats st;
+            bool ok = got && s35_amus_render_page(amus_raw.data(), amus_raw.size(), amus_render_page, amus_render_ms, snd, &st);
+            std::printf("[amus] render page=%d ok=%d pages=%d tracks=%d used=%d tempo=%d tick_us=%d loop_ms=%d ms=%d frames=%d notes=%d ons=%d peak=%d rms=%.1f nonzero=%d clipped=%d unknown=%d err=%s\n",
+                        amus_render_page, ok ? 1 : 0, st.pages, st.tracks, st.tracks_used, st.tempo, st.tick_us, st.loop_ms,
+                        st.rendered_ms, st.frames, st.note_events, st.note_ons, st.peak, st.rms, st.nonzero_frames,
+                        st.clipped, st.unknown_cmds, st.error.c_str());
+            for (auto& ti : st.track_info)
+                if (ti.fm_channel >= 0)
+                    std::printf("[amus] rendered track=%d -> fm_ch=%d notes=%d midi=%d..%d loop_ms=%d\n",
+                                ti.track, ti.fm_channel, ti.notes, ti.midi_min, ti.midi_max, ti.loop_ms);
+            if (!amus_wav.empty() && !snd.pcm.empty()) {
+                bool wok = write_wav_s16(amus_wav, snd.pcm, (uint32_t)snd.rate, (uint16_t)snd.channels);
+                std::printf("[amus] wav -> %s (%d bytes PCM, %.2f s) %s\n", amus_wav.c_str(), (int)(snd.pcm.size() * 2),
+                            (double)snd.frames() / (double)(snd.rate > 0 ? snd.rate : 44100), wok ? "OK" : "WRITE_FAILED");
+            }
+            if (!amus_out.empty()) {
+                FILE* fp = open_file_utf8(amus_out, "wb");
+                if (fp) {
+                    std::fprintf(fp, "ok=%d\npage=%d\npages=%d\ntracks=%d\ntracks_used=%d\ntempo=%d\ntick_us=%d\nloop_ms=%d\nrendered_ms=%d\nframes=%d\nnote_events=%d\nnote_ons=%d\npeak=%d\nclipped=%d\nnonzero_frames=%d\nrms=%.2f\nunknown_cmds=%d\nerror=%s\nlicense=ymfm BSD-3-Clause; decoder original VGEmu\n",
+                                 ok ? 1 : 0, st.page, st.pages, st.tracks, st.tracks_used, st.tempo, st.tick_us,
+                                 st.loop_ms, st.rendered_ms, st.frames, st.note_events, st.note_ons, st.peak, st.clipped,
+                                 st.nonzero_frames, st.rms, st.unknown_cmds, st.error.c_str());
+                    for (auto& ti : st.track_info)
+                        std::fprintf(fp, "track.%d=notes:%d,rests:%d,midi:%d-%d,unknown:%d,loop_ms:%d,fm_ch:%d\n",
+                                     ti.track, ti.notes, ti.rests, ti.midi_min, ti.midi_max, ti.unknown, ti.loop_ms, ti.fm_channel);
+                    std::fclose(fp);
+                }
+            }
+            ok_all = ok_all && ok;
+        }
+        return ok_all ? 0 : 1;
+    }
+    // External config for the harness-provided GDI raster (font): vgemu_config.json > env VGEMU_FONT_FILE.
+    // The engine itself reads the same config in start() (text encoding + diagnostics).
+    std::string cfg_font_path, cfg_font_family;
+    {
+        vgemu::VgemuConfig hcfg;
+        if (vgemu::load_vgemu_config(dir, hcfg) && hcfg.text.has_font_file) {
+            if (vgemu::game_config_resolve_font(hcfg, dir, cfg_font_path, nullptr)) {
+                std::vector<uint8_t> fb;
+                if (read_file_utf8(cfg_font_path, fb)) {
+                    // sfnt name table: family name (nameID 1)
+                    auto be16 = [&](size_t p) -> uint32_t { return p + 2 <= fb.size() ? ((uint32_t)fb[p] << 8) | fb[p + 1] : 0; };
+                    auto be32 = [&](size_t p) -> uint32_t { return p + 4 <= fb.size() ? ((uint32_t)fb[p] << 24) | ((uint32_t)fb[p + 1] << 16) | ((uint32_t)fb[p + 2] << 8) | fb[p + 3] : 0; };
+                    if (fb.size() >= 12) {
+                        size_t base = 0;
+                        if (memcmp(fb.data(), "ttcf", 4) == 0 && fb.size() >= 16) base = be32(12);
+                        if (base + 12 <= fb.size()) {
+                            uint32_t nt = be16(base + 4);
+                            for (uint32_t i = 0; i < nt && i < 256; i++) {
+                                size_t rec = base + 12 + (size_t)i * 16;
+                                if (rec + 16 > fb.size()) break;
+                                if (memcmp(fb.data() + rec, "name", 4) != 0) continue;
+                                size_t noff = be32(rec + 8), nlen = be32(rec + 12);
+                                if (noff + nlen > fb.size() || nlen < 6) break;
+                                size_t cnt = be16(noff + 2), soff = noff + be16(noff + 4);
+                                for (size_t k = 0; k < cnt && cfg_font_family.empty(); k++) {
+                                    size_t r = noff + 6 + k * 12;
+                                    if (r + 12 > noff + nlen) break;
+                                    if (be16(r) == 3 && be16(r + 6) == 1) {
+                                        size_t len = be16(r + 8), off = soff + be16(r + 10);
+                                        if (off + len > fb.size()) continue;
+                                        for (size_t q = 0; q + 1 < len; q += 2) {
+                                            uint32_t cp = ((uint32_t)fb[off + q] << 8) | fb[off + q + 1];
+                                            if (cp < 0x80) cfg_font_family.push_back((char)cp);
+                                            else if (cp < 0x800) { cfg_font_family.push_back((char)(0xc0 | (cp >> 6))); cfg_font_family.push_back((char)(0x80 | (cp & 0x3f))); }
+                                            else { cfg_font_family.push_back((char)(0xe0 | (cp >> 12))); cfg_font_family.push_back((char)(0x80 | ((cp >> 6) & 0x3f))); cfg_font_family.push_back((char)(0x80 | (cp & 0x3f))); }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (no_amus_fm) {
+#ifdef _WIN32
+        _putenv_s("VGEMU_SYS35_AMUS", "0");
+#else
+        setenv("VGEMU_SYS35_AMUS", "0", 1);
+#endif
+    }
     engine.set_log_enabled(log);
-    engine.set_glyph_raster(make_unicode_glyph_raster());
+    engine.set_glyph_raster(make_unicode_glyph_raster(cfg_font_path, cfg_font_family));
     engine.set_auto_click(autoclk);
     std::string err;
     if (!engine.start(src, &err)) {
@@ -360,6 +523,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("[sys35] START OK variant=%s\n", engine.stats().variant.c_str());
+    if (!engine.config_font_path().empty() || engine.config_stats_text().find("cfg.present=1") != std::string::npos ||
+        engine.config_stats_text().find("cfg.encoding_source=env") != std::string::npos)
+        std::printf("[sys35] config: %s", engine.config_stats_text().c_str());
     engine.set_auto_click(autoclk);
     bool fm_done = false, fm_ok = false;
     if (fm_demo || !fm_mml.empty() || !fm_mml_file.empty()) {
@@ -509,7 +675,7 @@ int main(int argc, char** argv) {
             std::fprintf(fp, "last_error=%s\n", engine.last_error().c_str());
             std::fprintf(fp, "audio_chunks=%lld\naudio_frames=%lld\naudio_samples=%lld\naudio_nonzero_chunks=%lld\naudio_peak=%lld\naudio_rms=%.2f\n",
                          aud_chunks, aud_frames, aud_sumsq_n, aud_nonzero_frames, aud_peak, aud_rms);
-            std::string extra = engine.audio_stats_text() + engine.sact_stats_text();
+            std::string extra = engine.audio_stats_text() + engine.sact_stats_text() + engine.config_stats_text();
             std::fwrite(extra.data(), 1, extra.size(), fp);
             std::fclose(fp);
             std::printf("[sys35] stats written -> %s\n", stats_out.c_str());

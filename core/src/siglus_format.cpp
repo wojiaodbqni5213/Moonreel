@@ -128,9 +128,12 @@ const Key rewrite_key = {0x36,0x0f,0xc9,0x37,0x2e,0xba,0x09,0xdc,0xe4,0x0d,0xf2,
 const Key stella_key = {0x4e,0x2a,0xb3,0x14,0x4c,0x8c,0x7d,0xed,0xbb,0x08,0xbe,0x12,0xd1,0x4e,0x8b,0x1e};
 const Key tsukikana_key = {0x7d,0x32,0x9b,0x22,0x17,0xf2,0x7d,0xf2,0xac,0x04,0xa7,0x0c,0xe9,0x5f,0xbe,0x2d};
 const Key ssr_key = {0x64,0x34,0xfd,0x2b,0x6a,0xc2,0x78,0xdd,0xb6,0x21,0xc6,0x32,0xe6,0x43,0x9d,0x1b};
+// 银色遥远（银色遥远 V5 / ぎんいろ…）Scene.pck + Gameexe.dat：由 siglus-static-key-tool resource-crack 模式
+// 对该作只读数据副本恢复并硬校验（16 场景完整解压校验通过；证据 siglus7/logs/keytool_ysyy.log）。
+const Key ysyy_key = {0x03,0x5e,0xa6,0x00,0x5a,0x98,0x24,0x97,0xc9,0x61,0xdf,0x47,0x8f,0x65,0x98,0x1d};
 
 const std::vector<Key>& builtin_keys() {
-    static const std::vector<Key> keys = {rewrite_key, stella_key, tsukikana_key, ssr_key};
+    static const std::vector<Key> keys = {rewrite_key, stella_key, tsukikana_key, ssr_key, ysyy_key};
     return keys;
 }
 
@@ -280,74 +283,104 @@ bool Archive::scene(const std::string& name, const Key& key, Scene& out) const {
     return scene_by_index(it->second, key, out);
 }
 
-bool g00(Bytes b, uint32_t index, G00Cut& out) {
+bool g00_open(Bytes b, G00Page& out) {
     if (b.size() < 5) return false;
-    const int type = b[0], w = le16(b.data() + 1), h = le16(b.data() + 3);
-    G00Cut cut;
-    Bytes plain;
-    if (type == 2) {
+    G00Page pg;
+    pg.type = b[0];
+    pg.w = le16(b.data() + 1);
+    pg.h = le16(b.data() + 3);
+    if (pg.type == 2) {
         if (b.size() < 9) return false;
         size_t count = le32(b.data() + 5);
         if (count > 65536 || !range(b.size(), 9, count * 24)) return false;
         const size_t arg = 9 + count * 24;
-        if (!unpack(b.data() + arg, b.size() - arg, plain) || plain.size() < 4) return false;
-        count = le32(plain.data());
-        if (index >= count || count > 65536 || !range(plain.size(), 4, count * 8)) return false;
-        const uint8_t* table = plain.data() + 4 + index * 8;
-        size_t pos = le32(table), size = le32(table + 4);
-        if (!pos || size < 116 || !range(plain.size(), pos, size)) return false;
-        const size_t end = pos + size;
-        const uint8_t* p = plain.data() + pos;
-        const size_t chips = le16(p + 2);
-        cut.x = int32_t(le32(p + 4)); cut.y = int32_t(le32(p + 8));
-        cut.cx = int32_t(le32(p + 20)); cut.cy = int32_t(le32(p + 24));
-        cut.image.width = int32_t(le32(p + 28)); cut.image.height = int32_t(le32(p + 32));
-        const size_t n = pixel_bytes(cut.image.width, cut.image.height);
-        if (!n || cut.cx < -8192 || cut.cx > 8192 || cut.cy < -8192 || cut.cy > 8192 ||
-            cut.x < -8192 || cut.x > 8192 || cut.y < -8192 || cut.y > 8192) return false;
-        cut.image.has_alpha = true;
-        cut.image.bgra.resize(n, 0);
-        pos += 116;
-        for (size_t i = 0; i < chips; ++i) {
-            if (!range(end, pos, 92)) return false;
-            p = plain.data() + pos;
-            const int x = le16(p), y = le16(p + 2), sw = le16(p + 6), sh = le16(p + 8);
-            const size_t len = pixel_bytes(sw, sh);
-            const bool sprite = p[4] == 1;
-            pos += 92;
-            if (!len || !range(end, pos, len)) return false;
-            const int cw = std::min(sw, cut.image.width - x), ch = std::min(sh, cut.image.height - y);
-            if (cw > 0 && ch > 0) for (int row = 0; row < ch; ++row) {
-                auto* dst = cut.image.bgra.data() + (size_t(y + row) * cut.image.width + x) * 4;
-                std::memcpy(dst, plain.data() + pos + size_t(row) * sw * 4, size_t(cw) * 4);
-                if (!sprite) for (int col = 0; col < cw; ++col) dst[col * 4 + 3] = 255;
-            }
-            pos += len;
-        }
+        if (!unpack(b.data() + arg, b.size() - arg, pg.plain) || pg.plain.size() < 4) return false;
+        count = le32(pg.plain.data());
+        if (count > 65536 || !range(pg.plain.size(), 4, count * 8)) return false;
+        pg.cut_count = uint32_t(count);
     } else {
-        if (index) return false;
-        const size_t n = pixel_bytes(w, h);
-        if (!n) return false;
-        cut.image.width = w;
-        cut.image.height = h;
-        if (type == 3) {
-            unmask(b.data() + 5, b.size() - 5, kJpegMask, nullptr);
-            if (!jpeg_decode(b.data() + 5, b.size() - 5, cut.image) || cut.image.width != w ||
-                cut.image.height != h || cut.image.bgra.size() != n) return false;
-        } else if (type == 0) {
-            if (!unpack(b.data() + 5, b.size() - 5, cut.image.bgra, true) || cut.image.bgra.size() != n) return false;
-        } else if (type == 1) {
-            if (!unpack(b.data() + 5, b.size() - 5, plain) || plain.size() < 2) return false;
-            const size_t colors = le16(plain.data()), offset = 2 + colors * 4;
-            if (!colors || colors > 256 || !range(plain.size(), offset, n / 4)) return false;
-            cut.image.has_alpha = true;
-            cut.image.bgra.resize(n);
-            for (size_t i = 0; i < n / 4; ++i) {
-                if (plain[offset + i] >= colors) return false;
-                std::memcpy(cut.image.bgra.data() + i * 4, plain.data() + 2 + size_t(plain[offset + i]) * 4, 4);
-            }
-        } else return false;
+        pg.cut_count = 1;
+        pg.raw = std::move(b);
     }
+    out = std::move(pg);
+    return true;
+}
+
+bool g00_cut(const G00Page& pg, uint32_t index, G00Cut& out) {
+    if (pg.type != 2) {
+        if (index || pg.type < 0) return false;
+        return g00(pg.raw, index, out);
+    }
+    const Bytes& plain = pg.plain;
+    if (index >= pg.cut_count || !range(plain.size(), 4, size_t(pg.cut_count) * 8)) return false;
+    G00Cut cut;
+    const uint8_t* table = plain.data() + 4 + size_t(index) * 8;
+    size_t pos = le32(table), size = le32(table + 4);
+    if (!pos || size < 116 || !range(plain.size(), pos, size)) return false;
+    const size_t end = pos + size;
+    const uint8_t* p = plain.data() + pos;
+    const size_t chips = le16(p + 2);
+    cut.x = int32_t(le32(p + 4)); cut.y = int32_t(le32(p + 8));
+    cut.cx = int32_t(le32(p + 20)); cut.cy = int32_t(le32(p + 24));
+    cut.image.width = int32_t(le32(p + 28)); cut.image.height = int32_t(le32(p + 32));
+    const size_t n = pixel_bytes(cut.image.width, cut.image.height);
+    if (!n || cut.cx < -8192 || cut.cx > 8192 || cut.cy < -8192 || cut.cy > 8192 ||
+        cut.x < -8192 || cut.x > 8192 || cut.y < -8192 || cut.y > 8192) return false;
+    cut.image.has_alpha = true;
+    cut.image.bgra.resize(n, 0);
+    pos += 116;
+    for (size_t i = 0; i < chips; ++i) {
+        if (!range(end, pos, 92)) return false;
+        p = plain.data() + pos;
+        const int x = le16(p), y = le16(p + 2), sw = le16(p + 6), sh = le16(p + 8);
+        const size_t len = pixel_bytes(sw, sh);
+        const bool sprite = p[4] == 1;
+        pos += 92;
+        if (!len || !range(end, pos, len)) return false;
+        const int cw = std::min(sw, cut.image.width - x), ch = std::min(sh, cut.image.height - y);
+        if (cw > 0 && ch > 0) for (int row = 0; row < ch; ++row) {
+            auto* dst = cut.image.bgra.data() + (size_t(y + row) * cut.image.width + x) * 4;
+            std::memcpy(dst, plain.data() + pos + size_t(row) * sw * 4, size_t(cw) * 4);
+            if (!sprite) for (int col = 0; col < cw; ++col) dst[col * 4 + 3] = 255;
+        }
+        pos += len;
+    }
+    out = std::move(cut);
+    return true;
+}
+
+bool g00(Bytes b, uint32_t index, G00Cut& out) {
+    if (b.size() < 5) return false;
+    const int type = b[0], w = le16(b.data() + 1), h = le16(b.data() + 3);
+    if (type == 2) {
+        G00Page pg;
+        if (!g00_open(std::move(b), pg)) return false;
+        return g00_cut(pg, index, out);
+    }
+    if (index) return false;
+    G00Cut cut;
+    Bytes plain;
+    const size_t n = pixel_bytes(w, h);
+    if (!n) return false;
+    cut.image.width = w;
+    cut.image.height = h;
+    if (type == 3) {
+        unmask(b.data() + 5, b.size() - 5, kJpegMask, nullptr);
+        if (!jpeg_decode(b.data() + 5, b.size() - 5, cut.image) || cut.image.width != w ||
+            cut.image.height != h || cut.image.bgra.size() != n) return false;
+    } else if (type == 0) {
+        if (!unpack(b.data() + 5, b.size() - 5, cut.image.bgra, true) || cut.image.bgra.size() != n) return false;
+    } else if (type == 1) {
+        if (!unpack(b.data() + 5, b.size() - 5, plain) || plain.size() < 2) return false;
+        const size_t colors = le16(plain.data()), offset = 2 + colors * 4;
+        if (!colors || colors > 256 || !range(plain.size(), offset, n / 4)) return false;
+        cut.image.has_alpha = true;
+        cut.image.bgra.resize(n);
+        for (size_t i = 0; i < n / 4; ++i) {
+            if (plain[offset + i] >= colors) return false;
+            std::memcpy(cut.image.bgra.data() + i * 4, plain.data() + 2 + size_t(plain[offset + i]) * 4, 4);
+        }
+    } else return false;
     out = std::move(cut);
     return true;
 }

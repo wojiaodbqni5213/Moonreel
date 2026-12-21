@@ -6,6 +6,7 @@
 #include "vgemu/siglus_engine.h"
 #include "vgemu/audio.h"
 #include "vgemu/fsutil.h"
+#include "vgemu/game_config.h"
 #include "vgemu/ogv_video.h"
 #include "vgemu/siglus_format.h"
 
@@ -117,6 +118,59 @@ std::pair<int, int> parse_pair(const std::string& s, int da, int db) {
     if (comma == std::string::npos) return {parse_int(s, da), db};
     return {parse_int(s.substr(0, comma), da), parse_int(s.substr(comma + 1), db)};
 }
+// 从 TTF/OTF/TTC sfnt 的 'name' 表读取字体族名（优先 nameID=1；Windows Unicode UTF-16BE 或 Mac Roman）。
+std::string ttf_family_name(const Bytes& b) {
+    auto u16 = [&](size_t p) -> uint32_t { return p + 2 <= b.size() ? (uint32_t(b[p]) << 8) | b[p + 1] : 0; };
+    auto u32 = [&](size_t p) -> uint32_t { return p + 4 <= b.size() ? (uint32_t(b[p]) << 24) | (uint32_t(b[p + 1]) << 16) | (uint32_t(b[p + 2]) << 8) | b[p + 3] : 0; };
+    if (b.size() < 12) return {};
+    size_t base = 0;
+    if (std::memcmp(b.data(), "ttcf", 4) == 0) {
+        if (b.size() < 16) return {};
+        base = u32(12);
+        if (base + 12 > b.size()) return {};
+    }
+    const uint32_t ver = u32(base);
+    if (ver != 0x00010000u && std::memcmp(b.data() + base, "OTTO", 4) != 0 && std::memcmp(b.data() + base, "true", 4) != 0) return {};
+    const uint32_t ntables = u16(base + 4);
+    std::string best_win, best_mac;
+    for (uint32_t i = 0; i < ntables && i < 512; ++i) {
+        const size_t rec = base + 12 + size_t(i) * 16;
+        if (rec + 16 > b.size()) break;
+        if (std::memcmp(b.data() + rec, "name", 4) != 0) continue;
+        const size_t noff = u32(rec + 8), nlen = u32(rec + 12);
+        if (noff > b.size() || nlen > b.size() - noff || nlen < 6) break;
+        const size_t count = u16(noff + 2), soff = noff + u16(noff + 4);
+        for (size_t k = 0; k < count; ++k) {
+            const size_t r = noff + 6 + k * 12;
+            if (r + 12 > noff + nlen) break;
+            const uint32_t plat = u16(r), enc = u16(r + 2), lang = u16(r + 4), nid = u16(r + 6);
+            const size_t len = u16(r + 8), off = soff + u16(r + 10);
+            if (nid != 1 && nid != 16) continue;
+            if (off > b.size() || len > b.size() - off) continue;
+            std::string name;
+            if (plat == 3 || plat == 0) {  // UTF-16BE
+                for (size_t q = 0; q + 1 < len; q += 2) {
+                    uint32_t cp = (uint32_t(b[off + q]) << 8) | b[off + q + 1];
+                    if (cp >= 0xd800 && cp <= 0xdbff && q + 3 < len) {
+                        uint32_t lo = (uint32_t(b[off + q + 2]) << 8) | b[off + q + 3];
+                        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00); q += 2;
+                    }
+                    if (cp < 0x80) name.push_back(char(cp));
+                    else if (cp < 0x800) { name.push_back(char(0xc0 | (cp >> 6))); name.push_back(char(0x80 | (cp & 63))); }
+                    else if (cp < 0x10000) { name.push_back(char(0xe0 | (cp >> 12))); name.push_back(char(0x80 | ((cp >> 6) & 63))); name.push_back(char(0x80 | (cp & 63))); }
+                    else { name.push_back(char(0xf0 | (cp >> 18))); name.push_back(char(0x80 | ((cp >> 12) & 63))); name.push_back(char(0x80 | ((cp >> 6) & 63))); name.push_back(char(0x80 | (cp & 63))); }
+                }
+                if (!name.empty() && nid == 1) best_win = name;
+            } else if (plat == 1 && best_mac.empty()) {
+                for (size_t q = 0; q < len; ++q) name.push_back(char(b[off + q] & 0x7f));
+                if (nid == 1) best_mac = name;
+            }
+            (void)enc; (void)lang;
+        }
+        break;
+    }
+    return !best_win.empty() ? best_win : best_mac;
+}
 bool utf8_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
 size_t utf8_count(const std::string& s) {
     size_t n = 0;
@@ -138,7 +192,7 @@ std::string utf8_prefix(const std::string& s, size_t n, bool* complete = nullptr
 std::vector<std::string>& chs_hit_list();
 // 资源读取：GameSource 抽象（桌面=本地目录，iOS=沙盒/解包回调）。
 // 尝试原样、全小写、全大写三种大小写，兼容脚本里小写引用与 Windows 混排文件名（iOS 大小写敏感卷）。
-bool read_resource(const GameSource& src, const std::string& raw, Bytes& out) {
+bool read_resource(const GameSource& src, const std::string& raw, Bytes& out, std::string* chosen = nullptr) {
     if (!src.read_file || raw.empty() || raw.size() > 512) return false;
     std::string name = raw;
     std::replace(name.begin(), name.end(), '\\', '/');
@@ -211,6 +265,7 @@ bool read_resource(const GameSource& src, const std::string& raw, Bytes& out) {
                 auto& hits = chs_hit_list();
                 if (std::find(hits.begin(), hits.end(), p) == hits.end()) hits.push_back(p);
             }
+            if (chosen) *chosen = p;
             return true;
         }
     return false;
@@ -826,6 +881,11 @@ struct SiglusEngine::Impl {
     siglus::Archive archive;
     std::vector<std::string> cfg;
     Scene current;
+    // ---------- 外置辅助配置（R7-01 game_config 通道）：json 显式 > env 兜底 > 自动；游戏内设置优先 ----------
+    vgemu::VgemuConfig game_cfg;
+    int cfg_encoding_applied = 0;   // 外置编码实际解码成功的 8-bit 文本源次数（UTF-16LE 游戏内文本不受影响）
+    int cfg_font_applied = 0;       // 外置字体实际注册次数（仅当游戏内/补丁未提供字体时）
+    int cfg_font_ignored_game = 0;  // 外置字体因游戏内字体优先而被忽略次数
 
     // 画布尺寸：按 Gameexe SCREEN_SIZE 动态决定（Rewrite+ 1280x720；終のステラ/在月/SSR 1920x1080）
     int W = 1280, H = 720;
@@ -975,6 +1035,46 @@ struct SiglusEngine::Impl {
     int movie_frames_shown = 0;
     int movie_events = 0;
     Bytes movie_raw, movie_ogv;
+    // ---------- OMV/全屏 滤镜（$$set_filter_color / $$create_movie_filter / $$delete_movie_filter_animation 等） ----------
+    struct ColorFilter {
+        bool active = false;          // 是否正在叠加
+        int r = 0, g = 0, b = 0, a = 255;  // set_filter_color(r,g,b,a)
+        int strength = 0;             // 当前叠加 alpha 0..255
+        int fade_from = 0, fade_to = 0, fade_start = 0, fade_frames = 0;  // 线性渐变（create/delete 动画）
+        int target = 0;               // set_filter_target 记录
+        int created = 0, deleted = 0;
+    } filter;
+    int filter_events = 0;
+    // 屏幕抖动（$screen_shake(x, amp, frames)）与闪光（$$flash_screen_color）
+    int shake_frames = 0, shake_amp = 0;
+    int flash_frames = 0, flash_r = 255, flash_g = 255, flash_b = 255;
+    // ---------- 手机聊天浮层（_00_mess / _00effects_smh）+ 内联位图字形标记 `_mj_SE<size>_<page>(0,0,<cut>)|` ----------
+    struct ChatMsg {
+        std::string speaker;
+        std::string body;     // 原始正文（多行以 \n 分隔）
+        std::string markup;   // 内联标记串：每个字符 → `_mj_SE30_<page>(0,0,<cut>)|`
+        int mode = 0, time_ms = 0, frame_added = 0;
+        int cell = 30;        // 位图字形字号（30=手机聊天，75=SMH 大字，20=银色遥远）
+        bool smh = false;
+    };
+    struct ChatFontPage { bool exists = false, patched = false; int w = 0, h = 0; uint32_t cuts = 0; std::string prefix; };
+    struct ChatFont { std::string prefix; int cell = 0, pages = 0, cuts_per_page = 0; bool ready = false; };
+    std::vector<ChatFont> chat_fonts;
+    std::map<std::string, ChatFontPage> chat_pages;                 // 资源名（如 _mj_SE30_0011）→ 页信息
+    std::map<std::string, std::shared_ptr<siglus::G00Page>> chat_page_dec;  // 已整页解压的图集（小 LRU）
+    std::vector<std::string> chat_page_dec_order;
+    std::map<std::string, std::shared_ptr<const G00Cut>> chat_glyph_cache;  // 已解码字形 cut
+    std::set<std::string> chat_pages_drawn;                         // 实际解码并绘制过字形的页
+    std::set<std::string> chat_g01_pages_drawn;                     // 其中属于补丁 .g01 覆盖页
+    std::vector<ChatMsg> chat_msgs;
+    bool chat_font_ready = false, chat_visible = false, chat_closed = true, chat_close_pending = false;
+    int chat_farcalls = 0, chat_msgs_added = 0, chat_msgs_shown = 0, chat_mode32 = 0;
+    int chat_pages_total = 0, chat_g01_pages_loaded = 0;
+    uint64_t chat_glyphs_drawn = 0, chat_markers_parsed = 0;
+    std::string chat_speaker, chat_body;  // 最近一条聊天气泡
+    std::string chat_main_prefix, chat_smh_prefix;  // 探测到的字形页前缀（在月 SE30/SE75；银色遥远 SE20）
+    bool smh_visible = false;
+    int smh_msgs_added = 0;
     // wipe/转场覆盖层
     int wipe_frames = 0, wipe_total = 0;
     int wipe_white = 0;           // 0=黑 1=白
@@ -1204,6 +1304,14 @@ struct SiglusEngine::Impl {
                 for (auto& c : w) c ^= 0x39;
                 pcm = {};
                 if (decode_ogg(w.data(), w.size(), pcm) && pcm.frames()) ok = true;
+            }
+        }
+        if (!ok) {
+            // .nwa = Siglus 自有压缩 PCM（银色遥远 bgm/*.nwa 全部为此格式；复用 wav/*.nwa 解码器）
+            Bytes w;
+            if (read_resource(source, "bgm/" + n + ".nwa", w)) {
+                OggPcm p;
+                if (nwa_decode_pcm(w, p) && p.frames()) { pcm = std::move(p); ok = true; ++nwa_decodes; }
             }
         }
         if (!ok) {
@@ -1485,6 +1593,22 @@ struct SiglusEngine::Impl {
         }
         std::string config_text;
         bool have_cfg = siglus::config(source, key, config_text);
+        // 外置编码（vgemu_config.json / VGEMU_TEXT_ENCODING）：仅当游戏内 Gameexe 不是可解 UTF-16LE 容器（8-bit 文本源）时启用；
+        // 游戏内 UTF-16LE 永远优先，explicit 编码严格解码失败不回退。
+        if (!have_cfg && game_cfg.text.has_encoding) {
+            for (const char* nm : {"Gameexe.chs", "Gameexe.dat"}) {
+                Bytes raw;
+                if (!source.read_file(nm, raw) || raw.empty()) continue;
+                std::string out, derr;
+                vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
+                if (vgemu::game_config_decode_text(game_cfg, raw.data(), raw.size(), out, &used, &derr)) {
+                    config_text = out; have_cfg = true; ++cfg_encoding_applied;
+                    note("[vgemu_config] external encoding %s decoded %s (%zu bytes)", vgemu::text_encoding_name(used), nm, raw.size());
+                    break;
+                }
+                note("[vgemu_config] external encoding failed for %s: %s", nm, derr.c_str());
+            }
+        }
         cfg = parse_config(config_text);
         if (!have_cfg && cfg.empty()) note("Gameexe.chs/dat missing; using defaults");
         auto size = parse_pair(cfg_get(cfg, "SCREEN_SIZE", "1280,720"), 1280, 720);
@@ -1551,6 +1675,17 @@ struct SiglusEngine::Impl {
                 if (resource_exists(b.second)) title_buttons.push_back({b.first, b.second});
             }
             layout_title_buttons();
+        } else if (resource_exists("_MM_BASE") || resource_exists("_mm_LOGO")) {
+            title_variant = 3;  // 银色遥远（Gin'iro, Haruka）：_MM_BASE + _mm_LOGO + _mm_01start.._mm_05exit
+            set_layer(title_layers, 0, "_MM_BASE", 0, 0);
+            set_layer(title_layers, 1, "_mm_LOGO", 0, 0);
+            title_buttons.clear();
+            for (const auto& b : std::vector<std::pair<std::string, std::string>>{
+                     {"start", "_mm_01start"}, {"continue", "_mm_02continue"}, {"config", "_mm_03config"},
+                     {"extra", "_mm_04extra"}, {"quit", "_mm_05exit"}}) {
+                if (resource_exists(b.second)) title_buttons.push_back({b.first, b.second});
+            }
+            layout_title_buttons();
         } else {
             // 未知新作：仅保留标题提示文字
             title_variant = 1;
@@ -1592,6 +1727,39 @@ struct SiglusEngine::Impl {
                 note("font patch: default face from Gameexe = %s", cf.c_str());
             }
         }
+        // 外置辅助字体（vgemu_config.json text.font_file / VGEMU_FONT_FILE）：游戏内/补丁字体优先，仅缺失时兜底。
+        if (game_cfg.text.has_font_file) {
+            if (!loaded_priv_fonts.empty() || cfg_has(cfg, "CONFIG.FONT.NAME")) {
+                ++cfg_font_ignored_game;
+                note("[vgemu_config] font_file ignored: game-internal font takes priority (game fonts=%zu, CONFIG.FONT.NAME=%s)",
+                     loaded_priv_fonts.size(), cfg_get(cfg, "CONFIG.FONT.NAME", "").c_str());
+            } else {
+                std::string fp, ferr;
+                if (vgemu::game_config_resolve_font(game_cfg, source.root, fp, &ferr)) {
+                    Bytes fb;
+                    read_file_utf8(fp, fb);
+                    const std::string fam = ttf_family_name(fb);
+                    int added = 0;
+#ifdef _WIN32
+                    added = int(AddFontResourceExW(widen(fp).c_str(), FR_PRIVATE, nullptr));
+#else
+                    (void)added;
+#endif
+                    loaded_priv_fonts.push_back(fp);
+                    if (!fam.empty()) {
+                        if (std::find(faces.begin(), faces.end(), fam) == faces.end()) faces.insert(faces.begin(), fam);
+                        face = fam; face_index = 0; glyph_raster = nullptr;
+#ifdef _WIN32
+                        gdi_font(face, 20);
+#endif
+                    }
+                    ++cfg_font_applied;
+                    note("[vgemu_config] font_file loaded: %s (family=%s bytes=%zu AddFontResourceEx=%d)", fp.c_str(), fam.c_str(), fb.size(), added);
+                } else {
+                    note("[vgemu_config] font_file ignored: %s", ferr.c_str());
+                }
+            }
+        }
         ensure_scene_strings_not_needed();
         started = true; dead = false; title = true; dirty = true; pc = 0; st.clear(); marks.clear();
         return true;
@@ -1619,6 +1787,7 @@ struct SiglusEngine::Impl {
         if (!keep_stack) { scene_stack.clear(); scene_hops = 0; }
         story_layers.clear(); text.clear(); name.clear(); pending_text.clear(); pages.clear();
         date_title.clear(); page_index = 0; dirty = true; bg_name.clear(); sprite_name.clear(); wait_mode = false;
+        chat_visible = false; chat_closed = true; chat_msgs.clear(); smh_visible = false;
         shown_cps = 0; auto_hold = 0; waiting_sel = false; choices.clear(); sel_result = -1;
         sel_hover = 0; sel_wait_frames = 0; sel_auto_seen = false;
         for (auto& stg : stages) stg.clear();
@@ -2151,6 +2320,86 @@ struct SiglusEngine::Impl {
             if (user_logged.insert("#" + std::to_string(idx)).second) note("user cmd #%u (unnamed) -> no-op", idx);
             return;
         }
+        // 诊断追踪（VGEMU_SIGLUS_TRACE=1）：打印每个用户命令首次调用的实参（过滤器/长片/SMH 等参数形态核对）
+        {
+            static const bool trace_on = std::getenv("VGEMU_SIGLUS_TRACE") != nullptr;
+            if (trace_on && user_logged.insert("trace:" + name).second) {
+                std::string line = name + "(";
+                for (size_t k = 0; k < a.size(); ++k) {
+                    if (k) line += ",";
+                    char nb[32];
+                    if (a[k].form == 20 || a[k].form == 23) line += "\"" + a[k].s + "\"";
+                    else { std::snprintf(nb, sizeof nb, "%lld", (long long)a[k].i); line += nb; }
+                }
+                line += ")";
+                note("user cmd args: %s", line.c_str());
+            }
+        }
+        // ---------- 滤镜 / 抖动 / 闪光（OMV 过场与正片合成参数） ----------
+        {
+            auto collect_ints = [&](std::vector<int>& out) {
+                for (const auto& v : a) if (v.form != 20 && v.form != 23) out.push_back(int(v.i));
+            };
+            std::vector<int> iv; collect_ints(iv);
+            if (name.find("filter") != std::string::npos) {
+                if (name.find("delete_movie_filter_animation") != std::string::npos) {
+                    // 实测调用 (0,380,1500,0)：结束滤镜动画（若当前激活，则按第二实参时长线性淡出到 0）
+                    ++filter.deleted;
+                    if (filter.active && filter.strength > 0) {
+                        int ms = iv.size() >= 2 && iv[1] > 0 ? iv[1] : 300;
+                        filter.fade_from = filter.strength; filter.fade_to = 0;
+                        filter.fade_start = frame_counter; filter.fade_frames = std::max(1, ms * 60 / 1000);
+                        note("filter: delete_movie_filter_animation args=%zu -> fade out %d->0 over %d frames", iv.size(), filter.strength, filter.fade_frames);
+                    } else {
+                        filter.active = false; filter.strength = 0;
+                        note("filter: delete_movie_filter_animation args=%zu -> off", iv.size());
+                    }
+                    dirty = true; return;
+                }
+                if (name.find("set_filter_color") != std::string::npos) {
+                    // 实测调用 (0,0,0,255)：r,g,b,a（0..255）
+                    int vals[4] = {0, 0, 0, 255};
+                    for (int k = 0; k < 4 && k < int(iv.size()); ++k) vals[k] = std::clamp(iv[k], 0, 255);
+                    filter.r = vals[0]; filter.g = vals[1]; filter.b = vals[2]; filter.a = vals[3];
+                    note("filter: set_filter_color r=%d g=%d b=%d a=%d (args=%zu)", filter.r, filter.g, filter.b, filter.a, iv.size());
+                    return;
+                }
+                if (name.find("set_filter_target") != std::string::npos) {
+                    if (!iv.empty()) filter.target = iv[0];
+                    return;
+                }
+                if (name.find("create_movie_filter") != std::string::npos || name.find("create_filter_screen") != std::string::npos) {
+                    // 实测调用 (0,150,0,0,1) / (0,380,0,0,1)：以 set_filter_color 的 RGBA 为滤色，从该色淡入画面
+                    // （mode=0 → 当前叠加 alpha a 线性衰减到 0，时长 = 第二实参 ms；mode=1 → 反向淡入）。
+                    filter.active = true; ++filter.created; ++filter_events;
+                    int mode = iv.size() >= 1 ? iv[0] : 0;
+                    int ms = iv.size() >= 2 && iv[1] > 0 ? iv[1] : 0;
+                    if (name.find("create_filter_screen") != std::string::npos && iv.size() >= 4)
+                        filter.a = std::clamp(iv[3], 0, 255);
+                    filter.fade_from = (mode == 1) ? 0 : filter.a;
+                    filter.fade_to = (mode == 1) ? filter.a : 0;
+                    filter.strength = filter.fade_from;
+                    filter.fade_start = frame_counter;
+                    filter.fade_frames = ms > 0 ? std::max(1, ms * 60 / 1000) : 1;
+                    note("filter: %s args=[%s] -> on color=(%d,%d,%d) a=%d mode=%d fade %d->%d over %d frames", name.c_str(),
+                         [&] { std::string s; char b[16]; for (size_t k = 0; k < iv.size(); ++k) { std::snprintf(b, sizeof b, "%s%d", k ? "," : "", iv[k]); s += b; } return s; }().c_str(),
+                         filter.r, filter.g, filter.b, filter.a, mode, filter.fade_from, filter.fade_to, filter.fade_frames);
+                    dirty = true; return;
+                }
+            }
+            if (name.find("screen_shake") != std::string::npos) {
+                if (iv.size() >= 3) { shake_frames = std::clamp(iv[2], 1, 240); shake_amp = std::clamp(std::abs(iv[1]), 0, 64); }
+                else if (iv.size() >= 2) { shake_frames = std::clamp(std::abs(iv[1]), 1, 240); shake_amp = std::clamp(std::abs(iv[0]), 0, 64); }
+                if (shake_frames > 0) note("shake: %s args=%zu -> frames=%d amp=%d", name.c_str(), iv.size(), shake_frames, shake_amp);
+                dirty = true; return;
+            }
+            if (name.find("flash_screen_color") != std::string::npos) {
+                if (iv.size() >= 3) { flash_r = std::clamp(iv[0], 0, 255); flash_g = std::clamp(iv[1], 0, 255); flash_b = std::clamp(iv[2], 0, 255); }
+                flash_frames = iv.size() >= 4 ? std::clamp(std::abs(iv[3]) * 60 / 1000, 1, 120) : 8;
+                note("flash: %s args=%zu -> rgb=%d,%d,%d frames=%d", name.c_str(), iv.size(), flash_r, flash_g, flash_b, flash_frames);
+                dirty = true; return;
+            }
+        }
         // wipe/转场：仅 $$wipe_exec（及带正整数时长的 wipe 命令）播放淡入过场；
         // $$wipe_effects_base / wipe_prm / wipe_copy 只是参数准备，不触发全屏遮罩。
         {
@@ -2271,6 +2520,9 @@ struct SiglusEngine::Impl {
                         }
                         return;
                     }
+                    // 手机聊天浮层：_00_mess(mode, "", 0, text, time) 与 _00effects_smh（LINE 风格浮层 + 位图字形内联标记）
+                    if (dest == "_00_mess") { handle_mess_farcall(a); return; }
+                    if (dest == "_00effects_smh") { handle_smh_farcall(a, dest); return; }
                     if (archive.has(dest) && is_story_scene_name(dest) && scene_stack.size() < 12) {
                         CallFrame f{current, scene_name, pc, uint32_t(line)};
                         scene_stack.push_back(std::move(f));
@@ -2648,7 +2900,7 @@ struct SiglusEngine::Impl {
                 if (op == 255) canvas.blit_bgra(l.cut->image, l.x + dx, l.y + dy);
                 else canvas.blit_bgra(l.cut->image, l.x + dx, l.y + dy, op);
             }
-            if (title_variant == 2) {
+            if (title_variant == 2 || title_variant == 3) {
                 // 汉化补丁 Gameexe.chs 的 GAMENAME（中文）显示于标题上方
                 if (!game_name.empty()) {
                     int tw = std::min(W - 80, 1100);
@@ -2701,15 +2953,24 @@ struct SiglusEngine::Impl {
             dirty = false;
             return;
         }
+        int shx = 0, shy = 0;
+        if (shake_frames > 0 && shake_amp > 0) {
+            // 屏幕抖动：按帧交替偏移（确定性，不依赖随机数）
+            int t = frame_counter;
+            shx = ((t / 2) % 2 ? 1 : -1) * int(shake_amp * (shake_frames % 3 > 0 ? 1 : 0.6));
+            shy = ((t / 3) % 2 ? 1 : -1) * int(shake_amp * 0.5);
+        }
         for (const auto& kv : story_layers) {
             const Layer& l = kv.second;
             if (!l.cut || l.cut->image.width <= 0) continue;
-            if (l.dw > 0 && l.dh > 0) canvas.blit_bgra_scaled(l.cut->image, l.x, l.y, l.dw, l.dh, l.opacity);
-            else canvas.blit_bgra(l.cut->image, l.x, l.y, l.opacity);
+            if (l.dw > 0 && l.dh > 0) canvas.blit_bgra_scaled(l.cut->image, l.x + shx, l.y + shy, l.dw, l.dh, l.opacity);
+            else canvas.blit_bgra(l.cut->image, l.x + shx, l.y + shy, l.opacity);
         }
         // OMV 过场/特效动画全屏叠加（mov/*.omv → Ogg Theora 帧）
         if (movie && movie_img.width > 0 && !movie_img.bgra.empty())
-            canvas.blit_bgra_scaled(movie_img, 0, 0, W, H, 255);
+            canvas.blit_bgra_scaled(movie_img, shx, shy, W, H, 255);
+        // 滤镜（$$set_filter_color / $$create_movie_filter 等）：仅作用于正片区域（立绘/背景/CG/影片），不含文字与 UI
+        apply_color_filter();
         if (!text.empty() || !name.empty()) {
             if (frame_cut && frame_cut->image.height > 0) {
                 canvas.blit_bgra(frame_cut->image, 0, msg_y, 255);
@@ -2742,6 +3003,12 @@ struct SiglusEngine::Impl {
                 draw_text(choices[i], tx, ty, sel_rect_w, sel_rect_h, fsz, 1);
             }
         }
+        // 手机聊天浮层（_00_mess / _00effects_smh）：位于正文之上、wipe 之下
+        chat_draw();
+        if (flash_frames > 0) {
+            int a = std::clamp(flash_frames * 18, 0, 220);
+            canvas.fill_rect(0, 0, W, H, uint8_t(flash_r), uint8_t(flash_g), uint8_t(flash_b), uint8_t(a));
+        }
         if (wipe_frames > 0 && wipe_total > 0) {
             // wipe 过场：从全屏遮罩淡出（黑/白），让瞬时场景切换具有可见过渡。
             int alpha = std::clamp(int(255.0 * double(wipe_frames) / double(wipe_total)), 0, 255);
@@ -2770,6 +3037,26 @@ struct SiglusEngine::Impl {
     void layout_title_buttons() {
         title_btn_rect.clear();
         if (title_buttons.empty()) return;
+        if (title_variant == 3) {
+            // 银色遥远：每个按钮素材自带尺寸（_mm_01start 129x81 / _mm_03config 133x103 等），居中横排。
+            const int gap = 10;
+            std::vector<std::pair<int, int>> dims;
+            int total = 0, maxh = 0;
+            for (const auto& b : title_buttons) {
+                auto p = image(b.asset, 0, true);
+                int w = p && p->image.width > 0 ? p->image.width : 129;
+                int h = p && p->image.height > 0 ? p->image.height : 81;
+                dims.push_back({w, h}); total += w; maxh = std::max(maxh, h);
+            }
+            total += gap * (int(title_buttons.size()) - 1);
+            int x = std::max(0, (W - total) / 2);
+            int y0 = std::clamp(H - maxh - H / 8, 96, std::max(96, H - maxh - 8));
+            for (size_t i = 0; i < dims.size(); ++i) {
+                title_btn_rect.push_back({x, y0 + (maxh - dims[i].second), dims[i].first, dims[i].second});
+                x += dims[i].first + gap;
+            }
+            return;
+        }
         const int bw = 357, bh = 96, gap = 12;
         int n = int(title_buttons.size());
         int total = n * bw + (n - 1) * gap;
@@ -2875,6 +3162,333 @@ struct SiglusEngine::Impl {
                 return;
             }
             movie->rewind();  // create_movie_loop(121)：循环播放直到 end_movie_loop(171)/DISP 0/FREE
+        }
+    }
+
+    // ---------- 手机聊天浮层（_00_mess / _00effects_smh）与内联位图字形标记 ----------
+    // 在月/SSR/银色遥远 的聊天消息正文由位图字形页 `_mj_SE<size>_<NNNN>`（g00/g01 图集，每页 cell×cell 网格）绘制：
+    // 字符 Unicode 码点 cp → 页 = cp / cuts_per_page，cut = cp % cuts_per_page，内联标记形态
+    // `_mj_SE30_<page>(0,0,<cut>)|`（与 _00_mess 字节码拼接的 `_mj_SE30_` + 编号 + `(0,0,` + ... + `)|` 一致）。
+    // 汉化补丁以同名 .g01 覆盖其中 189 页（在月：SE30 25 页 + SE75 164 页），由 read_resource 的 .chs→.g01→.g00 优先级消费。
+    static bool chat_font_spec(const std::string& prefix, int& pages, int& cell) {
+        static const struct { const char* pre; int pages, cell; } table[] = {
+            {"_mj_SE20_", 26, 20}, {"_mj_SE24_", 38, 24}, {"_mj_SE30_", 57, 30}, {"_mj_SE75_", 388, 75}};
+        for (const auto& e : table)
+            if (prefix == e.pre) { pages = e.pages; cell = e.cell; return true; }
+        return false;
+    }
+    static bool ends_with(const std::string& s, const char* suf) {
+        size_t n = std::strlen(suf);
+        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+    }
+    void chat_init_fonts() {
+        if (chat_font_ready) return;
+        chat_font_ready = true;
+        struct Found { std::string main_pref, smh_pref; };
+        std::vector<std::string> order;
+        auto add_pref = [&](const std::string& pre, bool main_scene) {
+            if (pre.empty()) return;
+            if (std::find(order.begin(), order.end(), pre) == order.end()) order.push_back(pre);
+            if (main_scene && chat_main_prefix.empty()) chat_main_prefix = pre;
+            if (!main_scene && chat_smh_prefix.empty()) chat_smh_prefix = pre;
+        };
+        for (const char* sn : {"_00_mess", "_00effects_smh"}) {
+            Scene sc;
+            if (!archive.scene(sn, key, sc)) continue;
+            const bool is_main = std::string(sn) == "_00_mess";
+            for (const auto& s : sc.strings) {
+                size_t a = s.find("_mj_SE");
+                if (a == std::string::npos) continue;
+                size_t b = s.find('_', a + 6);
+                if (b == std::string::npos) continue;
+                add_pref(s.substr(a, b - a + 1), is_main);
+            }
+        }
+        if (order.empty()) {  // 兜底：最常见的主字体
+            order.push_back("_mj_SE30_");
+            if (chat_main_prefix.empty()) chat_main_prefix = "_mj_SE30_";
+        }
+        for (const auto& pre : order) {
+            int pages = 0, cell = 0;
+            if (!chat_font_spec(pre, pages, cell)) continue;
+            ChatFont f;
+            f.prefix = pre; f.pages = pages; f.cell = cell; f.cuts_per_page = 0;
+            for (int p = 0; p < pages; ++p) {
+                char nm[64];
+                std::snprintf(nm, sizeof nm, "%s%04d", pre.c_str(), p);
+                std::string rel = std::string("g00/") + nm + ".g00";
+                Bytes b; std::string chosen;
+                if (!read_resource(source, rel, b, &chosen)) continue;
+                ChatFontPage info; info.exists = true; info.prefix = pre;
+                info.patched = ends_with(chosen, ".g01") || ends_with(chosen, ".chs");
+                if (b.size() >= 9) { info.w = siglus::le16(b.data() + 1); info.h = siglus::le16(b.data() + 3); }
+                if (b.size() >= 9 && b[0] == 2) info.cuts = siglus::le32(b.data() + 5);
+                if (!f.cuts_per_page && info.cuts) f.cuts_per_page = int(info.cuts);
+                if (info.patched) ++chat_g01_pages_loaded;
+                ++chat_pages_total;
+                chat_pages[nm] = info;
+            }
+            if (f.cuts_per_page > 0) {
+                f.ready = true;
+                chat_fonts.push_back(f);
+            }
+        }
+        note("chat font: prefixes=%zu pages=%d g01_pages_loaded=%d main=[%s] smh=[%s]", chat_fonts.size(), chat_pages_total,
+             chat_g01_pages_loaded, chat_main_prefix.c_str(), chat_smh_prefix.c_str());
+    }
+    std::shared_ptr<const G00Cut> chat_glyph(const std::string& name, uint32_t cut) {
+        std::string k = name + "#" + std::to_string(cut);
+        auto it = chat_glyph_cache.find(k);
+        if (it != chat_glyph_cache.end()) return it->second;
+        auto pd = chat_page_dec.find(name);
+        if (pd == chat_page_dec.end()) {
+            Bytes b; std::string chosen;
+            if (!read_resource(source, "g00/" + name + ".g00", b, &chosen)) return {};
+            auto pg = std::make_shared<siglus::G00Page>();
+            if (!siglus::g00_open(std::move(b), *pg)) return {};
+            chat_page_dec[name] = pg;
+            chat_page_dec_order.push_back(name);
+            while (chat_page_dec_order.size() > 6) {
+                std::string old = chat_page_dec_order.front();
+                chat_page_dec_order.erase(chat_page_dec_order.begin());
+                if (old != name) chat_page_dec.erase(old);
+            }
+            pd = chat_page_dec.find(name);
+        }
+        auto cutp = std::make_shared<G00Cut>();
+        if (!siglus::g00_cut(*pd->second, cut, *cutp)) return {};
+        if (chat_glyph_cache.size() > 6144) chat_glyph_cache.clear();
+        chat_glyph_cache[k] = cutp;
+        chat_pages_drawn.insert(name);
+        auto pit = chat_pages.find(name);
+        if (pit != chat_pages.end() && pit->second.patched) chat_g01_pages_drawn.insert(name);
+        return cutp;
+    }
+    std::string chat_build_markup(const std::string& text, const std::string& pref) {
+        const ChatFont* f = nullptr;
+        for (const auto& cf : chat_fonts) if (cf.prefix == pref && cf.ready) { f = &cf; break; }
+        if (!f && !chat_fonts.empty()) f = &chat_fonts.front();
+        if (!f) return text;
+        std::string out;
+        out.reserve(text.size() * 20);
+        for (uint32_t cp : utf8_codepoints(text)) {
+            if (cp == '\r') continue;
+            if (cp == '\n') { out.push_back('\n'); continue; }
+            uint32_t page = cp / uint32_t(f->cuts_per_page), cut = cp % uint32_t(f->cuts_per_page);
+            if (cp == 0 || page >= uint32_t(f->pages)) { out.push_back('?'); continue; }
+            char buf[80];
+            std::snprintf(buf, sizeof buf, "%s%04u(0,0,%u)|", f->prefix.c_str(), unsigned(page), unsigned(cut));
+            out += buf;
+        }
+        return out;
+    }
+    // 解析并绘制内联标记串：`<name>(<dx>,<dy>,<cut>)|` → 位图字形 cut；换行符换行。返回占用行数。
+    int chat_draw_markup(const std::string& markup, int lx, int ly, double s, int px, int py, int cell, int max_cols) {
+        int col = 0, line_no = 0;
+        size_t i = 0;
+        const int line_h = cell + std::max(2, cell / 10);
+        while (i < markup.size()) {
+            if (markup[i] == '\n') { ++line_no; col = 0; ++i; continue; }
+            // 尝试匹配 name(dx,dy,cut)|
+            size_t j = i;
+            while (j < markup.size() && markup[j] != '(' && markup[j] != '\n' && j - i < 64 && markup[j] != ' ' && markup[j] != '|') ++j;
+            bool parsed = false;
+            if (j < markup.size() && markup[j] == '(' && j > i) {
+                std::string name = markup.substr(i, j - i);
+                int dx = 0, dy = 0, cut = -1; size_t k = j + 1; bool ok = true; int vals[3] = {0, 0, 0};
+                for (int v = 0; v < 3 && ok; ++v) {
+                    bool neg = false; if (k < markup.size() && markup[k] == '-') { neg = true; ++k; }
+                    size_t d0 = k; int val = 0;
+                    while (k < markup.size() && markup[k] >= '0' && markup[k] <= '9' && k - d0 < 6) val = val * 10 + (markup[k++] - '0');
+                    if (k == d0) { ok = false; break; }
+                    vals[v] = neg ? -val : val;
+                    if (v < 2) { if (k >= markup.size() || markup[k] != ',') { ok = false; break; } ++k; }
+                }
+                if (ok && k + 1 < markup.size() && markup[k] == ')' && markup[k + 1] == '|') {
+                    dx = vals[0]; dy = vals[1]; cut = vals[2]; k += 2;
+                    std::string lo = siglus::lower_ascii(name);
+                    bool glyph_like = lo.rfind("_mj_se", 0) == 0;
+                    if (glyph_like) {
+                        ++chat_markers_parsed;
+                        auto g = chat_glyph(name, uint32_t(cut < 0 ? 0 : cut));
+                        if (g && g->image.width > 0 && g->image.height > 0) {
+                            int gx = px + int((lx + col * cell + dx) * s);
+                            int gy = py + int((ly + line_no * line_h + dy) * s);
+                            int dw = std::max(1, int(cell * s)), dh = std::max(1, int(cell * s));
+                            if (g->image.width != cell || g->image.height != cell)
+                                dw = std::max(1, int(g->image.width * s)), dh = std::max(1, int(g->image.height * s));
+                            canvas.blit_bgra_scaled(g->image, gx, gy, dw, dh, 255);
+                            ++chat_glyphs_drawn;
+                        }
+                        i = k; ++col;
+                        if (max_cols > 0 && col >= max_cols) { ++line_no; col = 0; }
+                        parsed = true;
+                    }
+                }
+            }
+            if (parsed) continue;
+            // 普通字符（内联标记之外的残余文本）：按码点跳过
+            ++i;
+            while (i < markup.size() && (((unsigned char)markup[i]) & 0xC0) == 0x80) ++i;
+            ++col;
+        }
+        return line_no + 1;
+    }
+    void chat_init() {
+        chat_init_fonts();
+    }
+    void chat_clear() { chat_msgs.clear(); chat_visible = false; chat_closed = true; }
+    void chat_add(int mode, const std::string& raw, int time_ms, bool smh = false) {
+        chat_init();
+        if (chat_closed) { chat_msgs.clear(); chat_closed = false; }
+        ChatMsg m; m.mode = mode; m.time_ms = time_ms; m.frame_added = frame_counter;
+        std::string t = raw;
+        // 解析【说话人】前缀
+        if (t.rfind("【", 0) == 0) {
+            size_t e = t.find("】");
+            if (e != std::string::npos && e > 3) { m.speaker = t.substr(3, e - 3); t = t.substr(e + 3); }
+        }
+        // 去掉包裹引号「」/『』
+        auto strip_pair = [&](const char* open_s, const char* close_s) {
+            size_t ol = std::strlen(open_s), cl = std::strlen(close_s);
+            if (t.size() >= ol + cl && t.compare(0, ol, open_s) == 0 && t.compare(t.size() - cl, cl, close_s) == 0)
+                t = t.substr(ol, t.size() - ol - cl);
+        };
+        strip_pair("「", "」"); strip_pair("『", "』");
+        // 聊天控制码：NLI / ＃ｎ → 换行；去掉标记类控制符 #B00 等
+        for (auto rep : {std::make_pair("NLI", "\n"), std::make_pair("＃ｎ", "\n")}) {
+            size_t p = 0;
+            while ((p = t.find(rep.first, p)) != std::string::npos) { t.replace(p, std::strlen(rep.first), rep.second); p += 1; }
+        }
+        while (!t.empty() && (t.back() == '\n' || t.back() == ' ')) t.pop_back();
+        m.body = t;
+        const std::string pref = (smh && !chat_smh_prefix.empty()) ? chat_smh_prefix : chat_main_prefix;
+        m.cell = 30; m.smh = smh;
+        for (const auto& cf : chat_fonts) if (cf.prefix == pref && cf.ready) { m.cell = cf.cell; break; }
+        m.markup = chat_build_markup(t, pref);
+        chat_msgs.push_back(m);
+        while (chat_msgs.size() > 8) chat_msgs.erase(chat_msgs.begin());
+        chat_visible = true; chat_closed = false; chat_close_pending = false;
+        ++chat_msgs_added;
+        if (smh) ++smh_msgs_added;
+        chat_speaker = m.speaker; chat_body = m.body;
+    }
+    void handle_mess_farcall(const std::vector<Arg>& a) {
+        ++chat_farcalls;
+        const int mode = (a.size() > 1 && a[1].form != 20) ? int(a[1].i) : -1;
+        if (mode == 32) {
+            // 32 = 关闭本次聊天浮层：保留到本帧绘制完成后，下一步再隐藏（同一 advance 内 30→32 也能看到气泡）
+            ++chat_mode32;
+            if (chat_visible) chat_close_pending = true;
+            dirty = true;
+            return;
+        }
+        std::string text; int time_ms = 0;
+        for (size_t k = 2; k < a.size(); ++k) {
+            if (a[k].form == 20 || a[k].form == 23) {
+                if (text.empty() && !a[k].s.empty()) text = a[k].s;
+            } else if (!text.empty() && time_ms == 0) time_ms = int(a[k].i);
+        }
+        if (mode == 30 || mode == 40) {
+            if (!text.empty()) chat_add(mode, text, time_ms);
+            dirty = true;
+            return;
+        }
+        if (user_logged.insert("_00_mess#" + std::to_string(mode)).second)
+            note("_00_mess mode=%d args=%zu -> ignored", mode, a.size());
+    }
+    void handle_smh_farcall(const std::vector<Arg>& a, const std::string& dest) {
+        ++chat_farcalls;
+        // _00effects_smh(mode?, name/type, ...)：把含「/【 的字符串视为聊天消息，按 75px 位图字形绘制。
+        int mode = (a.size() > 1 && a[1].form != 20) ? int(a[1].i) : 30;
+        std::string text; int time_ms = 0;
+        for (size_t k = 1; k < a.size(); ++k) {
+            if ((a[k].form == 20 || a[k].form == 23) && a[k].s.size() > 1 &&
+                (a[k].s.find('「') != std::string::npos || a[k].s.find("【") != std::string::npos || a[k].s.find("NLI") != std::string::npos)) {
+                text = a[k].s; break;
+            }
+            if (a[k].form != 20 && a[k].form != 23 && a[k].i > 0 && time_ms == 0) time_ms = int(a[k].i);
+        }
+        if (mode == 32 || mode == 31) { if (chat_visible) chat_close_pending = true; dirty = true; return; }
+        if (!text.empty()) { chat_add(mode, text, time_ms, true); dirty = true; return; }
+        if (user_logged.insert("smh#" + std::to_string(mode)).second) note("%s mode=%d args=%zu -> no chat text", dest.c_str(), mode, a.size());
+    }
+    void chat_draw() {
+        if (!chat_visible || chat_msgs.empty()) return;
+        // 手机底板：_lm_base（537x1071）贴于画布右侧；资产/字号按 1080p 基准等比缩放。
+        const double s = double(H) / 1080.0;
+        const int pw = int(537 * s), ph = int(1071 * s);
+        const int px = W - pw - int(14 * s), py = (H - ph) / 2;
+        auto base = image("_lm_base", 0, true);
+        if (base && base->image.width > 0) canvas.blit_bgra_scaled(base->image, px, py, pw, ph, 255);
+        else canvas.fill_rect(px, py, pw, ph, 18, 26, 36, 220);
+        // 手机状态栏/标题条：绿色 LINE 栏
+        canvas.fill_rect(px, py, pw, int(40 * s), 44, 140, 64, 238);
+        // 从最新消息向上排布气泡。普通消息（_mj_SE30_/SE20_）用素材气泡 _lm_talk1/_lm_talk2 440x300
+        // （cut = 行数-1，0..6）；SMH 大字消息（_mj_SE75_，75px）用按行数动态尺寸的圆角气泡。
+        // 正文一律由内联标记 `<name>(0,0,<cut>)|` 解析为图集 cut 并绘制（黑色覆盖度遮罩）。
+        int cursor_bottom = 1071 - 56;  // 手机局部坐标，自下而上
+        int shown = 0;
+        auto draw_speaker = [&](const std::string& sp, int lx, int ly) {
+            if (sp.empty()) return;
+            SoftTextStyle st; st.size = std::max(10, int(18 * s)); st.r = st.g = st.b = 235; st.shadow = true;
+            auto raster = active_glyph_raster();
+            if (raster) soft_draw_text(canvas, raster, sp, px + int(lx * s), py + int(ly * s), int(300 * s), st, 1);
+        };
+        for (size_t idx = chat_msgs.size(); idx-- > 0 && shown < 5;) {
+            const ChatMsg& m = chat_msgs[idx];
+            const int mcell = std::max(12, m.cell);
+            const bool big = mcell >= 48;  // SMH 大字（75px / 银色遥远不使用）
+            const int text_w = big ? 330 : 300;
+            const int max_cols = std::max(1, text_w / mcell);
+            int lines = 1, col = 0;
+            for (char c : m.markup) { if (c == '\n') { ++lines; col = 0; } else if (c == '|') { if (++col >= max_cols) { ++lines; col = 0; } } }
+            const bool right = (m.speaker == "奏汰" || m.speaker == "奏汰（未来）" || m.speaker == "奏汰（過去）");
+            if (!big) {
+                if (lines > 6) lines = 6;
+                const int bub_y = cursor_bottom - (46 + 30 * (lines - 1) + 12);
+                const char* bub_asset = right ? "_lm_talk2" : "_lm_talk1";
+                auto bub = image(bub_asset, uint32_t(std::clamp(lines - 1, 0, 6)), true);
+                if (!bub) bub = image("_lm_talk1", uint32_t(std::clamp(lines - 1, 0, 6)), true);
+                const int bx = right ? (537 - 440 - 2) : 18;
+                if (bub && bub->image.width > 0)
+                    canvas.blit_bgra_scaled(bub->image, px + int(bx * s), py + int(bub_y * s), int(440 * s), int(300 * s), 255);
+                else
+                    canvas.fill_rect(px + int((bx + 74) * s), py + int((bub_y + 14) * s), int(360 * s), int((40 + 30 * (lines - 1)) * s), 250, 250, 250, 250);
+                const int tx = bx + 92, ty = bub_y + 18;
+                if (!m.markup.empty()) chat_draw_markup(m.markup, tx, ty, s, px, py, mcell, max_cols);
+                draw_speaker(m.speaker, bx + 84, bub_y + 1);
+                cursor_bottom = bub_y - 16;
+            } else {
+                const int pad = 10;
+                const int bw = std::min(440, text_w + 2 * pad);
+                const int bh = lines * (mcell + std::max(2, mcell / 10)) + 2 * pad;
+                const int bub_y = cursor_bottom - bh - 8;
+                const int bub_x = right ? (537 - 12 - bw) : 86;
+                const int br = right ? 160 : 250, bg = right ? 228 : 250, bb = right ? 120 : 250;
+                canvas.fill_rect(px + int((bub_x - 3) * s), py + int((bub_y - 3) * s), int((bw + 6) * s), int((bh + 6) * s), 60, 110, 60, 160);
+                canvas.fill_rect(px + int(bub_x * s), py + int(bub_y * s), int(bw * s), int(bh * s), uint8_t(br), uint8_t(bg), uint8_t(bb), 252);
+                if (!m.markup.empty()) chat_draw_markup(m.markup, bub_x + pad, bub_y + pad, s, px, py, mcell, max_cols);
+                draw_speaker(m.speaker, bub_x + 6, bub_y - 24);
+                cursor_bottom = bub_y - 14;
+            }
+            ++shown;
+            if (cursor_bottom < 60) break;
+        }
+    }
+    void apply_color_filter() {
+        if (!filter.active || filter.strength <= 0) return;
+        // 滤色叠加：out = src*(255-a)/255 + color*a/255；仅作用于正片区域（立绘/背景/CG/影片），不含文字与 UI。
+        const int a = std::clamp(filter.strength, 0, 255);
+        if (a == 0) return;
+        const int ia = 255 - a;
+        const int cr = filter.r * a, cg = filter.g * a, cb = filter.b * a;
+        const size_t n = canvas.rgba.size() / 4;
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* p = canvas.rgba.data() + i * 4;
+            p[0] = uint8_t((int(p[0]) * ia + cr) / 255);
+            p[1] = uint8_t((int(p[1]) * ia + cg) / 255);
+            p[2] = uint8_t((int(p[2]) * ia + cb) / 255);
         }
     }
 
@@ -3080,6 +3694,19 @@ bool SiglusEngine::start(const GameSource& src, std::string* err) {
     p_->started = false;
     p_->wait_mode = false;
     p_->confirm = false;
+    // 外置辅助配置（R7-01 game_config）：每实例实时读取 vgemu_config.json + env（json 显式 > env 兜底 > 自动）；
+    // 非法配置按 Aether 范式报告诊断并停止启动；游戏内/补丁自带字体与 UTF-16LE 文本始终优先。
+    if (!vgemu::load_vgemu_config(src.root, p_->game_cfg)) {
+        p_->error = "vgemu_config: " + p_->game_cfg.error;
+        if (err) *err = p_->error;
+        return false;
+    }
+    for (const auto& n : p_->game_cfg.notes) p_->note("[vgemu_config] %s", n.c_str());
+    if (p_->game_cfg.present || p_->game_cfg.text.has_encoding || p_->game_cfg.text.has_font_file)
+        p_->note("[vgemu_config] active: json=%d encoding=%s(%s) font=%s(%s)", p_->game_cfg.present ? 1 : 0,
+                 p_->game_cfg.text.encoding_name.empty() ? "auto" : p_->game_cfg.text.encoding_name.c_str(),
+                 p_->game_cfg.text.encoding_source.c_str(),
+                 p_->game_cfg.text.has_font_file ? p_->game_cfg.text.font_file.c_str() : "none", p_->game_cfg.text.font_source.c_str());
     if (!p_->load_game()) {
         if (err) *err = p_->error.empty() ? "failed to start Siglus engine" : p_->error;
         return false;
@@ -3089,6 +3716,24 @@ bool SiglusEngine::start(const GameSource& src, std::string* err) {
 
 bool SiglusEngine::step(Frame& frame, AudioChunk& audio) {
     if (!p_->started) return false;
+    ++p_->frame_counter;
+    if (p_->chat_close_pending) {
+        p_->chat_close_pending = false;
+        p_->chat_visible = false; p_->chat_closed = true; p_->dirty = true;
+    }
+    if (p_->shake_frames > 0) { --p_->shake_frames; p_->dirty = true; }
+    if (p_->flash_frames > 0) { --p_->flash_frames; p_->dirty = true; }
+    if (p_->filter.active && p_->filter.fade_frames > 0) {
+        int el = p_->frame_counter - p_->filter.fade_start;
+        if (el >= p_->filter.fade_frames) {
+            p_->filter.strength = p_->filter.fade_to;
+            p_->filter.fade_frames = 0;
+            if (p_->filter.strength <= 0) p_->filter.active = false;
+        } else {
+            p_->filter.strength = p_->filter.fade_from + (p_->filter.fade_to - p_->filter.fade_from) * el / p_->filter.fade_frames;
+        }
+        p_->dirty = true;
+    }
     if (p_->title) {
         if (p_->confirm) p_->begin_story_from_title();
         if (p_->title) {
@@ -3173,7 +3818,7 @@ void SiglusEngine::input(int key, bool down) {
     if (!down) return;
     if (key == 9) { p_->cycle_font_impl(); return; }
     // 在月/SSR 标题：真实多按钮导航（↑↓←→ 移动焦点，Enter/点击 激活，Esc 关闭面板）
-    if (p_->title && p_->title_variant == 2 && !p_->title_buttons.empty()) { p_->title_input(key); return; }
+    if (p_->title && (p_->title_variant == 2 || p_->title_variant == 3) && !p_->title_buttons.empty()) { p_->title_input(key); return; }
     if (key == 8) { p_->auto_click = true; return; }
     if (p_->waiting_sel) {
         // 选择支：确认键选当前高亮项；若指针落在某选项矩形内则按点击位置选择。
@@ -3195,7 +3840,7 @@ void SiglusEngine::input(int key, bool down) {
 void SiglusEngine::set_pointer(int x, int y) {
     p_->pointer_x = x;
     p_->pointer_y = y;
-    if (p_->title && p_->title_variant == 2 && p_->title_panel == 0) {
+    if (p_->title && (p_->title_variant == 2 || p_->title_variant == 3) && p_->title_panel == 0) {
         for (size_t i = 0; i < p_->title_btn_rect.size(); ++i) {
             const auto& r = p_->title_btn_rect[i];
             if (x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3] && p_->title_focus != int(i)) {
@@ -3232,7 +3877,7 @@ void SiglusEngine::set_auto_click(bool enabled) {
 bool SiglusEngine::exited() const { return p_->dead || p_->quit_requested; }
 std::vector<std::string> SiglusEngine::title_button_ids() const {
     std::vector<std::string> r;
-    if (p_->title_variant == 2)
+    if (p_->title_variant == 2 || p_->title_variant == 3)
         for (const auto& b : p_->title_buttons) r.push_back(b.id);
     return r;
 }
@@ -3261,6 +3906,36 @@ bool SiglusEngine::start_scene_direct(const std::string& name) {
     return true;
 }
 bool SiglusEngine::play_sfx_by_name(const std::string& name) { return p_->play_se_file(name, false); }
+int SiglusEngine::chat_message_count() const { return int(p_->chat_msgs.size()); }
+int SiglusEngine::chat_message_events() const { return p_->chat_msgs_added; }
+int SiglusEngine::chat_farcall_count() const { return p_->chat_farcalls; }
+int SiglusEngine::chat_font_pages() const { return p_->chat_pages_total; }
+int SiglusEngine::chat_font_g01_pages_loaded() const { return p_->chat_g01_pages_loaded; }
+int SiglusEngine::chat_font_pages_drawn() const { return int(p_->chat_pages_drawn.size()); }
+int SiglusEngine::chat_font_g01_pages_drawn() const { return int(p_->chat_g01_pages_drawn.size()); }
+uint64_t SiglusEngine::chat_glyphs_drawn() const { return p_->chat_glyphs_drawn; }
+uint64_t SiglusEngine::chat_markers_parsed() const { return p_->chat_markers_parsed; }
+bool SiglusEngine::chat_visible() const { return p_->chat_visible; }
+std::string SiglusEngine::chat_last_text() const {
+    if (p_->chat_speaker.empty()) return p_->chat_body;
+    return "【" + p_->chat_speaker + "】" + p_->chat_body;
+}
+bool SiglusEngine::filter_active() const { return p_->filter.active; }
+int SiglusEngine::filter_strength() const { return p_->filter.strength; }
+int SiglusEngine::filter_event_count() const { return p_->filter_events; }
+std::string SiglusEngine::config_diagnostics() const {
+    const auto& c = p_->game_cfg;
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "present=%d encoding=%s source=%s has_encoding=%d font=%s source=%s has_font_file=%d applied_encoding=%d applied_font=%d ignored_font_game=%d",
+                  c.present ? 1 : 0, c.text.encoding_name.empty() ? "auto" : c.text.encoding_name.c_str(),
+                  c.text.encoding_source.c_str(), c.text.has_encoding ? 1 : 0,
+                  c.text.font_file.empty() ? "none" : c.text.font_file.c_str(), c.text.font_source.c_str(),
+                  c.text.has_font_file ? 1 : 0, p_->cfg_encoding_applied, p_->cfg_font_applied, p_->cfg_font_ignored_game);
+    std::string s = buf;
+    for (const auto& n : c.notes) { s += " | "; s += n; }
+    return s;
+}
 int SiglusEngine::koe_event_count() const { return p_->koe_events; }
 int SiglusEngine::se_event_count() const { return p_->se_events; }
 int SiglusEngine::pcm_event_count() const { return p_->pcm_events; }

@@ -9,8 +9,8 @@ namespace vgemu::siglus {
 
 using Bytes = std::vector<uint8_t>;
 using Key = std::array<uint8_t, 16>;
-extern const Key rewrite_key, stella_key, tsukikana_key, ssr_key;
-// 内置已知密钥表（Rewrite+、終のステラ、在月之彼岸邂逅、月彼 SSR）；key.toml 优先。
+extern const Key rewrite_key, stella_key, tsukikana_key, ssr_key, ysyy_key;
+// 内置已知密钥表（Rewrite+、終のステラ、在月之彼岸邂逅、月彼 SSR、银色遥远）；key.toml 优先。
 const std::vector<Key>& builtin_keys();
 uint16_t le16(const uint8_t* b);
 uint32_t le32(const uint8_t* b);
@@ -52,5 +52,16 @@ struct G00Cut {
     int cx = 0, cy = 0, x = 0, y = 0;
 };
 bool g00(Bytes data, uint32_t index, G00Cut& out);
+// 页级解码：type 2（多 cut 图集，如 _mj_SE30_/SE75_ 位图字形页）解压一次后可快速抽取任意 cut；
+// 其它类型保留原始字节，g00_cut 回退到 g00()。
+struct G00Page {
+    int type = -1;
+    int w = 0, h = 0;
+    uint32_t cut_count = 0;
+    Bytes raw;
+    Bytes plain;
+};
+bool g00_open(Bytes data, G00Page& out);
+bool g00_cut(const G00Page& page, uint32_t index, G00Cut& out);
 
 }  // namespace vgemu::siglus

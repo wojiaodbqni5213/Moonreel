@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,6 +15,7 @@
 #endif
 #include <windows.h>
 #endif
+#include "vgemu/fsutil.h"
 
 namespace vgemu {
 
@@ -64,6 +66,76 @@ struct GdiState {
         if (dc) DeleteDC(dc);
     }
 };
+
+std::wstring g_external_face;  // game_config font_file 解析出的家族名（回退候选）
+
+std::wstring utf16be_to_wide(const uint8_t* p, size_t n) {
+    std::wstring out;
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        uint32_t cp = ((uint32_t)p[i] << 8) | p[i + 1];
+        if (cp >= 0xD800 && cp < 0xDC00 && i + 3 < n) {
+            uint32_t lo = ((uint32_t)p[i + 2] << 8) | p[i + 3];
+            if (lo >= 0xDC00 && lo < 0xE000) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                i += 2;
+            }
+        }
+        if (cp <= 0xFFFF) out.push_back((wchar_t)cp);
+        else out.push_back(L'?');
+    }
+    return out;
+}
+
+// 从 TTF/OTF 的 'name' 表解析字体家族名（nameID 1 优先，其次 16）
+std::wstring parse_font_family_name(const std::vector<uint8_t>& d) {
+    if (d.size() < 12) return L"";
+    auto u16 = [&](size_t o) -> uint32_t { return o + 1 < d.size() ? ((uint32_t)d[o] << 8) | d[o + 1] : 0; };
+    auto u32 = [&](size_t o) -> uint32_t { return o + 3 < d.size() ? ((uint32_t)d[o] << 24) | ((uint32_t)d[o + 1] << 16) | ((uint32_t)d[o + 2] << 8) | d[o + 3] : 0; };
+    uint32_t nt = u16(4);
+    size_t name_off = 0, name_len = 0;
+    for (uint32_t i = 0; i < nt && i < 64; ++i) {
+        size_t rec = 12 + (size_t)i * 16;
+        if (rec + 16 > d.size()) break;
+        if (std::memcmp(&d[rec], "name", 4) == 0) {
+            name_off = u32(rec + 8);
+            name_len = u32(rec + 12);
+            break;
+        }
+    }
+    if (!name_off || name_off + 6 > d.size()) return L"";
+    size_t end = std::min(d.size(), name_off + (size_t)name_len);
+    uint32_t count = u16(name_off + 2);
+    size_t str_base = name_off + u16(name_off + 4);
+    std::wstring best1, best16;
+    for (uint32_t i = 0; i < count && i < 512; ++i) {
+        size_t rec = name_off + 6 + (size_t)i * 12;
+        if (rec + 12 > end) break;
+        uint32_t platform = u16(rec), enc = u16(rec + 2), lang = u16(rec + 4), nid = u16(rec + 6);
+        uint32_t len = u16(rec + 8), off = u16(rec + 10);
+        if (nid != 1 && nid != 16) continue;
+        size_t s = str_base + off;
+        if (s + len > d.size()) continue;
+        std::wstring nm;
+        if (platform == 3 || platform == 0) nm = utf16be_to_wide(d.data() + s, len);
+        else if (platform == 1) {
+            for (uint32_t k = 0; k < len; ++k) nm.push_back((wchar_t)d[s + k]);
+        }
+        if (nm.empty()) continue;
+        if (nid == 1 && (platform == 3 && lang == 0x0409)) best1 = nm;
+        else if (nid == 1 && best1.empty()) best1 = nm;
+        else if (nid == 16 && best16.empty()) best16 = nm;
+    }
+    return !best1.empty() ? best1 : best16;
+}
+
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
 
 std::unique_ptr<GdiFont> make_font(HDC dc, const std::wstring& face, int height, bool bold, bool italic, bool aa,
                                    const wchar_t* charset_name) {
@@ -117,7 +189,8 @@ KrkrGlyphRaster make_krkr_gdi_glyph_raster() {
                 if (comma == std::string::npos) break;
                 start = comma + 1;
             }
-            // 回退链：日文/中文字体互相兜底（如 SimHei 缺日文特有汉字时用 MS Gothic）
+            // 回退链：外置配置字体（若有，排在游戏内显式字体之后）→ 日文/中文字体互相兜底
+            if (!g_external_face.empty()) add_cand(g_external_face);
             for (const wchar_t* fb : {L"Microsoft YaHei", L"MS Gothic", L"SimSun", L"Meiryo"}) add_cand(fb);
             for (auto& c : cands) {
                 if (auto g = make_font(st->dc, c, height, bold, italic, antialias, nullptr))
@@ -173,9 +246,23 @@ KrkrGlyphRaster make_krkr_gdi_glyph_raster() {
     };
 }
 
+bool krkr_gdi_register_private_font(const std::string& utf8_path, std::string* family_out) {
+    if (utf8_path.empty()) return false;
+    std::vector<uint8_t> data;
+    if (!read_file_utf8(utf8_path, data)) return false;
+    std::wstring fam = parse_font_family_name(data);
+    std::wstring wpath = utf8_to_wide(utf8_path);
+    int added = AddFontResourceExW(wpath.c_str(), FR_PRIVATE, nullptr);
+    if (added <= 0) return false;
+    if (!fam.empty()) g_external_face = fam;
+    if (family_out) *family_out = wide_to_utf8(fam);
+    return !fam.empty();
+}
+
 #else  // !_WIN32
 
 KrkrGlyphRaster make_krkr_gdi_glyph_raster() { return KrkrGlyphRaster(); }
+bool krkr_gdi_register_private_font(const std::string&, std::string*) { return false; }
 
 #endif
 

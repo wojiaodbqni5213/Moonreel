@@ -15,6 +15,7 @@
 #include "vgemu/cs2_format.h"
 #include "vgemu/engine.h"
 #include "vgemu/soft_surface.h"
+#include "vgemu/game_config.h"
 
 namespace vgemu {
 
@@ -159,6 +160,7 @@ private:
     SoftGlyphRaster glyph_cached_fn_;
     std::map<uint64_t, SoftGlyph> glyph_cache_;
     SoftSurface surface_;
+    VgemuConfig game_cfg_;  // R7-09: vgemu_config.json + 外置 env（编码/字体辅助）
 };
 
 }  // namespace vgemu

@@ -29,6 +29,7 @@
 
 #include "vgemu/audio.h"
 #include "vgemu/engine.h"
+#include "vgemu/game_config.h"
 #include "vgemu/overlay.h"
 #include "vgemu/soft_surface.h"
 
@@ -158,6 +159,47 @@ bool advhd_ptf_decode(const uint8_t* raw, size_t size, uint8_t xor_key, std::vec
 std::string advhd_sfnt_family_name(const uint8_t* font, size_t size);
 
 // ---------------------------------------------------------------------------
+// Native save chain ("CCST"-family snapshot ring) — read-only research parser
+// ---------------------------------------------------------------------------
+// The 4-byte block magic is per-game (GameInfo.lua): "CCST" in MoeNovel
+// builds, "NXSC" in Nightmare x Sisters. A save file is a ring of back-to-back
+// blocks with no file header:
+//   +0x00 char[4] magic
+//   +0x04 u32 tick
+//   +0x08 12 zero bytes
+//   +0x14 u32 text_len (UTF-16 code units)
+//   +0x18 UTF-16LE displayed message text
+//   ...   runtime object graph (layer/EMote state, message history, flags...)
+// Physical block 0 is the newest state; 1..N-1 are history old->new, so the
+// tick sequence is monotonic only in ring order 1,2,...,N-1,0.
+struct AdvhdCcstBlock {
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    uint32_t tick = 0;
+    uint32_t text_len = 0;
+    bool header_zero = false;
+    std::string text;   // UTF-8 decoded displayed message
+};
+
+struct AdvhdCcstSave {
+    bool ok = false;
+    std::string error;
+    std::string magic;
+    std::vector<AdvhdCcstBlock> blocks;   // physical order (block 0 = newest)
+    bool ring_monotonic = false;
+    int ring_breaks = 0;
+    int header_zero_blocks = 0;
+    int distinct_texts = 0;
+    uint32_t latest_tick = 0;
+    std::string latest_text;
+    std::string latest_scene;                   // best-effort scene-like token (e.g. S0_238)
+    std::vector<std::string> latest_scene_tokens;
+};
+
+// Parses a native save file from memory. Never writes to the source directory.
+bool advhd_ccst_parse(const uint8_t* data, size_t size, AdvhdCcstSave& out, std::string* err = nullptr);
+
+// ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
 struct AdvhdStats {
@@ -192,6 +234,15 @@ struct AdvhdStats {
     int ptf_decoded = 0;
     int ptf_font_bytes = 0;
     int ptf_bytes = 0;
+    int castoff_calls = 0;
+    int castoff_resolved = 0;
+    int castoff_unresolved = 0;
+    int cfg_encoding_used = 0;
+    int cfg_decode_failed = 0;
+    int cfg_font_external = 0;
+    int native_saves_parsed = 0;
+    int native_blocks = 0;
+    int gallery_cgs = 0;
     int width = 1280;
     int height = 720;
 };
@@ -199,6 +250,10 @@ struct AdvhdStats {
 class AdvhdEngine : public IEngine {
 public:
     enum class Phase { None, MainMenu, Title, Story };
+    // Native menu state machine (equivalent UI layer; the original Lua 5.3
+    // menu scripts in Script.arc are not executed). None = no overlay
+    // (title root while phase()==Title, or plain story while phase()==Story).
+    enum class MenuScreen { None, Config, Save, Load, Gallery, Pause };
 
     AdvhdEngine();
     ~AdvhdEngine() override;
@@ -246,6 +301,19 @@ public:
     bool debug_decode_ptf(std::vector<uint8_t>& font_out, std::string* info = nullptr) const;  // decoded zh-CN font
     bool debug_save_state(const std::string& path);   // VGEmu-owned VGADV1 snapshot at a text wait
     bool debug_load_state(const std::string& path);
+
+    // Native UI / save directories / external config helpers.
+    void set_save_dir(const std::string& dir) { save_dir_ = dir; save_dir_explicit_ = true; }
+    void set_native_save_dir(const std::string& dir) { native_save_dir_ = dir; native_save_dir_explicit_ = true; }
+    void debug_set_auto_choice(int index) { auto_choice_ = index; }
+    MenuScreen menu_screen() const { return menu_; }
+    const std::string& save_dir() const { return save_dir_; }
+    const std::string& native_save_dir() const { return native_save_dir_; }
+    const std::string& external_font_path() const { return external_font_path_; }
+    const VgemuConfig& game_config() const { return game_cfg_; }
+    std::string ui_state() const;
+    bool debug_save_slot(int zero_based_slot);
+    bool debug_load_slot(int zero_based_slot);
 
 private:
     enum class WaitKind { None, Until, Text, Select, Attention };
@@ -358,6 +426,34 @@ private:
     void start_story(const std::string& scene);
     void update_title_selection(int delta);
 
+    // native UI state machine
+    void open_menu(MenuScreen screen);
+    void menu_back();
+    void handle_menu_key(int key);
+    void handle_menu_confirm();
+    void title_confirm();
+    void adjust_config(int dir);
+    void apply_settings_save();
+    void load_settings();
+    void save_settings();
+    bool continue_latest();
+    std::string resolve_save_dir() const;
+    std::string resolve_native_save_dir() const;
+    std::string slot_path(int zero_based) const;
+    void refresh_slots();
+    void scan_native_saves();
+    void ensure_gallery_entries();
+    void build_menu_backdrop();
+    void draw_title_backdrop(SoftSurface& surface);
+    void draw_title_screen(SoftSurface& surface);
+    void draw_menu_backdrop(SoftSurface& surface, double now);
+    void draw_pause_screen(SoftSurface& surface);
+    void draw_config_screen(SoftSurface& surface);
+    void draw_save_screen(SoftSurface& surface);
+    void draw_gallery_screen(SoftSurface& surface);
+    void draw_gallery_viewer(SoftSurface& surface);
+    std::string current_scene_tokens() const;
+
     // audio
     bool play_track(AudioTrack& track, const std::string& slot, const std::string& file, bool loop, double gain);
     void stop_track(AudioTrack& track);
@@ -440,11 +536,63 @@ private:
     std::string text_history_;  // append-only log of spoken lines (for coverage evidence)
     // title
     int title_sel_ = 0;
-    int title_items_ = 4;
+    int title_items_ = 6;
     std::shared_ptr<Image> dialog_overlay_;
     bool dialog_overlay_tried_ = false;
     std::vector<uint8_t> title_base_rgba_;
     bool title_base_built_ = false;
+    // native UI / settings / saves / gallery
+    struct Settings {
+        int bgm_vol = 10;      // 0..10
+        int se_vol = 10;       // 0..10
+        int voice_vol = 10;    // 0..10
+        int text_size = 27;    // 20..38 px
+        bool auto_play = false;
+        int auto_speed = 5;    // 1..10
+        int last_slot = 0;     // zero-based last written/loaded VGADV slot
+    };
+    struct SaveSlotInfo {
+        bool exists = false;
+        bool valid = false;
+        uint32_t mtime = 0;
+        std::string file;
+        std::string scene;
+        uint32_t pc = 0;
+        int messages = 0;
+        std::string text;
+    };
+    struct NativeSaveInfo {
+        std::string file;
+        AdvhdCcstSave ccst;
+    };
+    struct GalleryEntry {
+        std::string arc;
+        std::string name;
+    };
+    VgemuConfig game_cfg_;
+    std::string external_font_path_;
+    std::string save_dir_, native_save_dir_, save_status_;
+    bool save_dir_explicit_ = false, native_save_dir_explicit_ = false;
+    Settings settings_;
+    MenuScreen menu_ = MenuScreen::None;
+    MenuScreen menu_parent_ = MenuScreen::None;
+    int menu_sel_ = 0;        // pause menu selection
+    int config_sel_ = 0;
+    int slot_sel_ = 0;
+    std::vector<SaveSlotInfo> save_slots_;      // 8 VGADV1 slots
+    std::vector<NativeSaveInfo> native_saves_;  // read-only CCST/NXSC previews
+    std::vector<GalleryEntry> gallery_entries_;
+    bool gallery_entries_loaded_ = false;
+    int gallery_sel_ = 0;
+    int gallery_page_ = 0;
+    bool gallery_viewer_ = false;
+    bool gallery_base_built_ = false;
+    std::vector<uint8_t> gallery_base_rgba_;
+    bool menu_bg_built_ = false;
+    std::vector<uint8_t> menu_bg_rgba_;
+    int auto_choice_ = -1;
+    int auto_text_frames_ = 0;
+    int auto_last_msg_ = -1;
     // time / input
     double now_ms_ = 0.0;
     int frame_no_ = 0;

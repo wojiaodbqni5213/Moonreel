@@ -718,8 +718,22 @@ struct SactState {
         }
         return score;
     }
+    // External text encoding (vgemu_config.json text.encoding > env VGEMU_TEXT_ENCODING): set by
+    // Sys35Engine::Impl::start(). When active it takes priority over the auto heuristics and is
+    // applied strictly (no replacement chars); on strict failure the normal auto path below runs.
+    inline static const vgemu::VgemuConfig* s_cfg = nullptr;
+    inline static long long s_cfg_decodes = 0, s_cfg_fallbacks = 0;
     static std::string decode_best(const std::string& raw) {
         if (raw.empty()) return raw;
+        if (s_cfg && s_cfg->text.has_encoding) {
+            std::string out, derr;
+            vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
+            if (vgemu::game_config_decode_text(*s_cfg, (const uint8_t*)raw.data(), raw.size(), out, &used, &derr)) {
+                s_cfg_decodes++;
+                return out;
+            }
+            s_cfg_fallbacks++;
+        }
         bool all_ascii = true;
         for (unsigned char c : raw) if (c >= 0x80) { all_ascii = false; break; }
         if (all_ascii || is_valid_utf8(raw)) return raw;

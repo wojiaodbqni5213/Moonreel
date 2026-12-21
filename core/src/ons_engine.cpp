@@ -637,6 +637,17 @@ bool OnsEngine::load_script(std::string* err) {
             continue;
         }
         std::string raw((const char*)p.data(), p.size());
+        if (game_cfg_.text.has_encoding) {
+            std::string u, derr; TextEncoding used = TextEncoding::Unknown;
+            if (game_config_decode_text(game_cfg_, p.data(), p.size(), u, &used, &derr)) {
+                log_ += std::string("[vgemu_config] script part decoded as ") + text_encoding_name(used) + "\n";
+                add_enc(text_encoding_name(used));
+                decoded += u;
+                decoded.push_back('\n');
+                continue;
+            }
+            log_ += "[vgemu_config] script decode failed (" + derr + "); fallback to auto\n";
+        }
         if (force_utf8 || part_bom || is_valid_utf8(raw)) {
             add_enc("utf-8");
             decoded += raw;
@@ -923,6 +934,14 @@ bool OnsEngine::start(const GameSource& src, std::string* err) {
     call_stack_.clear();
     pc_ = 0;
     src_ = src;
+    // R7-09: per-game 外置配置（json > env > auto）。
+    if (!load_vgemu_config(src.root, game_cfg_)) { err_ = "vgemu_config: " + game_cfg_.error; if (err) *err = err_; return false; }
+    for (const auto& n : game_cfg_.notes) log_ += "[vgemu_config] " + n + "\n";
+    if (game_cfg_.text.has_font_file) {
+        std::string fp, fe;
+        if (game_config_resolve_font(game_cfg_, src.root, fp, &fe)) log_ += "[vgemu_config] font_file=" + fp + " (字体族覆盖由平台字形光栅/宿主消费；游戏自带 default.ttf 仍优先)\n";
+        else log_ += "[vgemu_config] font ignored: " + fe + "\n";
+    }
     if (src.root.empty()) {
         err_ = "empty game root";
         if (err) *err = err_;

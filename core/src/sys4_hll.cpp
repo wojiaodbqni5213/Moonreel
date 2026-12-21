@@ -14,6 +14,7 @@
 #include "vgemu/fsutil.h"
 #include "vgemu/image_io.h"
 #include "vgemu/soft_surface.h"
+#include "vgemu/zip.h"
 #include "vgemu/sys4_internal.h"
 
 namespace vgemu {
@@ -251,6 +252,383 @@ bool contains_ci(const std::string& s, const char* needle) {
 
 }  // namespace
 
+// ================================================================ MainEXFile (.ex) data
+// Clean-room reader for the System4 EX container (HEAD/EXTF/DATA, byte-rotated
+// zlib stream, typed blocks: int/float/string/table/list/tree), written from
+// the public format description / observed reference behaviour. Only facts
+// about the on-disk layout and API semantics were studied; no third-party
+// code is copied.
+struct ExVal {
+    int type = 0;  // 1 int, 2 float, 3 string, 4 table, 5 list, 6 tree
+    int id = 0;
+    int32_t i = 0;
+    float f = 0.0f;
+    std::string s;
+    std::shared_ptr<struct ExTable> table;
+    std::shared_ptr<struct ExList> list;
+    std::shared_ptr<struct ExTree> tree;
+};
+struct ExField {
+    int type = 0;
+    std::string name;
+    int has_value = 0;
+    ExVal value;
+    int is_index = 0;
+    std::vector<ExField> subfields;
+};
+struct ExTable {
+    std::vector<ExField> fields;
+    uint32_t cols = 0, rows = 0;
+    std::vector<ExVal> cells;  // row-major: rows * cols
+};
+struct ExList {
+    std::vector<ExVal> items;
+};
+struct ExTree {
+    std::string name;
+    bool is_leaf = false;
+    std::vector<std::shared_ptr<ExTree>> children;
+    // leaf fields
+    std::string leaf_name;
+    ExVal value;
+};
+struct ExBlock {
+    std::string name;
+    ExVal val;
+};
+
+// EX names/strings and AIN string tables are not consistently encoded across
+// fan patches (CP932 / GBK / UTF-8). Compare by decoding to UTF-8 candidates.
+inline std::vector<std::string> ex_name_cands(const std::string& raw) {
+    std::vector<std::string> v;
+    v.push_back(raw);
+    if (is_valid_utf8(raw)) v.push_back(raw);
+    bool ok = false;
+    std::string g = gbk_to_utf8(raw, &ok);
+    if (ok && !g.empty()) v.push_back(g);
+    ok = false;
+    std::string c = cp932_to_utf8(raw, &ok);
+    if (ok && !c.empty()) v.push_back(c);
+    return v;
+}
+inline bool ex_name_eq(const std::string& a, const std::string& b) {
+    if (a == b) return true;
+    auto ca = ex_name_cands(a);
+    auto cb = ex_name_cands(b);
+    for (const auto& x : ca)
+        for (const auto& y : cb)
+            if (x == y) return true;
+    return false;
+}
+inline std::string ex_str_utf8(const std::string& raw) {
+    if (is_valid_utf8(raw)) return raw;
+    bool ok = false;
+    std::string g = gbk_to_utf8(raw, &ok);
+    if (ok && !g.empty()) return g;
+    ok = false;
+    std::string c = cp932_to_utf8(raw, &ok);
+    if (ok && !c.empty()) return c;
+    return raw;
+}
+
+struct ExFile {
+    std::vector<ExBlock> blocks;
+    std::vector<ExVal*> handles;  // indexed by handle id (0 unused)
+    ExVal* get(const std::string& name) {
+        std::string key = name;
+        while (!key.empty() && key.back() == '\0') key.pop_back();
+        for (auto& b : blocks)
+            if (b.name == key) return &b.val;
+        for (auto& b : blocks)
+            if (ex_name_eq(b.name, key)) return &b.val;
+        return nullptr;
+    }
+    ExVal* by_id(int id) {
+        if (id <= 0 || id >= (int)handles.size()) return nullptr;
+        return handles[(size_t)id];
+    }
+};
+
+namespace {
+struct ExReader {
+    const uint8_t* d = nullptr;
+    size_t n = 0, p = 0;
+    bool bad = false;
+    bool need(size_t k) {
+        if (bad || p + k > n) { bad = true; return false; }
+        return true;
+    }
+    int32_t i32() {
+        if (!need(4)) return 0;
+        int32_t v;
+        std::memcpy(&v, d + p, 4);
+        p += 4;
+        return v;
+    }
+    float f32() {
+        int32_t v = i32();
+        float f;
+        std::memcpy(&f, &v, 4);
+        return f;
+    }
+    std::string pstr() {
+        int32_t len = i32();
+        if (len < 0 || !need((size_t)len)) return std::string();
+        std::string s((const char*)d + p, (size_t)len);
+        p += (size_t)len;
+        // names/strings are NUL-padded to 4-byte alignment in the container
+        while (!s.empty() && s.back() == '\0') s.pop_back();
+        return s;
+    }
+};
+
+void ex_read_fields(ExReader& r, std::vector<ExField>& out);
+void ex_read_value_body(ExReader& r, ExVal& v, const std::vector<ExField>* subfields);
+
+void ex_read_tree(ExReader& r, std::shared_ptr<ExTree> t) {
+    t->name = r.pstr();
+    int32_t leaf = r.i32();
+    t->is_leaf = leaf != 0;
+    if (!t->is_leaf) {
+        int32_t nc = r.i32();
+        if (nc < 0 || nc > 1000000) { r.bad = true; return; }
+        t->children.reserve((size_t)nc);
+        for (int32_t k = 0; k < nc && !r.bad; k++) {
+            auto c = std::make_shared<ExTree>();
+            ex_read_tree(r, c);
+            t->children.push_back(std::move(c));
+        }
+    } else {
+        t->value.type = r.i32();
+        size_t sz = (size_t)(uint32_t)r.i32();
+        size_t start = r.p;
+        t->leaf_name = r.pstr();
+        ex_read_value_body(r, t->value, nullptr);
+        if (r.p - start != sz) r.bad = true;
+        r.i32();  // trailing zero
+    }
+}
+
+void ex_read_list(ExReader& r, ExList& l) {
+    int32_t ni = r.i32();
+    if (ni < 0 || ni > 2000000) { r.bad = true; return; }
+    l.items.resize((size_t)ni);
+    for (int32_t k = 0; k < ni && !r.bad; k++) {
+        ExVal& v = l.items[(size_t)k];
+        v.type = r.i32();
+        int32_t sz = r.i32();
+        (void)sz;
+        ex_read_value_body(r, v, nullptr);
+    }
+}
+
+void ex_read_fields(ExReader& r, std::vector<ExField>& out);
+void ex_read_one_field(ExReader& r, ExField& fl) {
+    fl.type = r.i32();
+    fl.name = r.pstr();
+    fl.has_value = r.i32();
+    fl.is_index = r.i32();
+    if (fl.has_value) {
+        fl.value.type = fl.type;
+        ex_read_value_body(r, fl.value, nullptr);
+    }
+    if (fl.type == 4) {
+        int32_t ns = r.i32();
+        if (ns < 0 || ns > 255) { r.bad = true; return; }
+        fl.subfields.resize((size_t)ns);
+        for (int32_t j = 0; j < ns && !r.bad; j++) ex_read_one_field(r, fl.subfields[(size_t)j]);
+    }
+}
+
+void ex_read_fields(ExReader& r, std::vector<ExField>& out) {
+    int32_t nf = r.i32();
+    if (nf < 0 || nf > 100000) { r.bad = true; return; }
+    out.resize((size_t)nf);
+    for (int32_t k = 0; k < nf && !r.bad; k++) ex_read_one_field(r, out[(size_t)k]);
+}
+
+void ex_read_table(ExReader& r, ExTable& t) {
+    uint32_t a = (uint32_t)r.i32(), b = (uint32_t)r.i32();
+    uint32_t cols = a, rows = b;
+    if (cols != t.fields.size() && rows == t.fields.size()) std::swap(cols, rows);
+    t.cols = cols;
+    t.rows = rows;
+    if ((uint64_t)cols * rows > 20000000ull) { r.bad = true; return; }
+    t.cells.resize((size_t)cols * rows);
+    for (uint32_t row = 0; row < rows && !r.bad; row++) {
+        for (uint32_t col = 0; col < cols && !r.bad; col++) {
+            ExVal& v = t.cells[(size_t)row * cols + col];
+            v.type = r.i32();
+            const std::vector<ExField>* sf = (col < t.fields.size() && t.fields[col].type == 4) ? &t.fields[col].subfields : nullptr;
+            ex_read_value_body(r, v, sf);
+        }
+    }
+}
+
+void ex_read_value_body(ExReader& r, ExVal& v, const std::vector<ExField>* subfields) {
+    switch (v.type) {
+        case 1: v.i = r.i32(); break;
+        case 2: v.f = r.f32(); break;
+        case 3: v.s = r.pstr(); break;
+        case 4: {
+            v.table = std::make_shared<ExTable>();
+            if (!subfields || subfields->empty()) {
+                ex_read_fields(r, v.table->fields);
+            } else {
+                v.table->fields = *subfields;
+            }
+            ex_read_table(r, *v.table);
+            break;
+        }
+        case 5: v.list = std::make_shared<ExList>(); ex_read_list(r, *v.list); break;
+        case 6: v.tree = std::make_shared<ExTree>(); ex_read_tree(r, v.tree); break;
+        default: r.bad = true; break;
+    }
+}
+
+int ex_assign_ids(ExVal& v, int id) {
+    v.id = id++;
+    if (v.type == 4 && v.table) {
+        for (auto& c : v.table->cells) id = ex_assign_ids(c, id);
+    } else if (v.type == 5 && v.list) {
+        for (auto& c : v.list->items) id = ex_assign_ids(c, id);
+    } else if (v.type == 6 && v.tree) {
+        std::function<int(ExTree&, int)> walk = [&](ExTree& t, int nid) -> int {
+            if (t.is_leaf) return ex_assign_ids(t.value, nid);
+            for (auto& ch : t.children) nid = walk(*ch, nid);
+            return nid;
+        };
+        id = walk(*v.tree, id);
+    }
+    return id;
+}
+void ex_map_handles(ExVal& v, std::vector<ExVal*>& h) {
+    if (v.id > 0 && v.id < (int)h.size()) h[(size_t)v.id] = &v;
+    if (v.type == 4 && v.table) {
+        for (auto& c : v.table->cells) ex_map_handles(c, h);
+    } else if (v.type == 5 && v.list) {
+        for (auto& c : v.list->items) ex_map_handles(c, h);
+    } else if (v.type == 6 && v.tree) {
+        std::function<void(ExTree&)> walk = [&](ExTree& t) {
+            if (t.is_leaf) { ex_map_handles(t.value, h); return; }
+            for (auto& ch : t.children) walk(*ch);
+        };
+        walk(*v.tree);
+    }
+}
+
+ExVal* ex_table_cell(ExTable* t, int row, int col) {
+    if (!t || row < 0 || col < 0 || (uint32_t)row >= t->rows || (uint32_t)col >= t->cols) return nullptr;
+    return &t->cells[(size_t)row * t->cols + (size_t)col];
+}
+ExVal* ex_list_item(ExList* l, int idx) {
+    if (!l || idx < 0 || (uint32_t)idx >= l->items.size()) return nullptr;
+    return &l->items[(size_t)idx];
+}
+int ex_col_from_name(ExTable* t, const std::string& name) {
+    if (!t) return -1;
+    std::string n = name;
+    while (!n.empty() && n.back() == '\0') n.pop_back();
+    for (size_t k = 0; k < t->fields.size(); k++)
+        if (t->fields[k].name == n) return (int)k;
+    for (size_t k = 0; k < t->fields.size(); k++)
+        if (ex_name_eq(t->fields[k].name, n)) return (int)k;
+    return -1;
+}
+int ex_row_at_int_key(ExTable* t, int key) {
+    if (!t) return -1;
+    int col = -1;
+    for (size_t k = 0; k < t->fields.size(); k++)
+        if (t->fields[k].is_index) { col = (int)k; break; }
+    if (col < 0 || t->fields[(size_t)col].type != 1) return -1;
+    for (uint32_t row = 0; row < t->rows; row++) {
+        const ExVal* c = ex_table_cell(t, (int)row, col);
+        if (c && c->i == key) return (int)row;
+    }
+    return -1;
+}
+int ex_row_at_string_key(ExTable* t, const std::string& key0) {
+    if (!t) return -1;
+    std::string key = key0;
+    while (!key.empty() && key.back() == '\0') key.pop_back();
+    int col = -1;
+    for (size_t k = 0; k < t->fields.size(); k++)
+        if (t->fields[k].is_index) { col = (int)k; break; }
+    if (col < 0 || t->fields[(size_t)col].type != 3) return -1;
+    for (uint32_t row = 0; row < t->rows; row++) {
+        const ExVal* c = ex_table_cell(t, (int)row, col);
+        if (c && (c->s == key || ex_name_eq(c->s, key))) return (int)row;
+    }
+    return -1;
+}
+}  // namespace
+
+std::shared_ptr<ExFile> sys4_ex_parse_bytes(const std::vector<uint8_t>& raw) {
+    if (raw.size() < 36) return nullptr;
+    if (std::memcmp(raw.data(), "HEAD", 4) != 0 || std::memcmp(raw.data() + 8, "EXTF", 4) != 0 ||
+        std::memcmp(raw.data() + 20, "DATA", 4) != 0)
+        return nullptr;
+    uint32_t csize = 0, usize = 0, nblocks = 0;
+    std::memcpy(&nblocks, raw.data() + 16, 4);
+    std::memcpy(&csize, raw.data() + 24, 4);
+    std::memcpy(&usize, raw.data() + 28, 4);
+    if (32 + (uint64_t)csize > raw.size() || usize > (1u << 30)) return nullptr;
+    // Build the byte rotation table (bit-count based).
+    static uint8_t table[256];
+    static bool init = false;
+    if (!init) {
+        for (int i = 0; i < 256; i++) {
+            int t = i;
+            t = (t & 0x55) + ((t >> 1) & 0x55);
+            t = (t & 0x33) + ((t >> 2) & 0x33);
+            t = (t & 0x0F) + ((t >> 4) & 0x0F);
+            int r;
+            if ((t & 1) == 0) r = ((i << (8 - t)) | (i >> t)) & 0xFF;
+            else r = ((i >> (8 - t)) | (i << t)) & 0xFF;
+            table[i] = (uint8_t)r;
+        }
+        init = true;
+    }
+    std::vector<uint8_t> comp(raw.begin() + 32, raw.begin() + 32 + csize);
+    for (auto& b : comp) b = table[b];
+    std::vector<uint8_t> plain;
+    if (!sys4_zlib_inflate_impl(comp.data(), comp.size(), plain, usize) || plain.size() < usize) return nullptr;
+    plain.resize(usize);
+    ExReader r;
+    r.d = plain.data();
+    r.n = plain.size();
+    auto ex = std::make_shared<ExFile>();
+    ex->blocks.resize(nblocks);
+    for (uint32_t k = 0; k < nblocks && !r.bad; k++) {
+        ExBlock& b = ex->blocks[k];
+        b.val.type = r.i32();
+        uint32_t bsize = (uint32_t)r.i32();
+        size_t start = r.p;
+        b.name = r.pstr();
+        ex_read_value_body(r, b.val, nullptr);
+        if (r.p - start != bsize) { /* tolerant: keep parsed data */ }
+    }
+    int id = 1;
+    for (auto& b : ex->blocks) id = ex_assign_ids(b.val, id);
+    ex->handles.assign((size_t)id, nullptr);
+    for (auto& b : ex->blocks) ex_map_handles(b.val, ex->handles);
+    if (std::getenv("VG_SYS4_EXDBG")) {
+        std::fprintf(stderr, "[ex load] blocks=%u bad=%d pos=%zu/%zu ids=%d\n", nblocks, (int)r.bad, r.p, r.n, id);
+        for (uint32_t k = 0; k < nblocks; k++) {
+            std::fprintf(stderr, "[ex block %u] type=%d name_hex=", k, ex->blocks[k].val.type);
+            for (unsigned char ch : ex->blocks[k].name) std::fprintf(stderr, "%02x", ch);
+            std::fprintf(stderr, "\n");
+        }
+    }
+    return ex;
+}
+
+std::shared_ptr<ExFile> sys4_ex_load_file(const std::string& path) {
+    std::vector<uint8_t> raw;
+    if (!read_file_utf8(path, raw)) return nullptr;
+    return sys4_ex_parse_bytes(raw);
+}
+
 // ================================================================ dispatcher
 bool Vm::hll_impl(int libno, int fno) {
     // AIN v11+ (System4.2): generic Array / String libraries and friends.
@@ -277,19 +655,28 @@ bool Vm::hll_impl(int libno, int fno) {
         if (fn == "Acos") { ret_float((float)(std::acos(std::clamp(hfloat(0), -1.0f, 1.0f)) / D2R)); return true; }
         if (fn == "Atan") { ret_float((float)(std::atan(hfloat(0)) / D2R)); return true; }
         if (fn == "Atan2") { ret_float((float)(std::atan2(hfloat(0), hfloat(1)) / D2R)); return true; }
-        if (fn == "Abs") { ret_int(std::abs(hint(0))); return true; }
+        const HllFunc& mf = ain.libs[libno].funcs[fno];
+        int mat0 = mf.args.empty() ? 0 : mf.args[0].type.data;
+        bool mfloat = mat0 == T_FLOAT || mf.ret.data == T_FLOAT;
+        int mnargs = (int)mf.args.size();
+        if (fn == "Abs") { if (mfloat) ret_float(std::fabs(hfloat(0))); else ret_int(std::abs(hint(0))); return true; }
         if (fn == "AbsF") { ret_float(std::fabs(hfloat(0))); return true; }
+        if (fn == "Round") { ret_int((int32_t)std::lround(hfloat(0))); return true; }
         if (fn == "Pow") { ret_float((float)std::pow(hfloat(0), hfloat(1))); return true; }
         if (fn == "Log") { ret_float((float)std::log(hfloat(0))); return true; }
         if (fn == "Log10") { ret_float((float)std::log10(hfloat(0))); return true; }
         if (fn == "Ceil") { ret_int((int32_t)std::ceil(hfloat(0))); return true; }
         if (fn == "Floor") { ret_int((int32_t)std::floor(hfloat(0))); return true; }
-        if (fn == "SetSeed") { rng().seed((uint32_t)hint(0)); ret_void(); return true; }
-        if (fn == "SetSeedByCurrentTime") { rng().seed((uint32_t)std::time(nullptr)); ret_void(); return true; }
-        if (fn == "Rand") { ret_int((int32_t)(rng()() & 0x7fffffff)); return true; }
-        if (fn == "RandF") { std::uniform_real_distribution<float> d(0.0f, 1.0f); ret_float(d(rng())); return true; }
-        if (fn == "Min") { ret_int(std::min(hint(0), hint(1))); return true; }
-        if (fn == "Max") { ret_int(std::max(hint(0), hint(1))); return true; }
+        if (fn == "SetSeed" || fn == "MTSetSeed") { rng().seed((uint32_t)hint(0)); ret_void(); return true; }
+        if (fn == "SetSeedByCurrentTime" || fn == "MTSetSeedByCurrentTime") { rng().seed((uint32_t)std::time(nullptr)); ret_void(); return true; }
+        if (fn == "Rand" || fn == "MTRand") { ret_int((int32_t)(rng()() & 0x7fffffff)); return true; }
+        if (fn == "RandF" || fn == "MTRandF") { std::uniform_real_distribution<float> d(0.0f, 1.0f); ret_float(d(rng())); return true; }
+        if (fn == "MTRandFInclude1") { std::uniform_real_distribution<float> d(0.0f, 1.0f); ret_float(d(rng())); return true; }
+        if (fn == "Min" && mfloat) { float m = hfloat(0); for (int k = 1; k < mnargs && k < 4; k++) m = std::min(m, hfloat(k)); ret_float(m); return true; }
+        if (fn == "Max" && mfloat) { float m = hfloat(0); for (int k = 1; k < mnargs && k < 4; k++) m = std::max(m, hfloat(k)); ret_float(m); return true; }
+        if (fn == "Min") { int m = hint(0); for (int k = 1; k < mnargs && k < 4; k++) m = std::min(m, hint(k)); ret_int(m); return true; }
+        if (fn == "Max") { int m = hint(0); for (int k = 1; k < mnargs && k < 4; k++) m = std::max(m, hint(k)); ret_int(m); return true; }
+        if (fn == "Clamp") { if (mfloat) ret_float(std::clamp(hfloat(0), hfloat(1), hfloat(2))); else ret_int(std::clamp(hint(0), hint(1), hint(2))); return true; }
         if (fn == "MinF") { ret_float(std::min(hfloat(0), hfloat(1))); return true; }
         if (fn == "MaxF") { ret_float(std::max(hfloat(0), hfloat(1))); return true; }
         if (fn == "Swap") { int32_t t = href_i(0); href_i(0) = href_i(1); href_i(1) = t; ret_void(); return true; }
@@ -408,7 +795,535 @@ bool Vm::hll_impl(int libno, int fno) {
         return false;
     }
 
-    // ---------------- AFAFactory / CGManager ----------------
+    // ---------------- legacy GUI parts engine (GUIEngine.Parts_* / GoatGUIEngine.*) ----------------
+    // Minimal clean-room model: each part maps onto one GfxState sprite so the
+    // existing sprite compositor (with parent-relative positions and text
+    // overlay) renders it. Covers CG/text/font/position/z/alpha/show/parent and
+    // the parts construction process (fill/rect/CG/draw/cut-CG).
+    if (lib == "GUIEngine" || lib == "GoatGUIEngine" || lib == "PartsEngine") {
+        HllState& s = *hs;
+        const bool goat = lib == "GoatGUIEngine";
+        const bool pe = lib == "PartsEngine";
+        std::string f = fn;
+        if (!goat && f.rfind("Parts_", 0) == 0) f = f.substr(6);
+        auto A = [&](int i) -> int { return i < (int)hargs.size() ? hint(i) : 0; };
+        auto F = [&](int i) -> float { return i < (int)hargs.size() ? hfloat(i) : 0.0f; };
+        auto S = [&](int i) -> std::string { return i < (int)hargs.size() ? hraw(i) : std::string(); };
+        auto part_exists = [&](int no) -> bool { auto it = s.parts.find(no); return it != s.parts.end() && it->second.exists; };
+        auto getp = [&](int no) -> HllPart& { HllPart& p = s.parts[no]; p.exists = true; return p; };
+        auto sync = [&](int no) {
+            GfxState* gg = gfx;
+            if (!gg) return;
+            auto it = s.parts.find(no);
+            auto& sp = gg->sprites[no];
+            if (it == s.parts.end() || !it->second.exists) {
+                sp.exists = false;
+                sp.show = false;
+                sp.img.reset();
+                sp.text.clear();
+                sp.text_img.reset();
+                sp.parent = -1;
+                return;
+            }
+            HllPart& p = it->second;
+            sp.exists = p.exists;
+            sp.show = p.show;
+            sp.z = p.z;
+            sp.x = p.x;
+            sp.y = p.y;
+            sp.parent = p.parent;
+            sp.alpha = std::clamp(p.alpha, 0, 255);
+            sp.blend_rate = 255;
+            sp.bright = 0;
+            if (p.dirty) {
+                sp.text_img.reset();
+                sp.img.reset();
+                p.dirty = false;
+            }
+            if (p.img) {
+                sp.img = p.img;
+                sp.w = p.img->width;
+                sp.h = p.img->height;
+            } else {
+                sp.img.reset();
+            }
+            sp.text = p.text;
+            sp.text_overlay = !p.text.empty() && (bool)p.img;
+            sp.origin_x = 0;
+            sp.origin_y = 0;
+            sp.font_size = p.font_size > 0 ? p.font_size : 24;
+            sp.font_color = (std::clamp(p.font_r, 0, 255) << 16) | (std::clamp(p.font_g, 0, 255) << 8) | std::clamp(p.font_b, 0, 255);
+            sp.font_edge = (std::clamp(p.edge_r, 0, 255) << 16) | (std::clamp(p.edge_g, 0, 255) << 8) | std::clamp(p.edge_b, 0, 255);
+            sp.font_edge_w = std::clamp(p.edge_w, 0, 8);
+            sp.font_weight = p.bold;
+            sp.font_space = p.char_space;
+            sp.add_r = p.add_r; sp.add_g = p.add_g; sp.add_b = p.add_b;
+            sp.mul_r = p.mul_r; sp.mul_g = p.mul_g; sp.mul_b = p.mul_b;
+        };
+        auto name_candidates = [&](const std::string& raw) -> std::vector<std::string> {
+            std::vector<std::string> v;
+            if (is_valid_utf8(raw)) v.push_back(raw);
+            std::string a = sys4_to_utf8(raw, "cp932");
+            if (!a.empty() && a != raw) v.push_back(a);
+            std::string b = sys4_to_utf8(raw, "gbk");
+            if (!b.empty() && b != raw && b != a) v.push_back(b);
+            if (v.empty()) v.push_back(raw);
+            return v;
+        };
+        auto try_read_cg = [&](const std::string& nm, Image& im) -> bool {
+            static const char* exts[] = {"", ".QNT", ".qnt", ".PNG", ".png", ".JPG", ".jpg", ".JPEG", ".jpeg", ".WEBP", ".webp", ".BMP", ".bmp"};
+            for (const char* e : exts) {
+                std::vector<uint8_t> d;
+                if (ars.read_file(nm + e, d) && decode_sys4_image(d, im, nullptr)) return true;
+            }
+            return false;
+        };
+        auto load_cg = [&](const std::string& raw_name, Image& im) -> bool {
+            for (const auto& nm : name_candidates(raw_name))
+                if (try_read_cg(nm, im)) return true;
+            bool all_digits = !raw_name.empty();
+            for (char c : raw_name) if (c < '0' || c > '9') { all_digits = false; break; }
+            if (all_digits) {
+                int no = std::atoi(raw_name.c_str());
+                for (const auto& ar : ars.archives) {
+                    if (ar.kind != 0) continue;
+                    std::string p = sys4_norm_name(ar.path);
+                    size_t sl = p.find_last_of('/');
+                    std::string base = sl == std::string::npos ? p : p.substr(sl + 1);
+                    std::vector<uint8_t> d;
+                    if (ars.read_afa_number(base, no, d) && decode_sys4_image(d, im, nullptr)) return true;
+                }
+            }
+            return false;
+        };
+        auto text_width = [&](const HllPart& p) -> int {
+            if (p.img) return p.img->width;
+            int size = p.font_size > 0 ? p.font_size : 24;
+            int w = 0;
+            for (uint32_t cp : utf8_codepoints(p.text)) w += (cp < 0x80 ? size / 2 : size) + p.char_space;
+            return w;
+        };
+        auto text_height = [&](const HllPart& p) -> int {
+            if (p.img) return p.img->height;
+            int size = p.font_size > 0 ? p.font_size : 24;
+            return size + 4;
+        };
+        auto blit_img = [&](Image& dst, const Image& src, int dx, int dy, int sx, int sy, int dw, int dh, int sw, int sh) -> bool {
+            if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return false;
+            for (int y = 0; y < dh; y++) {
+                int ty = dy + y, fy = sy + (int)((long long)y * sh / dh);
+                if (ty < 0 || ty >= dst.height || fy < 0 || fy >= src.height) continue;
+                for (int x = 0; x < dw; x++) {
+                    int tx = dx + x, fx = sx + (int)((long long)x * sw / dw);
+                    if (tx < 0 || tx >= dst.width || fx < 0 || fx >= src.width) continue;
+                    const uint8_t* sp = &src.bgra[((size_t)fy * src.width + fx) * 4];
+                    int sa = src.has_alpha ? sp[3] : 255;
+                    if (sa <= 0) continue;
+                    blend_px(dst, tx, ty, sp[0], sp[1], sp[2], sa);
+                }
+            }
+            return true;
+        };
+
+        // AIN v11+ PartsEngine (Rance03/09/10) exposes GoatGUIEngine-like parts
+        // under "Parts_*" plus "Component" aliases and a few no-op setters.
+        if (pe) {
+            if (f == "SetComponentPos") { HllPart& p = getp(A(0)); p.x = (int)std::lround(F(1)); p.y = (int)std::lround(F(2)); sync(A(0)); ret_void(); return true; }
+            if (f == "SetComponentPosZ") { HllPart& p = getp(A(0)); p.z = (int)std::lround(F(1)); sync(A(0)); ret_void(); return true; }
+            if (f == "SetComponentShow") { HllPart& p = getp(A(0)); p.show = A(1) != 0; sync(A(0)); ret_void(); return true; }
+            if (f == "SetComponentAlpha") { HllPart& p = getp(A(0)); p.alpha = A(1); sync(A(0)); ret_void(); return true; }
+            if (f == "SetComponentOriginPosMode") { HllPart& p = getp(A(0)); p.origin_mode = A(1); ret_void(); return true; }
+            if (f == "SetComponentMessageWindowShowLink") { HllPart& p = getp(A(0)); p.msg_link = A(1); ret_void(); return true; }
+            if (f == "SetComponentAddColor") { HllPart& p = getp(A(0)); p.add_r = A(1); p.add_g = A(2); p.add_b = A(3); ret_void(); return true; }
+            if (f == "SetComponentMulColor") { HllPart& p = getp(A(0)); p.mul_r = A(1); p.mul_g = A(2); p.mul_b = A(3); ret_void(); return true; }
+            if (f == "SetComponentType" || f == "SetWantSaveBackScene" || f == "SetDelegateIndex" || f == "SetComponentDrawFilter" ||
+                f == "SetComponentMagX" || f == "SetComponentMagY" || f == "SetComponentRotateX" || f == "SetComponentRotateY" ||
+                f == "SetComponentRotateZ" || f == "SetComponentMargin" || f == "SetComponentAlphaClipper" ||
+                f == "SetComponentTextureFilterType" || f == "SetComponentMipmap" || f == "SetComponentSpeedupRateByMessageSkip" ||
+                f == "SetFuncIndex" || f == "SetComponentPickable") {
+                getp(A(0));
+                ret_void();
+                return true;
+            }
+            if (f == "SetComment") { ret_bool(true); return true; }
+            if (f == "PartsFunc") { ret_int(0); return true; }
+        }
+        if (f == "Init") { ret_bool(true); return true; }
+        if (f == "Update" || f == "UpdateComponent" || f == "UpdateParts" || f == "BeginInput" || f == "EndInput" ||
+            f == "UpdateInputState" || f == "SetFocus" || f == "PushController" || f == "PopController" ||
+            f == "StopSoundWithoutSystemSound" || f == "ReleaseMessage" || f == "PopMessage" ||
+            f == "BeginClick" || f == "EndClick" || f == "BeginMotion" || f == "EndMotion" || f == "SetMotionTime" ||
+            f == "SetThumbnailReductionSize" || f == "SetThumbnailMode" || f == "SetClickMissSoundNumber") {
+            ret_void();
+            return true;
+        }
+        if (f == "IsFocus") { ret_bool(true); return true; }
+        if (f == "IsMotion") { ret_bool(false); return true; }
+        if (f == "GetMotionEndTime") { ret_int(0); return true; }
+        if (f == "GetMessageType") {
+            // legacy GUIEngine enum: 0 = no message; AIN v11+ PartsEngine: -1 = no message
+            ret_int(pe && ain.version >= 11 ? -1 : 0);
+            return true;
+        }
+        if (f == "GetMessagePartsNumber" || f == "GetMessageDelegateIndex" || f == "GetDelegateIndex") { ret_int(0); return true; }
+        if (f == "GetMessageVariableCount") { ret_int(0); return true; }
+        if (f == "GetMessageVariableType" || f == "GetMessageVariableInt" || f == "GetMessageVariableBool") { ret_int(0); return true; }
+        if (f == "GetMessageVariableFloat") { ret_float(0.0f); return true; }
+        if (f == "GetMessageVariableString") { if (hargs.size() > 1) set_str(hargs[1].raw, ""); ret_void(); return true; }
+        if (f == "GetComputePartsNumber" || f == "GetClickPartsNumber") { ret_int(s.click_parts_no); return true; }
+        if (f == "GetFreeNumber") {
+            int32_t& nxt = s.part_next[lib];
+            if (nxt == 0) nxt = pe ? 1 : 100000;
+            int n = nxt;
+            while (s.parts.count(n)) n++;
+            nxt = n + 1;
+            ret_int(n);
+            return true;
+        }
+        if (f == "IsExist") { ret_bool(part_exists(A(0))); return true; }
+        if (f == "Release" || f == "ReleaseParts") {
+            int no = A(0);
+            s.parts.erase(no);
+            sync(no);
+            ret_bool(true);
+            return true;
+        }
+        if (f == "ReleaseAll" || f == "ReleaseAllParts" || f == "ReleaseAllPartsWithoutSystem") {
+            std::vector<int> nos;
+            for (auto& kv : s.parts) nos.push_back(kv.first);
+            s.parts.clear();
+            for (int no : nos) sync(no);
+            ret_void();
+            return true;
+        }
+        if (f == "SetPos") { HllPart& p = getp(A(0)); p.x = A(1); p.y = A(2); sync(A(0)); ret_void(); return true; }
+        if (f == "SetZ") { HllPart& p = getp(A(0)); p.z = A(1); sync(A(0)); ret_void(); return true; }
+        if (f == "SetShow") { HllPart& p = getp(A(0)); p.show = A(1) != 0; sync(A(0)); ret_void(); return true; }
+        if (f == "SetAlpha") { HllPart& p = getp(A(0)); p.alpha = A(1); sync(A(0)); ret_void(); return true; }
+        if (f == "SetDrawFilter" || f == "SetSpeedupRateByMessageSkip") { ret_void(); return true; }
+        if (f == "SetAddColor") { HllPart& p = getp(A(0)); p.add_r = A(1); p.add_g = A(2); p.add_b = A(3); sync(A(0)); ret_void(); return true; }
+        if (f == "SetMultiplyColor") { HllPart& p = getp(A(0)); p.mul_r = A(1); p.mul_g = A(2); p.mul_b = A(3); sync(A(0)); ret_void(); return true; }
+        if (f == "GetAddColor" || f == "GetMultiplyColor") {
+            HllPart& p = getp(A(0));
+            bool add = f == "GetAddColor";
+            if (hargs.size() >= 4) { href_i(1) = add ? p.add_r : p.mul_r; href_i(2) = add ? p.add_g : p.mul_g; href_i(3) = add ? p.add_b : p.mul_b; }
+            ret_void();
+            return true;
+        }
+        if (f == "SetClickable") { HllPart& p = getp(A(0)); p.clickable = A(1) != 0; ret_void(); return true; }
+        if (f == "SetPassCursor") { HllPart& p = getp(A(0)); p.pass_cursor = A(1) != 0; ret_void(); return true; }
+        if (f == "SetDrag") { HllPart& p = getp(A(0)); p.drag = A(1) != 0; ret_void(); return true; }
+        if (f == "SetPartsOriginPosMode") { HllPart& p = getp(A(0)); p.origin_mode = A(1); ret_void(); return true; }
+        if (f == "SetParentPartsNumber") { HllPart& p = getp(A(0)); p.parent = A(1); sync(A(0)); ret_void(); return true; }
+        if (f == "GetPartsX") { ret_int(part_exists(A(0)) ? s.parts[A(0)].x : 0); return true; }
+        if (f == "GetPartsY") { ret_int(part_exists(A(0)) ? s.parts[A(0)].y : 0); return true; }
+        if (f == "GetPartsZ") { ret_int(part_exists(A(0)) ? s.parts[A(0)].z : 0); return true; }
+        if (f == "GetPartsShow") { ret_bool(part_exists(A(0)) ? s.parts[A(0)].show : false); return true; }
+        if (f == "GetPartsAlpha") { ret_int(part_exists(A(0)) ? s.parts[A(0)].alpha : 0); return true; }
+        if (f == "GetPartsClickable") { ret_bool(part_exists(A(0)) ? s.parts[A(0)].clickable : false); return true; }
+        if (f == "GetPartsOriginPosMode") { ret_int(part_exists(A(0)) ? s.parts[A(0)].origin_mode : 0); return true; }
+        if (f == "GetPartsMessageWindowShowLink") { ret_bool(part_exists(A(0)) ? s.parts[A(0)].msg_link != 0 : false); return true; }
+        if (f == "SetPartsMessageWindowShowLink") { HllPart& p = getp(A(0)); p.msg_link = A(1); ret_void(); return true; }
+        if (f == "GetPartsWidth") { ret_int(part_exists(A(0)) ? text_width(s.parts[A(0)]) : 0); return true; }
+        if (f == "GetPartsHeight") { ret_int(part_exists(A(0)) ? text_height(s.parts[A(0)]) : 0); return true; }
+        if (f == "GetPartsUpperLeftPosX") { ret_int(part_exists(A(0)) ? s.parts[A(0)].x : 0); return true; }
+        if (f == "GetPartsUpperLeftPosY") { ret_int(part_exists(A(0)) ? s.parts[A(0)].y : 0); return true; }
+        if (f == "GetPartsMagX") { ret_float(part_exists(A(0)) ? s.parts[A(0)].mag_x : 1.0f); return true; }
+        if (f == "GetPartsMagY") { ret_float(part_exists(A(0)) ? s.parts[A(0)].mag_y : 1.0f); return true; }
+        if (f == "SetPartsMagX") { HllPart& p = getp(A(0)); p.mag_x = F(1); ret_void(); return true; }
+        if (f == "SetPartsMagY") { HllPart& p = getp(A(0)); p.mag_y = F(1); ret_void(); return true; }
+        if (f == "SetPartsRotateX" || f == "SetPartsRotateY" || f == "SetPartsRotateZ" || f == "SetPartsAlphaClipperPartsNumber") { ret_void(); return true; }
+        if (f == "SetPartsPixelDecide" || f == "SetPartsGroupNumber" || f == "SetPartsGroupDecideOnCursor" ||
+            f == "SetPartsGroupDecideClick" || f == "SetOnCursorShowLinkPartsNumber" || f == "SetPartsOnCursorSoundNumber" ||
+            f == "SetPartsClickSoundNumber" || f == "SetPartsRectangleDetectionSize" || f == "SetPartsFlash" ||
+            f == "SetPartsFlashAndStop" || f == "StopPartsFlash" || f == "StartPartsFlash" || f == "GoFramePartsFlash" ||
+            f == "SetPartsCGDetectionSize" || f == "SetPartsCGDetectionSurfaceArea" || f == "SetPartsFlat" ||
+            f == "SetPartsFlatAndStop" || f == "StopPartsFlat" || f == "StartPartsFlat" || f == "GoFramePartsFlat" ||
+            f == "SetPartsFlatSurfaceArea" || f == "SetPartsTextSurfaceArea" || f == "SetPartsTextHighlight" ||
+            f == "AddPartsTextHighlight" || f == "ClearPartsTextHighlight" || f == "SetPartsTextCountReturn" ||
+            f == "SetPartsRectangleDetectionSurfaceArea" || f == "SetHGaugeCG" || f == "SetVGaugeCG" ||
+            f == "SetNumeralCG" || f == "SetPartsInputState" ||
+            f == "SetPartsResetTimerByChangeInputStatus") {
+            HllPart& p = getp(A(0));
+            if (f == "SetPartsFlat" || f == "SetPartsFlatAndStop") p.dirty = true;
+            ret_bool(true);
+            return true;
+        }
+        if (f == "IsPartsFlashEnd" || f == "IsPartsFlatEnd") { ret_bool(true); return true; }
+        if (f == "GetPartsFlashCurrentFrameNumber" || f == "GetPartsFlashEndFrame" || f == "GetPartsFlatCurrentFrameNumber" || f == "GetPartsFlatEndFrame") { ret_int(0); return true; }
+        if (f == "BackPartsFlashBeginFrame" || f == "StepPartsFlashFinalFrame" || f == "BackPartsFlatBeginFrame" || f == "StepPartsFlatFinalFrame") { ret_bool(true); return true; }
+        if (f == "ExistsFlatFile") { ret_bool(false); return true; }
+        if (f == "GetPartsTextCountReturn") { ret_bool(false); return true; }
+        if (f == "GetPartsCGNumber") { ret_int(0); return true; }
+        if (f == "GetPartsCGName") {
+            int no = A(0);
+            std::string nm = part_exists(no) ? s.parts[no].cg_name : std::string();
+            if (hargs.size() >= 2) set_str(hargs[1].raw, nm);
+            ret_void();
+            return true;
+        }
+        if (f == "GetPartsCGSurfaceArea") {
+            HllPart& p = getp(A(0));
+            if (hargs.size() >= 5) { href_i(1) = p.area_x; href_i(2) = p.area_y; href_i(3) = p.area_w; href_i(4) = p.area_h; }
+            ret_void();
+            return true;
+        }
+        if (f == "SetPartsCGSurfaceArea") {
+            HllPart& p = getp(A(0));
+            p.area_x = A(1); p.area_y = A(2); p.area_w = A(3); p.area_h = A(4);
+            ret_bool(true);
+            return true;
+        }
+        if (f == "SetPartsCG") {
+            int no = A(0);
+            std::string raw = S(1);
+            HllPart& p = getp(no);
+            p.cg_name = raw;
+            p.dirty = true;
+            if (raw.empty()) { p.img.reset(); sync(no); ret_bool(true); return true; }
+            Image im;
+            bool ok = load_cg(raw, im);
+            if (ok) {
+                p.img = std::make_shared<Image>(std::move(im));
+                p.build_img = p.img;
+            } else {
+                if (trace_hll) log_hll("Parts_SetPartsCG: CG not found: " + hutf8(1));
+                sync(no);
+                ret_bool(false);
+                return true;
+            }
+            sync(no);
+            ret_bool(true);
+            return true;
+        }
+        if (f == "SetLoopCG") {
+            int no = A(0);
+            HllPart& p = getp(no);
+            p.loop_base = A(2); p.loop_n = A(3); p.loop_time = A(4);
+            std::string raw = S(1);
+            Image im;
+            bool ok = false;
+            if (!raw.empty()) {
+                ok = load_cg(raw + std::to_string(A(2)), im);
+                if (!ok) ok = load_cg(raw, im);
+            }
+            if (ok) { p.img = std::make_shared<Image>(std::move(im)); p.cg_name = raw; p.dirty = true; }
+            sync(no);
+            ret_bool(ok);
+            return true;
+        }
+        if (f == "SetText") {
+            HllPart& p = getp(A(0));
+            p.text = hutf8(1);
+            p.dirty = true;
+            sync(A(0));
+            ret_bool(true);
+            return true;
+        }
+        if (f == "AddPartsText") {
+            HllPart& p = getp(A(0));
+            p.text += hutf8(1);
+            p.dirty = true;
+            sync(A(0));
+            ret_bool(true);
+            return true;
+        }
+        if (f == "DeletePartsTopTextLine") {
+            HllPart& p = getp(A(0));
+            size_t nl = p.text.find('\n');
+            p.text = nl == std::string::npos ? std::string() : p.text.substr(nl + 1);
+            p.dirty = true;
+            sync(A(0));
+            ret_bool(true);
+            return true;
+        }
+        if (f == "SetFont") {
+            HllPart& p = getp(A(0));
+            p.font_type = A(1); p.font_size = A(2);
+            p.font_r = A(3); p.font_g = A(4); p.font_b = A(5);
+            p.bold = (int)(F(6) * 10.0f);
+            p.edge_r = A(7); p.edge_g = A(8); p.edge_b = A(9);
+            p.edge_w = std::clamp((int)std::lround(F(10)), 0, 8);
+            p.dirty = true;
+            sync(A(0));
+            ret_bool(true);
+            return true;
+        }
+        if (f == "SetPartsFontType") { HllPart& p = getp(A(0)); p.font_type = A(1); p.dirty = true; sync(A(0)); ret_bool(true); return true; }
+        if (f == "SetPartsFontSize") { HllPart& p = getp(A(0)); int sz = A(1); if (sz > 0 && sz < 300) p.font_size = sz; p.dirty = true; sync(A(0)); ret_bool(true); return true; }
+        if (f == "SetPartsFontColor") { HllPart& p = getp(A(0)); p.font_r = A(1); p.font_g = A(2); p.font_b = A(3); p.dirty = true; sync(A(0)); ret_bool(true); return true; }
+        if (f == "SetPartsFontBoldWeight") { HllPart& p = getp(A(0)); p.bold = (int)(F(1) * 10.0f); p.dirty = true; sync(A(0)); ret_bool(true); return true; }
+        if (f == "SetPartsFontEdgeColor") { HllPart& p = getp(A(0)); p.edge_r = A(1); p.edge_g = A(2); p.edge_b = A(3); p.dirty = true; sync(A(0)); ret_bool(true); return true; }
+        if (f == "SetPartsFontEdgeWeight") { HllPart& p = getp(A(0)); p.edge_w = std::clamp((int)std::lround(F(1)), 0, 8); p.dirty = true; sync(A(0)); ret_bool(true); return true; }
+        if (f == "SetTextCharSpace") { HllPart& p = getp(A(0)); p.char_space = A(1); p.dirty = true; sync(A(0)); ret_bool(true); return true; }
+        if (f == "SetTextLineSpace") { HllPart& p = getp(A(0)); p.line_space = A(1); ret_bool(true); return true; }
+        if (f == "SetNumeralNumber") { HllPart& p = getp(A(0)); p.number = A(1); ret_bool(true); return true; }
+        if (f == "SetNumeralShowComma" || f == "SetNumeralSpace" || f == "SetNumeralLength" ||
+            f == "SetHGaugeRate" || f == "SetVGaugeRate" || f == "SetNumeralLinkedCGNumberWidthWidthList") {
+            ret_bool(true);
+            return true;
+        }
+        // --- parts construction process ---
+        if (f == "ClearPartsConstructionProcess") {
+            HllPart& p = getp(A(0));
+            p.build_img.reset();
+            ret_bool(true);
+            return true;
+        }
+        if (f == "AddCreateToPartsConstructionProcess" || f == "AddCreatePixelOnlyToPartsConstructionProcess") {
+            HllPart& p = getp(A(0));
+            int w = std::max(1, A(1)), h = std::max(1, A(2));
+            p.build_img = std::make_shared<Image>();
+            p.build_img->width = w; p.build_img->height = h; p.build_img->has_alpha = true;
+            p.build_img->bgra.assign((size_t)w * h * 4, 0);
+            ret_bool(true);
+            return true;
+        }
+        if (f == "AddCreateCGToProcess") {
+            HllPart& p = getp(A(0));
+            Image im;
+            bool ok = load_cg(S(1), im);
+            if (ok) { p.build_img = std::make_shared<Image>(std::move(im)); p.img = p.build_img; p.dirty = true; sync(A(0)); }
+            ret_bool(ok);
+            return true;
+        }
+        if (f == "AddFillToPartsConstructionProcess" || f == "AddFillAlphaColorToPartsConstructionProcess" ||
+            f == "AddFillWithAlphaToPartsConstructionProcess" || f == "AddDrawRectToPartsConstructionProcess") {
+            HllPart& p = getp(A(0));
+            if (!p.build_img) {
+                p.build_img = std::make_shared<Image>();
+                p.build_img->width = std::max(1, A(1) + A(3));
+                p.build_img->height = std::max(1, A(2) + A(4));
+                p.build_img->has_alpha = true;
+                p.build_img->bgra.assign((size_t)p.build_img->width * p.build_img->height * 4, 0);
+            }
+            Image& im = *p.build_img;
+            int x = A(1), y = A(2), w = A(3), hh = A(4), r = A(5), gg = A(6), b = A(7);
+            int alpha = 255;
+            if (f == "AddFillAlphaColorToPartsConstructionProcess" || f == "AddFillWithAlphaToPartsConstructionProcess") alpha = std::clamp(A(8), 0, 255);
+            for (int yy = std::max(0, y); yy < std::min(im.height, y + hh); yy++)
+                for (int xx = std::max(0, x); xx < std::min(im.width, x + w); xx++)
+                    blend_px(im, xx, yy, (uint8_t)std::clamp(b, 0, 255), (uint8_t)std::clamp(gg, 0, 255), (uint8_t)std::clamp(r, 0, 255), alpha);
+            p.img = p.build_img; p.dirty = true; sync(A(0));
+            ret_bool(true);
+            return true;
+        }
+        if (f == "AddFillAMapToPartsConstructionProcess") {
+            HllPart& p = getp(A(0));
+            if (p.build_img) {
+                Image& im = *p.build_img;
+                int x = A(1), y = A(2), w = A(3), hh = A(4), alpha = std::clamp(A(5), 0, 255);
+                for (int yy = std::max(0, y); yy < std::min(im.height, y + hh); yy++)
+                    for (int xx = std::max(0, x); xx < std::min(im.width, x + w); xx++) blend_px(im, xx, yy, 0, 0, 0, alpha);
+                p.img = p.build_img; p.dirty = true; sync(A(0));
+            }
+            ret_bool(true);
+            return true;
+        }
+        if (f == "AddFillGradationHorizonToPartsConstructionProcess") {
+            HllPart& p = getp(A(0));
+            if (!p.build_img) {
+                p.build_img = std::make_shared<Image>();
+                p.build_img->width = std::max(1, A(1) + A(3));
+                p.build_img->height = std::max(1, A(2) + A(4));
+                p.build_img->has_alpha = true;
+                p.build_img->bgra.assign((size_t)p.build_img->width * p.build_img->height * 4, 0);
+            }
+            Image& im = *p.build_img;
+            int x = A(1), y = A(2), w = A(3), hh = A(4);
+            for (int yy = 0; yy < hh; yy++) {
+                float t = hh > 1 ? (float)yy / (float)(hh - 1) : 0.0f;
+                int r = (int)(A(5) + (A(8) - A(5)) * t), gg = (int)(A(6) + (A(9) - A(6)) * t), b = (int)(A(7) + (A(10) - A(7)) * t);
+                for (int xx = 0; xx < w; xx++) blend_px(im, x + xx, y + yy, (uint8_t)std::clamp(b, 0, 255), (uint8_t)std::clamp(gg, 0, 255), (uint8_t)std::clamp(r, 0, 255), 255);
+            }
+            p.img = p.build_img; p.dirty = true; sync(A(0));
+            ret_bool(true);
+            return true;
+        }
+        if (f == "AddDrawCutCGToPartsConstructionProcess" || f == "AddCopyCutCGToPartsConstructionProcess") {
+            HllPart& p = getp(A(0));
+            Image srcim;
+            bool ok = load_cg(S(1), srcim);
+            if (ok) {
+                int dx = A(2), dy = A(3), dw = A(4), dh = A(5), sx = A(6), sy = A(7), sw = A(8), sh = A(9);
+                if (!p.build_img) {
+                    p.build_img = std::make_shared<Image>();
+                    p.build_img->width = std::max(1, dx + dw);
+                    p.build_img->height = std::max(1, dy + dh);
+                    p.build_img->has_alpha = true;
+                    p.build_img->bgra.assign((size_t)p.build_img->width * p.build_img->height * 4, 0);
+                }
+                blit_img(*p.build_img, srcim, dx, dy, sx, sy, dw, dh, sw, sh);
+                p.img = p.build_img; p.dirty = true; sync(A(0));
+            }
+            ret_bool(ok);
+            return true;
+        }
+        if (f == "AddGrayFilterToPartsConstructionProcess" || f == "AddAddFilterToPartsConstructionProcess" ||
+            f == "AddMulFilterToPartsConstructionProcess") {
+            ret_bool(true);
+            return true;
+        }
+        if (f == "AddDrawLineToPartsConstructionProcess") {
+            HllPart& p = getp(A(0));
+            if (!p.build_img) {
+                p.build_img = std::make_shared<Image>();
+                p.build_img->width = std::max(1, std::max(A(1), A(3)) + 1);
+                p.build_img->height = std::max(1, std::max(A(2), A(4)) + 1);
+                p.build_img->has_alpha = true;
+                p.build_img->bgra.assign((size_t)p.build_img->width * p.build_img->height * 4, 0);
+            }
+            Image& im = *p.build_img;
+            int x1 = A(1), y1 = A(2), x2 = A(3), y2 = A(4), alpha = std::clamp(A(8), 0, 255);
+            int steps = std::max(std::abs(x2 - x1), std::abs(y2 - y1));
+            for (int k = 0; k <= steps; k++) {
+                int x = steps ? x1 + (x2 - x1) * k / steps : x1, y = steps ? y1 + (y2 - y1) * k / steps : y1;
+                blend_px(im, x, y, (uint8_t)std::clamp(A(7), 0, 255), (uint8_t)std::clamp(A(6), 0, 255), (uint8_t)std::clamp(A(5), 0, 255), alpha);
+            }
+            p.img = p.build_img; p.dirty = true; sync(A(0));
+            ret_bool(true);
+            return true;
+        }
+        if (f == "AddDrawTextToPartsConstructionProcess" || f == "AddCopyTextToPartsConstructionProcess") {
+            HllPart& p = getp(A(0));
+            std::string t = hutf8(2);
+            if (p.text.empty()) p.text = t; else p.text += t;
+            p.font_type = A(3); p.font_size = A(4);
+            p.font_r = A(5); p.font_g = A(6); p.font_b = A(7);
+            p.bold = (int)(F(8) * 10.0f);
+            p.edge_r = A(9); p.edge_g = A(10); p.edge_b = A(11);
+            p.edge_w = std::clamp((int)std::lround(F(12)), 0, 8);
+            p.char_space = A(13); p.line_space = A(14);
+            p.dirty = true;
+            sync(A(0));
+            ret_bool(true);
+            return true;
+        }
+        if (f == "BuildPartsConstructionProcess") {
+            int no = A(0);
+            HllPart& p = getp(no);
+            if (p.build_img) { p.img = p.build_img; p.dirty = true; }
+            sync(no);
+            ret_bool(p.img != nullptr);
+            return true;
+        }
+        if (f == "SetPartsConstructionSurfaceArea") {
+            HllPart& p = getp(A(0));
+            p.area_x = A(1); p.area_y = A(2); p.area_w = A(3); p.area_h = A(4);
+            ret_bool(true);
+            return true;
+        }
+        if (f == "CreateParts3DLayerPluginID" || f == "GetParts3DLayerPluginID" || f == "ReleaseParts3DLayerPluginID") {
+            ret_bool(false);
+            return true;
+        }
+        if (f.rfind("AddMotion", 0) == 0 || f.rfind("AddWholeMotion", 0) == 0) {
+            ret_void();
+            return true;
+        }
+        return false;
+    }
+
     if (lib == "AFAFactory") {
         if (fn == "IsExistArchive") { ret_bool(ars.find_archive(hutf8(0)) != nullptr); return true; }
         if (fn == "LoadArchive") {
@@ -487,6 +1402,15 @@ bool Vm::hll_impl(int libno, int fno) {
     }
     if (lib == "MarmotModelEngine" || lib == "DrawPluginManager" || lib == "InstallInfo") {
         if (fn == "IsInstalledGame") { ret_bool(true); return true; }
+        if (lib == "MarmotModelEngine" && fn == "Update") { ret_bool(true); return true; }
+        return false;
+    }
+    if (lib == "SealEngine") {
+        if (fn == "SetMagSpeed") { ret_void(); return true; }
+        return false;
+    }
+    if (lib == "MonsterInfo") {
+        if (fn == "Load" || fn == "Exist") { ret_bool(false); return true; }
         return false;
     }
     if (lib == "AliceLogo" || lib == "AliceLogo2" || lib == "AliceLogo3" || lib == "AliceLogo4" || lib == "AliceLogo5") {
@@ -511,7 +1435,391 @@ bool Vm::hll_impl(int libno, int fno) {
         return true;
     }
     if (lib == "InputString") { return false; }
-    if (lib == "CrayfishLogViewer" || lib == "MainEXFile" || lib == "Sys43VM" || lib == "Clipboard" || lib == "HTTPDownloader") {
+    // ---------------- MainEXFile (.ex data table reader) ----------------
+    if (lib == "MainEXFile") {
+        ExFile* ex = exfile.get();
+        // ---- AIN v11+ (System4.2+ / Rance10) MainEXFile API ----
+        // Value getters take (Name, Default..., ID) and return the value directly;
+        // ID 0 is the main .ex, IDs >= 1 are added with AddEXReader.
+        if (ain.version >= 11) {
+            auto A12 = [&](int i) -> int { return i < (int)hargs.size() ? hint(i) : 0; };
+            auto F12 = [&](int i) -> float { return i < (int)hargs.size() ? hfloat(i) : 0.0f; };
+            auto S12 = [&](int i) -> std::string { return i < (int)hargs.size() ? hraw(i) : std::string(); };
+            auto last_id = [&]() -> int { return hargs.empty() ? 0 : hint((int)hargs.size() - 1); };
+            auto pick_ex = [&](int id) -> ExFile* {
+                if (id <= 0) return exfile.get();
+                if (id - 1 < (int)ex_extra.size()) return ex_extra[(size_t)id - 1].get();
+                return nullptr;
+            };
+            auto find_val = [&](int nameidx) -> ExVal* {
+                ExFile* e = pick_ex(last_id());
+                return e ? e->get(S12(nameidx)) : nullptr;
+            };
+            auto table_of = [&](ExVal* v) -> ExTable* { return v && v->type == 4 ? v->table.get() : nullptr; };
+            auto list_of = [&](ExVal* v) -> ExList* { return v && v->type == 5 ? v->list.get() : nullptr; };
+            auto tree_of = [&](ExVal* v) -> ExTree* { return v && v->type == 6 ? v->tree.get() : nullptr; };
+            auto ret_str_utf8 = [&](const std::string& raw) { hret_type = T_STRING; hret_str = ex_str_utf8(raw); hret_set = true; };
+            if (fn == "AddEXReader") {
+                std::string name = S12(0);
+                std::vector<uint8_t> raw;
+                bool ok = read_file_utf8(root_dir + "/" + name, raw) || read_file_utf8(name, raw);
+                if (!ok) ok = ars.read_file(name, raw);
+                std::shared_ptr<ExFile> ne = ok ? sys4_ex_parse_bytes(raw) : nullptr;
+                if (!ne) { ret_int(0); return true; }
+                ex_extra.push_back(ne);
+                ret_int((int)ex_extra.size());
+                return true;
+            }
+            if (fn == "EraseEXReader") {
+                int id = A12(0);
+                if (id >= 1 && id <= (int)ex_extra.size()) ex_extra[(size_t)id - 1].reset();
+                ret_void();
+                return true;
+            }
+            if (fn == "AddEX" || fn == "AddEXText") {
+                std::string name = S12(0);
+                std::vector<uint8_t> raw;
+                bool ok = read_file_utf8(root_dir + "/" + name, raw) || read_file_utf8(name, raw);
+                if (!ok) ok = ars.read_file(name, raw);
+                std::shared_ptr<ExFile> ne = ok ? sys4_ex_parse_bytes(raw) : nullptr;
+                if (!ne) { ret_bool(false); return true; }
+                if (!exfile) { exfile = ne; ret_bool(true); return true; }
+                int next_id = (int)exfile->handles.size();
+                for (auto& b : ne->blocks) {
+                    ExBlock nb = b;
+                    next_id = ex_assign_ids(nb.val, next_id);
+                    exfile->blocks.push_back(std::move(nb));
+                }
+                exfile->handles.resize((size_t)std::max(next_id, (int)exfile->handles.size()), nullptr);
+                for (auto& b : exfile->blocks) ex_map_handles(b.val, exfile->handles);
+                ret_bool(true);
+                return true;
+            }
+            if (fn == "Save" || fn == "Load" || fn == "ReloadDebugEXFile") { ret_bool(false); return true; }
+            if (fn == "Row") { ExVal* v = find_val(0); ret_int(v && v->type == 4 && v->table ? (int)v->table->rows : 0); return true; }
+            if (fn == "Col") {
+                ExVal* v = find_val(0);
+                int n = 0;
+                if (v && v->type == 4 && v->table) n = (int)v->table->cols;
+                else if (v && v->type == 5 && v->list) n = (int)v->list->items.size();
+                ret_int(n);
+                return true;
+            }
+            if (fn == "Type") { ExVal* v = find_val(0); ret_int(v ? v->type : 0); return true; }
+            if (fn == "Exists") { ret_bool(find_val(0) != nullptr); return true; }
+            if (fn == "Int") { ExVal* v = find_val(0); ret_int(v && v->type == 1 ? v->i : A12(1)); return true; }
+            if (fn == "Float") { ExVal* v = find_val(0); ret_float(v && v->type == 2 ? v->f : F12(1)); return true; }
+            if (fn == "String") {
+                ExVal* v = find_val(0);
+                if (v && v->type == 3) { ret_str_utf8(v->s); return true; }
+                hret_type = T_STRING; hret_str = hargs.size() > 1 ? hraw(1) : std::string(); hret_set = true;
+                return true;
+            }
+            if (fn == "GetRowAtIntKey") {
+                ExTable* t = table_of(find_val(0));
+                ret_int(t ? ex_row_at_int_key(t, A12(1)) : -1);
+                return true;
+            }
+            if (fn == "GetRowAtStringKey") {
+                ExTable* t = table_of(find_val(0));
+                ret_int(t ? ex_row_at_string_key(t, S12(1)) : -1);
+                return true;
+            }
+            if (fn == "GetColAtFormatName") {
+                ExTable* t = table_of(find_val(0));
+                ret_int(t ? ex_col_from_name(t, S12(1)) : -1);
+                return true;
+            }
+            if (fn == "AType" || fn == "A2Type" || fn == "AExists" || fn == "A2Exists" ||
+                fn == "AInt" || fn == "AFloat" || fn == "AString" ||
+                fn == "A2Int" || fn == "A2Float" || fn == "A2String") {
+                ExVal* root = find_val(0);
+                bool is_list = fn.size() >= 2 && fn[0] == 'A' && fn[1] != '2';
+                ExVal* item = nullptr;
+                if (is_list) item = ex_list_item(list_of(root), A12(1));
+                else item = ex_table_cell(table_of(root), A12(1), A12(2));
+                if (fn == "AType") { ret_int(item ? item->type : 0); return true; }
+                if (fn == "A2Type") { ret_int(item ? item->type : 0); return true; }
+                if (fn == "AExists") { ret_bool(item != nullptr); return true; }
+                if (fn == "A2Exists") { ret_bool(item != nullptr); return true; }
+                if (fn == "AInt") { ret_int(item && item->type == 1 ? item->i : A12(2)); return true; }
+                if (fn == "AFloat") { ret_float(item && item->type == 2 ? item->f : F12(2)); return true; }
+                if (fn == "AString") {
+                    if (item && item->type == 3) { ret_str_utf8(item->s); return true; }
+                    hret_type = T_STRING; hret_str = hargs.size() > 2 ? hraw(2) : std::string(); hret_set = true;
+                    return true;
+                }
+                if (fn == "A2Int") { ret_int(item && item->type == 1 ? item->i : A12(3)); return true; }
+                if (fn == "A2Float") { ret_float(item && item->type == 2 ? item->f : F12(3)); return true; }
+                if (fn == "A2String") {
+                    if (item && item->type == 3) { ret_str_utf8(item->s); return true; }
+                    hret_type = T_STRING; hret_str = hargs.size() > 3 ? hraw(3) : std::string(); hret_set = true;
+                    return true;
+                }
+            }
+            if (fn == "GetNodeNameCount" || fn == "GetEXNameCount" || fn == "GetNodeName" || fn == "GetEXName" ||
+                fn == "GetNodeNameList" || fn == "GetEXNameList") {
+                ExFile* e = pick_ex(last_id());
+                ExVal* tv = e ? e->get(S12(0)) : nullptr;
+                ExTree* tree = tv && tv->type == 6 ? tree_of(tv) : nullptr;
+                bool want_leaf = fn == "GetEXNameCount" || fn == "GetEXName" || fn == "GetEXNameList";
+                if (!tree || tree->is_leaf) {
+                    if (fn == "GetNodeNameList" || fn == "GetEXNameList") { ret_bool(false); return true; }
+                    if (fn == "GetNodeNameCount" || fn == "GetEXNameCount") { ret_int(0); return true; }
+                    ret_bool(false);
+                    return true;
+                }
+                if (fn == "GetNodeNameCount" || fn == "GetEXNameCount") {
+                    int count = 0;
+                    for (auto& ch : tree->children) if ((bool)ch->is_leaf == want_leaf) count++;
+                    ret_int(count);
+                    return true;
+                }
+                if (fn == "GetNodeName" || fn == "GetEXName") {
+                    int index = A12(1);
+                    int seen = 0;
+                    for (auto& ch : tree->children) {
+                        if ((bool)ch->is_leaf != want_leaf) continue;
+                        if (seen == index) {
+                            if (hargs.size() > 2 && hargs[2].raw > 0) set_str(hargs[2].raw, ex_str_utf8(want_leaf ? ch->leaf_name : ch->name));
+                            ret_bool(true);
+                            return true;
+                        }
+                        seen++;
+                    }
+                    ret_bool(false);
+                    return true;
+                }
+                // GetNodeNameList / GetEXNameList: fill a ref array<string>.
+                if (hargs.size() > 1) {
+                    int32_t slot = hargs[1].raw;
+                    Page* pg = page(slot);
+                    if (!pg && vs(slot)) {
+                        auto np = std::make_shared<Page>();
+                        np->kind = 3;
+                        np->a_type = T_STRING;
+                        np->struct_type = -1;
+                        np->rank = 1;
+                        heap[slot].page = np;
+                        heap[slot].type = 1;
+                        pg = np.get();
+                    }
+                    if (pg) {
+                        pg->kind = 3;
+                        pg->a_type = T_STRING;
+                        pg->struct_type = -1;
+                        pg->rank = 1;
+                        pg->v.clear();
+                        for (auto& ch : tree->children)
+                            if ((bool)ch->is_leaf == want_leaf) pg->v.push_back(new_string_slot(ex_str_utf8(want_leaf ? ch->leaf_name : ch->name)));
+                        ret_bool(true);
+                        return true;
+                    }
+                }
+                ret_bool(false);
+                return true;
+            }
+            return false;
+        }
+        auto A = [&](int i) -> int { return i < (int)hargs.size() ? hint(i) : 0; };
+        auto H = [&]() -> int {
+            if (hargs.empty()) return 0;
+            if (hargs[0].type == T_STRING) {
+                if (!ex) return 0;
+                ExVal* v = ex->get(hraw(0));
+                return v ? v->id : 0;
+            }
+            return hint(0);
+        };
+        auto V = [&](int h) -> ExVal* { return ex ? ex->by_id(h) : nullptr; };
+        auto TAB = [&](int h) -> ExTable* { ExVal* v = V(h); return v && v->type == 4 ? v->table.get() : nullptr; };
+        auto LST = [&](int h) -> ExList* { ExVal* v = V(h); return v && v->type == 5 ? v->list.get() : nullptr; };
+        if (fn == "ReloadDebugEXFile") { ret_bool(false); return true; }
+        if (fn == "Handle") {
+            ExVal* v = ex ? ex->get(hraw(0)) : nullptr;
+            if (std::getenv("VG_SYS4_EXDBG")) {
+                std::string raw = hraw(0);
+                std::fprintf(stderr, "[ex Handle found=%d len=%zu hex=", v ? 1 : 0, raw.size());
+                for (size_t k = 0; k < raw.size() && k < 48; k++) std::fprintf(stderr, "%02x", (unsigned char)raw[k]);
+                std::fprintf(stderr, "]\n");
+            }
+            ret_int(v ? v->id : 0);
+            return true;
+        }
+        if (fn == "AHandle") { ExVal* v = ex_list_item(LST(H()), A(1)); ret_int(v ? v->id : 0); return true; }
+        if (fn == "A2Handle") { ExVal* v = ex_table_cell(TAB(H()), A(1), A(2)); ret_int(v ? v->id : 0); return true; }
+        if (fn == "IA2Handle") {
+            ExTable* t = TAB(H());
+            int row = ex_row_at_int_key(t, A(1)), col = ex_col_from_name(t, hraw(2));
+            ExVal* v = ex_table_cell(t, row, col);
+            ret_int(v ? v->id : 0);
+            return true;
+        }
+        if (fn == "SA2Handle") {
+            ExTable* t = TAB(H());
+            int row = ex_row_at_string_key(t, hraw(1)), col = ex_col_from_name(t, hraw(2));
+            ExVal* v = ex_table_cell(t, row, col);
+            ret_int(v ? v->id : 0);
+            return true;
+        }
+        if (fn == "RA2Handle") {
+            ExTable* t = TAB(H());
+            int col = ex_col_from_name(t, hraw(2));
+            ExVal* v = ex_table_cell(t, A(1), col);
+            ret_int(v ? v->id : 0);
+            return true;
+        }
+        if (fn == "Row") {
+            ExVal* v = V(H());
+            ret_int(v && v->type == 4 && v->table ? (int)v->table->rows : 0);
+            return true;
+        }
+        if (fn == "Col") {
+            ExVal* v = V(H());
+            int n = 0;
+            if (v && v->type == 4 && v->table) n = (int)v->table->cols;
+            else if (v && v->type == 5 && v->list) n = (int)v->list->items.size();
+            ret_int(n);
+            return true;
+        }
+        if (fn == "Type") { ExVal* v = V(H()); ret_int(v ? v->type : 0); return true; }
+        if (fn == "AType") { ExVal* v = ex_list_item(LST(H()), A(1)); ret_int(v ? v->type : 0); return true; }
+        if (fn == "A2Type") { ExVal* v = ex_table_cell(TAB(H()), A(1), A(2)); ret_int(v ? v->type : 0); return true; }
+        if (fn == "IA2Type") {
+            ExTable* t = TAB(H());
+            ExVal* v = ex_table_cell(t, ex_row_at_int_key(t, A(1)), ex_col_from_name(t, hraw(2)));
+            ret_int(v ? v->type : 0);
+            return true;
+        }
+        if (fn == "SA2Type") {
+            ExTable* t = TAB(H());
+            ExVal* v = ex_table_cell(t, ex_row_at_string_key(t, hraw(1)), ex_col_from_name(t, hraw(2)));
+            ret_int(v ? v->type : 0);
+            return true;
+        }
+        if (fn == "RA2Type") {
+            ExTable* t = TAB(H());
+            ExVal* v = ex_table_cell(t, A(1), ex_col_from_name(t, hraw(2)));
+            ret_int(v ? v->type : 0);
+            return true;
+        }
+        if (fn == "Exists") { ret_bool(V(H()) != nullptr); return true; }
+        if (fn == "AExists") { ret_bool(ex_list_item(LST(H()), A(1)) != nullptr); return true; }
+        if (fn == "A2Exists") { ret_bool(ex_table_cell(TAB(H()), A(1), A(2)) != nullptr); return true; }
+        if (fn == "IA2Exists") {
+            ExTable* t = TAB(H());
+            int row = ex_row_at_int_key(t, A(1)), col = ex_col_from_name(t, hraw(2));
+            ret_bool(row >= 0 && col >= 0);
+            return true;
+        }
+        if (fn == "SA2Exists") {
+            ExTable* t = TAB(H());
+            int row = ex_row_at_string_key(t, hraw(1)), col = ex_col_from_name(t, hraw(2));
+            ret_bool(row >= 0 && col >= 0);
+            return true;
+        }
+        if (fn == "RA2Exists") {
+            ExTable* t = TAB(H());
+            ret_bool(t && A(1) >= 0 && (uint32_t)A(1) < t->rows && ex_col_from_name(t, hraw(2)) >= 0);
+            return true;
+        }
+        // scalar value getters: arg0 handle/name, arg1 ref (or arg1 index/row, ... last ref)
+        auto ref_ok = [&](int refi) -> bool {
+            if (refi < 0 || refi >= (int)hargs.size()) return false;
+            int rp = hargs[refi].ref_page;
+            if (rp < 0 || rp >= (int32_t)heap.size()) return false;
+            Page* rpg = page(rp);
+            return rpg && hargs[refi].ref_var >= 0 && hargs[refi].ref_var < (int32_t)rpg->v.size();
+        };
+        auto get_int = [&](ExVal* v, int refi) -> bool {
+            if (!v || v->type != 1 || !ref_ok(refi)) return false;
+            href_i(refi) = v->i;
+            return true;
+        };
+        auto get_float = [&](ExVal* v, int refi) -> bool {
+            if (!v || v->type != 2 || !ref_ok(refi)) return false;
+            href_setf(refi, v->f);
+            return true;
+        };
+        auto get_string = [&](ExVal* v, int refi) -> bool {
+            if (!v || v->type != 3 || refi < 0 || refi >= (int)hargs.size()) return false;
+            set_str(hargs[refi].raw, v->s);
+            return true;
+        };
+        if (fn == "Int") { ret_bool(get_int(V(H()), 1)); return true; }
+        if (fn == "Float") { ret_bool(get_float(V(H()), 1)); return true; }
+        if (fn == "String") { ret_bool(get_string(V(H()), 1)); return true; }
+        if (fn == "AInt") { ret_bool(get_int(ex_list_item(LST(H()), A(1)), 2)); return true; }
+        if (fn == "AFloat") { ret_bool(get_float(ex_list_item(LST(H()), A(1)), 2)); return true; }
+        if (fn == "AString") { ret_bool(get_string(ex_list_item(LST(H()), A(1)), 2)); return true; }
+        if (fn == "A2Int") { ret_bool(get_int(ex_table_cell(TAB(H()), A(1), A(2)), 3)); return true; }
+        if (fn == "A2Float") { ret_bool(get_float(ex_table_cell(TAB(H()), A(1), A(2)), 3)); return true; }
+        if (fn == "A2String") { ret_bool(get_string(ex_table_cell(TAB(H()), A(1), A(2)), 3)); return true; }
+        if (fn == "GetRowAtIntKey") {
+            ExTable* t = TAB(H());
+            ret_int(t ? ex_row_at_int_key(t, A(1)) : -1);
+            return true;
+        }
+        if (fn == "GetRowAtStringKey") {
+            ExTable* t = TAB(H());
+            ret_int(t ? ex_row_at_string_key(t, hraw(1)) : -1);
+            return true;
+        }
+        if (fn == "IA2Int" || fn == "IA2Float" || fn == "IA2String") {
+            ExTable* t = TAB(H());
+            ExVal* v = ex_table_cell(t, ex_row_at_int_key(t, A(1)), ex_col_from_name(t, hraw(2)));
+            bool ok = fn == "IA2Int" ? get_int(v, 3) : (fn == "IA2Float" ? get_float(v, 3) : get_string(v, 3));
+            ret_bool(ok);
+            return true;
+        }
+        if (fn == "SA2Int" || fn == "SA2Float" || fn == "SA2String") {
+            ExTable* t = TAB(H());
+            ExVal* v = ex_table_cell(t, ex_row_at_string_key(t, hraw(1)), ex_col_from_name(t, hraw(2)));
+            bool ok = fn == "SA2Int" ? get_int(v, 3) : (fn == "SA2Float" ? get_float(v, 3) : get_string(v, 3));
+            ret_bool(ok);
+            return true;
+        }
+        if (fn == "RA2Int" || fn == "RA2Float" || fn == "RA2String") {
+            ExTable* t = TAB(H());
+            ExVal* v = ex_table_cell(t, A(1), ex_col_from_name(t, hraw(2)));
+            bool ok = fn == "RA2Int" ? get_int(v, 3) : (fn == "RA2Float" ? get_float(v, 3) : get_string(v, 3));
+            ret_bool(ok);
+            return true;
+        }
+        if (fn == "GetNodeNameCount" || fn == "GetEXNameCount" || fn == "GetNodeName" || fn == "GetEXName") {
+            ExVal* tv = ex ? ex->get(hraw(0)) : nullptr;
+            ExTree* tree = tv && tv->type == 6 && tv->tree && !tv->tree->is_leaf ? tv->tree.get() : nullptr;
+            bool want_leaf = fn == "GetEXNameCount" || fn == "GetEXName";
+            if (fn == "GetNodeNameCount" || fn == "GetEXNameCount") {
+                int count = 0;
+                if (tree) for (auto& ch : tree->children) if ((bool)ch->is_leaf == want_leaf) count++;
+                ret_int(count);
+                return true;
+            }
+            int index = A(1);
+            if (!tree || index < 0 || hargs.size() < 3) { ret_bool(false); return true; }
+            int seen = 0;
+            for (auto& ch : tree->children) {
+                if ((bool)ch->is_leaf != want_leaf) continue;
+                if (seen == index) {
+                    set_str(hargs[2].raw, want_leaf ? ch->leaf_name : ch->name);
+                    ret_bool(true);
+                    return true;
+                }
+                seen++;
+            }
+            ret_bool(false);
+            return true;
+        }
+        return false;
+    }
+    if (lib == "CrayfishLogViewer" || lib == "Sys43VM" || lib == "Clipboard" || lib == "HTTPDownloader") {
+        if (lib == "CrayfishLogViewer") {
+            if (fn == "SetSaveFolderName" || fn == "SetWindowTitleName" || fn == "OpenViewer" || fn == "AddText" ||
+                fn == "ClearText" || fn == "CloseViewer" || fn == "IsOpenedViewer" || fn == "SetMode" || fn == "SetFont" ||
+                fn == "SetText") { ret_bool(true); return true; }
+            if (fn == "IsExist") { ret_bool(false); return true; }
+        }
         if (fn == "IsExist" || fn == "IsOpenedViewer") { ret_bool(false); return true; }
         return false;
     }
@@ -692,6 +2000,16 @@ bool Vm::hll_impl(int libno, int fno) {
             wait_frames(1);
             ret_int(1);
             return true;
+        }
+        if (fn == "Sleep") {
+            // ChipmunkSpriteEngine.Sleep paces the main loop (real-time delay in
+            // the original engine). Align it to the engine's frame tick.
+            if (lib == "ChipmunkSpriteEngine") {
+                glk.unlock();
+                wait_frames(1);
+                ret_int(0);
+                return true;
+            }
         }
         if (fn == "GetScreenWidth") { ret_int(g ? g->width : 800); return true; }
         if (fn == "GetScreenHeight") { ret_int(g ? g->height : 600); return true; }
@@ -1935,12 +3253,12 @@ bool Vm::hll_impl_v11(int libno, int fno) {
         auto self_mut = [&](const std::string& v) { if (A(0) > 0 && A(0) < (int32_t)heap.size() && heap[(size_t)A(0)].str) heap[(size_t)A(0)].str->s = v; };
         switch (fno) {
             case 0: {  // Int
-                std::string u = sys4_to_utf8(self_s(), enc);
+                std::string u = decode_native(self_s());
                 ret_int(std::atoi(u.c_str()));
                 break;
             }
             case 1: {  // Float
-                std::string u = sys4_to_utf8(self_s(), enc);
+                std::string u = decode_native(self_s());
                 ret_float((float)std::atof(u.c_str()));
                 break;
             }
@@ -1959,7 +3277,7 @@ bool Vm::hll_impl_v11(int libno, int fno) {
             case 5: {  // PushBack(self, Chara)
                 std::string sv = self_s();
                 int32_t cp = A(1);
-                std::string u = sys4_to_utf8(sv, enc);
+                std::string u = decode_native(sv);
                 // append UTF-8 encoding of code point cp
                 std::string nu = u;
                 uint32_t c = (uint32_t)cp;
@@ -2135,7 +3453,15 @@ bool Vm::hll_impl_v11(int libno, int fno) {
         if (fn == "GetSaveFolderName") { ret_string("SaveData"); return true; }
         if (fn == "GetGameName") { ret_string(game_name); return true; }
         if (fn == "Output") { hret_type = T_STRING; hret_str = hargs.empty() ? std::string() : hraw(0); hret_set = true; return true; }
-        if (fn == "GetFuncStackName") { ret_string(""); return true; }
+        if (fn == "GetFuncStackName") {
+            int idx = hargs.empty() ? 0 : hint(0);
+            int fno = -1;
+            if (idx >= 0 && (size_t)idx < call_stack.size()) fno = call_stack[call_stack.size() - 1 - (size_t)idx].fno;
+            std::string nm = (fno >= 0 && fno < (int32_t)ain.funcs.size()) ? ain.funcs[(size_t)fno].name : std::string();
+            hret_type = T_STRING; hret_str = nm; hret_set = true;
+            return true;
+        }
+        if (fn == "GroupSave" || fn == "GroupLoad") { ret_bool(true); return true; }
         if (fn == "ExistFunc") { ret_bool(ain.func_index.count(hutf8(0)) != 0); return true; }
         if (fn == "IsDebugMode") { ret_bool(false); return true; }
         if (fn == "Sleep" || fn == "Peek" || fn == "Reset") { ret_void(); return true; }
@@ -2192,6 +3518,8 @@ bool Vm::hll_impl_v11(int libno, int fno) {
         if (fn == "GetViewWidth") { ret_int(gfx ? gfx->width : 800); return true; }
         if (fn == "GetViewHeight") { ret_int(gfx ? gfx->height : 600); return true; }
         if (fn == "ShowWaitMessage") { ret_void(); return true; }
+        if (fn == "SetAndroidViewKeepScreen") { ret_void(); return true; }
+        if (fn == "GameVariable_IsExist") { ret_bool(false); return true; }
         return false;
     }
     if (lib == "Sys43VM") {

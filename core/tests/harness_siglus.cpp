@@ -103,6 +103,16 @@ static std::string flat(std::string s) {
     return s;
 }
 struct Shot { int frame; std::string path; };
+// 运行期诊断：聊天浮层/位图字形页（g01 消费计数）、滤镜、外置配置（game_config）
+static void print_runtime_diag(SiglusEngine& engine, const char* tag) {
+    std::printf("%s: chat_events=%d chat_count=%d chat_visible=%d chat_farcalls=%d font_pages=%d g01_pages_loaded=%d pages_drawn=%d g01_pages_drawn=%d glyphs_drawn=%llu markers=%llu filter_events=%d filter_active=%d filter_strength=%d cfg=[%s]\n",
+                tag, engine.chat_message_events(), engine.chat_message_count(), engine.chat_visible() ? 1 : 0,
+                engine.chat_farcall_count(), engine.chat_font_pages(), engine.chat_font_g01_pages_loaded(),
+                engine.chat_font_pages_drawn(), engine.chat_font_g01_pages_drawn(),
+                (unsigned long long)engine.chat_glyphs_drawn(), (unsigned long long)engine.chat_markers_parsed(),
+                engine.filter_event_count(), engine.filter_active() ? 1 : 0, engine.filter_strength(),
+                engine.config_diagnostics().c_str());
+}
 
 // 自动登记 `out/auto_XX_<tag>.png` 供 verifier 查看（最多 per_kind 张）
 static std::string save_auto(const std::string& out, const std::string& tag, int index, const Frame& frame) {
@@ -163,6 +173,7 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
     frame_hashes.insert(fnv1a(frame));
     int texts = 0, bg_sw = 0, chr_sw = 0, cg_sw = 0, bgm_sw = 0, scene_sw = 0, choice_event_base = engine.choice_event_count();
     int movie_sw = 0; std::string last_movie;
+    int chat_seen = engine.chat_message_events(), saved_chat = 0, chat_shots = 0;
     int choice_seen = 0, saved_choice = 0;
     int saved_bg = 0, saved_chr = 0, saved_cg = 0, saved_text = 0;
     bool sl_saved = false, sl_done = false, sl_equal = false; int sl_hold_frame = -1; uint64_t sl_hash = 0;
@@ -224,6 +235,18 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
             last_movie = engine.current_movie();
             if (!last_movie.empty()) { ++movie_sw; std::printf("movie #%d -> [%s] (f=%d)\n", movie_sw, last_movie.c_str(), f); }
         }
+        // 手机聊天浮层（_00_mess / _00effects_smh）：消息加入时立即截图（画面含位图字形内联标记）
+        if (engine.chat_message_events() != chat_seen) {
+            chat_seen = engine.chat_message_events();
+            ++chat_shots;
+            if (saved_chat < 6) {
+                ++saved_chat;
+                std::string png = save_auto(out, "auto_chat", saved_chat, frame);
+                std::printf("chat #%d f=%d visible=%d count=%d events=%d text=[%s] png=%s\n", chat_shots, f,
+                            engine.chat_visible() ? 1 : 0, engine.chat_message_count(), chat_seen,
+                            flat(engine.chat_last_text()).c_str(), png.c_str());
+            }
+        }
         if (engine.in_choices()) {
             int ev = engine.choice_event_count() - choice_event_base;
             if (ev != choice_seen && saved_choice < 4) {
@@ -284,6 +307,12 @@ static int run_frames(SiglusEngine& engine, const std::string& out, int frames, 
                 bgm_sw, scene_sw, scene_hops, choices_total, transitions, distinct, typing_seen,
                 sl_equal ? 1 : (saveload_at > 0 ? 0 : -1), engine.typewriter_enabled() ? 1 : 0,
                 movie_sw, engine.movie_event_count(), engine.exited() ? 1 : 0, engine.last_error().c_str(), ok ? "OK" : "FAIL");
+    std::printf("chat: shots=%d msgs_added=%d visible=%d farcalls=%d font_pages=%d g01_pages_loaded=%d pages_drawn=%d g01_pages_drawn=%d glyphs_drawn=%llu markers=%llu\n",
+                chat_shots, engine.chat_message_events(), engine.chat_visible() ? 1 : 0, engine.chat_farcall_count(),
+                engine.chat_font_pages(), engine.chat_font_g01_pages_loaded(), engine.chat_font_pages_drawn(),
+                engine.chat_font_g01_pages_drawn(), (unsigned long long)engine.chat_glyphs_drawn(),
+                (unsigned long long)engine.chat_markers_parsed());
+    std::printf("filter: events=%d active=%d strength=%d\n", engine.filter_event_count(), engine.filter_active() ? 1 : 0, engine.filter_strength());
     return ok ? 0 : 6;
 }
 
@@ -550,6 +579,7 @@ int main(int argc, char** argv) {
         if (tw_off) engine.set_typewriter(false);
         engine.set_auto_click(true);
         int texts = 0; std::string last_full;
+        int chat_seen = 0, chat_shots = 0;
         int nframes = frames >= 0 ? frames : movie_frames;
         for (int f = 0; f < nframes; ++f) {
             if (!engine.step(fr, au)) break;
@@ -560,6 +590,15 @@ int main(int argc, char** argv) {
             }
             if (full.empty()) last_full.clear();
             if (f == 10) write_png(out + "/scene_early.png", fr);
+            if (engine.chat_message_events() != chat_seen) {
+                chat_seen = engine.chat_message_events();
+                ++chat_shots;
+                if (chat_shots <= 6) {
+                    std::string png = save_auto(out, "scene_chat", chat_shots, fr);
+                    std::printf("scene_chat #%d f=%d visible=%d events=%d text=[%s] png=%s\n", chat_shots, f,
+                                engine.chat_visible() ? 1 : 0, chat_seen, flat(engine.chat_last_text()).c_str(), png.c_str());
+                }
+            }
         }
         write_png(out + "/scene_final.png", fr);
         std::printf("scene_test: summary scene=%s frames=%d texts=%d koe=%d se=%d pcm=%d nwa_decodes=%d koe_frames=%llu mixed_voice_samples=%llu voice_peak=%d mixed_sfx_samples=%llu sfx_peak=%d clipped=%llu exited=%d error=[%s]\n",
@@ -570,6 +609,7 @@ int main(int argc, char** argv) {
         auto ov = engine.patch_overlay_files();
         std::printf("patch: overlay_hits=%zu face=%s\n", ov.size(), engine.current_font_face().c_str());
         for (const auto& l : ov) std::printf("patch_overlay: %s\n", l.c_str());
+        print_runtime_diag(engine, "scene_diag");
         return 0;
     }
     // ---- 专项自测：按资源名播放 wav/ 下 SE（含 .nwa 解码；用于验证 NWA 真实文件解码/混音）----
@@ -635,5 +675,6 @@ int main(int argc, char** argv) {
                     int(engine.mix_voice_peak()), (unsigned long long)engine.mix_sfx_samples(), int(engine.mix_sfx_peak()),
                     (unsigned long long)engine.mix_clipped_samples(), engine.current_voice().c_str());
     }
+    print_runtime_diag(engine, "diag");
     return rc;
 }

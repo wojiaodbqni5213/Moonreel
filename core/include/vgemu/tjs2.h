@@ -9,6 +9,7 @@
 #include <vector>
 
 namespace vgemu {
+struct VgemuConfig;  // game_config.h
 namespace tjs2 {
 
 struct TjsError {
@@ -35,7 +36,7 @@ enum class Tok {
     Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign,
     AmpAssign, PipeAssign, CaretAssign, ShlAssign, ShrAssign, UShrAssign,
     PlusPlus, MinusMinus,
-    OctetLit, Hash, FatArrow, Ellipsis, Backslash,
+    OctetLit, Hash, Dollar, FatArrow, Ellipsis, Backslash, BackslashAssign, LogAndAssign, LogOrAssign,
     RegexLit, Swap,
 };
 
@@ -50,6 +51,9 @@ struct Token {
 
 // 脚本文本解码：UTF-16LE/BE BOM → UTF-8；UTF-8 BOM → UTF-8；否则按 CP932 转 UTF-8
 std::string decode_script_text(const std::vector<uint8_t>& raw);
+// game_config 外置编码接入：设置后 decode_script_text 对无 BOM 的脚本按显式编码严格解码
+//（由 KrkrEngine::start 在每次启动时设置/清除；nullptr = 自动检测）。
+void set_script_text_config(const VgemuConfig* cfg);
 
 class Lexer {
 public:
@@ -173,6 +177,7 @@ private:
     bool match(Tok k);
     const Token& expect(Tok k, const char* what);
     const Token& expect_name(const char* what);  // 标识符或关键字（.for 之类成员名）
+    void skip_optional_type();                   // TJS2 可选的 `: 类型名` 注解（运行期忽略类型）
     [[noreturn]] void error(const std::string& msg) const;
 
     StmtPtr parse_stmt();

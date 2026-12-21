@@ -333,6 +333,8 @@ void apply_game_config_env(VgemuConfig& cfg, const std::string& game_root, const
                                      "\" (accepted: auto, UTF-8, UTF-16LE, UTF-16BE, GBK, GB18030, CP932, BIG5)");
         } else if (parsed == TextEncoding::Unknown) {
             // ""/"auto" = 未设置（默认即自动检测），静默忽略
+        } else if (cfg.text.has_encoding && cfg.text.encoding_source == "env" && cfg.text.encoding == parsed) {
+            // 已由同一 env 值应用过（apply_game_config_env 重复调用保持幂等）：静默跳过
         } else if (cfg.text.has_encoding) {
             add_config_note(cfg, "env VGEMU_TEXT_ENCODING=" + enc_raw + " ignored: vgemu_config.json text.encoding=" +
                                      cfg.text.encoding_name + " takes precedence");
@@ -347,7 +349,9 @@ void apply_game_config_env(VgemuConfig& cfg, const std::string& game_root, const
     // ---- VGEMU_FONT_FILE ----
     const std::string font_raw = trim_ws(env.font_file);
     if (!font_raw.empty()) {
-        if (cfg.text.has_font_file) {
+        if (cfg.text.has_font_file && cfg.text.font_source == "env" && cfg.text.font_file == font_raw) {
+            // 已由同一 env 值应用过（幂等）
+        } else if (cfg.text.has_font_file) {
             add_config_note(cfg, std::string("env VGEMU_FONT_FILE ignored: vgemu_config.json text.font_file takes precedence"));
         } else {
             std::string full;

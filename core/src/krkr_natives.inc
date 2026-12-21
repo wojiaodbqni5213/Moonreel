@@ -7,6 +7,19 @@ inline Value mk_layer_arg(Vm& v, std::vector<Value>& a, size_t idx) {
     return idx < a.size() ? a[idx] : Value::void_();
 }
 
+// KiriKiri 图层在父层内的绘制/命中顺序由 absolute 决定（稳定升序；同值保持创建顺序）。
+std::vector<std::shared_ptr<KrkrLayer>> ordered_children(const std::shared_ptr<KrkrLayer>& l) {
+    std::vector<std::shared_ptr<KrkrLayer>> out;
+    if (!l) return out;
+    out = l->children;
+    std::stable_sort(out.begin(), out.end(), [](const std::shared_ptr<KrkrLayer>& a, const std::shared_ptr<KrkrLayer>& b) {
+        double aa = (a && a->tjs) ? prop_num(a->tjs, "absolute", 0) : 0;
+        double ab = (b && b->tjs) ? prop_num(b->tjs, "absolute", 0) : 0;
+        return aa < ab;
+    });
+    return out;
+}
+
 // 取参数中的整数
 int64_t arg_i(std::vector<Value>& a, size_t i, int64_t def = 0) {
     return i < a.size() ? a[i].asInt() : def;
@@ -404,7 +417,8 @@ void KrkrHost::register_graphics_natives() {
         set_prop(tv.o.get(), "enabled", I(1));  // 原生 Layer.enabled（nodeEnabled 的别名，ButtonLayer 依赖）
         set_prop(tv.o.get(), "focusable", I(0));
         set_prop(tv.o.get(), "hitType", I(0));
-        set_prop(tv.o.get(), "hitThreshold", I(0));
+        // KiriKiri 默认 hitThreshold=16（alpha < 16 的透明像素不命中；主图层为 0）
+        set_prop(tv.o.get(), "hitThreshold", I(16));
         set_prop(tv.o.get(), "showMode", I(0));
         set_prop(tv.o.get(), "name", S(""));
         set_prop(tv.o.get(), "id", I(0));
@@ -427,6 +441,7 @@ void KrkrHost::register_graphics_natives() {
             // 窗口自身的 primaryLayer 若尚未设置则指向它；之后创建的 null-parent 层作为额外根层参与渲染。
             layer->is_primary = true;
             set_prop(tv.o.get(), "isPrimary", I(1));
+            set_prop(tv.o.get(), "hitThreshold", I(0));
             h->root_layers_.push_back(layer);
             if (!h->primary_layer_) h->primary_layer_ = layer;
             Value cur_pl = v.get_property(a[0], "primaryLayer");
@@ -639,7 +654,7 @@ void KrkrHost::register_graphics_natives() {
             uint32_t cp = next_codepoint(text, i);
             if (cp == '\n' || cp == '\r') continue;
             const KrkrGlyph* g = h->fetch_glyph(cp, fs.face, fs.height, fs.bold, fs.italic, aa);
-            if (std::getenv("VG_TRACE_TEXT"))
+            if (std::getenv("VG_TRACE_TEXT_GLYPHS"))
                 std::fprintf(stderr, "[drawText]   cp=%04x glyph=%dx%d origin=(%d,%d) adv=%d asc=%d alpha=%zu\n",
                              (unsigned)cp, g->width, g->height, g->origin_x, g->origin_y, g->advance, g->ascent, g->alpha.size());
             if (g->width > 0 && g->height > 0 && !g->alpha.empty()) {
@@ -847,6 +862,22 @@ void KrkrHost::register_graphics_natives() {
     vm_.define_native_method(layer_cls, "onHitTest", [](Vm& v, const Value&, std::vector<Value>& a) {
         return a.size() > 2 ? a[2] : Value::integer(1);
     });
+    // GdiPlus 插件（gdiplus.dll）最小宿主：Appearance 画笔/画刷状态 + Layer 矢量绘制方法（无操作桩，
+    // 仅保证 KAG EX 脚本的窗口装饰代码路径不抛异常；文本/矩形仍由 drawText/fillRect 正常绘制）。
+    {
+        auto gp_cls = vm_.define_native_class("GdiPlus", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+        auto app_cls = vm_.define_native_class("Appearance", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+        for (const char* m : {"addBrush", "addPen", "clear", "addLine", "addPath", "setTransform"}) {
+            vm_.define_native_method(app_cls, m, [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+        }
+        set_prop(gp_cls.get(), "Appearance", Value::object(app_cls));
+        vm_.set_global("GdiPlus", Value::object(gp_cls));
+        for (const char* m : {"drawPolygon", "drawArc", "drawLines", "drawBeziers", "drawLine", "drawRectangle",
+                              "fillPolygon", "fillPath", "fillClosedCurve", "drawClosedCurve", "drawCurve", "drawPath",
+                              "drawEllipse", "fillEllipse"}) {
+            vm_.define_native_method(layer_cls, m, [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+        }
+    }
     vm_.set_global("Layer", Value::object(layer_cls));
 
     // ---------------- Window ----------------
@@ -874,6 +905,10 @@ void KrkrHost::register_graphics_natives() {
         }
         set_prop(tv.o.get(), "title", S(""));
         set_prop(tv.o.get(), "zoom", I(100));
+        set_prop(tv.o.get(), "zoomNumer", I(1));
+        set_prop(tv.o.get(), "zoomDenom", I(1));
+        set_prop(tv.o.get(), "pxWidth", I(w));
+        set_prop(tv.o.get(), "pxHeight", I(hh));
         set_prop(tv.o.get(), "mouseCursor", I(0));
         set_prop(tv.o.get(), "innerWidth", I(w));
         set_prop(tv.o.get(), "innerHeight", I(hh));
@@ -948,7 +983,16 @@ void KrkrHost::register_graphics_natives() {
         return Value::object(r);
     });
     vm_.define_native_method(win_cls, "setZoom", [](Vm& v, const Value& tv, std::vector<Value>& a) {
-        if (!a.empty()) set_prop(tv.o.get(), "zoom", a[0]);
+        if (a.size() >= 2) {
+            set_prop(tv.o.get(), "zoomNumer", a[0]);
+            set_prop(tv.o.get(), "zoomDenom", a[1]);
+            int64_t d = a[1].asInt();
+            set_prop(tv.o.get(), "zoom", I(d != 0 ? (int64_t)(a[0].asReal() * 100.0 / (double)d) : 100));
+        } else if (!a.empty()) {
+            set_prop(tv.o.get(), "zoom", a[0]);
+            set_prop(tv.o.get(), "zoomNumer", a[0]);
+            set_prop(tv.o.get(), "zoomDenom", I(100));
+        }
         return Value::void_();
     });
     vm_.define_native_method(win_cls, "hideMouseCursor", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
@@ -964,9 +1008,46 @@ void KrkrHost::register_graphics_natives() {
                           "setMinSize", "findFullScreenCandidates", "registerMessageReceiver", "getTouchPoint",
                           "getTouchVelocity", "getMouseVelocity", "resetMouseVelocity",
                           "registerExEvent", "unregisterExEvent", "maximize", "minimize", "restore", "resetWindowIcon",
-                          "setFullScreen", "setBorderStyle"}) {
+                          "setFullScreen", "setBorderStyle", "setMessageHook", "getMessageHook", "setMessageHookMode",
+                          "showScrollBars", "sendMessage"}) {
         vm_.define_native_method(win_cls, m, [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     }
+    vm_.define_native_method(win_cls, "getNotificationNum", [](Vm&, const Value&, std::vector<Value>& a) {
+        std::string n = a.empty() ? "" : a[0].asString();
+        for (auto& c : n) c = (char)std::toupper((unsigned char)c);
+        if (n == "SYSKEYDOWN") return Value::integer(0x0104);
+        if (n == "SYSKEYUP") return Value::integer(0x0105);
+        if (n == "SYSCHAR") return Value::integer(0x0106);
+        if (n == "KEYDOWN") return Value::integer(0x0100);
+        if (n == "KEYUP") return Value::integer(0x0101);
+        if (n == "CHAR") return Value::integer(0x0102);
+        if (n == "MOUSEMOVE") return Value::integer(0x0200);
+        if (n == "LBUTTONDOWN") return Value::integer(0x0201);
+        if (n == "LBUTTONUP") return Value::integer(0x0202);
+        if (n == "RBUTTONDOWN") return Value::integer(0x0204);
+        if (n == "RBUTTONUP") return Value::integer(0x0205);
+        if (n == "MOUSEWHEEL") return Value::integer(0x020A);
+        // 未知通知名：稳定散列到 0x8000 以上，避免与其他通知冲突
+        uint32_t hv = 2166136261u;
+        for (unsigned char c : n) { hv ^= c; hv *= 16777619u; }
+        return Value::integer((int64_t)(0x8000u | (hv & 0x7FFFu)));
+    });
+    vm_.define_native_method(win_cls, "getNotificationName", [](Vm&, const Value&, std::vector<Value>& a) {
+        int v = a.empty() ? 0 : (int)a[0].asInt();
+        switch (v) {
+            case 0x0104: return Value::str("SYSKEYDOWN");
+            case 0x0105: return Value::str("SYSKEYUP");
+            case 0x0100: return Value::str("KEYDOWN");
+            case 0x0101: return Value::str("KEYUP");
+            case 0x0200: return Value::str("MOUSEMOVE");
+            case 0x0201: return Value::str("LBUTTONDOWN");
+            case 0x0202: return Value::str("LBUTTONUP");
+            case 0x0204: return Value::str("RBUTTONDOWN");
+            case 0x0205: return Value::str("RBUTTONUP");
+            case 0x020A: return Value::str("MOUSEWHEEL");
+            default: return Value::str("");
+        }
+    });
     vm_.set_global("Window", Value::object(win_cls));
 
     // ---------------- KAGParser（场景解析器：KagParser 实现 + 原生属性同步） ----------------
@@ -1781,7 +1862,7 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
         auto ii = o->props.find("_image");
         if (ii != o->props.end() && ii->second.value.isObj()) scratch_child = ii->second.value.o;
     }
-    for (auto& c : layer->children) {
+    for (auto& c : ordered_children(layer)) {
         if (scratch_child && c && c->tjs == scratch_child) continue;
         render_layer(c, frame, lx, ly, opacity);
     }
@@ -1796,6 +1877,14 @@ void KrkrHost::render(Frame& frame) {
     {
         std::function<void(const std::shared_ptr<KrkrLayer>&)> paint = [&](const std::shared_ptr<KrkrLayer>& l) {
             if (!l || !l->tjs) return;
+            // KiriKiri 只在实际绘制图层时触发 onPaint：不可见（或祖先不可见）或透明度为 0 的
+            // 图层不触发。星相町 BaseLayer.onPaint 以 PaintFlag 标记“已绘制”，DefaultFunc 依据
+            // EffectObj.CaptureLayer.PaintFlag（该层初始 visible=false）决定是否回滚 ActiveObj。
+            const bool is_primary_l = l->is_primary || prop_num(l->tjs, "isPrimary", 0) != 0;
+            if (!is_primary_l) {
+                if (prop_num(l->tjs, "visible", 1) == 0) return;
+                if ((int)prop_num(l->tjs, "opacity", 255) <= 0) return;
+            }
             Value fn = vm_.get_property(Value::object(l->tjs), "onPaint");
             if (std::getenv("VG_TRACE_PAINT")) {
                 std::fprintf(stderr, "[paint] id=%d fn=%d native=%d before left=%lld top=%lld w=%lld h=%lld vis=%lld op=%lld\n",
@@ -1817,7 +1906,7 @@ void KrkrHost::render(Frame& frame) {
                     log_line("onPaint exception: " + msg);
                 }
             }
-            auto kids = l->children;
+            auto kids = ordered_children(l);
             for (auto& c : kids) paint(c);
         };
         if (!root_layers_.empty()) {
@@ -1972,9 +2061,17 @@ bool KrkrHost::find_front_layer(const std::shared_ptr<KrkrLayer>& l, int px, int
                                 std::shared_ptr<KrkrLayer>& out, int& ox, int& oy, bool test_self) {
     if (!l || !l->tjs) return false;
     if (test_self && prop_num(l->tjs, "visible", 1) == 0) return false;
+    // opacity 0（或祖先 opacity 0）的图层不可见，不参与命中（如全屏渐隐 Cover 层）
+    if (test_self && (int)prop_num(l->tjs, "opacity", 255) <= 0) return false;
     int lx = px - (int)prop_num(l->tjs, "left", 0);
     int ly = py - (int)prop_num(l->tjs, "top", 0);
     int w = (int)prop_num(l->tjs, "width", 0), h = (int)prop_num(l->tjs, "height", 0);
+    if (std::getenv("VG_TRACE_HIT"))
+        std::fprintf(stderr, "[hit] visit id=%d parent=%d cls=%s lx=%d ly=%d w=%d h=%d vis=%.0f abs=%.0f op=%.0f thr=%.0f test_self=%d kids=%zu\n",
+                     l->id, l->parent ? l->parent->id : -1, l->tjs->cls_name.c_str(), lx, ly, w, h,
+                     prop_num(l->tjs, "visible", 1), prop_num(l->tjs, "absolute", 0),
+                     prop_num(l->tjs, "opacity", 255), prop_num(l->tjs, "hitThreshold", 16), (int)test_self,
+                     l->children.size());
     if (test_self) {
         if (w <= 0 || h <= 0) {
             if (l->children.empty()) return false;
@@ -1982,7 +2079,8 @@ bool KrkrHost::find_front_layer(const std::shared_ptr<KrkrLayer>& l, int px, int
             return false;
         }
     }
-    for (auto it = l->children.rbegin(); it != l->children.rend(); ++it) {
+    auto ord = ordered_children(l);
+    for (auto it = ord.rbegin(); it != ord.rend(); ++it) {
         if (find_front_layer(*it, lx, ly, out, ox, oy, true)) return true;
     }
     if (test_self && hit_test_layer(l, lx, ly)) {
@@ -2050,9 +2148,25 @@ void KrkrHost::mouse_down(int x, int y, int button) {
         target = layer_at(x, y, &lx, &ly);
     }
     int flags = 1 << (3 + button);  // ssLeft/ssRight/ssMiddle
-    if (std::getenv("VG_TRACE_INPUT"))
+    if (std::getenv("VG_TRACE_INPUT")) {
         std::fprintf(stderr, "[input] down (%d,%d) btn=%d target=%d local=(%d,%d)\n", x, y, button,
                      target ? target->id : -1, lx, ly);
+        if (target && target->tjs)
+            std::fprintf(stderr, "[input]   target name='%s' cls=%s parent=%d w=%.0f h=%.0f left=%.0f top=%.0f abs=%.0f vis=%.0f hitType=%.0f hitThr=%.0f bmp=%dx%d isPrim=%d\n",
+                         prop_str(target->tjs, "name", "").c_str(), target->tjs->cls_name.c_str(),
+                         target->parent ? target->parent->id : -1, prop_num(target->tjs, "width", 0),
+                         prop_num(target->tjs, "height", 0), prop_num(target->tjs, "left", 0),
+                         prop_num(target->tjs, "top", 0), prop_num(target->tjs, "absolute", 0),
+                         prop_num(target->tjs, "visible", 1), prop_num(target->tjs, "hitType", 0),
+                         prop_num(target->tjs, "hitThreshold", 0), target->bmp ? target->bmp->w : 0,
+                         target->bmp ? target->bmp->h : 0, (int)target->is_primary);
+        for (auto& r : root_layers_)
+            if (r && r->tjs)
+                std::fprintf(stderr, "[input]   root id=%d name='%s' cls=%s w=%.0f h=%.0f abs=%.0f vis=%.0f children=%zu\n",
+                             r->id, prop_str(r->tjs, "name", "").c_str(), r->tjs->cls_name.c_str(),
+                             prop_num(r->tjs, "width", 0), prop_num(r->tjs, "height", 0),
+                             prop_num(r->tjs, "absolute", 0), prop_num(r->tjs, "visible", 1), r->children.size());
+    }
     if (main_window_) fire_event(main_window_, "onMouseDown", {I(x), I(y), I(button), I(flags)});
     if (target) {
         if (!capture_owner_) capture_owner_ = target;

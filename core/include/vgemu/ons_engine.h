@@ -22,6 +22,7 @@
 #include "vgemu/nsa.h"
 #include "vgemu/pb3.h"
 #include "vgemu/soft_surface.h"
+#include "vgemu/game_config.h"
 
 namespace vgemu {
 
@@ -253,6 +254,7 @@ private:
     bool textbtn_wait_ = false;
     int dbg_msp_log_ = 0;  // 临时调试计数
     bool yield_frame_ = false;
+    VgemuConfig game_cfg_;  // R7-09: vgemu_config.json + 外置 env（编码/字体辅助）
 };
 
 }  // namespace vgemu

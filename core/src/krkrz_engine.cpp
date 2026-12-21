@@ -23,6 +23,7 @@
 
 #include "vgemu/audio.h"
 #include "vgemu/fsutil.h"
+#include "vgemu/game_config.h"
 #include "vgemu/image_io.h"
 #include "vgemu/krkrz_names.h"
 #include "vgemu/soft_surface.h"
@@ -58,6 +59,9 @@ void descramble_bitswap(std::vector<uint8_t>& data) {
     }
 }
 
+// game_config 外置编码（由 KrkrzEngine::start 设置；nullptr = 自动）
+const VgemuConfig* g_krkrz_text_cfg = nullptr;
+
 // FE FE .. FF FE 头的打乱 UTF-16LE → UTF-8；普通 UTF-8/BOM 原样
 bool decode_scrambled_text(const std::vector<uint8_t>& raw, std::string& out) {
     if (raw.size() >= 5 && raw[0] == 0xFE && raw[1] == 0xFE && raw[3] == 0xFF && raw[4] == 0xFE) {
@@ -91,9 +95,19 @@ bool decode_scrambled_text(const std::vector<uint8_t>& raw, std::string& out) {
         }
         return true;
     }
-    // 未打乱：UTF-8 或 CP932
+    // 未打乱：UTF-8 或 CP932；外置显式编码时按该编码严格解码
     std::string s((const char*)raw.data(), raw.size());
-    if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) s = s.substr(3);
+    const bool has_bom = raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
+    if (has_bom) s = s.substr(3);
+    if (!has_bom && g_krkrz_text_cfg && g_krkrz_text_cfg->text.has_encoding) {
+        std::string out2, derr;
+        TextEncoding used = TextEncoding::Unknown;
+        if (game_config_decode_text(*g_krkrz_text_cfg, raw.data(), raw.size(), out2, &used, &derr)) {
+            if (out2.find('\0') != std::string::npos) return false;
+            out = std::move(out2);
+            return true;
+        }
+    }
     // 简单校验：含 0x00 视为非文本
     if (s.find('\0') != std::string::npos) return false;
     out = std::move(s);
@@ -124,7 +138,9 @@ struct KrkrzEngine::SceneState {
 };
 
 KrkrzEngine::KrkrzEngine() = default;
-KrkrzEngine::~KrkrzEngine() = default;
+KrkrzEngine::~KrkrzEngine() {
+    if (g_krkrz_text_cfg == &game_cfg_) g_krkrz_text_cfg = nullptr;
+}
 
 std::string KrkrzEngine::log_text() const {
     std::string s;
@@ -241,6 +257,16 @@ bool KrkrzEngine::start(const GameSource& src, std::string* err) {
         if (err) *err = err_;
         return false;
     }
+    // per-game 外置辅助配置（vgemu_config.json > env > 自动检测；只读、不改写游戏文件）
+    game_cfg_ = VgemuConfig{};
+    if (!load_vgemu_config(src.root, game_cfg_)) {
+        err_ = "vgemu_config: " + game_cfg_.error;
+        g_krkrz_text_cfg = nullptr;
+        if (err) *err = err_;
+        return false;
+    }
+    g_krkrz_text_cfg = &game_cfg_;
+    for (const auto& n : game_cfg_.notes) push_log("[vgemu_config] " + n);
 
     // ---- 挂载 xp3 包 ----
     static const char* kCandidates[] = {

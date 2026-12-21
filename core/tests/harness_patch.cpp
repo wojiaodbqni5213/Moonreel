@@ -9,8 +9,11 @@
 //   harness_patch --probe FILE                    (classify .chs/exe: evb / chihanapack-synthetic / bgi-arc20 / ...)
 //   harness_patch --config GAME_ROOT              (diagnose vgemu_config.json)
 //   harness_patch --decode-file FILE [--config GAME_ROOT]   (strict text decode using per-game config / auto)
+//   harness_patch --wiring-audit [--src-dir CORE_DIR]       (R7-01 static self-check: which engines consume game_config)
+// Env: VGEMU_SELFTEST_ROOT overrides the self-test scratch dir (default G:/VGEmuTmp/build_patch_7/selftest).
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -223,12 +226,141 @@ std::string join_names(const std::vector<std::string>& v) {
     return out;
 }
 
+// ---------- R7-01: 引擎接线自检（只读静态扫描引擎/桥接源码，不修改引擎；供 --wiring-audit 与 --self-test 45）----------
+std::string strip_line_comment(const std::string& line) {
+    // 仅去掉 // 之后的内容；对调用计数保守（注释里的 API 名不计入已接）
+    size_t p = line.find("//");
+    return p == std::string::npos ? line : line.substr(0, p);
+}
+
+struct WiringScan {
+    std::string id;
+    std::string files_seen;
+    bool exists = false;
+    size_t lines = 0;
+    int cfg_calls = 0;     // 代码区 load_vgemu_config / game_config_* API 调用数（注释、#include 不计）
+    int env_refs = 0;      // 代码区 VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE 直接引用
+    int start_line = 0;    // 首个 start()/startGame 行号（文件内）
+    bool consumed = false; // cfg_calls > 0
+};
+
+WiringScan scan_wiring_files(const std::string& id, const std::vector<std::string>& paths) {
+    static const char* kApis[] = {"load_vgemu_config", "apply_game_config_env", "game_config_env_from_process",
+                                  "game_config_preferred_encoding", "game_config_decode_text", "game_config_resolve_font"};
+    WiringScan r;
+    r.id = id;
+    for (const auto& path : paths) {
+        std::vector<uint8_t> bytes;
+        if (!vgemu::read_file_utf8(path, bytes)) continue;
+        r.exists = true;
+        if (!r.files_seen.empty()) r.files_seen += ",";
+        r.files_seen += path;
+        std::string text((const char*)bytes.data(), bytes.size());
+        std::istringstream in(text);
+        std::string line;
+        size_t lineno = 0;
+        while (std::getline(in, line)) {
+            ++lineno;
+            ++r.lines;
+            std::string code = strip_line_comment(line);
+            if (code.find("VGEMU_TEXT_ENCODING") != std::string::npos || code.find("VGEMU_FONT_FILE") != std::string::npos) ++r.env_refs;
+            size_t nb = code.find_first_not_of(" \t");
+            const bool is_include = nb != std::string::npos && code[nb] == '#';
+            if (!is_include) {
+                for (const char* api : kApis) {
+                    size_t pos = 0;
+                    while ((pos = code.find(api, pos)) != std::string::npos) { ++r.cfg_calls; pos += std::strlen(api); }
+                }
+            }
+            if (r.start_line == 0 &&
+                (code.find("::start(") != std::string::npos || code.find("start_impl(") != std::string::npos ||
+                 code.find("eng->start(") != std::string::npos || code.find("_holder->start(") != std::string::npos)) {
+                r.start_line = (int)lineno;
+            }
+        }
+    }
+    r.consumed = r.cfg_calls > 0;
+    return r;
+}
+
+std::string locate_core_dir() {
+    auto norm = [](std::string s) {
+        for (char& c : s) if (c == '\\') c = '/';
+        return s;
+    };
+    std::vector<std::string> cands;
+    if (const char* d = std::getenv("VGEMU_CORE_DIR")) { if (*d) cands.push_back(norm(d)); }
+    {
+        std::error_code ec;
+        std::filesystem::path self = std::filesystem::absolute(std::filesystem::u8path(__FILE__), ec);
+        if (!ec) {
+            std::filesystem::path here = self.parent_path();
+            cands.push_back(norm((here / "..").lexically_normal().u8string()));
+            cands.push_back(norm((here / "../..").lexically_normal().u8string()));
+        }
+    }
+    cands.push_back(".");
+    cands.push_back("..");
+    cands.push_back("G:/VGEmu/core");
+    for (const auto& c : cands) {
+        if (vgemu::path_exists_utf8(c + "/src/advhd_engine.cpp")) {
+            std::string r = norm(c);
+            while (r.size() > 1 && r.back() == '/') r.pop_back();
+            return r;
+        }
+    }
+    return std::string();
+}
+
+std::vector<WiringScan> scan_all_wiring(const std::string& core_dir) {
+    struct Def { const char* id; std::vector<const char*> files; };
+    const std::vector<Def> defs = {
+        {"advhd", {"src/advhd_engine.cpp"}},
+        {"pac", {"src/pac_engine.cpp"}},
+        {"bgi", {"src/bgi_engine.cpp"}},
+        {"krkrz", {"src/krkrz_engine.cpp"}},
+        {"sys4", {"src/sys4_engine.cpp"}},
+        {"sys35", {"src/sys35_engine.cpp"}},
+        {"siglus", {"src/siglus_engine.cpp", "src/siglus_format.cpp"}},
+        {"cs2", {"src/cs2_engine.cpp", "src/cs2_format.cpp"}},
+        {"generic", {"src/generic_engine.cpp"}},
+        {"artemis", {"src/artemis_engine.cpp"}},
+        {"tyrano", {"src/tyrano_engine.cpp"}},
+        {"ons", {"src/ons_engine.cpp"}},
+        {"krkr", {"src/krkr_engine.cpp", "src/tjs2.cpp"}},
+        {"cmvs", {"src/cmvs_engine.cpp", "src/ps2a_vm.cpp"}},
+        {"vgplayer", {"tools/player_win32.cpp"}},
+        {"ios_corebridge", {"../ios/VGEmu/CoreBridge.mm"}},
+    };
+    std::vector<WiringScan> out;
+    for (const auto& d : defs) {
+        std::vector<std::string> paths;
+        for (const char* f : d.files) paths.push_back(core_dir + "/" + f);
+        out.push_back(scan_wiring_files(d.id, paths));
+    }
+    return out;
+}
+
+void print_wiring_report(const std::vector<WiringScan>& scans, std::ostream& os) {
+    size_t consumed = 0;
+    for (const auto& s : scans) {
+        if (s.consumed) ++consumed;
+        os << "WIRING component=" << s.id << " state=" << (s.consumed ? "consumed" : "unwired")
+           << " cfg_calls=" << s.cfg_calls << " env_refs=" << s.env_refs
+           << " start_line=" << s.start_line << " exists=" << (s.exists ? 1 : 0)
+           << " lines=" << s.lines << " files=" << s.files_seen << "\n";
+    }
+    os << "WIRING_TOTAL components=" << scans.size() << " consumed=" << consumed << " unwired=" << (scans.size() - consumed) << "\n";
+}
+
 int self_test() {
     using namespace vgemu;
     // 自测须与外部环境隔离：先清空外置辅助 env（R6-01），再用显式注入/临时 setenv 验证
     set_process_env("VGEMU_TEXT_ENCODING", "");
     set_process_env("VGEMU_FONT_FILE", "");
-    const std::string root = "G:/VGEmuTmp/build_patch6/selftest";
+    const char* selftest_root_env = std::getenv("VGEMU_SELFTEST_ROOT");
+    const std::string root = (selftest_root_env && *selftest_root_env) ? std::string(selftest_root_env)
+                                                                       : std::string("G:/VGEmuTmp/build_patch_7/selftest");
     const std::string base = root + "/base";
     const std::string patch = root + "/patch";
     const std::string private_root = root + "/private";
@@ -593,6 +725,92 @@ int self_test() {
     std::cout << "FUZZ_EVB iterations=300 opened=" << fuzz_evb_opened << " rejected=" << fuzz_evb_rejected
               << " reads_ok=" << fuzz_evb_reads << " (synthetic EVB)\n";
 
+    // ---- 43: R7-01 env 通道快照 + apply_game_config_env 幂等（同一 env 重复合并不产生误导 note）----
+    {
+        const std::string env_none = root + "/env_none";
+        const std::string env_cfg = root + "/env_cfg";
+        VgemuConfig c;
+        GameConfigEnv e;
+        e.text_encoding = "GBK";
+        e.font_file = "fonts/envdemo.otf";
+        if (!load_vgemu_config(env_none, c, &e) || c.text.encoding_source != "env" || c.text.font_source != "env") { std::cerr << "env baseline for idempotence failed\n"; return 43; }
+        const size_t notes_before = c.notes.size();
+        const TextEncoding enc_before = c.text.encoding;
+        const std::string font_before = c.text.font_path;
+        apply_game_config_env(c, env_none, e);  // 重复合并：应幂等（编码/字体/notes 均不变）
+        if (c.text.encoding != enc_before || c.text.font_path != font_before || c.notes.size() != notes_before) {
+            std::cerr << "apply_game_config_env not idempotent: notes " << notes_before << " -> " << c.notes.size() << "\n";
+            return 43;
+        }
+        // 进程 env 快照 → 显式传给 load；快照优先级与进程 env 相同（json 仍优先）
+        set_process_env("VGEMU_TEXT_ENCODING", "BIG5");
+        GameConfigEnv snap = game_config_env_from_process();
+        set_process_env("VGEMU_TEXT_ENCODING", "");
+        if (snap.text_encoding != "BIG5") { std::cerr << "env snapshot did not capture VGEMU_TEXT_ENCODING\n"; return 43; }
+        VgemuConfig cs;
+        if (!load_vgemu_config(env_none, cs, &snap) || cs.text.encoding != TextEncoding::Big5 || cs.text.encoding_source != "env") { std::cerr << "env snapshot not applied\n"; return 43; }
+        VgemuConfig cj;
+        if (!load_vgemu_config(env_cfg, cj, &snap) || cj.text.encoding != TextEncoding::Gbk || cj.text.encoding_source != "config") { std::cerr << "json must beat env snapshot\n"; return 43; }
+    }
+
+    // ---- 44: 模拟引擎消费接线（game-first：游戏内显式设置优先；否则 config json > env > 自动检测；严格失败不回退）----
+    {
+        const std::string env_none = root + "/env_none";
+        const std::string env_cfg = root + "/env_cfg";
+        auto engine_decode = [](const VgemuConfig& cfg, const uint8_t* p, size_t n, bool game_explicit,
+                                std::string& out, std::string* derr) -> bool {
+            if (game_explicit) { out = "GAME"; return true; }  // 游戏内显式设置优先，不被外置辅助覆盖
+            if (cfg.valid && cfg.text.has_encoding) return game_config_decode_text(cfg, p, n, out, nullptr, derr);
+            return decode_text_auto_strict(p, n, TextEncoding::Unknown, out, nullptr, derr);
+        };
+        GameConfigEnv e;
+        e.text_encoding = "GBK";
+        e.font_file = "fonts/envdemo.otf";
+        VgemuConfig cfg_env;
+        if (!load_vgemu_config(env_none, cfg_env, &e)) return 44;
+        std::string out, derr;
+        if (!engine_decode(cfg_env, gbk_cn, sizeof(gbk_cn), false, out, &derr) || out != "中文") { std::cerr << "engine wiring env decode failed: " << derr << "\n"; return 44; }
+        if (!engine_decode(cfg_env, gbk_cn, sizeof(gbk_cn), true, out, &derr) || out != "GAME") { std::cerr << "game-internal setting must win over env\n"; return 44; }
+        const uint8_t invalid_gbk[] = {0xFF, 0xFF};  // 非合法 GBK：显式 env 编码严格失败，不回退自动检测
+        if (engine_decode(cfg_env, invalid_gbk, sizeof(invalid_gbk), false, out, &derr)) { std::cerr << "explicit env encoding must fail strictly on mismatch\n"; return 44; }
+        VgemuConfig cfg_both;
+        if (!load_vgemu_config(env_cfg, cfg_both, &e) || cfg_both.text.encoding_source != "config") return 44;
+        if (!engine_decode(cfg_both, gbk_cn, sizeof(gbk_cn), false, out, &derr) || out != "中文") { std::cerr << "engine wiring json>env decode failed\n"; return 44; }
+        std::string fpath;
+        if (!game_config_resolve_font(cfg_env, env_none, fpath, &derr) || fpath != env_none + "/fonts/envdemo.otf") { std::cerr << "engine font wiring failed: " << derr << "\n"; return 44; }
+        VgemuConfig cfg_auto;
+        GameConfigEnv e_empty;
+        if (!load_vgemu_config(env_none, cfg_auto, &e_empty) || cfg_auto.text.has_encoding) return 44;
+        if (!engine_decode(cfg_auto, gbk_cn, sizeof(gbk_cn), false, out, &derr) || out != "中文") { std::cerr << "engine auto fallback decode failed\n"; return 44; }
+    }
+
+    // ---- 45: 引擎接线自检（只读静态扫描）：分类器夹具（已接/未接/仅注释+#include）+ 真实 16 组件扫描 ----
+    {
+        const std::string fix_dir = root + "/wiring_fixture";
+        if (!ensure_dir_utf8(fix_dir)) return 45;
+        const std::string wired_src =
+            "bool E::start(const GameSource& s, std::string* e) {\n"
+            "    if (!load_vgemu_config(s.root, cfg_)) return false;\n"
+            "    std::string out; game_config_decode_text(cfg_, p, n, out, nullptr, nullptr);\n"
+            "    return true;\n}\n";
+        const std::string unwired_src =
+            "#include \"vgemu/game_config.h\"\n"
+            "// load_vgemu_config(game_root, cfg) 仅注释，不算已接\n"
+            "bool U::start(const GameSource& s, std::string* e) { return true; }\n";
+        if (!write_file_utf8(fix_dir + "/wired.cpp", wired_src.data(), wired_src.size()) ||
+            !write_file_utf8(fix_dir + "/unwired.cpp", unwired_src.data(), unwired_src.size())) return 45;
+        WiringScan sw = scan_wiring_files("fixture_wired", {fix_dir + "/wired.cpp"});
+        WiringScan su = scan_wiring_files("fixture_unwired", {fix_dir + "/unwired.cpp"});
+        if (!sw.consumed || sw.cfg_calls != 2 || sw.start_line != 1) { std::cerr << "wiring classifier missed wired fixture (calls=" << sw.cfg_calls << " start=" << sw.start_line << ")\n"; return 45; }
+        if (su.consumed || su.cfg_calls != 0) { std::cerr << "wiring classifier false-positive on comments/include (calls=" << su.cfg_calls << ")\n"; return 45; }
+        const std::string core_dir = locate_core_dir();
+        if (core_dir.empty()) { std::cerr << "cannot locate core dir for wiring audit\n"; return 45; }
+        std::vector<WiringScan> scans = scan_all_wiring(core_dir);
+        if (scans.size() != 16) { std::cerr << "wiring audit component count=" << scans.size() << "\n"; return 45; }
+        for (const auto& s : scans) if (!s.exists || s.lines == 0) { std::cerr << "wiring audit missing source for " << s.id << "\n"; return 45; }
+        print_wiring_report(scans, std::cout);
+    }
+
     std::cout << "SELF_TEST=PASS\n" << overlay.audit_text();
     return 0;
 }
@@ -677,6 +895,8 @@ int run_main(int argc, char** argv) {
     std::string text_report_path;
     std::string config_root;
     std::string decode_file;
+    bool wiring_audit = false;
+    std::string src_dir_override;
     bool read_all_winners = false;
     bool saw_layer = false;
     std::vector<std::string> read_all_layers;
@@ -768,6 +988,10 @@ int run_main(int argc, char** argv) {
             config_root = argv[++i];
         } else if (arg == "--decode-file" && i + 1 < argc) {
             decode_file = argv[++i];
+        } else if (arg == "--wiring-audit") {
+            wiring_audit = true;
+        } else if (arg == "--src-dir" && i + 1 < argc) {
+            src_dir_override = argv[++i];
         } else if (arg == "--chs") {
             // --chs NAME PRIORITY [--chs-view VIEW] FILE
             if (i + 3 >= argc) { std::cerr << "--chs needs NAME PRIORITY FILE\n"; return 2; }
@@ -793,9 +1017,17 @@ int run_main(int argc, char** argv) {
         } else if (arg == "--text-report" && i + 1 < argc) {
             text_report_path = argv[++i];
         } else {
-            std::cerr << "Usage: harness_patch --self-test | [--dir|--xp3|--pfs|--evb NAME PRIORITY PATH | --chs NAME PRIORITY [--chs-view V] PATH]... [--read PATH]... [--read-all-winners] [--report FILE] [--text-report FILE] | --evb-list FILE [--encoding-audit] | --evb FILE | --probe FILE | --config GAME_ROOT | --decode-file FILE [--config GAME_ROOT]\n";
+            std::cerr << "Usage: harness_patch --self-test | [--dir|--xp3|--pfs|--evb NAME PRIORITY PATH | --chs NAME PRIORITY [--chs-view V] PATH]... [--read PATH]... [--read-all-winners] [--report FILE] [--text-report FILE] | --evb-list FILE [--encoding-audit] | --evb FILE | --probe FILE | --config GAME_ROOT | --decode-file FILE [--config GAME_ROOT] | --wiring-audit [--src-dir CORE_DIR]\n";
             return 2;
         }
+    }
+    // ---- 模式：--wiring-audit（只读静态扫描引擎接线；不构建 overlay 层）----
+    if (wiring_audit) {
+        std::string core_dir = src_dir_override.empty() ? locate_core_dir() : src_dir_override;
+        if (core_dir.empty()) { std::cerr << "cannot locate core dir (use --src-dir CORE_DIR)\n"; return 2; }
+        auto scans = scan_all_wiring(core_dir);
+        print_wiring_report(scans, std::cout);
+        return 0;
     }
     // ---- 模式：--decode-file / --config（不构建 overlay 层）----
     if (!decode_file.empty() || !config_root.empty()) {

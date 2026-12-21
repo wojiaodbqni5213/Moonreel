@@ -14,7 +14,9 @@
 #include <unordered_set>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/game_config.h"
 #include "vgemu/krkr_host.h"
+#include "vgemu/krkr_gdi_glyph.h"
 
 namespace vgemu {
 
@@ -313,7 +315,7 @@ KrkrPackCipher krkr_detect_cipher(const std::string& root, const std::vector<std
 }  // namespace
 
 KrkrEngine::KrkrEngine() = default;
-KrkrEngine::~KrkrEngine() = default;
+KrkrEngine::~KrkrEngine() { tjs2::set_script_text_config(nullptr); }
 
 int KrkrEngine::probe(const GameSource& src) const {
     if (!src.file_size) return 0;
@@ -361,6 +363,26 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
         err_ = "empty game root";
         if (err) *err = err_;
         return false;
+    }
+    // per-game 外置辅助配置（vgemu_config.json > VGEMU_TEXT_ENCODING/VGEMU_FONT_FILE > 自动检测）：
+    // 只读、不改写游戏文件；游戏内/补丁自带的显式编码与字体优先，外置配置仅作兜底/回退。
+    game_cfg_ = VgemuConfig{};
+    game_font_family_.clear();
+    if (!load_vgemu_config(src.root, game_cfg_)) {
+        err_ = "vgemu_config: " + game_cfg_.error;
+        tjs2::set_script_text_config(nullptr);
+        if (err) *err = err_;
+        return false;
+    }
+    tjs2::set_script_text_config(&game_cfg_);
+    if (game_cfg_.text.has_font_file) {
+        std::string fpath, ferr;
+        if (game_config_resolve_font(game_cfg_, src.root, fpath, &ferr)) {
+            std::string fam;
+            if (krkr_gdi_register_private_font(fpath, &fam)) game_font_family_ = fam;
+        } else {
+            game_cfg_.notes.push_back("font ignored: " + ferr);
+        }
     }
     std::string e;
     auto mount = [&](const std::string& rel) {
@@ -450,6 +472,9 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
     std::vector<std::pair<std::string, Xp3Archive*>> mounts;
     for (size_t i = 0; i < packs_.size(); ++i) mounts.emplace_back(mounts_[i], packs_[i].get());
     host_ = std::make_unique<KrkrHost>();
+    for (const auto& n : game_cfg_.notes) host_->log_line("[vgemu_config] " + n);
+    if (!game_font_family_.empty())
+        host_->log_line("[vgemu_config] external font registered as fallback family: " + game_font_family_);
     if (glyph_raster_) host_->set_glyph_raster(glyph_raster_);
     try {
         if (!host_->init(src.root, mounts, &err_)) running_ = false;
@@ -732,6 +757,7 @@ void KrkrEngine::input(int action, bool down) {
             // Raw virtual-key codes for letter keys allow history etc. in tests/UI.
             if (action >= 0x41 && action <= 0x5a) vk = action;
             else if (action >= 0x70 && action <= 0x7b) vk = action;
+            else if (action >= 1 && action <= 0xff) vk = action;  // 其它 VK（VK_RETURN=13 / VK_ESCAPE=27 等）
             else return;
     }
     if (down) host_->key_down(vk);

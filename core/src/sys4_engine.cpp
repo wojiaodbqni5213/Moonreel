@@ -12,9 +12,17 @@
 #include <vector>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/game_config.h"
 #include "vgemu/soft_surface.h"
 #include "vgemu/sys4_internal.h"
 #include "vgemu/zip.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace vgemu {
 
@@ -32,9 +40,137 @@ struct Sys4Engine::Impl {
     std::string ain_file;
     int probe_score = 0;
     bool started = false;
+    bool cfg_font_active = false;
+    vgemu::VgemuConfig game_cfg;
     std::mutex tick_mu;
     std::condition_variable tick_cv;
 };
+
+#ifdef _WIN32
+static std::wstring sys4_widen(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)std::max(0, n), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+// Read the family name (nameID 1 or 16) from a TTF/OTF/TTC file (first font).
+static std::wstring sys4_font_family(const std::vector<uint8_t>& d) {
+    auto rd16 = [&](size_t o) -> uint16_t { return o + 2 <= d.size() ? (uint16_t)((d[o] << 8) | d[o + 1]) : 0; };
+    auto rd32 = [&](size_t o) -> uint32_t { return o + 4 <= d.size() ? ((uint32_t)d[o] << 24) | ((uint32_t)d[o + 1] << 16) | ((uint32_t)d[o + 2] << 8) | d[o + 3] : 0; };
+    if (d.size() < 12) return std::wstring();
+    size_t base = 0;
+    if (d[0] == 't' && d[1] == 't' && d[2] == 'c' && d[3] == 'f') {
+        if (d.size() < 16) return std::wstring();
+        base = rd32(12);
+        if (base + 12 > d.size()) return std::wstring();
+    }
+    uint16_t nt = rd16(base + 4);
+    size_t name_off = 0, name_len = 0;
+    for (uint16_t i = 0; i < nt; i++) {
+        size_t rec = base + 12 + (size_t)i * 16;
+        if (rec + 16 > d.size()) break;
+        if (d[rec] == 'n' && d[rec + 1] == 'a' && d[rec + 2] == 'm' && d[rec + 3] == 'e') {
+            name_off = rd32(rec + 8);
+            name_len = rd32(rec + 12);
+            break;
+        }
+    }
+    if (!name_off || name_off + 6 > d.size() || name_off + name_len > d.size()) return std::wstring();
+    uint16_t count = rd16(name_off + 2);
+    uint16_t str_off = rd16(name_off + 4);
+    std::wstring best16, best1;
+    for (uint16_t i = 0; i < count; i++) {
+        size_t r = name_off + 6 + (size_t)i * 12;
+        if (r + 12 > d.size()) break;
+        uint16_t plat = rd16(r), lang = rd16(r + 4), nid = rd16(r + 6), len = rd16(r + 8), off = rd16(r + 10);
+        if (nid != 1 && nid != 16) continue;
+        size_t so = name_off + str_off + off;
+        if (so + len > d.size()) continue;
+        if (plat == 3 && (lang == 0x409 || best16.empty())) {
+            std::wstring w;
+            for (size_t k = 0; k + 1 < len; k += 2) w.push_back((wchar_t)rd16(so + k));
+            if (!w.empty() && (nid == 16 || best16.empty())) best16 = w;
+        } else if (plat == 1 && best1.empty()) {
+            std::wstring w;
+            for (size_t k = 0; k < len; k++) w.push_back((wchar_t)d[so + k]);
+            best1 = w;
+        }
+    }
+    return !best16.empty() ? best16 : best1;
+}
+// GDI glyph rasterizer for an explicit face (from vgemu_config.json / VGEMU_FONT_FILE).
+static SoftGlyphRaster sys4_make_gdi_raster(const std::wstring& face) {
+    struct GdiState {
+        HDC dc = nullptr;
+        HFONT font = nullptr;
+        HBITMAP bmp = nullptr;
+        void* bits = nullptr;
+        int size = -1, w = 0, h = 0;
+        std::wstring cur_face;
+    };
+    static GdiState st;
+    std::wstring use_face = face;
+    return [use_face](uint32_t cp, int size, SoftGlyph& out) -> bool {
+        if (cp == 0 || cp > 0xFFFF) return false;
+        if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
+        if (st.size != size || !st.bmp || st.cur_face != use_face) {
+            if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
+            if (st.font) { DeleteObject(st.font); st.font = nullptr; }
+            std::vector<const wchar_t*> faces;
+            if (!use_face.empty()) faces.push_back(use_face.c_str());
+            faces.push_back(L"Microsoft YaHei");
+            faces.push_back(L"SimHei");
+            faces.push_back(L"MS Gothic");
+            faces.push_back(L"SimSun");
+            for (const wchar_t* f : faces) {
+                st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, f);
+                if (st.font) break;
+            }
+            int tm_h = size;
+            if (st.font) {
+                TEXTMETRICW tm{};
+                HGDIOBJ of = SelectObject(st.dc, st.font);
+                GetTextMetricsW(st.dc, &tm);
+                SelectObject(st.dc, of);
+                if (tm.tmHeight > tm_h) tm_h = tm.tmHeight;
+            }
+            st.w = size + 4;
+            st.h = tm_h + 4;
+            BITMAPINFO bi;
+            std::memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = st.w;
+            bi.bmiHeader.biHeight = -st.h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            st.bmp = CreateDIBSection(st.dc, &bi, DIB_RGB_COLORS, &st.bits, nullptr, 0);
+            st.size = size;
+            st.cur_face = use_face;
+        }
+        if (!st.bmp) return false;
+        wchar_t wc[2] = {(wchar_t)cp, 0};
+        HGDIOBJ oldbmp = SelectObject(st.dc, st.bmp);
+        HGDIOBJ oldfont = SelectObject(st.dc, st.font);
+        RECT rc = {0, 0, st.w, st.h};
+        HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        FillRect(st.dc, &rc, black);
+        SetBkMode(st.dc, TRANSPARENT);
+        SetTextColor(st.dc, RGB(255, 255, 255));
+        TextOutW(st.dc, 2, 2, wc, 1);
+        GdiFlush();
+        out.width = st.w;
+        out.height = st.h;
+        out.alpha.assign((size_t)st.w * (size_t)st.h, 0);
+        const uint8_t* px = (const uint8_t*)st.bits;
+        for (int i = 0; i < st.w * st.h; ++i) out.alpha[(size_t)i] = px[i * 4 + 1];
+        SelectObject(st.dc, oldfont);
+        SelectObject(st.dc, oldbmp);
+        return true;
+    };
+}
+#endif
 
 Sys4Engine::Sys4Engine() : impl_(new Impl()) {}
 Sys4Engine::~Sys4Engine() {
@@ -157,6 +293,14 @@ bool Sys4Engine::start_impl(const GameSource& src, std::string* err) {
     Vm& vm = *im.vm;
     vm.gfx = &im.gfx;
     vm.root_dir = src.root;
+    // Per-game external config (vgemu_config.json > env > auto). Invalid config stops start.
+    if (!vgemu::load_vgemu_config(src.root, im.game_cfg)) {
+        im.err = "vgemu_config: " + im.game_cfg.error;
+        if (err) *err = im.err;
+        return false;
+    }
+    for (const auto& note : im.game_cfg.notes) std::fprintf(stderr, "[vgemu_config] %s\n", note.c_str());
+    vm.game_cfg = im.game_cfg;
     // game name = last path component
     {
         std::string r = src.root;
@@ -242,6 +386,36 @@ bool Sys4Engine::start_impl(const GameSource& src, std::string* err) {
         im.gfx.screen.height = 600;
         im.gfx.screen.bgra.assign(800 * 600 * 4, 0);
         for (size_t i = 0; i < 800 * 600; i++) im.gfx.screen.bgra[i * 4 + 3] = 255;
+    }
+    // External font (vgemu_config.json / VGEMU_FONT_FILE): game-internal fonts are
+    // not parsed by this engine, so an explicit external font overrides the default
+    // platform glyph rasterizer when present.
+    im.cfg_font_active = false;
+    if (im.game_cfg.text.has_font_file) {
+        std::string fpath, ferr;
+        if (vgemu::game_config_resolve_font(im.game_cfg, src.root, fpath, &ferr)) {
+#ifdef _WIN32
+            std::vector<uint8_t> fdata;
+            std::wstring fam;
+            if (read_file_utf8(fpath, fdata)) fam = sys4_font_family(fdata);
+            std::wstring wpath = sys4_widen(fpath);
+            if (AddFontResourceExW(wpath.c_str(), FR_PRIVATE, nullptr)) {
+                SoftGlyphRaster r = sys4_make_gdi_raster(fam);
+                if (r) {
+                    im.glyph = r;
+                    vm.glyph = r;
+                    im.cfg_font_active = true;
+                    std::fprintf(stderr, "[vgemu_config] font applied: %s (face=%ls)\n", fpath.c_str(), fam.empty() ? L"<default>" : fam.c_str());
+                }
+            } else {
+                std::fprintf(stderr, "[vgemu_config] font load failed: %s\n", fpath.c_str());
+            }
+#else
+            std::fprintf(stderr, "[vgemu_config] font resolved (%s); platform glyph raster is external on this build\n", fpath.c_str());
+#endif
+        } else {
+            std::fprintf(stderr, "[vgemu_config] font ignored: %s\n", ferr.c_str());
+        }
     }
     im.started = true;
     im.exited = false;
@@ -442,11 +616,45 @@ bool Sys4Engine::step(Frame& frame, AudioChunk& audio) {
         });
         if (dbg) std::fprintf(stderr, "[step] sprites=%zu\n", order.size());
         for (SpriteState* sp : order) {
+            // GUI parts (GUIEngine/GoatGUIEngine) can carry a text overlay on top of a CG
+            if (sp->img && sp->img->width > 0 && sp->img->height > 0 && !sp->text.empty() && !sp->text_img) {
+                SpriteState t = *sp;
+                t.img.reset();
+                t.text_img.reset();
+                t.origin_x = 0;
+                t.origin_y = 0;
+                t.w = 0;
+                t.h = 0;
+                render_text_sprite(t, im.glyph);
+                if (t.img) sp->text_img = t.img;
+            }
             if ((!sp->img || sp->img->width <= 0 || sp->img->height <= 0) && !sp->text.empty()) render_text_sprite(*sp, im.glyph);
-            if (!sp->img) continue;
+            if (!sp->img && !sp->text_img) continue;
+            // Resolve parent-relative position for GUI parts (child position is offset of parent part).
+            int pos_x = sp->x, pos_y = sp->y;
+            {
+                int par = sp->parent;
+                int guard = 0;
+                while (par >= 0 && guard++ < 32) {
+                    auto pit = im.gfx.sprites.find(par);
+                    if (pit == im.gfx.sprites.end() || !pit->second.exists) break;
+                    pos_x += pit->second.x;
+                    pos_y += pit->second.y;
+                    par = pit->second.parent;
+                }
+            }
+            if (!sp->img) {
+                if (sp->text_img && sp->text_img->width > 0 && sp->text_img->height > 0) {
+                    int dx = sp->origin_x ? pos_x - sp->origin_x : pos_x;
+                    int dy = sp->origin_y ? pos_y - sp->origin_y : pos_y;
+                    int op = sp->blend_rate != 255 ? sp->blend_rate : sp->alpha;
+                    blit_sprite_rgba(rgba.data(), w, h, dx, dy, *sp->text_img, std::clamp(op, 0, 255), sp->bright);
+                }
+                continue;
+            }
             if (dbg) std::fprintf(stderr, "[step] sprite id=%d z=%d pos=%d,%d img=%dx%d img_has_a=%d\n", sp->id, sp->z, sp->x, sp->y, sp->img->width, sp->img->height, (int)sp->img->has_alpha);
-            int dx = sp->origin_x ? sp->x - sp->origin_x : sp->x;
-            int dy = sp->origin_y ? sp->y - sp->origin_y : sp->y;
+            int dx = sp->origin_x ? pos_x - sp->origin_x : pos_x;
+            int dy = sp->origin_y ? pos_y - sp->origin_y : pos_y;
             int op = sp->blend_rate != 255 ? sp->blend_rate : sp->alpha;
             if (op <= 0) op = sp->alpha;
             blit_sprite_rgba(rgba.data(), w, h, dx, dy, *sp->img, std::clamp(op, 0, 255), sp->bright);
@@ -510,6 +718,7 @@ void Sys4Engine::set_pointer(int x, int y) {
 }
 
 void Sys4Engine::set_glyph_raster(SoftGlyphRaster raster) {
+    if (impl_->cfg_font_active) return;  // explicit external font has priority
     impl_->glyph = raster;
     if (impl_->vm) impl_->vm->glyph = raster;  // HLL text drawing (SP_TextDraw) uses the same rasterizer
 }

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "vgemu/engine.h"
+#include "vgemu/game_config.h"
 #include "vgemu/krkr_host.h"
 #include "vgemu/overlay.h"
 #include "vgemu/xp3.h"
@@ -64,6 +65,8 @@ private:
     // 宿主借用 packs_ 的指针，须先于归档销毁。
     std::unique_ptr<KrkrHost> host_;
     KrkrGlyphRaster glyph_raster_;
+    VgemuConfig game_cfg_;              // per-game 外置编码/字体（json > env > auto；不改写游戏文件）
+    std::string game_font_family_;      // 外置字体注册后解析出的家族名（GDI 字形回退候选）
     uint64_t elapsed_ms_ = 0;
     int pointer_x_ = 0, pointer_y_ = 0;
     bool running_ = false;

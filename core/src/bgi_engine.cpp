@@ -18,8 +18,15 @@
 
 #include "vgemu/audio.h"
 #include "vgemu/fsutil.h"
+#include "vgemu/game_config.h"
 
-#ifdef _WIN32
+// Platform raster backend: the GDI/OTF implementation is compiled only on
+// Windows. Define VGEMU_BGI_SIMULATE_NOWIN to exercise the non-Windows
+// fallback path (stub/external raster) on a Windows host.
+#if defined(_WIN32) && !defined(VGEMU_BGI_SIMULATE_NOWIN)
+#define VGEMU_BGI_WIN32 1
+#endif
+#ifdef VGEMU_BGI_WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -50,8 +57,29 @@ std::string decode_name(const uint8_t* p, size_t n, TextEncoding preferred = Tex
     return decode_text_to_utf8(p, len, nullptr, preferred);
 }
 
+// Round 7: per-game external config (vgemu_config.json > VGEMU_TEXT_ENCODING /
+// VGEMU_FONT_FILE env > built-in detector). Populated by BgiEngine::start().
+vgemu::VgemuConfig g_bgi_cfg;
+int g_bgi_decode_override_count = 0;
+int g_bgi_decode_fallback_count = 0;
+vgemu::BgiStats* g_bgi_stats_for_decode = nullptr;  // live counters for harness statistics
+
 std::string decode_bgi_text_impl(const uint8_t* p, size_t n, const std::string& layer) {
     if (!p || !n) return {};
+    // External explicit encoding wins over the built-in per-string detector.
+    // Strict: an explicit encoding that fails to decode does not silently
+    // switch to another encoding; the diagnostic is recorded and the game's
+    // built-in detector remains the fallback so data is never lost.
+    if (g_bgi_cfg.text.has_encoding) {
+        std::string out, derr; vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
+        if (vgemu::game_config_decode_text(g_bgi_cfg, p, n, out, &used, &derr)) {
+            g_bgi_decode_override_count++;
+            if (g_bgi_stats_for_decode) g_bgi_stats_for_decode->cfg_decode_override = g_bgi_decode_override_count;
+            return out;
+        }
+        g_bgi_decode_fallback_count++;
+        if (g_bgi_stats_for_decode) g_bgi_stats_for_decode->cfg_decode_fallback = g_bgi_decode_fallback_count;
+    }
     // Explicit UTF-8, UTF-16LE/BE BOMs and zero-extended UTF-16 are selected
     // by the shared per-string detector. BOM-less plain-CJK UTF-16 is inherently
     // ambiguous with legacy byte encodings and is not guessed here. For
@@ -168,7 +196,7 @@ bool dsc_decompress(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
     return true;
 }
 
-#ifdef _WIN32
+#ifdef VGEMU_BGI_WIN32
 static std::wstring utf8_to_wide_bgi(const std::string& s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -185,6 +213,77 @@ static std::string wide_to_utf8_bgi(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
     return s;
 }
+// Parse the sfnt 'name' table for a family name (nameID 1 / 16). Used when
+// vgemu_config.json / VGEMU_FONT_FILE supplies an external TTF/OTF/TTC.
+static bool bgi_sfnt_family_name(const std::vector<uint8_t>& f, std::string& out) {
+    if (f.size() < 12) return false;
+    auto be16 = [&](size_t o) -> uint32_t { return ((uint32_t)f[o] << 8) | f[o + 1]; };
+    auto be32 = [&](size_t o) -> uint32_t { return ((uint32_t)f[o] << 24) | ((uint32_t)f[o + 1] << 16) | ((uint32_t)f[o + 2] << 8) | f[o + 3]; };
+    size_t base = 0;
+    if (std::memcmp(f.data(), "ttcf", 4) == 0) {
+        if (f.size() < 16) return false;
+        base = be32(12);
+        if (base + 12 > f.size()) return false;
+    }
+    const uint32_t tag = be32(base);
+    if (!(tag == 0x00010000u || tag == 0x4F54544Fu || tag == 0x74727565u)) return false;
+    const uint32_t num_tables = be16(base + 4);
+    if (num_tables == 0 || num_tables > 512) return false;
+    size_t name_off = 0, name_len = 0, string_off = 0;
+    for (uint32_t i = 0; i < num_tables; ++i) {
+        const size_t rec = base + 12 + (size_t)i * 16;
+        if (rec + 16 > f.size()) return false;
+        if (be32(rec) == 0x6E616D65u) {  // 'name'
+            name_off = be32(rec + 8); name_len = be32(rec + 12); string_off = be32(rec + 4);
+            break;
+        }
+    }
+    if (!name_off && !name_len) return false;
+    if (name_off + 6 > f.size() || name_len > f.size() - name_off) return false;
+    const uint32_t count = be16(name_off + 2), str_base = (uint32_t)name_off + be16(name_off + 4);
+    (void)string_off;
+    std::string best16, best1; int best_rank = -1;
+    for (uint32_t i = 0; i < count && i < 512; ++i) {
+        const size_t r = name_off + 6 + (size_t)i * 12;
+        if (r + 12 > f.size()) break;
+        const uint32_t pid = be16(r), lang = be16(r + 4), nid = be16(r + 6), len = be16(r + 8), off = be16(r + 10);
+        if (nid != 1 && nid != 16) continue;
+        const size_t a = (size_t)str_base + off;
+        if (a + len > f.size() || len == 0 || len > 255) continue;
+        std::string name;
+        if (pid == 0 || pid == 3) {   // UTF-16BE
+            if (len >= 2) {
+                std::vector<uint16_t> w;
+                for (size_t k = 0; k + 1 < len; k += 2) w.push_back((uint16_t)(((uint16_t)f[a + k] << 8) | f[a + k + 1]));
+                int n = WideCharToMultiByte(CP_UTF8, 0, (const wchar_t*)w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+                if (n > 0) { name.resize((size_t)n); WideCharToMultiByte(CP_UTF8, 0, (const wchar_t*)w.data(), (int)w.size(), name.data(), n, nullptr, nullptr); }
+            }
+        } else if (pid == 1) {        // Mac Roman: ASCII subset is enough for family names
+            name.assign((const char*)f.data() + a, len);
+        }
+        if (name.empty()) continue;
+        // Prefer Windows Unicode English (3, 0x409), then any Unicode, then Mac.
+        const int rank = pid == 3 ? (lang == 0x409 ? 30 : 20) : 10;
+        const int bump = nid == 1 ? 5 : 0;
+        if (rank + bump > best_rank) {
+            if (nid == 16) best16 = name; else best1 = name;
+            best_rank = rank + bump;
+        }
+    }
+    out = !best16.empty() ? best16 : best1;
+    return !out.empty();
+}
+
+static bool bgi_register_font_file_win(const std::string& path_utf8, std::string& face_out) {
+    std::vector<uint8_t> bytes;
+    if (!read_file_utf8(path_utf8, bytes) || bytes.size() < 12) return false;
+    if (!bgi_sfnt_family_name(bytes, face_out) || face_out.empty()) return false;
+    const std::wstring w = utf8_to_wide_bgi(path_utf8);
+    if (w.empty()) return false;
+    AddFontResourceExW(w.c_str(), FR_PRIVATE, nullptr);
+    return true;
+}
+
 // Private (process-only) font faces registered from system.arc OTF resources.
 struct BgiOtfRegistry { std::vector<std::vector<uint8_t>> blobs; std::vector<HANDLE> handles; };
 static BgiOtfRegistry& bgi_otf_registry() { static BgiOtfRegistry r; return r; }
@@ -295,7 +394,7 @@ struct BgiEngine::Archive {
         out.clear(); if (!fp || e.offset > size || data_offset > size - e.offset || e.size > size - data_offset - e.offset) return false;
         if (e.size > 512u * 1024u * 1024u) return false;
         out.resize(e.size);
-#ifdef _WIN32
+#ifdef VGEMU_BGI_WIN32
         if (_fseeki64(fp, (int64_t)(data_offset + e.offset), SEEK_SET) != 0) { out.clear(); return false; }
 #else
         if (fseeko(fp, (off_t)(data_offset + e.offset), SEEK_SET) != 0) { out.clear(); return false; }
@@ -1100,47 +1199,471 @@ static bool bp_abi_lookup(int group, int sub, int& argc, int& outputs) {
     return false;
 }
 
+// BP core VM (round 7). Flat byte-addressable memory model driven by the
+// observed 1.678 bytecode (liptrip.exe FileVersion 1.678 / Compatibility 1.72)
+// and the public behaviour reference xmoezzz/ethornell-rs (MPL-2.0, read-only
+// reference; see G:/VGEmuTmp/bgi7/SUMMARY.md). Addresses follow the target
+// segment layout: frame pointers carry FRAME_SEGMENT (0x08000000), string
+// literals carry CODE_SEGMENT (0x04000000). Engine-side memory is a sparse
+// byte map so frame slots, heap buffers and absolute pointers share one
+// namespace. Native selectors are modelled by contract: argc operands are
+// popped and `outputs` values pushed back, with targeted behaviour for the
+// file, sentence-table, module/thread and wait selectors used by title._bp.
 struct BpVm {
+    static constexpr uint32_t kFrameTag = 0x08000000u;
+    static constexpr uint32_t kCodeTag = 0x04000000u;
+    static constexpr uint32_t kHeapBase = 0x50000000u;
+    static constexpr int32_t kFrameInit = 0x20000;
+
     const uint8_t* code = nullptr;
     size_t len = 0, pc = 0;
+    std::vector<uint8_t> code_buf;  // unified code area: main image + appended BP modules
     std::vector<int32_t> st;
-    std::unordered_map<uint32_t, int32_t> mem;
+    std::unordered_map<uint32_t, uint8_t> mem;   // sparse flat memory (frame + heap + globals)
     std::vector<size_t> callstack;
-    int32_t base = 0x10000;
+    int32_t base = kFrameInit;
     int executed = 0, natives = 0, selector_known = 0, unsupported = 0;
     bool halted = false, stopped_unsupported = false, stopped_budget = false;
+    bool clean_ret = false;
+    bool yielded = false;
+    int threads_started = 0, loops_detected = 0, code_calls = 0, code_rets = 0, yields_seen = 0;
     std::string trace;
     int trace_limit = 0;
     std::map<uint32_t, int> selector_hits;
-    uint32_t alloc_bump = 0;
+    uint32_t heap_bump = 0, handle_next = 1;
+    bool native_utf8 = false;   // 81:00 mode (0 = CP932, 1 = UTF-8)
+    int native_utf8_mode = -1;  // last 81:00 argument observed (-1 = never called)
+    static constexpr int kMaxOut = 16;
+
+    // Optional host callbacks (empty in the synthetic self-test).
+    std::function<bool(const std::string&, std::vector<uint8_t>&)> read_res;
+    std::function<bool(const std::string&, uint64_t&)> stat_res;
+
+    // Observations recorded for evidence output.
+    struct ModuleRec { std::string archive, file; int stack_depth = 0; bool called = false; int handle = 0; size_t start = 0, end = 0; };
+    std::map<int, size_t> mediation;            // FF F0 script_load slots -> code offset
+    std::vector<std::string> mediation_loaded;  // "slot=0x40 archive:file @start"
+    std::vector<std::string> module_calls;      // ff NN slot invocations
+    // Decode a BP module from the overlay and append its code to the unified
+    // code area (FF F0 mediation programs and 80:40 LoadProgramModule).
+    // Returns the unified code offset (0 = not loadable).
+    size_t append_bp_module(const std::string& archive, const std::string& file, size_t* end_out = nullptr) {
+        (void)archive;
+        std::vector<uint8_t> raw, dec;
+        const uint8_t* ptr = nullptr; size_t cnt = 0;
+        if (read_res && read_res(file, raw) && raw.size() >= 8) {
+            if (raw.size() >= 16 && std::memcmp(raw.data(), "DSC FORMAT 1.00\0", 16) == 0) {
+                std::string de;
+                if (dsc_decompress(raw.data(), raw.size(), dec, &de)) { ptr = dec.data(); cnt = dec.size(); }
+            } else { ptr = raw.data(); cnt = raw.size(); }
+        }
+        if (!ptr || cnt <= 8) return 0;
+        const uint32_t hdr = le32(ptr);
+        if (hdr < 4 || hdr >= cnt) return 0;
+        while (code_buf.size() % 16) code_buf.push_back(0);
+        const size_t start = code_buf.size();
+        code_buf.insert(code_buf.end(), ptr + hdr, ptr + cnt);
+        if (end_out) *end_out = code_buf.size();
+        code = code_buf.data(); len = code_buf.size();
+        return start;
+    }
+    std::vector<ModuleRec> modules;
+    struct ThreadRec { std::string archive, file; int32_t slots = 0, code_bytes = 0, data_bytes = 0, id = 0; bool started = false; };
+    std::vector<ThreadRec> threads;
+    std::vector<std::string> module_loaded;    // "archive:file"
+    std::vector<std::string> module_called;    // "archive:file"
+    std::vector<std::string> symbols;          // "FileExists x -> 1", "FileSize ...", "ReadFileBytes ..."
+    std::vector<std::string> sentence_tables;  // "len=.. ptr=.. head=hex -> 1"
+    std::vector<std::string> namespace_tables; // "table=N count=K: [a] [b]"
+    std::vector<std::string> scrip_messages;   // message()/ShowMessage texts
+    std::vector<std::string> title_texts;      // 80:66 SetWindowTitle
+    std::map<int, std::vector<std::string>> namespaces;
+    int reads_ok = 0, reads_miss = 0, writes_bytes = 0, copies_bytes = 0, format_calls = 0;
+
+    struct StepRec { uint32_t at; uint8_t op; uint8_t sub; };
+    std::vector<StepRec> recent;  // ring of last executed instructions (debug/evidence)
+    void note_step(size_t at, int op, int kind, int sub) {
+        StepRec r{(uint32_t)at, (uint8_t)op, (uint8_t)(kind == 1 ? sub : 0)};
+        recent.push_back(r);
+        if (recent.size() > 64) recent.erase(recent.begin());
+    }
+    std::string recent_text() const {
+        std::string o;
+        for (const auto& r : recent) {
+            char b[32];
+            if (r.sub) std::snprintf(b, sizeof b, "%05x:%02x/%02x ", (unsigned)r.at, (unsigned)r.op, (unsigned)r.sub);
+            else std::snprintf(b, sizeof b, "%05x:%02x ", (unsigned)r.at, (unsigned)r.op);
+            o += b;
+        }
+        return o;
+    }
 
     void push(int32_t v) { st.push_back(v); }
     int32_t pop() { if (st.empty()) return 0; int32_t v = st.back(); st.pop_back(); return v; }
-    int32_t rd(uint32_t a) const { auto it = mem.find(a); return it == mem.end() ? 0 : it->second; }
-    void wr(uint32_t a, int32_t v) { mem[a] = v; }
-    void tr(const std::string& s) { if ((int)trace.size() < trace_limit) { trace += s; trace += '\n'; } }
 
-    static bool jc_take(int flag, int32_t cond) {
-        return ((flag & 1) && cond == 0) || ((flag & 2) && cond != 0) || ((flag & 4) && cond < 0);
+    // ---- sparse byte memory -------------------------------------------------
+    uint8_t rd8(uint32_t a) const {
+        if (a >= kCodeTag && (size_t)(a - kCodeTag) < len) return code[(size_t)(a - kCodeTag)];
+        auto it = mem.find(a);
+        return it == mem.end() ? (uint8_t)0 : it->second;
     }
-    // Comparison flags (behaviour reference: BGI compare/jump condition codes,
-    // bit 0x80 selects signed comparison; low bits: 0 nz, 1 z, 2 gt, 3 ge, 4 le, 5 lt).
-    static bool cmp_take(int flag, int32_t a, int32_t b) {
-        const bool sign = (flag & 0x80) != 0;
-        const int64_t sa = sign ? (int64_t)a : (int64_t)(uint32_t)a;
-        const int64_t sb = sign ? (int64_t)b : (int64_t)(uint32_t)b;
-        switch (flag & 0x7F) {
-            case 0: return sa != sb;
-            case 1: return sa == sb;
-            case 2: return sa > sb;
-            case 3: return sa >= sb;
-            case 4: return sa <= sb;
-            case 5: return sa < sb;
+    void wr8(uint32_t a, uint8_t v) {
+        if (a >= kCodeTag && (size_t)(a - kCodeTag) < len) return;  // code image is immutable
+        mem[a] = v;
+        ++writes_bytes;
+    }
+    int32_t rd_int(uint32_t a, int w) const {
+        if (w <= 0) return (int32_t)(int8_t)rd8(a);
+        if (w == 1) return (int32_t)(int16_t)(uint16_t)((uint16_t)rd8(a) | ((uint16_t)rd8(a + 1) << 8));
+        return (int32_t)((uint32_t)rd8(a) | ((uint32_t)rd8(a + 1) << 8) | ((uint32_t)rd8(a + 2) << 16) | ((uint32_t)rd8(a + 3) << 24));
+    }
+    void wr_int(uint32_t a, int w, int32_t v) {
+        const int n = w >= 2 ? 4 : (w == 1 ? 2 : 1);
+        for (int i = 0; i < n; ++i) wr8(a + (uint32_t)i, (uint8_t)(((uint32_t)v >> (8 * i)) & 0xff));
+    }
+    static int width_sel(int sel) { return sel == 2 ? 2 : (sel == 1 ? 1 : 0); }
+    uint32_t frame_addr(uint32_t disp) const { return kFrameTag | (uint32_t)(base - (int32_t)disp); }
+    uint32_t code_ptr(size_t at, int64_t rel) const { return kCodeTag + (uint32_t)((int64_t)at + rel); }
+    std::string read_cstr(uint32_t a, size_t maxn = 8192) const {
+        std::string s;
+        if (!a) return s;
+        for (size_t i = 0; i < maxn; ++i) { const uint8_t b = rd8(a + (uint32_t)i); if (!b) break; s.push_back((char)b); }
+        return s;
+    }
+    void write_cstr(uint32_t a, const std::string& s) {
+        if (!a) return;
+        for (size_t i = 0; i < s.size(); ++i) wr8(a + (uint32_t)i, (uint8_t)s[i]);
+        wr8(a + (uint32_t)s.size(), 0);
+    }
+    uint32_t heap_alloc(int32_t size) {
+        if (size <= 0) size = 1;
+        const uint32_t p = kHeapBase + heap_bump;
+        heap_bump += ((uint32_t)size + 15u) & ~15u;
+        return p;
+    }
+
+    // ---- comparisons / predicates ------------------------------------------
+    static int bp_pred(int mode, int32_t a, int32_t b) {
+        switch (mode & 0x0f) {
+            case 0: return a == b;
+            case 1: return a != b;
+            case 2: return a < b;
+            case 3: return a <= b;
+            case 4: return a >= b;
+            case 5: return a > b;
+            case 6: return a & b;
+            case 7: return a | b;
+            case 8: return a != 0 && b != 0;
+            case 9: return a != 0 || b != 0;
+            default: return 0;
+        }
+    }
+    // jcmp / cmp_imm_jc branch condition: bit 0x80 selects "jump when the
+    // predicate is true"; without it the predicate is inverted.
+    static bool branch_taken(int mode, int pred) { return (pred != 0) == ((mode & 0x80) != 0); }
+    // jc predicate bits (kind = flag & 7): 0 nonzero, 1 zero, 2 >0, 3 >=0, 4 <=0, 5 <0.
+    static bool jc_take(int flag, int32_t cond) {
+        switch (flag & 7) {
+            case 0: return cond != 0;
+            case 1: return cond == 0;
+            case 2: return cond > 0;
+            case 3: return cond >= 0;
+            case 4: return cond <= 0;
+            case 5: return cond < 0;
             default: return false;
         }
     }
 
-    // Returns false when halted.
+    void tr(const std::string& s) { if ((int)trace.size() < trace_limit) { trace += s; trace += '\n'; } }
+
+    // ---- sprintf subset (enough for script formatting: %s %d %i %u %x %X %c %%) ----
+    std::string render_sprintf(const std::string& fmt) {
+        ++format_calls;
+        std::string out;
+        size_t i = 0;
+        while (i < fmt.size()) {
+            const char c = fmt[i++];
+            if (c != '%') { out.push_back(c); continue; }
+            if (i >= fmt.size()) break;
+            std::string flags;
+            while (i < fmt.size() && std::strchr("-+ #0", fmt[i])) flags.push_back(fmt[i++]);
+            int width = 0;
+            if (i < fmt.size() && fmt[i] == '*') { ++i; width = pop(); }
+            else while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') { width = width * 10 + (fmt[i++] - '0'); }
+            int prec = -1;
+            if (i < fmt.size() && fmt[i] == '.') { ++i; prec = 0; while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') prec = prec * 10 + (fmt[i++] - '0'); }
+            while (i < fmt.size() && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'I' || fmt[i] == 'z')) ++i;
+            if (i >= fmt.size()) break;
+            const char spec = fmt[i++];
+            std::string piece;
+            if (spec == '%') { out.push_back('%'); continue; }
+            if (spec == 's') {
+                const int32_t p = pop();
+                std::string s = read_cstr((uint32_t)p, 4096);
+                if (prec >= 0 && (int)s.size() > prec) s.resize((size_t)prec);
+                piece = s;
+            } else if (spec == 'c') {
+                const int32_t v = pop(); piece.push_back((char)v);
+            } else if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o') {
+                const int32_t v = pop();
+                char buf[64];
+                if (spec == 'x') std::snprintf(buf, sizeof buf, "%x", (unsigned)v);
+                else if (spec == 'X') std::snprintf(buf, sizeof buf, "%X", (unsigned)v);
+                else if (spec == 'o') std::snprintf(buf, sizeof buf, "%o", (unsigned)v);
+                else if (spec == 'u') std::snprintf(buf, sizeof buf, "%u", (unsigned)v);
+                else std::snprintf(buf, sizeof buf, "%d", v);
+                piece = buf;
+            } else if (spec == 'f' || spec == 'g') {
+                // Scripts pass 16.16 fixed values for %f in BGI.
+                const int32_t v = pop();
+                char buf[64];
+                std::snprintf(buf, sizeof buf, spec == 'f' ? "%.4f" : "%g", (double)v / 65536.0);
+                piece = buf;
+            } else {
+                out.push_back('%'); out.push_back(spec); continue;
+            }
+            if (width > (int)piece.size()) {
+                const bool left = flags.find('-') != std::string::npos;
+                const char pad = (flags.find('0') != std::string::npos && spec != 's') ? '0' : ' ';
+                std::string padstr((size_t)(width - (int)piece.size()), pad);
+                piece = left ? piece + padstr : padstr + piece;
+            }
+            out += piece;
+        }
+        return out;
+    }
+
+    // ---- native selector contract modelling ---------------------------------
+    int64_t do_native(int op, int sub) {
+        ++natives;
+        const uint32_t skey = ((uint32_t)op << 8) | (uint32_t)(sub & 0xFF);
+        selector_hits[skey]++;
+        if (op == 0xFF) {
+            // User mediation programs (ipl._bp registers slots with FF F0;
+            // FF NN calls the program; FF F1 frees a slot).
+            if (sub == 0xF0) {
+                ++selector_known;
+                const int32_t slot = pop();
+                const uint32_t archp = (uint32_t)pop(), filep = (uint32_t)pop();
+                const std::string arch = read_cstr(archp, 512), file = read_cstr(filep, 512);
+                const size_t start = append_bp_module(arch, file);
+                if (start && slot >= 0 && slot < 0xF0) mediation[slot] = start;
+                mediation_loaded.push_back("slot=" + std::to_string(slot) + " " + arch + ":" + file + " @" + std::to_string(start));
+                return -1;
+            }
+            if (sub == 0xF1) { ++selector_known; const int32_t slot = pop(); mediation.erase(slot); return -1; }
+            auto it = mediation.find(sub);
+            if (it != mediation.end() && it->second < len) {
+                ++selector_known;
+                module_calls.push_back("ff:" + std::to_string(sub) + " -> " + std::to_string(it->second));
+                if (callstack.size() < 4096) callstack.push_back(pc + 2);  // return to the instruction after FF NN
+                return (int64_t)it->second;
+            }
+            // Unregistered mediation slot: both built-in mediation programs
+            // (loadbmpdx 0x40 / loadsysbmp 0x41) take 3 operands and return one value.
+            pop(); pop(); pop(); push(0);
+            module_calls.push_back("ff:" + std::to_string(sub) + " (unregistered)");
+            return -1;
+        }
+        int argc = 0, outputs = 0;
+        bool known = bp_abi_lookup(op, sub, argc, outputs);
+        if (!known) {
+            // sys2 selectors present in the 1.678 generation (liptrip.exe
+            // FileVersion 1.678): Amachoco-family contracts (argc, outputs),
+            // read as a behaviour fact from ethornell-rs native_abi.rs.
+            switch (skey) {
+                case 0x8100: argc = 1; outputs = 1; known = true; break;  // native string encoding: 1=UTF-8, 0=CP932 -> valid
+                case 0x8121: argc = 2; outputs = 0; known = true; break;  // CP932 -> UTF-8 convert (dst, src)
+                case 0x81D8: argc = 2; outputs = 1; known = true; break;  // register sentence table (pointer, length) -> ok
+                case 0x81DA: argc = 3; outputs = 1; known = true; break;  // lookup sentence (dst, group, key) -> bytes
+                case 0x8127: argc = 1; outputs = 1; known = true; break;
+                default: break;
+            }
+        }
+        if (!known) { push(0); return -1; }   // unknown selector: opaque stub return
+        ++selector_known;
+        int32_t a[24];
+        const int n = std::min(argc, 24);
+        for (int i = 0; i < argc; ++i) { const int32_t v = pop(); if (i < n) a[i] = v; }
+        int32_t out[kMaxOut];
+        for (int i = 0; i < kMaxOut; ++i) out[i] = 0;
+        int outn = outputs;
+        const std::string s0 = argc > 0 ? read_cstr((uint32_t)a[0], 1024) : std::string();
+        const std::string s1 = argc > 1 ? read_cstr((uint32_t)a[1], 1024) : std::string();
+        switch (skey) {
+            case 0x8001: out[0] = 0x1234; break;
+            case 0x8002: { const uint32_t m = (uint32_t)a[0]; out[0] = (int32_t)(m ? (0x1234u % m) : 0); break; }  // RandMax
+            case 0x8004: out[0] = (int32_t)(0x1000 + (uint32_t)executed * 16); break;                               // GetEngineTick
+            case 0x800F: out[0] = 1; break;     // QueryWindowActive
+            case 0x8017: out[0] = 1; break;     // QueryConfiguredInputGate
+            case 0x801A: out[0] = 0; break;     // QueryInputEventBits (no input)
+            case 0x8020: out[0] = (int32_t)heap_alloc(argc > 0 ? a[0] : 0x1000); break;  // Alloc
+            case 0x8021: out[0] = 1; break;     // Free
+            case 0x8030: {                      // ReadFileBytes(dst, archive, file)
+                const int32_t dst = argc > 2 ? a[2] : 0;
+                std::vector<uint8_t> raw;
+                if (read_res && read_res(s1, raw) && !raw.empty()) {
+                    std::vector<uint8_t> dec;
+                    const uint8_t* ptr = raw.data(); size_t cnt = raw.size();
+                    if (cnt >= 16 && std::memcmp(raw.data(), "DSC FORMAT 1.00\0", 16) == 0) {
+                        std::string de;
+                        if (dsc_decompress(raw.data(), raw.size(), dec, &de)) { ptr = dec.data(); cnt = dec.size(); }
+                    }
+                    const size_t lim = std::min<size_t>(cnt, 1u << 20);
+                    if (dst) for (size_t i = 0; i < lim; ++i) wr8((uint32_t)dst + (uint32_t)i, ptr[i]);
+                    out[0] = (int32_t)cnt; ++reads_ok;
+                    symbols.push_back("ReadFileBytes " + s1 + " -> " + std::to_string(cnt) + " bytes");
+                } else { out[0] = 0; ++reads_miss; symbols.push_back("ReadFileBytes " + s1 + " -> miss"); }
+                break;
+            }
+            case 0x8033: out[0] = 0; break;     // DeleteFile: read-only model, never mutates the game dir
+            case 0x8034: {                      // FileExists(archive, file)
+                uint64_t sz = 0;
+                const bool ex = (stat_res && !s0.empty() && stat_res(s0, sz));
+                out[0] = ex ? 1 : 0;
+                symbols.push_back("FileExists " + s0 + " -> " + (ex ? "1" : "0"));
+                break;
+            }
+            case 0x8035: {                      // FileSize(archive, file)
+                uint64_t sz = 0;
+                const bool ex = (stat_res && !s0.empty() && stat_res(s0, sz));
+                out[0] = ex ? (int32_t)sz : 0;
+                symbols.push_back("FileSize " + s0 + " -> " + (ex ? std::to_string(sz) : std::string("0")));
+                break;
+            }
+            case 0x8040: {                      // LoadProgramModule(archive, file): append module code, return its offset
+                ModuleRec m; m.archive = s1; m.file = s0; m.handle = (int)modules.size();
+                m.start = append_bp_module(s1, s0, &m.end);
+                const bool ok = m.start != 0;
+                if (ok) m.handle = (int)m.start;
+                modules.push_back(m);
+                module_loaded.push_back(s1 + ":" + s0 + (ok ? " @" + std::to_string(m.start) : std::string(" (missing)")));
+                out[0] = ok ? (int32_t)m.start : 0;
+                break;
+            }
+            case 0x8041: {                      // FreeLastProgramModule: roll back code end, push remaining module count (main counts)
+                if (!modules.empty()) {
+                    const ModuleRec& m = modules.back();
+                    if (m.end > m.start && m.end == code_buf.size()) {
+                        code_buf.resize(m.start);
+                        code = code_buf.data(); len = code_buf.size();
+                    }
+                    modules.pop_back();
+                }
+                out[0] = (int32_t)(1 + modules.size());
+                break;
+            }
+            case 0x8044: {                      // LoadProgramThread(archive, file, slots, code_bytes, data_bytes)
+                // Pop order (BGI 1.622 contract): data_bytes, code_bytes, operand_slots, file, archive.
+                ++threads_started;
+                const std::string tfile = argc > 3 ? read_cstr((uint32_t)a[3], 512) : std::string();
+                const std::string tarch = argc > 4 ? read_cstr((uint32_t)a[4], 512) : std::string();
+                const int32_t tslots = argc > 2 ? a[2] : 0, tcode = argc > 1 ? a[1] : 0, tdata = argc > 0 ? a[0] : 0;
+                threads.push_back({tarch, tfile, tslots, tcode, tdata, 0x2000 + threads_started, false});
+                out[0] = 0x2000 + threads_started;
+                symbols.push_back("LoadProgramThread " + tarch + ":" + tfile + " slots=" + std::to_string(tslots) + " code_bytes=" + std::to_string(tcode) + " data_bytes=" + std::to_string(tdata));
+                break;
+            }
+            case 0x8047: out[0] = 1; break;     // ThreadExists
+            case 0x8048: break;                 // EnqueueMessage
+            case 0x804C: out[0] = 0; break;     // InvokeThreadCallback
+            case 0x805C:                        // WaitTimingOrInput(duration_ms, input_enabled, scope): cooperative wait
+                outn = 0; yielded = true; halted = true; ++yields_seen;
+                break;
+            case 0x805F:                        // Yield: end the current cooperative pass
+                outn = 0; yielded = true; halted = true; ++yields_seen;
+                break;
+            case 0x8066: title_texts.push_back(s0); break;  // SetWindowTitle
+            case 0x80DA: {                      // ReplaceStringNamespace(table_id, count, source)
+                const int table = argc > 2 ? a[2] : 0;
+                const int count = argc > 1 ? a[1] : 0;
+                const uint32_t src = argc > 0 ? (uint32_t)a[0] : 0;
+                if (count <= 0) { namespaces.erase(table); out[0] = 1; }
+                else if (!src) out[0] = 0;
+                else {
+                    std::vector<std::string> vals; uint32_t cur = src;
+                    for (int i = 0; i < count && i < 64; ++i) {
+                        std::string s = read_cstr(cur, 512); vals.push_back(s); cur += (uint32_t)s.size() + 1;
+                    }
+                    namespaces[table] = vals;
+                    std::string j = "table=" + std::to_string(table) + " count=" + std::to_string(vals.size()) + ":";
+                    for (const auto& v : vals) j += "[" + v + "]";
+                    namespace_tables.push_back(j);
+                    out[0] = 1;
+                }
+                break;
+            }
+            case 0x80DC: {                      // InternStringNamespace(table_id, value)
+                const int table = argc > 1 ? a[1] : 0;
+                auto& v = namespaces[table];
+                int idx = -1;
+                for (size_t i = 0; i < v.size(); ++i) if (v[i] == s0) { idx = (int)i; break; }
+                if (idx < 0) { idx = (int)v.size(); v.push_back(s0); }
+                out[0] = idx;
+                break;
+            }
+            case 0x80A1: break;                 // PostQueuedEvent
+            case 0x80FD: out[0] = 0; break;     // QueryLauncherMode: normal game launch (0), launcher mode = 1
+            case 0x80E3: out[0] = 0; break;     // ShellOpen: never launched
+            case 0x8100: {                      // native string encoding (0=CP932, 1=UTF-8) -> valid
+                const int mode = argc > 0 ? a[0] : 0;
+                native_utf8_mode = mode;
+                if (mode >= 0 && mode <= 1) native_utf8 = (mode == 1);
+                out[0] = (mode >= 0 && mode <= 1) ? 1 : 0;
+                break;
+            }
+            case 0x8121: break;                 // ConvertStringCp932ToUtf8(dst, src): bytes kept as-is in this model
+            case 0x81D8: {                      // RegisterSentenceTable(pointer, length)
+                const int32_t length = argc > 0 ? a[0] : 0;
+                const uint32_t ptr = argc > 1 ? (uint32_t)a[1] : 0;
+                bool ok = false; std::string head;
+                if (length == 0 && ptr == 0) ok = true;
+                else if (length > 0 && length < (1 << 22)) {
+                    static const char* hx = "0123456789abcdef";
+                    const size_t take = std::min<int>(length, 24);
+                    for (size_t i = 0; i < take; ++i) { const uint8_t b = rd8(ptr + (uint32_t)i); head.push_back(hx[b >> 4]); head.push_back(hx[b & 15]); }
+                    ok = true;
+                }
+                char pb[40]; std::snprintf(pb, sizeof pb, "0x%08x", (unsigned)ptr);
+                sentence_tables.push_back("len=" + std::to_string(length) + " ptr=" + pb + " head=" + head + " -> " + (ok ? "1" : "0"));
+                out[0] = ok ? 1 : 0;
+                break;
+            }
+            case 0x81DA: out[0] = 0; break;     // LookupSentence(dst, group, key): miss -> script uses fallback text
+            case 0x903D: out[0] = 0; break;     // HitTestObjectAtPointer: miss
+            case 0x9050: out[0] = (int32_t)(0x3000 + handle_next++); break;  // CreateSpriteObject -> sprite id
+            case 0x9080: out[0] = (int32_t)(0x4000 + handle_next++); break;  // CreateWindowObject -> window handle
+            case 0x90B7: out[0] = 1; break;     // ApplyIconInputLayoutEx -> status
+            case 0x90B9: out[0] = 1; break;     // ReleaseIconInputProcessor
+            case 0x90BC: out[0] = 0; break;     // GetIconInputState: idle
+            case 0x90BF: out[0] = 0; break;     // PopIconInputEvent: none
+            case 0x91B8: out[0] = (int32_t)(0x5000 + handle_next++); break;  // CreateExtendedIconInputProcessor -> id
+            case 0x91BA: out[0] = 1; break;
+            case 0xA024: out[0] = 1; break;     // PlaySe -> channel/status
+            case 0xB006: out[0] = 1; break;     // QueryCursorVisible
+            case 0xB080: scrip_messages.push_back("ShowMessage: " + s0); break;
+            case 0xB08C: out[0] = 0; break;     // ShowPathDialog: cancelled
+            default: break;
+        }
+        if (outn > kMaxOut) outn = kMaxOut;
+        for (int i = 0; i < outn; ++i) {
+            int32_t v = out[i];
+            if (i == 0 && outputs == 1 && v == 0) {
+                // Default status for unmodelled bool/handle-returning selectors:
+                // specific overrides above already set explicit zeroes.
+                switch (skey) {
+                    case 0x8002: case 0x801A: case 0x8030: case 0x8033: case 0x8034: case 0x8035: case 0x804C: case 0x80DA: case 0x80E3: case 0x80FD:
+                    case 0x8100: case 0x81D8: case 0x81DA: case 0x903D: case 0x90BC: case 0x90BF: case 0xB08C:
+                        break;
+                    default: v = 1; break;
+                }
+            }
+            push(v);
+        }
+        return -1;
+    }
+
+    // ---- decode + execute ---------------------------------------------------
     bool step() {
         if (halted) return false;
         if (pc >= len) { halted = true; return false; }
@@ -1148,68 +1671,128 @@ struct BpVm {
         int kind = 0, sub = 0; int64_t imm = 0;
         const int size = bp_decode(code, len, pc, kind, sub, imm);
         if (size <= 0) { unsupported++; stopped_unsupported = true; halted = true; return false; }
-        const int op = code[pc];
+        const int op = code[at];
         const size_t next = pc + (size_t)size;
         ++executed;
-        if (trace_limit > 0) { char b[64]; std::snprintf(b, sizeof b, "%04x op=%02x ", (unsigned)at, (unsigned)op); trace += b; }
-        if (kind == 1) {
-            ++natives;
-            const uint32_t skey = ((uint32_t)op << 8) | (uint32_t)(sub & 0xFF);
-            selector_hits[skey]++;
-            int argc = 0, outputs = 0;
-            const bool known = bp_abi_lookup(op, sub, argc, outputs);
-            int32_t last_arg = 0;
-            if (known) {
-                ++selector_known;
-                for (int i = 0; i < argc; ++i) last_arg = pop();
-                for (int i = 0; i < outputs; ++i) {
-                    int32_t v = 1;
-                    switch (skey) {
-                        case 0x8004: v = (int32_t)(0x1000 + executed * 16); break;        // GetEngineTick
-                        case 0x8020: alloc_bump += (uint32_t)(last_arg > 0 ? (last_arg + 0xFFF) & ~0xFFF : 0x1000); v = (int32_t)(0x50000000u + alloc_bump); break;  // Alloc
-                        case 0x8001: v = 0x1234; break;                                   // Rand
-                        case 0x8002: v = (int32_t)((uint32_t)0x1234 % ((uint32_t)last_arg ? (uint32_t)last_arg : 1u)); break;  // RandMax
-                        case 0x8040: v = (int32_t)(0x90000000u + (uint32_t)executed); break; // LoadProgramModule (stub handle)
-                        default: v = (outputs == 1) ? 1 : 0; break;                       // bool success / opaque handle stubs
-                    }
-                    push(v);
-                }
-            } else {
-                push(0);  // unknown selector: opaque stub return
-            }
-            pc = next;
-            return true;
-        }
+        note_step(at, op, kind, sub);
+        if (trace_limit > 0) { char b[64]; std::snprintf(b, sizeof b, "%05x op=%02x ", (unsigned)at, (unsigned)op); trace += b; }
+        if (kind == 1) { const int64_t tgt = do_native(op, sub); if (tgt >= 0) { pc = (size_t)tgt; return true; } pc = next; return true; }
+        auto jump = [&](int64_t target) {
+            if (target < (int64_t)at) ++loops_detected;
+            pc = (size_t)target;
+        };
         if (kind == 2) {
-            // Only a small set of variable-length ops is implemented.
             switch (op) {
-                case 0x2C: push((int32_t)((uint32_t)pop() + (uint32_t)imm)); pc = next; return true;          // add_imm
-                case 0x2D: push((int32_t)((uint32_t)pop() * (uint32_t)imm)); pc = next; return true;          // mul_imm
-                case 0x2F: { int32_t a = pop(); push(imm ? a / (int32_t)imm : 0); pc = next; return true; }     // div_imm
-                case 0x12: base += (int32_t)imm; pc = next; return true;                                      // add_base_imm
-                case 0x03: {  // pushx
+                case 0x03: {  // pushx: compact batch / fixed-width literal
                     const int mode = (int8_t)code[at + 1];
                     if (mode >= 0) {
                         size_t q = at + 2;
-                        for (int i = 0; i <= mode; ++i) { int64_t v = 0; size_t k = bp_sleb(code, len, q, &v); q += k; push((int32_t)v); }
+                        for (int i = 0; i <= mode; ++i) { int64_t v = 0; q += bp_sleb(code, len, q, &v); push((int32_t)v); }
                     } else if (!(mode & 0x7C)) {
-                        const int width = mode & 3;
-                        push(width == 0 ? (int32_t)(int8_t)code[at + 2] : width == 1 ? bp_s16(code + at + 2) : bp_s32(code + at + 2));
-                    } else { push(0); }
+                        const int width = mode & 3;   // 0=8-bit, 1=16-bit, 2=32-bit, 3=64-bit
+                        if (width == 0) push((int32_t)(int8_t)code[at + 2]);
+                        else if (width == 1) push((int32_t)(int16_t)le16(code + at + 2));
+                        else push((int32_t)le32(code + at + 2));
+                    } else {
+                        push(0);
+                    }
                     pc = next; return true;
                 }
-                case 0x15: {  // jc(flag[, rel16])
+                case 0x0D: {   // store_typed_imm: [ptr] = typed imm
+                    const uint32_t ptr = (uint32_t)pop();
+                    wr_int(ptr, width_sel((int)(imm & 3)), (int32_t)(imm >> 2));
+                    pc = next; return true;
+                }
+                case 0x0E: {   // store_rel_typed_imm: frame[disp] = typed imm
+                    const uint32_t disp = (uint32_t)le16(code + at + 1);
+                    wr_int(frame_addr(disp), width_sel((int)(imm & 3)), (int32_t)(imm >> 2));
+                    pc = next; return true;
+                }
+                case 0x12: base += (int32_t)imm; pc = next; return true;   // adjust frame pointer
+                case 0x15: {   // jc(flag[, rel16])
                     const int flag = code[at + 1];
                     const int32_t cond = pop();
-                    if (jc_take(flag, cond)) { if (flag & 0x08) pc = next + (size_t)(int32_t)imm; else { int32_t t = pop(); pc = (size_t)t; } }
+                    if (jc_take(flag, cond)) {
+                        if (flag & 0x08) { jump((int64_t)at + imm); return true; }
+                        const int32_t t = pop();
+                        if (t > 0 && (size_t)t < len) { pc = (size_t)t; return true; }
+                        halted = true; return false;
+                    }
+                    pc = next; return true;
+                }
+                case 0x1A: {   // load frame dword + add immediate
+                    const uint32_t packed = (uint32_t)le16(code + at + 1);
+                    const int32_t v = rd_int(frame_addr(packed & 0x3fff), width_sel((int)((packed >> 14) & 3)));
+                    push((int32_t)((uint32_t)v + (uint32_t)(int32_t)imm));
+                    pc = next; return true;
+                }
+                case 0x1B: {   // load frame * imm + popped addend
+                    const uint32_t packed = (uint32_t)le16(code + at + 1);
+                    const int32_t addend = pop();
+                    const int32_t v = rd_int(frame_addr(packed & 0x3fff), width_sel((int)((packed >> 14) & 3)));
+                    push((int32_t)((uint32_t)addend + (uint32_t)(int32_t)imm * (uint32_t)v));
+                    pc = next; return true;
+                }
+                case 0x1F: {   // load through popped pointer + offset (packed width/offset)
+                    const uint32_t ptr = (uint32_t)pop() + ((uint32_t)imm >> 2);
+                    push(rd_int(ptr, width_sel((int)(imm & 3))));
+                    pc = next; return true;
+                }
+                case 0x2C: push((int32_t)((uint32_t)pop() + (uint32_t)(int32_t)imm)); pc = next; return true;
+                case 0x2D: push((int32_t)((uint32_t)pop() * (uint32_t)imm)); pc = next; return true;
+                case 0x2E: { const int32_t right = pop(); const int32_t left = pop(); push((int32_t)((uint32_t)left + (uint32_t)(int32_t)imm * (uint32_t)right)); pc = next; return true; }
+                case 0x2F: { const int32_t right = pop(); const int64_t f = imm; push(f == 0 ? -1 : (int32_t)((int64_t)right / f)); pc = next; return true; }
+                case 0x36: {   // cmp_imm: push predicate(popped, imm)
+                    const int mode = code[at + 1];
+                    const int32_t left = pop();
+                    push(bp_pred(mode & 15, left, (int32_t)imm) != 0 ? 1 : 0);
+                    pc = next; return true;
+                }
+                case 0x37: {   // cmp_imm_jc
+                    const int mode = code[at + 1];
+                    const int32_t left = pop();
+                    const int rel = (int16_t)le16(code + at + 2);
+                    const int pred = bp_pred(mode & 15, left, (int32_t)imm);
+                    if (branch_taken(mode, pred)) jump((int64_t)at + rel);
                     else pc = next;
                     return true;
                 }
-                case 0x36: { const int flag = code[at + 1]; const int32_t a = pop(); push(cmp_take(flag, a, (int32_t)imm) ? 1 : 0); pc = next; return true; }
-                case 0x37: { const int flag = code[at + 1]; const int32_t a = pop(); if (cmp_take(flag, a, (int32_t)imm)) pc = next + (size_t)(int32_t)bp_s16(code + at + 2); else pc = next; return true; }
-                case 0x3B: { const int flag = code[at + 1]; const int32_t b = pop(), a = pop(); pc = cmp_take(flag, a, b) ? next + (size_t)(int32_t)imm : next; return true; }
-                case 0x3C: { const int sh = (int)(int8_t)code[at + 1]; const int32_t a = pop(); push(sh >= 0 ? (int32_t)((uint32_t)a << (sh & 31)) : (int32_t)((uint32_t)a >> (((-sh) & 31)))); pc = next; return true; }
-                case 0x0D: case 0x0E: case 0x1A: case 0x1B: break;  // handled by the base switch below
+                case 0x3B: {   // jcmp(mode, rel16): compares two popped operands
+                    const int mode = code[at + 1];
+                    const int32_t right = pop();
+                    const int32_t left = pop();
+                    const int pred = bp_pred(mode & 15, left, right);
+                    if (branch_taken(mode, pred)) jump((int64_t)at + imm);
+                    else pc = next;
+                    return true;
+                }
+                case 0xE2: case 0xE3: {   // load_frame_batch: count+1 packed frame slots (same encoding both)
+                    const int count = code[at + 1] + 1;
+                    for (int i = 0; i < count; ++i) {
+                        const uint32_t packed = (uint32_t)le16(code + at + 2 + i * 2);
+                        push(rd_int(frame_addr(packed & 0x3fff), width_sel((int)((packed >> 14) & 3))));
+                    }
+                    pc = next; return true;
+                }
+                case 0xE4: case 0xE5: case 0xE6: case 0xE7: {
+                    const uint32_t packed = (uint32_t)le16(code + at + 1);
+                    const int f = (int32_t)imm;
+                    const int sel = width_sel((int)(f & 3));
+                    const int32_t factor = f >> 2;
+                    const int field = rd_int(frame_addr(packed & 0x3fff), width_sel((int)((packed >> 14) & 3)));
+                    int32_t addend = 0, destination = 0;
+                    if (op == 0xE5 || op == 0xE7) addend = pop();
+                    if (op == 0xE6 || op == 0xE7) destination = pop();
+                    const int32_t value = (op == 0xE5 || op == 0xE7)
+                        ? (int32_t)((uint32_t)addend + (uint32_t)factor * (uint32_t)field)
+                        : (int32_t)((uint32_t)field + (uint32_t)factor);
+                    if (op == 0xE6 || op == 0xE7) {
+                        wr_int((uint32_t)destination, sel, value);
+                    } else {
+                        push(rd_int((uint32_t)value, sel));
+                    }
+                    pc = next; return true;
+                }
                 default:
                     unsupported++; stopped_unsupported = true; halted = true; return false;
             }
@@ -1217,41 +1800,90 @@ struct BpVm {
         // ---- base opcodes ----
         switch (op) {
             case 0x00: push((int32_t)(int8_t)code[at + 1]); pc = next; return true;
-            case 0x01: case 0x04: case 0x05: case 0x06: case 0x13: {
-                const int32_t h = bp_s16(code + at + 1);
-                if (op == 0x01) push(h);
-                else if (op == 0x04) push(base - h);
-                else if (op == 0x05) push((int32_t)(at + (size_t)h));  // pstring: address inside code region
-                else if (op == 0x06) push((int32_t)(at + (size_t)h));  // poffset: target addr relative to insn start
-                else base -= h;                                         // add_base_word
+            case 0x01: push((int32_t)(int16_t)le16(code + at + 1)); pc = next; return true;
+            case 0x02: push((int32_t)le32(code + at + 1)); pc = next; return true;
+            case 0x04: push((int32_t)(kFrameTag | (uint32_t)(base - (int32_t)(int16_t)le16(code + at + 1)))); pc = next; return true;  // push_base_offset
+            case 0x13: jump((int64_t)at + (int64_t)bp_s16(code + at + 1)); return true;      // jump_relative(i16 from this opcode)
+            case 0x1C: {   // load frame value, shift by signed imm8
+                const uint32_t packed = (uint32_t)le16(code + at + 1);
+                const int sh = (int)(int8_t)code[at + 3];
+                const int32_t v = rd_int(frame_addr(packed & 0x3fff), width_sel((int)((packed >> 14) & 3)));
+                push(sh >= 0 ? (int32_t)((uint32_t)v << (sh & 31)) : (v >> ((-sh) & 31)));
                 pc = next; return true;
             }
-            case 0x02: push(bp_s32(code + at + 1)); pc = next; return true;
-            case 0x08: push(rd((uint32_t)(base - (int8_t)code[at + 1]))); pc = next; return true;
-            case 0x09: wr((uint32_t)(base - (int8_t)code[at + 1]), pop()); pc = next; return true;
-            case 0x0A: wr(0x40000000u + (uint8_t)code[at + 1], pop()); pc = next; return true;
-            case 0x0B: push(rd((uint32_t)(int32_t)(int8_t)code[at + 1])); pc = next; return true;
-            case 0x0C: {  // copystack(width, count): pop count values, then dst pointer
-                const int width = code[at + 1]; const int count = code[at + 2];
-                const uint32_t stride = 1u << (width < 2 ? width : 2);
+            case 0x1D: {   // popped operand * frame value
+                const uint32_t packed = (uint32_t)le16(code + at + 1);
+                const int32_t x = pop();
+                const int32_t v = rd_int(frame_addr(packed & 0x3fff), width_sel((int)((packed >> 14) & 3)));
+                push((int32_t)((uint32_t)x * (uint32_t)v));
+                pc = next; return true;
+            }
+            case 0x1E: {   // popped operand / frame value
+                const uint32_t packed = (uint32_t)le16(code + at + 1);
+                const int32_t x = pop();
+                const int32_t v = rd_int(frame_addr(packed & 0x3fff), width_sel((int)((packed >> 14) & 3)));
+                push(v ? x / v : 0);
+                pc = next; return true;
+            }
+            case 0x3C: {   // shift_imm(signed imm8)
+                const int sh = (int)(int8_t)code[at + 1];
+                const int32_t a = pop();
+                push(sh >= 0 ? (int32_t)((uint32_t)a << (sh & 31)) : (a >> ((-sh) & 31)));
+                pc = next; return true;
+            }
+            case 0x05: push((int32_t)code_ptr(at, (int16_t)le16(code + at + 1))); pc = next; return true;  // push_string (code pointer)
+            case 0x06: push((int32_t)(at + (size_t)(int16_t)le16(code + at + 1))); pc = next; return true; // push_offset (code offset)
+            case 0x08: { const int w = width_sel(code[at + 1]); const uint32_t ptr = (uint32_t)pop(); push(rd_int(ptr, w)); pc = next; return true; }
+            case 0x09: { const int w = width_sel(code[at + 1]); const int32_t v = pop(); const uint32_t ptr = (uint32_t)pop(); wr_int(ptr, w, v); push(v); pc = next; return true; }
+            case 0x0A: { const int w = width_sel(code[at + 1]); const uint32_t ptr = (uint32_t)pop(); const int32_t v = pop(); wr_int(ptr, w, v); pc = next; return true; }
+            case 0x0B: { const uint32_t ptr = (uint32_t)pop(); const int cnt = code[at + 1]; for (int i = 0; i < cnt; ++i) wr8(ptr + (uint32_t)i, code[at + 2 + i]); pc = next; return true; }
+            case 0x0C: {  // copystack(width, count): pop count values then dst; store ascending
+                const int w = width_sel(code[at + 1]); const int count = code[at + 2];
+                const uint32_t stride = 1u << (w >= 2 ? 2 : w);
                 std::vector<int32_t> vals; vals.reserve((size_t)count);
                 for (int i = 0; i < count; ++i) vals.push_back(pop());
                 const uint32_t dst = (uint32_t)pop();
-                for (int i = 0; i < count; ++i) wr(dst + stride * (uint32_t)i, vals[(size_t)count - 1 - (size_t)i]);
+                for (int i = 0; i < count; ++i) wr_int(dst + stride * (uint32_t)i, w, vals[(size_t)count - 1 - (size_t)i]);
                 pc = next; return true;
             }
-            case 0x0D: { const int32_t a = pop(); wr((uint32_t)a, (int32_t)(imm >> 2)); pc = next; return true; }
-            case 0x0E: wr((uint32_t)(base - (int32_t)le16(code + at + 1)), (int32_t)(imm >> 2)); pc = next; return true;
-            case 0x0F: wr(le16(code + at + 1), base); pc = next; return true;
+            case 0x0F: {  // store_base_typed(packed16): frame[disp] = pop (width from bits 14..15)
+                const uint32_t packed = (uint32_t)le16(code + at + 1);
+                const int32_t v = pop();
+                wr_int(frame_addr(packed & 0x3fff), width_sel((int)((packed >> 14) & 3)), v);
+                pc = next; return true;
+            }
             case 0x10: push(base); pc = next; return true;
             case 0x11: base = pop(); pc = next; return true;
-            case 0x14: { const int32_t t = pop(); pc = (size_t)t; return true; }
-            case 0x16: { const int32_t t = pop(); callstack.push_back(next); pc = (size_t)t; return true; }
-            case 0x17: if (callstack.empty()) { halted = true; return false; } pc = callstack.back(); callstack.pop_back(); return true;
-            case 0x18: push(rd((uint32_t)bp_s32(code + at + 1))); pc = next; return true;
-            case 0x19: push(rd(le16(code + at + 1))); pc = next; return true;
-            case 0x1A: push(rd(le16(code + at + 1)) + (int32_t)(imm >> 2)); pc = next; return true;
-            case 0x1B: if (callstack.empty()) { halted = true; return false; } push(rd((uint32_t)(base - (int32_t)(imm >> 2)))); pc = callstack.back(); callstack.pop_back(); return true;
+            case 0x14: {  // jmp
+                const uint32_t t = (uint32_t)pop();
+                if ((int32_t)t < (int64_t)at) ++loops_detected;
+                pc = (size_t)t; return true;
+            }
+            case 0x16: {  // call
+                const uint32_t t = (uint32_t)pop();
+                if (t >= len) { halted = true; return false; }
+                for (auto& m : modules) if (m.start && t == (uint32_t)m.start) {
+                    m.called = true;
+                    module_called.push_back(m.archive + ":" + m.file);
+                }
+                ++code_calls;
+                callstack.push_back(next);
+                pc = (size_t)t; return true;
+            }
+            case 0x17:
+                if (callstack.empty()) { halted = true; clean_ret = true; return false; }
+                ++code_rets;
+                pc = callstack.back(); callstack.pop_back(); return true;
+            case 0x18: {  // load_typed_ptr(packed32): raw address | width in top 2 bits
+                const uint32_t packed = (uint32_t)le32(code + at + 1);
+                push(rd_int(packed & 0x3fffffff, width_sel((int)(packed >> 30))));
+                pc = next; return true;
+            }
+            case 0x19: {  // load_base_typed(packed16)
+                const uint32_t packed = (uint32_t)le16(code + at + 1);
+                push(rd_int(frame_addr(packed & 0x3fff), width_sel((int)((packed >> 14) & 3))));
+                pc = next; return true;
+            }
             case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27:
             case 0x29: case 0x2A: case 0x2B: case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x38: case 0x39: {
                 const int32_t b = pop(), a = pop();
@@ -1276,15 +1908,69 @@ struct BpVm {
                 push(r); pc = next; return true;
             }
             case 0x28: push(~pop()); pc = next; return true;
-            case 0x3C: { const int sh = (int)(int8_t)code[at + 1]; const int32_t a = pop(); push(sh >= 0 ? (int32_t)((uint32_t)a << (sh & 31)) : (int32_t)((uint32_t)a >> (((-sh) & 31)))); pc = next; return true; }  // shift_imm
             case 0x3A: push(pop() == 0 ? 1 : 0); pc = next; return true;
-            case 0x48: case 0x49: { const double ang = (double)pop() / 65536.0; push((int32_t)((op == 0x48 ? std::sin(ang) : std::cos(ang)) * 65536.0)); pc = next; return true; }
-            case 0x60: { const int32_t size = pop(), src = pop(), dst = pop(); for (int32_t i = 0; i < size && i < 4096; ++i) if (rd((uint32_t)(src + i))) wr((uint32_t)(dst + i), rd((uint32_t)(src + i))); pc = next; return true; }  // memcpy (cell granularity)
-            case 0x61: { const int32_t size = pop(), ptr = pop(); for (auto it = mem.begin(); it != mem.end();) { if ((int64_t)it->first >= ptr && (int64_t)it->first < (int64_t)ptr + size) it = mem.erase(it); else ++it; } pc = next; return true; }  // memclr
-            case 0x62: { const int32_t value = pop(), size = pop(), ptr = pop(); for (int32_t i = 0; i < size && i < 4096; ++i) wr((uint32_t)(ptr + i), value); pc = next; return true; }  // memset
-            case 0x68: { const int32_t ptr = pop(); int32_t n = 0; if (ptr >= 0 && (size_t)ptr < len) while ((size_t)(ptr + n) < len && code[ptr + n]) ++n; push(n); pc = next; return true; }  // strlen (code-region strings)
-            case 0x63: { const int32_t size = pop(), right = pop(), left = pop(); bool eq = true; for (int32_t i = 0; i < size && i < 4096; ++i) if (rd((uint32_t)(left + i)) != rd((uint32_t)(right + i))) { eq = false; break; } push(eq ? 1 : 0); pc = next; return true; }  // memcmp
             case 0x40: { const int32_t f = pop(); const int32_t t = pop(); const int32_t cond = pop(); push(cond ? t : f); pc = next; return true; }
+            case 0x48: case 0x49: { const double ang = (double)pop() / 65536.0; push((int32_t)((op == 0x48 ? std::sin(ang) : std::cos(ang)) * 65536.0)); pc = next; return true; }
+            case 0x60: {  // memcpy(dst, src, size)
+                const int32_t size = pop(), src = pop(), dst = pop();
+                const int n = std::max(0, std::min(size, 1 << 20));
+                for (int i = 0; i < n; ++i) { const uint8_t byte = rd8((uint32_t)src + (uint32_t)i); wr8((uint32_t)dst + (uint32_t)i, byte); }
+                copies_bytes += n;
+                pc = next; return true;
+            }
+            case 0x61: {  // memclr(ptr, size)
+                const int32_t size = pop(), ptr = pop();
+                const int n = std::max(0, std::min(size, 1 << 20));
+                for (int i = 0; i < n; ++i) wr8((uint32_t)ptr + (uint32_t)i, 0);
+                pc = next; return true;
+            }
+            case 0x62: {  // memset(ptr, size, value)
+                const int32_t value = pop(), size = pop(), ptr = pop();
+                const int n = std::max(0, std::min(size, 1 << 20));
+                for (int i = 0; i < n; ++i) wr8((uint32_t)ptr + (uint32_t)i, (uint8_t)value);
+                pc = next; return true;
+            }
+            case 0x63: {  // memcmp(left, right, size)
+                const int32_t size = pop(), right = pop(), left = pop();
+                bool eq = true;
+                const int n = std::max(0, std::min(size, 1 << 20));
+                for (int i = 0; i < n; ++i) if (rd8((uint32_t)left + (uint32_t)i) != rd8((uint32_t)right + (uint32_t)i)) { eq = false; break; }
+                push(eq ? 1 : 0); pc = next; return true;
+            }
+            case 0x66: {  // strstr(haystack, needle) -> byte offset or -1
+                const uint32_t needle = (uint32_t)pop(), hay = (uint32_t)pop();
+                const std::string h = read_cstr(hay), nd = read_cstr(needle);
+                const size_t pos = h.find(nd);
+                push(pos == std::string::npos ? -1 : (int32_t)pos); pc = next; return true;
+            }
+            case 0x67: {  // strreplace(dst, haystack, needle, replacement) -> count
+                const uint32_t repl = (uint32_t)pop(), needle = (uint32_t)pop(), hay = (uint32_t)pop(), dst = (uint32_t)pop();
+                std::string h = read_cstr(hay);
+                const std::string nd = read_cstr(needle), rp = read_cstr(repl);
+                int count = 0;
+                if (!nd.empty()) {
+                    size_t pos = 0;
+                    while ((pos = h.find(nd, pos)) != std::string::npos) { h.replace(pos, nd.size(), rp); pos += rp.size(); ++count; if (count > 65536) break; }
+                }
+                write_cstr(dst, h); push(count); pc = next; return true;
+            }
+            case 0x68: { const uint32_t ptr = (uint32_t)pop(); push((int32_t)read_cstr(ptr, 1 << 20).size()); pc = next; return true; }
+            case 0x69: { const uint32_t right = (uint32_t)pop(), left = (uint32_t)pop(); push(read_cstr(left) == read_cstr(right) ? 1 : 0); pc = next; return true; }
+            case 0x6A: {  // strcpy(dst, src)
+                const uint32_t src = (uint32_t)pop(), dst = (uint32_t)pop();
+                write_cstr(dst, read_cstr(src)); pc = next; return true;
+            }
+            case 0x6B: {  // concat(dst, left, right)
+                const uint32_t right = (uint32_t)pop(), left = (uint32_t)pop(), dst = (uint32_t)pop();
+                write_cstr(dst, read_cstr(left) + read_cstr(right)); pc = next; return true;
+            }
+            case 0x6F: {  // sprintf(dst, fmt, args...)
+                const uint32_t fmt = (uint32_t)pop(), dst = (uint32_t)pop();
+                write_cstr(dst, render_sprintf(read_cstr(fmt))); pc = next; return true;
+            }
+            case 0x70: { const int32_t size = pop(); push((int32_t)heap_alloc(size)); pc = next; return true; }
+            case 0x71: { (void)pop(); push(1); pc = next; return true; }
+            case 0x79: { const uint32_t ptr = (uint32_t)pop(); scrip_messages.push_back("message: " + read_cstr(ptr)); pc = next; return true; }
             default:
                 unsupported++; stopped_unsupported = true; halted = true; return false;
         }
@@ -1356,6 +2042,7 @@ struct BgiEngine::Impl {
     enum class Mode { Title, Story } mode = Mode::Title;
 
     std::string lang = "sc";
+    bool external_font_active = false;  // round 7: config/env font overrides the OTF default face
     std::map<std::string, BsiPack> packs;
     bool libs_preloaded = false;
 
@@ -1799,7 +2486,7 @@ struct BgiEngine::Impl {
         if (glyph) {
             // Footer / adapter transparency line (not part of the original UI).
             SoftTextStyle st; st.size = 18; st.r = 235; st.g = 235; st.b = 240; st.shadow = true;
-            const std::string foot = "BGI/Ethornell 标题菜单（真实按钮/语言 Logo；title._bp 仅选择器追踪，菜单由适配器驱动）  语言=" + lang +
+            const std::string foot = "BGI/Ethornell 标题菜单（真实按钮/语言 Logo；title._bp 初始化由 BP VM 执行，可见菜单仍由适配器合成）  语言=" + lang +
                                      "（" + lang_file(lang) + "._bsi）  章节=" + std::to_string(chapter_order().size()) +
                                      "  字体=" + (q->stats_.font_face.empty() ? std::string("-") : q->stats_.font_face) +
                                      "  存档=" + (save_dir.empty() ? std::string("内存") : std::string("磁盘槽0-2"));
@@ -2375,8 +3062,8 @@ struct BgiEngine::Impl {
         if (!valid) return false;
         const std::string old = lang;
         lang = l; q->stats_.language = l; ensure_pack(l);
-#ifdef _WIN32
-        if (q->glyph_is_default_ && q->stats_.otf_fonts_loaded > 0) {
+#ifdef VGEMU_BGI_WIN32
+        if (q->glyph_is_default_ && !external_font_active && q->stats_.otf_fonts_loaded > 0 && q->stats_.cfg_font_source == "none") {
             q->glyph_ = make_bgi_gdi_glyph_raster(otf_face_for_language(), &q->stats_.font_face);
             log("glyph raster face=" + q->stats_.font_face + " lang=" + l);
         }
@@ -2571,7 +3258,7 @@ bool BgiEngine::load_archives(std::string* err) {
         if (!file_size_utf8(ar->path, ar->size) || ar->size < 16) continue;
         ar->fp = open_file_utf8(ar->path, "rb"); if (!ar->fp) continue;
         std::vector<uint8_t> first(16);
-#ifdef _WIN32
+#ifdef VGEMU_BGI_WIN32
         if (_fseeki64(ar->fp, 0, SEEK_SET) != 0 || std::fread(first.data(), 1, first.size(), ar->fp) != first.size()) continue;
 #else
         if (fseeko(ar->fp, 0, SEEK_SET) != 0 || std::fread(first.data(), 1, first.size(), ar->fp) != first.size()) continue;
@@ -2580,7 +3267,7 @@ bool BgiEngine::load_archives(std::string* err) {
         uint32_t count = le32(first.data() + 12);
         if (count > 0xfffff || 16ull + (uint64_t)count * 0x80 > ar->size) { log_line("reject invalid ARC20 directory: " + name); continue; }
         std::vector<uint8_t> index(16 + (size_t)count * 0x80);
-#ifdef _WIN32
+#ifdef VGEMU_BGI_WIN32
         if (_fseeki64(ar->fp, 0, SEEK_SET) != 0 || std::fread(index.data(), 1, index.size(), ar->fp) != index.size()) continue;
 #else
         if (fseeko(ar->fp, 0, SEEK_SET) != 0 || std::fread(index.data(), 1, index.size(), ar->fp) != index.size()) continue;
@@ -2621,11 +3308,24 @@ void BgiEngine::discover_resources() {
 bool BgiEngine::start(const GameSource& src, std::string* err) {
     src_ = src; overlay_.reset(new OverlaySource()); archives_.clear(); resources_.clear();
     err_.clear(); log_.clear(); status_.clear(); message_.clear(); speaker_.clear(); stats_ = BgiStats{};
+    g_bgi_decode_override_count = 0; g_bgi_decode_fallback_count = 0; g_bgi_stats_for_decode = &stats_;
     frame_no_ = 0; pointer_x_ = pointer_y_ = 0; confirm_down_ = false; exited_ = false; message_log_.clear();
     waiting_click_ = false;
     { const bool keep_external = glyph_ && !glyph_is_default_; glyph_is_default_ = false; if (!keep_external) glyph_ = SoftGlyphRaster(); }
     impl_.reset(new Impl()); impl_->q = this;
     auto fail = [&](const std::string& s) { err_ = s; if (err) *err = s; log_line("start FAIL: " + s); return false; };
+    // Round 7: external per-game config (vgemu_config.json > VGEMU_TEXT_ENCODING /
+    // VGEMU_FONT_FILE env > built-in detector). Invalid JSON/font stops start
+    // with a diagnostic, matching the shared game_config contract.
+    if (!vgemu::load_vgemu_config(src.root, g_bgi_cfg)) return fail("vgemu_config: " + g_bgi_cfg.error);
+    stats_.cfg_present = g_bgi_cfg.present;
+    stats_.cfg_encoding = g_bgi_cfg.text.encoding_name;
+    stats_.cfg_encoding_source = g_bgi_cfg.text.encoding_source;
+    stats_.cfg_font_source = g_bgi_cfg.text.font_source;
+    stats_.cfg_font_path = g_bgi_cfg.text.font_path;
+    for (const auto& n : g_bgi_cfg.notes) log_line("[vgemu_config] " + n);
+    log_line("[vgemu_config] present=" + std::string(g_bgi_cfg.present ? "1" : "0") + " encoding=[" + g_bgi_cfg.text.encoding_name + "] source=" +
+             g_bgi_cfg.text.encoding_source + " font_source=" + g_bgi_cfg.text.font_source + " font=[" + g_bgi_cfg.text.font_path + "]");
     std::vector<DirEntry> top;
     std::string e;
     if (!load_archives(&e)) return fail(e);
@@ -2664,7 +3364,7 @@ bool BgiEngine::start(const GameSource& src, std::string* err) {
     stats_.game_title = "リップ・トリップ～編集長はわたしの解熱剤～";
     stats_.width = 1920; stats_.height = 1080;
     surface_.reset(stats_.width, stats_.height);
-#ifdef _WIN32
+#ifdef VGEMU_BGI_WIN32
     // Consume the CJK OpenType fonts shipped in system.arc (NotoSansMonoCJK*):
     // register them as private process fonts and use them for the default
     // glyph raster (falls back to Microsoft YaHei when unavailable, e.g. a
@@ -2685,12 +3385,56 @@ bool BgiEngine::start(const GameSource& src, std::string* err) {
             } else log_line(std::string("OTF font unavailable: ") + o.res);
         }
     }
+    if (g_bgi_cfg.text.has_font_file && !glyph_) {
+        std::string fpath, ferr;
+        if (vgemu::game_config_resolve_font(g_bgi_cfg, src.root, fpath, &ferr)) {
+            stats_.cfg_font_path = fpath;
+            std::string face;
+            if (bgi_register_font_file_win(fpath, face)) {
+                glyph_ = make_bgi_gdi_glyph_raster(face, &stats_.font_face);
+                glyph_is_default_ = true; impl_->external_font_active = true; stats_.cfg_font_applied = true;
+                log_line("[vgemu_config] font applied: " + fpath + " face=[" + face + "]");
+            } else {
+                log_line("[vgemu_config] font ignored: cannot read sfnt name table: " + fpath);
+            }
+        } else {
+            log_line("[vgemu_config] font ignored: " + ferr);
+        }
+    } else if (g_bgi_cfg.text.has_font_file) {
+        log_line("[vgemu_config] font configured (" + g_bgi_cfg.text.font_path + ") but external set_glyph_raster takes priority");
+    }
     if (!glyph_) {
         const char* face = stats_.otf_fonts_loaded > 0 ? "Noto Sans Mono CJK SC" : "Microsoft YaHei";
         glyph_ = make_bgi_gdi_glyph_raster(face, &stats_.font_face);
         glyph_is_default_ = true;
         log_line(std::string("glyph raster: default GDI face requested=") + face + " resolved=" + stats_.font_face);
-    } else {
+    } else if (!stats_.cfg_font_applied) {
+        log_line("glyph raster: external raster supplied by platform");
+    }
+#else
+    // Non-Windows (e.g. iOS): no built-in raster backend is compiled. The
+    // OTF faces inside system.arc are only reported; glyph drawing requires
+    // the platform to inject a raster via set_glyph_raster() (SoftGlyphRaster).
+    {
+        struct OtfRes { const char* res; const char* face; };
+        const OtfRes otfs[] = {
+            {"NotoSansMonoCJKsc-Regular.otf", "Noto Sans Mono CJK SC"},
+            {"NotoSansMonoCJKtc-Regular.otf", "Noto Sans Mono CJK TC"},
+            {"NotoSansMonoCJKkr-Regular.otf", "Noto Sans Mono CJK KR"},
+        };
+        for (const auto& o : otfs) {
+            std::vector<uint8_t> raw;
+            if (read_resource(o.res, raw) && raw.size() > 64)
+                log_line(std::string("OTF font resource present (platform raster required): ") + o.res + " (" + std::to_string(raw.size()) + " bytes) face=" + o.face);
+            else log_line(std::string("OTF font unavailable: ") + o.res);
+        }
+    }
+    if (g_bgi_cfg.text.has_font_file) {
+        log_line("[vgemu_config] font configured (" + g_bgi_cfg.text.font_path + ") but this build has no built-in raster backend; supply set_glyph_raster()");
+    }
+    if (!glyph_) {
+        log_line("glyph raster: no built-in backend on this platform; relying on platform set_glyph_raster (external raster). Text drawing is disabled until a raster is supplied.");
+    } else if (!stats_.cfg_font_applied) {
         log_line("glyph raster: external raster supplied by platform");
     }
 #endif
@@ -2704,10 +3448,13 @@ bool BgiEngine::start(const GameSource& src, std::string* err) {
     impl_->play_bgm("ov_bgm110");
     impl_->compose_title();
     stats_.save_slots_found = impl_->count_disk_slots();
+    stats_.cfg_decode_override = g_bgi_decode_override_count;
+    stats_.cfg_decode_fallback = g_bgi_decode_fallback_count;
+    stats_.external_raster = glyph_ && !glyph_is_default_;
     log_line("chapters registered by main: " + std::to_string(stats_.chapters_total) + " (" + chapter_list_text() + ")");
     log_line("start ok: BGI/Ethornell ARC20 archives=" + std::to_string(stats_.archives) + " entries=" + std::to_string(stats_.entries) +
              " scripts=" + std::to_string(stats_.scripts) + " size=1920x1080 overlay=archive<loose<patch");
-    log_line("title adapter: real SGTitle* button sheets + localized SGTitle990100_* logo; title._bp not executed (adapter menu)");
+    log_line("title adapter: real SGTitle* button sheets + localized SGTitle990100_* logo; title._bp bootstrap executes in the BP VM (bp_inspect) through its modules to the cooperative idle loop; the visible menu remains adapter-composited");
     log_line("overlay audit follows through overlay_audit_text()");
     return true;
 }
@@ -2839,9 +3586,56 @@ BgiBpResult BgiEngine::bp_inspect(const std::string& script, int budget, bool ex
       stats_.bp_decoded_ops += count;
     }
     if (execute) {
-        BpVm vm; vm.code = code; vm.len = n; vm.trace_limit = 48; vm.run(budget);
+        BpVm vm; vm.code_buf.assign(code, code + n); vm.code = vm.code_buf.data(); vm.len = vm.code_buf.size(); vm.trace_limit = 48;
+        // Round 7: host callbacks let the BP VM read real game resources
+        // (read-only) for FileExists / FileSize / ReadFileBytes.
+        vm.read_res = [this](const std::string& p, std::vector<uint8_t>& out) { return read_resource(p, out); };
+        vm.stat_res = [this](const std::string& p, uint64_t& sz) -> bool {
+            if (src_.file_size && src_.file_size(p, sz)) return true;
+            std::vector<uint8_t> raw;
+            if (!read_resource(p, raw) || raw.empty()) return false;
+            if (raw.size() >= 16 && std::memcmp(raw.data(), "DSC FORMAT 1.00\0", 16) == 0) {
+                std::vector<uint8_t> dec;
+                std::string de;
+                if (dsc_decompress(raw.data(), raw.size(), dec, &de)) { sz = dec.size(); return true; }
+            }
+            sz = raw.size();
+            return true;
+        };
+        // BGI 1.678 boot prelude: ipl._bp registers the built-in mediation
+        // programs before the game program runs (FF F0 slots): 0x40 =
+        // sysprg.arc:loadbmpdx._bp, 0x41 = sysprg.arc:loadsysbmp._bp.
+        {
+            const size_t m40 = vm.append_bp_module("sysprg.arc", "loadbmpdx._bp");
+            const size_t m41 = vm.append_bp_module("sysprg.arc", "loadsysbmp._bp");
+            if (m40) vm.mediation[0x40] = m40;
+            if (m41) vm.mediation[0x41] = m41;
+        }
+        vm.run(budget);
         r.executed = vm.executed; r.unsupported = vm.unsupported; r.stopped_on_budget = vm.stopped_budget;
         r.stopped_on_unsupported = vm.stopped_unsupported; r.trace = vm.trace;
+        r.tail = vm.recent_text();
+        r.halted_clean = vm.clean_ret; r.yielded = vm.yielded;
+        r.loops_detected = vm.loops_detected; r.threads_started = vm.threads_started;
+        r.code_calls = vm.code_calls; r.code_rets = vm.code_rets; r.yields_seen = vm.yields_seen;
+        r.modules_loaded = (int)vm.modules.size(); r.modules_called = (int)vm.module_called.size();
+        r.sentences_registered = (int)vm.sentence_tables.size();
+        r.namespaces_registered = (int)vm.namespace_tables.size();
+        r.messages_seen = (int)vm.scrip_messages.size();
+        r.native_utf8_mode = vm.native_utf8_mode;
+        {
+            std::string obs;
+            for (const auto& m : vm.modules) obs += "module " + m.archive + ":" + m.file + " code_start=" + std::to_string((unsigned)m.start) + " bytes=" + std::to_string((unsigned)(m.end - m.start)) + (m.called ? " called=1" : " called=0") + "\n";
+            for (const auto& t : vm.threads) obs += "thread id=0x" + std::to_string((unsigned)t.id) + " " + t.archive + ":" + t.file + " started=" + (t.started ? "1" : "0") + "\n";
+            for (const auto& m : vm.mediation_loaded) obs += "mediation " + m + "\n";
+            for (const auto& c : vm.module_calls) obs += "script_call " + c + "\n";
+            for (const auto& s : vm.symbols) obs += s + "\n";
+            for (const auto& s : vm.sentence_tables) obs += "sentence_table " + s + "\n";
+            for (const auto& s : vm.namespace_tables) obs += "namespace " + s + "\n";
+            for (const auto& s : vm.title_texts) obs += "title " + s + "\n";
+            for (const auto& s : vm.scrip_messages) obs += "msg " + s + "\n";
+            r.observations = obs;
+        }
         r.natives = vm.natives; r.selector_known = vm.selector_known;
         std::vector<std::pair<uint32_t, int>> hits(vm.selector_hits.begin(), vm.selector_hits.end());
         std::sort(hits.begin(), hits.end(), [](const std::pair<uint32_t, int>& a, const std::pair<uint32_t, int>& b) {
@@ -2851,7 +3645,9 @@ BgiBpResult BgiEngine::bp_inspect(const std::string& script, int budget, bool ex
         for (const auto& h : hits) {
             char buf[64]; int ac = 0, oc = 0;
             const bool kn = bp_abi_lookup((int)(h.first >> 8), (int)(h.first & 0xFF), ac, oc);
-            std::snprintf(buf, sizeof buf, "%02x:%02x x%d%s ", (unsigned)(h.first >> 8), (unsigned)(h.first & 0xFF), h.second, kn ? "" : "?");
+            const bool handled = kn || (h.first >> 8) == 0xFF ||
+                                 h.first == 0x8100 || h.first == 0x8121 || h.first == 0x81D8 || h.first == 0x81DA || h.first == 0x8127;
+            std::snprintf(buf, sizeof buf, "%02x:%02x x%d%s ", (unsigned)(h.first >> 8), (unsigned)(h.first & 0xFF), h.second, handled ? "" : "?");
             r.selector_hits += buf;
         }
         stats_.bp_executed += vm.executed;
@@ -2877,9 +3673,9 @@ int BgiEngine::bp_self_test(std::string* report, int* checks_out) {
     // 3. typed immediate store + typed pointer load
     { BpAsm a; a.push_dword(0x1234); a.op(0x0D); a.sleb((42 << 2) | 2); a.op(0x18).d(0x1234); a.op(0x17);
       BpVm vm; run(a, vm); check("bp: store_typed_imm/load_typed_ptr (42)", vm.halted && vm.st.size() == 1 && vm.st[0] == 42); }
-    // 4. frame: add_base_imm + move/load relative to base
-    { BpAsm a; a.add_base_imm(16); a.push_dword(777); a.op(0x09).b(4); a.op(0x08).b(4); a.op(0x17);
-      BpVm vm; run(a, vm); check("bp: frame move(4)/load(4) = 777", vm.halted && vm.st.size() == 1 && vm.st[0] == 777); }
+    // 4. frame: add_base_imm + typed store/load relative to the frame pointer
+    { BpAsm a; a.add_base_imm(8); a.push_dword(777); a.op(0x0F).w(0x8004); a.op(0x19).w(0x8004); a.op(0x17);
+      BpVm vm; run(a, vm); check("bp: frame store_base_typed/load_base_typed = 777", vm.halted && vm.st.size() == 1 && vm.st[0] == 777); }
     // 5. push_offset + call + ret
     { BpAsm a; const size_t p0 = a.here(); a.op(0x06).w(0); a.op(0x16); a.op(0x17);
       const size_t fn = a.here(); a.push_dword(123); a.op(0x17);
@@ -2891,14 +3687,14 @@ int BgiEngine::bp_self_test(std::string* report, int* checks_out) {
       // skipped block must be inserted before target: rebuild
       BpAsm b; b.push_dword(1); const size_t jat = b.here(); b.op(0x15).b(0x0A).w(0);
       b.push_dword(666); const size_t bt = b.here(); b.push_dword(5); b.op(0x17);
-      const int rel = (int)bt - (int)(jat + 4); b.c[jat + 2] = (uint8_t)(rel & 0xff); b.c[jat + 3] = (uint8_t)((rel >> 8) & 0xff);
-      BpVm vm; run(b, vm); check("bp: jc(0x2) taken skips 666, stack=[5]", vm.halted && vm.st.size() == 1 && vm.st[0] == 5);
+      const int rel = (int)bt - (int)jat; b.c[jat + 2] = (uint8_t)(rel & 0xff); b.c[jat + 3] = (uint8_t)((rel >> 8) & 0xff);
+      BpVm vm; run(b, vm); check("bp: jc(kind=2, cond>0) taken skips 666, stack=[5]", vm.halted && vm.st.size() == 1 && vm.st[0] == 5);
       (void)at; (void)target; }
     // 6b. jc not taken falls through
     { BpAsm b; b.push_dword(0); const size_t jat = b.here(); b.op(0x15).b(0x0A).w(0);
       b.push_dword(8); b.op(0x17); const size_t bt = b.here(); b.push_dword(999); b.op(0x17);
-      const int rel = (int)bt - (int)(jat + 4); b.c[jat + 2] = (uint8_t)(rel & 0xff); b.c[jat + 3] = (uint8_t)((rel >> 8) & 0xff);
-      BpVm vm; run(b, vm); check("bp: jc(0x2) not taken executes 8", vm.halted && vm.st.size() == 1 && vm.st[0] == 8); }
+      const int rel = (int)bt - (int)jat; b.c[jat + 2] = (uint8_t)(rel & 0xff); b.c[jat + 3] = (uint8_t)((rel >> 8) & 0xff);
+      BpVm vm; run(b, vm); check("bp: jc(kind=2, cond=0) not taken executes 8", vm.halted && vm.st.size() == 1 && vm.st[0] == 8); }
     // 7. pushx multi-immediate (mode 1 -> two SLEB values)
     { BpAsm a; a.op(0x03).b(0x01).b(5).b(7).op(0x17); BpVm vm; run(a, vm);
       check("bp: pushx(mode=1) pushes 5,7", vm.halted && vm.st.size() == 2 && vm.st[0] == 5 && vm.st[1] == 7); }
@@ -2916,26 +3712,58 @@ int BgiEngine::bp_self_test(std::string* report, int* checks_out) {
     { BpAsm a; a.push_dword(0).push_dword(11).push_dword(22).op(0x40).op(0x17);
       BpVm vm; run(a, vm); check("bp: ternary cond=0 picks 22", vm.halted && vm.st.size() == 1 && vm.st[0] == 22); }
     // 11. opcode outside the core subset stops cleanly
-    { BpAsm a; a.push_dword(1).op(0x70).push_dword(2).op(0x17); BpVm vm; run(a, vm);
-      check("bp: unsupported op 0x70 (malloc builtin) stops VM cleanly", vm.stopped_unsupported && vm.unsupported == 1 && vm.executed == 2); }
+    { BpAsm a; a.push_dword(1).op(0x42).push_dword(2).op(0x17); BpVm vm; run(a, vm);
+      check("bp: unsupported op 0x42 (muldiv) stops VM cleanly", vm.stopped_unsupported && vm.unsupported == 1 && vm.executed == 2); }
     // 12. sleep: stack comparisons / bitwise
     { BpAsm a; a.push_dword(6).push_dword(3).op(0x29); a.push_dword(0x0f).push_dword(0x33).op(0x25).op(0x26).op(0x17);
       BpVm vm; run(a, vm); check("bp: shl/and/or (6<<3) | (15&0x33) = 51", vm.halted && vm.st.size() == 1 && vm.st[0] == 51); }
-    // 13. jcmp(0x82 = signed >) jumps when left > right
-    { BpAsm a; a.push_dword(9).push_dword(4); const size_t at = a.here(); a.op(0x3B).b(0x82).w(0);
+    // 13. jcmp(mode 0x85 = predicate 5 gt + bit 0x80 jump-when-true) jumps when left > right
+    { BpAsm a; a.push_dword(9).push_dword(4); const size_t at = a.here(); a.op(0x3B).b(0x85).w(0);
       a.push_dword(100); const size_t t = a.here(); a.push_dword(7); a.op(0x17);
-      const int rel = (int)t - (int)(at + 4); a.c[at + 2] = (uint8_t)(rel & 0xff); a.c[at + 3] = (uint8_t)((rel >> 8) & 0xff);
-      BpVm vm; run(a, vm); check("bp: jcmp(0x82) 9>4 jumps over 100, stack=[7]", vm.halted && vm.st.size() == 1 && vm.st[0] == 7); }
+      const int rel = (int)t - (int)at; a.c[at + 2] = (uint8_t)(rel & 0xff); a.c[at + 3] = (uint8_t)((rel >> 8) & 0xff);
+      BpVm vm; run(a, vm); check("bp: jcmp(0x85) 9>4 jumps over 100, stack=[7]", vm.halted && vm.st.size() == 1 && vm.st[0] == 7); }
+    // 13b. jcmp without bit 0x80 jumps when the predicate is FALSE (inverted)
+    { BpAsm a; a.push_dword(9).push_dword(4); const size_t at = a.here(); a.op(0x3B).b(0x02).w(0);
+      a.push_dword(100); const size_t t = a.here(); a.push_dword(7); a.op(0x17);
+      const int rel = (int)t - (int)at; a.c[at + 2] = (uint8_t)(rel & 0xff); a.c[at + 3] = (uint8_t)((rel >> 8) & 0xff);
+      BpVm vm; run(a, vm); check("bp: jcmp(0x02) inverted (9<4 false) jumps over 100, stack=[7]", vm.halted && vm.st.size() == 1 && vm.st[0] == 7); }
     // 14. memclr pops size+ptr and clears frame cells in range
     { BpAsm a; a.push_dword(0x2000); a.op(0x0D); a.sleb((55 << 2) | 2);  // mem[0x2000] = 55
       a.push_dword(0x2000).push_dword(4).op(0x61);                     // memclr(ptr, size)
       a.op(0x18).d(0x2000); a.op(0x17);                                // load mem[0x2000] -> 0
       BpVm vm; run(a, vm); check("bp: memclr zeroes mem[0x2000]", vm.halted && vm.st.size() == 1 && vm.st[0] == 0); }
-    // 15. cmp_imm_jc(flag=0x81 signed ==, rel) taken on equal
-    { BpAsm a; a.push_dword(5); const size_t at = a.here(); a.op(0x37).b(0x81).w(0).b(5);
+    // 15. cmp_imm_jc(mode 0x80 = eq + jump-when-true, rel, imm 5) taken on equal
+    { BpAsm a; a.push_dword(5); const size_t at = a.here(); a.op(0x37).b(0x80).w(0).b(5);
       a.push_dword(200); const size_t t = a.here(); a.push_dword(6); a.op(0x17);
-      const int rel = (int)t - (int)(at + 5); a.c[at + 2] = (uint8_t)(rel & 0xff); a.c[at + 3] = (uint8_t)((rel >> 8) & 0xff);
+      const int rel = (int)t - (int)at; a.c[at + 2] = (uint8_t)(rel & 0xff); a.c[at + 3] = (uint8_t)((rel >> 8) & 0xff);
       BpVm vm; run(a, vm); check("bp: cmp_imm_jc(==5) from 5 skips 200, stack=[6]", vm.halted && vm.st.size() == 1 && vm.st[0] == 6); }
+    // 16. jump_relative (0x13): target = opcode address + i16
+    { BpAsm a; const size_t at = a.here(); a.op(0x13).w(0); a.push_dword(99); const size_t t = a.here(); a.push_dword(8); a.op(0x17);
+      const int rel = (int)t - (int)at; a.c[at + 1] = (uint8_t)(rel & 0xff); a.c[at + 2] = (uint8_t)((rel >> 8) & 0xff);
+      BpVm vm; run(a, vm); check("bp: jump_relative skips 99, stack=[8]", vm.halted && vm.st.size() == 1 && vm.st[0] == 8); }
+    // 17. shift_base_typed (0x1C) arithmetic right shift of a frame dword
+    { BpAsm a; a.add_base_imm(8); a.push_dword(0x100); a.op(0x0F).w(0x8004); a.op(0x1C).w(0x8004).b(0xFC); a.op(0x17);
+      BpVm vm; run(a, vm); check("bp: shift_base_typed 0x100 >> 4 = 0x10", vm.halted && vm.st.size() == 1 && vm.st[0] == 0x10); }
+    // 18. mad_imm (0x2E): left + imm * right
+    { BpAsm a; a.push_dword(100).push_dword(7).op(0x2E).sleb(4).op(0x17);
+      BpVm vm; run(a, vm); check("bp: mad_imm 100 + 4*7 = 128", vm.halted && vm.st.size() == 1 && vm.st[0] == 128); }
+    // 19. div_imm by zero returns the -1 sentinel
+    { BpAsm a; a.push_dword(60).op(0x2F).sleb(0).op(0x17);
+      BpVm vm; run(a, vm); check("bp: div_imm by zero -> -1 sentinel", vm.halted && vm.st.size() == 1 && vm.st[0] == -1); }
+    // 20. load_frame_batch (0xE3) and store/load through frame pointers (0xE4/0xE6)
+    { BpAsm a; a.add_base_imm(16); a.push_dword(11).op(0x0F).w(0x8004); a.push_dword(22).op(0x0F).w(0x8008);
+      a.op(0xE3).b(1).w(0x8008).w(0x8004).op(0x17);
+      BpVm vm; run(a, vm); check("bp: load_frame_batch pushes [22,11]", vm.halted && vm.st.size() == 2 && vm.st[0] == 22 && vm.st[1] == 11); }
+    { BpAsm a; a.add_base_imm(8); a.push_dword(0x3000).op(0x0F).w(0x8004);
+      a.push_dword(0x3004).op(0x0D).sleb((0x5678 << 2) | 2);
+      a.op(0xE4).w(0x8004).b(0x12).op(0x17);   // field + (sel 2, factor 4) -> read dword at 0x3004
+      BpVm vm; run(a, vm); check("bp: load_frame_indirect (0xE4) reads 0x5678", vm.halted && vm.st.size() == 1 && vm.st[0] == 0x5678); }
+    { BpAsm a; a.add_base_imm(8); a.push_dword(5).op(0x0F).w(0x8004);
+      a.push_dword(0x4000).op(0xE6).w(0x8004).b(0x0E); a.op(0x18).d(0x4000).op(0x17);  // field + 3
+      BpVm vm; run(a, vm); check("bp: store_frame_add (0xE6) writes 8", vm.halted && vm.st.size() == 1 && vm.st[0] == 8); }
+    // 21. sys2 81:00 contract (1 pop / 1 output) is recognised for the 1.678 generation
+    { BpAsm a; a.push_dword(1).op(0x81).b(0x00).op(0x17);
+      BpVm vm; run(a, vm); check("bp: 81:00 (native string encoding) returns 1", vm.halted && vm.st.size() == 1 && vm.st[0] == 1 && vm.selector_known == vm.natives); }
     if (report) *report = rep;
     if (checks_out) *checks_out = checks;
     return failed;

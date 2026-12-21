@@ -1078,7 +1078,22 @@ const std::string& Vm::hraw(int i) {
     if (i < 0 || i >= (int)hargs.size()) return empty;
     return str(hargs[i].raw);
 }
-std::string Vm::hutf8(int i) { return sys4_to_utf8(hraw(i), encoding); }
+std::string Vm::decode_native(const std::string& raw) {
+    if (raw.empty()) return raw;
+    if (game_cfg.text.has_encoding) {
+        std::string out, derr;
+        vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
+        if (vgemu::game_config_decode_text(game_cfg, (const uint8_t*)raw.data(), raw.size(), out, &used, &derr)) return out;
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            std::fprintf(stderr, "[vgemu_config] strict decode failed (%s); keeping native bytes\n", derr.c_str());
+        }
+        return raw;
+    }
+    return sys4_to_utf8(raw, encoding);
+}
+std::string Vm::hutf8(int i) { return decode_native(hraw(i)); }
 void Vm::ret_string(const std::string& utf8) {
     hret_type = T_STRING;
     hret_str = sys4_from_utf8(utf8, encoding);
@@ -2310,10 +2325,13 @@ void Vm::execute_op(uint16_t opcode) {
             break;
         }
         case OP_SH_S_ASSIGN_CALLSYS19: {
+            // system.GetFuncStackName(index) shorthand: stack [string_lvalue, index]
             int32_t idx = pop();
             int32_t lval = pop();
-            std::string name = cur_func_name();
-            (void)idx;
+            int fno = -1;
+            size_t cs = call_stack.size();
+            if (idx >= 0 && (size_t)idx < cs) fno = call_stack[cs - 1 - (size_t)idx].fno;
+            std::string name = (fno >= 0 && fno < (int32_t)ain.funcs.size()) ? ain.funcs[(size_t)fno].name : std::string();
             set_str(lval, name);
             break;
         }
@@ -2436,21 +2454,73 @@ void Vm::execute_op(uint16_t opcode) {
                 }
                 break;
             }
-            int32_t dg_slot = peek(1);
-            Page* dg = page(dg_slot);
-            if (dg && dg->v.size() >= 3) {
-                int obj = dg->v[0], fun = dg->v[1];
-                int slot = function_call(fun, -1);
-                if (slot >= 0) {
-                    int32_t nargs = call_stack.back().fno >= 0 ? ain.funcs[call_stack.back().fno].nr_args : 0;
-                    for (int i = 0; i < nargs; i++) {
-                        Page* lp = page(slot);
-                        if (lp) lp->v[i] = 0;
-                    }
-                    if (!call_stack.empty()) call_stack.back().struct_page = obj;
-                }
+            // AIN v6 delegate call. After DG_CALLBEGIN the stack is
+            //   [arg0..argN-1, dg_page, dg_index, (return_value)]
+            // Each successful handler call increments dg_index and returns to the
+            // instruction after DG_CALL (which jumps back to DG_CALL). When the
+            // handler list is exhausted the stack is cleaned and control goes to
+            // argument 1 (the finish address).
+            int finish = arg(1);
+            int nargs = 0;
+            bool retvals = false;
+            if (dg_no >= 0 && dg_no < (int32_t)ain.delegates.size()) {
+                nargs = std::max(0, ain.delegates[(size_t)dg_no].nr_args);
+                retvals = ain.delegates[(size_t)dg_no].ret.data != T_VOID && ain.delegates[(size_t)dg_no].ret.data != 0;
             }
-            (void)dg_no;
+            int32_t retv = retvals ? pop() : 0;
+            int dg_index = peek(0);
+            int dg_page_slot = peek(1);
+            Page* dg = page(dg_page_slot);
+            int obj = -1, fun = -1;
+            if (dg && dg->kind == 4 && dg_index >= 0 && (size_t)(dg_index * 3 + 1) < dg->v.size()) {
+                obj = dg->v[(size_t)dg_index * 3];
+                fun = dg->v[(size_t)dg_index * 3 + 1];
+            }
+            if (fun >= 1 && fun < (int32_t)ain.funcs.size()) {
+                // increment index slot (below the optional dummy return)
+                if (retvals) set_top(1, dg_index + 1); else set_top(0, dg_index + 1);
+                int64_t retaddr = ip + 2 + 4 * (int64_t)op_nargs(OP_DG_CALL);
+                // save args (top nargs values under dg_page/dg_index)
+                std::vector<int32_t> saved;
+                for (int k = nargs - 1; k >= 0; k--) {
+                    int32_t idx = (int)stack.size() - 1 - (retvals ? 1 : 0) - 2 - k;
+                    saved.push_back(idx >= 0 && idx < (int)stack.size() ? stack[(size_t)idx] : 0);
+                }
+                std::reverse(saved.begin(), saved.end());
+                // pop return slot, dg_index, dg_page so the args are on top
+                if (retvals) pop();
+                pop();  // dg_index
+                pop();  // dg_page
+                int32_t slot = function_call(fun, retaddr);
+                if (slot >= 0) {
+                    // function_call consumed the nargs args; put the saved args,
+                    // dg_page, incremented dg_index and return slot back
+                    for (int32_t a : saved) push(a);
+                    push(dg_page_slot);
+                    push(dg_index + 1);
+                    if (retvals) push(retv);
+                    if (!call_stack.empty()) {
+                        call_stack.back().struct_page = obj;
+                        Page* lp = page(slot);
+                        if (lp) lp->struct_ptr = obj;
+                    }
+                    jumped = true;
+                } else {
+                    for (int32_t a : saved) push(a);
+                    push(dg_page_slot);
+                    push(dg_index + 1);
+                    if (retvals) push(retv);
+                    ip = finish;
+                    jumped = true;
+                }
+                break;
+            }
+            // exhausted: stack is [args..., dg_page, dg_index] (retv already popped)
+            pop();  // dg_index
+            pop();  // dg_page
+            for (int k = 0; k < nargs; k++) pop();
+            if (retvals) push(retv);
+            ip = finish;
             jumped = true;
             break;
         }
@@ -2564,9 +2634,23 @@ void Vm::execute_op(uint16_t opcode) {
         }
         case OP_DG_CALLBEGIN: {
             int32_t dg_no = arg(0);
-            int nargs = 0;
-            if (dg_no >= 0 && dg_no < (int32_t)ain.libs.size()) nargs = 0;
-            (void)nargs;
+            if (ain.version < 11) {
+                // v6: stack [dg_page, arg0..argN-1] -> [arg0..argN-1, dg_page, 0, (ret)]
+                int nargs = 0;
+                bool retvals = false;
+                if (dg_no >= 0 && dg_no < (int32_t)ain.delegates.size()) {
+                    nargs = std::max(0, ain.delegates[(size_t)dg_no].nr_args);
+                    retvals = ain.delegates[(size_t)dg_no].ret.data != T_VOID && ain.delegates[(size_t)dg_no].ret.data != 0;
+                }
+                if ((int)stack.size() >= nargs + 1) {
+                    size_t pos = stack.size() - (size_t)nargs - 1;
+                    int32_t dg_page_slot = stack[pos];
+                    stack.erase(stack.begin() + (long)pos);
+                    stack.push_back(dg_page_slot);
+                    stack.push_back(0);
+                    if (retvals) stack.push_back(0);
+                }
+            }
             break;
         }
         case OP_DG_NEW: {
@@ -2844,6 +2928,28 @@ bool Vm::init(std::string* err) {
     call_stack.clear();
     ip = 0;
     halted = false;
+    // MainEXFile: load the game's .ex data table (if any) before any AIN code
+    // (global constructors) runs. Pick the first .ex in the game directory.
+    exfile.reset();
+    {
+        std::vector<DirEntry> es;
+        if (list_dir_utf8(root_dir, es)) {
+            std::vector<std::string> exs;
+            for (const auto& e : es) {
+                if (e.is_dir) continue;
+                std::string low = e.name;
+                for (char& c : low) c = (char)std::tolower((unsigned char)c);
+                if (low.size() > 3 && low.compare(low.size() - 3, 3, ".ex") == 0 &&
+                    low.find("back") == std::string::npos && low.find(".bak") == std::string::npos)
+                    exs.push_back(e.name);
+            }
+            std::sort(exs.begin(), exs.end());
+            for (const auto& nm : exs) {
+                exfile = sys4_ex_load_file(root_dir + "/" + nm);
+                if (exfile) break;
+            }
+        }
+    }
     // global page at slot 0
     heap.emplace_back();
     heap[0].type = 1;

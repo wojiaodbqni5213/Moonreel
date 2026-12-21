@@ -24,6 +24,7 @@
 #endif
 
 #include "vgemu/sys35.h"
+#include "vgemu/sys35_fm.h"
 #include "vgemu/sys35_impl.h"
 #include "vgemu/sys35_sact.h"
 #ifndef _WIN32
@@ -103,6 +104,22 @@ struct S3DriM {
         if (start + size > file.size()) size = file.size() - start;
         return std::vector<uint8_t>(file.begin() + start, file.begin() + start + size);
     }
+};
+
+// Shared state for AMUS.DAT FM playback. Detached render workers keep a shared_ptr to this
+// object (and to the mixer), so a worker that outlives a session can detect invalidation
+// (generation bump) without touching the S35S3 object itself.
+struct AmusShared {
+    std::mutex mu;
+    long long gen = 0;
+    std::map<int, std::shared_ptr<const S35Sound>> cache;       // music page -> rendered FM PCM
+    std::map<int, S35AmusStats> cache_stats;
+    long long plays = 0, fails = 0;
+    int last_page = 0, last_tempo = 0, last_peak = 0, last_clipped = 0, last_ms = 0, last_notes = 0;
+    double last_rms = 0.0;
+    std::string last_error;
+    std::shared_ptr<Sys35Audio> audio;       // keeps the mixer alive while a worker runs
+    std::shared_ptr<AmusLogBuf> log;         // pending log lines (flushed by Impl::logf)
 };
 
 struct Sys35S3 {
@@ -188,6 +205,12 @@ struct Sys35S3 {
     int next_loop = 0;
     std::string game_key;
     S3DriM awav, amse, amus;
+    // AMUS.DAT = MAKO FM music: each page is decoded and rendered through YM2608 (sys35_fm).
+    // Uncached pages are rendered on a detached worker thread (throttled) so the VM thread never
+    // waits for synthesis; results are published under AmusShared::mu (generation-checked).
+    bool amus_fm_enabled = true;
+    int amus_pages = 0;
+    std::shared_ptr<AmusShared> amus_sh = std::make_shared<AmusShared>();
     long long music_plays = 0, music_fails = 0, music_stops = 0, pcm_plays = 0, pcm_fails = 0;
     long long decode_ok = 0, decode_fail = 0;
     std::string last_music_file;
@@ -216,6 +239,73 @@ struct Sys35S3 {
     std::atomic<bool> pause_ack{false};
 
     Sys35S3(Sys35Engine::Impl* impl, const std::string& r) : I(impl), root(r) { memset(vram, 0, sizeof(vram)); }
+    ~Sys35S3() {
+        // Invalidate any in-flight detached AMUS worker and drop its references.
+        std::lock_guard<std::mutex> lk(amus_sh->mu);
+        amus_sh->gen++;
+        amus_sh->audio.reset();
+        amus_sh->log.reset();
+    }
+    Sys35S3(const Sys35S3&) = delete;
+    Sys35S3& operator=(const Sys35S3&) = delete;
+
+    // Detached worker body: decode + synth one AMUS page (pure local work on a copy of the
+    // archive bytes), then publish the PCM to Sys35Audio::bgm_play if the request is still
+    // current (generation unchanged since it was queued). Never touches S35S3 itself.
+    static void amus_worker(std::shared_ptr<AmusShared> st, std::vector<uint8_t> file, int page, long long mygen, int cap_ms) {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+#endif
+        S35Sound rendered;
+        S35AmusStats ast;
+        int throttle = 0;  // full speed by default (env VGEMU_SYS35_AMUS_THROTTLE>0 adds ms sleep per 0.25 s of audio)
+        if (const char* ev = std::getenv("VGEMU_SYS35_AMUS_THROTTLE")) throttle = atoi(ev);
+        bool rok = s35_amus_render_page(file.data(), file.size(), page, cap_ms, rendered, &ast, throttle);
+        std::string nm = "AMUS.DAT#" + std::to_string(page) + " (YM2608 FM)";
+        std::lock_guard<std::mutex> lk(st->mu);
+        auto push_log = [&](const std::string& line) {
+            if (st->log) { std::lock_guard<std::mutex> pl(st->log->mu); st->log->pending += line; }
+        };
+        char lb[640];
+        if (!rok) {
+            if (st->gen != mygen) return;  // superseded or session ended while rendering
+            st->last_error = ast.error;
+            st->fails++;
+            if (st->audio) st->audio->note_decode(false, "amus page " + std::to_string(page) + ": " + ast.error);
+            snprintf(lb, sizeof(lb), "[s3] AMUS FM render page=%d FAILED: %s\n", page, ast.error.c_str());
+            push_log(lb);
+            return;
+        }
+        auto snd = std::make_shared<S35Sound>(std::move(rendered));
+        // Cache the finished page even if the request was superseded meanwhile (the next request
+        // for this page then starts instantly); only fresh requests start playback / update stats.
+        st->cache[page] = snd;
+        st->cache_stats[page] = ast;
+        if (st->gen != mygen) return;
+        st->last_tempo = ast.tempo;
+        st->last_peak = ast.peak;
+        st->last_clipped = ast.clipped;
+        st->last_ms = ast.rendered_ms;
+        st->last_notes = ast.note_events;
+        st->last_rms = ast.rms;
+        st->last_error.clear();
+        snprintf(lb, sizeof(lb),
+                 "[s3] AMUS FM render page=%d ok tracks=%d/%d notes=%d ons=%d loop_ms=%d rendered_ms=%d tempo=%d tick_us=%d peak=%d rms=%.1f clipped=%d (async)\n",
+                 page, ast.tracks_used, ast.tracks, ast.note_events, ast.note_ons, ast.loop_ms, ast.rendered_ms,
+                 ast.tempo, ast.tick_us, ast.peak, ast.rms, ast.clipped);
+        push_log(lb);
+        bool bp = st->audio && st->audio->bgm_play(page, snd, 0, 100, 0, nm);
+        if (bp) {
+            st->plays++;
+            st->last_page = page;
+            if (st->audio) st->audio->note_decode(true);
+            snprintf(lb, sizeof(lb), "[s3] S play_music page=%d -> [AMUS FM YM2608] file='%s' -> playing (async ready)\n", page, nm.c_str());
+            push_log(lb);
+        } else {
+            st->fails++;
+            if (st->audio) st->audio->note_decode(false, "AMUS bgm_play failed page " + std::to_string(page));
+        }
+    }
 
     long long now() const { return I ? I->now_ms() : 0; }
     bool auto_on() const { return I && I->auto_click_on(); }
@@ -326,6 +416,16 @@ struct Sys35S3 {
 
     // ---------------- audio init / music / pcm ----------------
     void audio_init() {
+        {
+            std::lock_guard<std::mutex> lk(amus_sh->mu);
+            amus_sh->gen++;  // invalidate any worker from an earlier session
+            amus_sh->cache.clear();
+            amus_sh->cache_stats.clear();
+            amus_sh->plays = amus_sh->fails = 0;
+            amus_sh->last_page = amus_sh->last_tempo = amus_sh->last_peak = amus_sh->last_clipped = amus_sh->last_ms = amus_sh->last_notes = 0;
+            amus_sh->last_rms = 0.0;
+            amus_sh->last_error.clear();
+        }
         playlist.clear();
         for (int i = 0; i < 100; i++) cd_track[i] = 0;
         game_key.clear();
@@ -376,9 +476,19 @@ struct Sys35S3 {
         awav.open(root + "/AWAV.DAT");
         amse.open(root + "/AMSE.DAT");
         amus.open(root + "/AMUS.DAT");
-        logf("[s3] audio_init: game=%s playlist entries=%d cd_track[1..4]=%d,%d,%d,%d AMUS=%d AMSE=%d AWAV=%d\n",
+        amus_pages = amus.loaded ? s35_amus_page_count(amus.file.data(), amus.file.size()) : 0;
+        {
+            std::lock_guard<std::mutex> lk(amus_sh->mu);
+            amus_sh->audio = I ? I->audio : nullptr;
+            amus_sh->log = I ? I->log_pending : nullptr;
+        }
+        amus_fm_enabled = true;
+        if (const char* ev = std::getenv("VGEMU_SYS35_AMUS")) {
+            if (ev[0] == '0' || ev[0] == 'n' || ev[0] == 'N' || ev[0] == 'f' || ev[0] == 'F') amus_fm_enabled = false;
+        }
+        logf("[s3] audio_init: game=%s playlist entries=%d cd_track[1..4]=%d,%d,%d,%d AMUS=%d pages=%d fm=%s AMSE=%d AWAV=%d\n",
              game_key.c_str(), (int)playlist.size(), cd_track[1], cd_track[2], cd_track[3], cd_track[4],
-             (int)amus.loaded, (int)amse.loaded, (int)awav.loaded);
+             (int)amus.loaded, amus_pages, amus_fm_enabled ? "ym2608" : "off", (int)amse.loaded, (int)awav.loaded);
     }
 
     void select_sound_cd() {
@@ -394,35 +504,93 @@ struct Sys35S3 {
     bool cd_available() const { return !playlist.empty(); }
 
     void stop_music() {
+        { std::lock_guard<std::mutex> lk(amus_sh->mu); amus_sh->gen++; }  // invalidate in-flight AMUS renders
         if (I->audio) I->audio->bgm_stop_all(0);
         current_music = 0;
         music_stops++;
     }
 
+    // SACT/MAKO music entry: the System3.0 VM issues S <page> (play_music). The real song bytes
+    // live in AMUS.DAT (17 pages in Rance 4.1, 19 in Rance 4.2); page N is decoded by sys35_fm and
+    // rendered through YM2608 FM into a PCM buffer, then handed to Sys35Audio::bgm_play (id=page).
+    // When AMUS.DAT is absent/disabled/failed the historical CD-playlist (MP3/OGG/WAV) path is kept.
     void play_music(int page) {
         if (current_music == page) return;
         stop_music();
         if (page <= 0) return;
         int track = page < 100 ? cd_track[page] : 0;
         bool ok = false;
-        if (track > 0 && cd_available()) {
-            if (track < (int)playlist.size() && !playlist[track].empty() && playlist[track][0] != '#') {
-                const std::string& rel = playlist[track];
-                last_music_file = rel;
-                int loop = next_loop;  // 0 = infinite
-                ok = I->audio && I->audio->bgm_play_file(page, root + "/" + rel, 0, 100, loop, rel);
+        bool from_amus = false;
+        const bool amus_path = amus_fm_enabled && amus.loaded && page <= amus_pages;
+        if (amus_path) {
+            std::shared_ptr<const S35Sound> snd;
+            long long mygen = 0;
+            {
+                std::lock_guard<std::mutex> lk(amus_sh->mu);
+                auto it = amus_sh->cache.find(page);
+                if (it != amus_sh->cache.end()) snd = it->second;
+                if (snd) {
+                    auto sit = amus_sh->cache_stats.find(page);
+                    if (sit != amus_sh->cache_stats.end()) {
+                        const S35AmusStats& ast = sit->second;
+                        amus_sh->last_tempo = ast.tempo; amus_sh->last_peak = ast.peak; amus_sh->last_clipped = ast.clipped;
+                        amus_sh->last_ms = ast.rendered_ms; amus_sh->last_notes = ast.note_events; amus_sh->last_rms = ast.rms;
+                    }
+                } else {
+                    mygen = amus_sh->gen;
+                }
+            }
+            if (snd) {
+                std::string nm = "AMUS.DAT#" + std::to_string(page) + " (YM2608 FM)";
+                last_music_file = nm;
+                ok = I->audio && I->audio->bgm_play(page, snd, 0, 100, 0, nm);
+                if (ok) {
+                    from_amus = true;
+                    std::lock_guard<std::mutex> lk(amus_sh->mu);
+                    amus_sh->plays++;
+                    amus_sh->last_page = page;
+                }
+            } else {
+                // First request for this page: render on a detached worker (VM keeps running).
+                int cap_ms = 0;
+                if (const char* ev = std::getenv("VGEMU_SYS35_AMUS_MS")) { int v = atoi(ev); if (v > 0) cap_ms = v; }
+                std::string nm = "AMUS.DAT#" + std::to_string(page) + " (YM2608 FM)";
+                last_music_file = nm;
+                std::thread(amus_worker, amus_sh, amus.file, page, mygen, cap_ms).detach();
+                current_music = page;
+                next_loop = 0;
+                music_plays++;
+                last_music_ok = true;
+                logf("[s3] S play_music page=%d -> track=%d [AMUS FM YM2608 async render] file='%s' -> queued\n", page, track, nm.c_str());
+                return;
+            }
+        }
+        if (!ok) {
+            if (track > 0 && cd_available()) {
+                if (track < (int)playlist.size() && !playlist[track].empty() && playlist[track][0] != '#') {
+                    const std::string& rel = playlist[track];
+                    last_music_file = rel;
+                    int loop = next_loop;  // 0 = infinite
+                    ok = I->audio && I->audio->bgm_play_file(page, root + "/" + rel, 0, 100, loop, rel);
+                }
             }
         }
         last_music_ok = ok;
         current_music = page;
         next_loop = 0;
-        if (ok) { music_plays++; decode_ok++; if (I->audio) I->audio->note_decode(true); }
-        else {
+        if (ok) {
+            music_plays++;
+            decode_ok++;
+            if (I->audio) I->audio->note_decode(true);
+        } else {
             music_fails++;
+            if (amus_path) { std::lock_guard<std::mutex> lk(amus_sh->mu); amus_sh->fails++; }
             if (I->audio) I->audio->note_decode(false, "music page " + std::to_string(page) + " track " + std::to_string(track));
         }
         if (music_plays <= 80 || !ok)
-            logf("[s3] S play_music page=%d -> track=%d file='%s' -> %s\n", page, track, last_music_file.c_str(), ok ? "playing" : "FAILED(no playlist track; FM/AMUS synthesis not implemented)");
+            logf("[s3] S play_music page=%d -> track=%d %s file='%s' -> %s\n", page, track,
+                 from_amus ? "[AMUS FM YM2608]" : "[playlist]", last_music_file.c_str(),
+                 ok ? "playing" : "FAILED(no AMUS page; playlist track missing)");
     }
 
     bool check_music() {
@@ -857,7 +1025,7 @@ struct Sys35S3 {
     void draw_text(const std::string& raw, bool wait = false) {
         if (raw.empty()) return;
         std::string utf = raw;
-        if (!is_valid_utf8(utf)) utf = SactState::decode_best(raw);
+        if ((SactState::s_cfg && SactState::s_cfg->text.has_encoding) || !is_valid_utf8(utf)) utf = SactState::decode_best(raw);
         std::vector<uint32_t> codes;
         for (uint32_t cp : utf8_codepoints(utf)) {
             if (cp == '\n' || cp == '\r') continue;
@@ -1089,7 +1257,7 @@ struct Sys35S3 {
     void clear_menu_lines() { menu_lines.clear(); pending_menu.clear(); defining_menu = false; }
     void add_menu_line(const std::string& s) {
         std::string utf = s;
-        if (!is_valid_utf8(utf)) utf = SactState::decode_best(utf);
+        if ((SactState::s_cfg && SactState::s_cfg->text.has_encoding) || !is_valid_utf8(utf)) utf = SactState::decode_best(utf);
         std::u16string u;
         for (uint32_t cp : utf8_codepoints(utf)) u.push_back((char16_t)(draw_hankaku ? hankaku_cp(cp) : zenkaku_cp(cp)));
         menu_lines.push_back(std::move(u));

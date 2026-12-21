@@ -8,15 +8,25 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <sstream>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/game_config.h"
 #include "vgemu/png.h"
 
 namespace vgemu {
 namespace {
+
+// Per-game external text settings (vgemu_config.json > env > auto). Set in
+// AdvhdEngine::start; only consulted for explicit encoding requests so the
+// engine's default CP932 / .lng paths stay untouched.
+const VgemuConfig* g_advhd_text_cfg = nullptr;
+int g_cfg_encoding_used = 0;
+int g_cfg_decode_failed = 0;
 
 inline uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 inline uint32_t rd32(const uint8_t* p) {
@@ -65,6 +75,18 @@ std::string cp932_fallback(const std::string& bytes) {
 
 std::string advhd_cp932_to_utf8(const std::string& bytes) {
     if (bytes.empty()) return {};
+    if (g_advhd_text_cfg && g_advhd_text_cfg->text.has_encoding) {
+        // Explicit vgemu_config.json / VGEMU_TEXT_ENCODING wins (strict: on
+        // failure return empty instead of silently falling back to CP932).
+        std::string out, derr;
+        TextEncoding used = TextEncoding::Unknown;
+        if (game_config_decode_text(*g_advhd_text_cfg, (const uint8_t*)bytes.data(), bytes.size(), out, &used, &derr)) {
+            ++g_cfg_encoding_used;
+            return out;
+        }
+        ++g_cfg_decode_failed;
+        return {};
+    }
     bool ascii = true;
     for (unsigned char c : bytes) if (c >= 0x80) { ascii = false; break; }
     if (ascii) return bytes;
@@ -580,6 +602,126 @@ std::string advhd_sfnt_family_name(const uint8_t* f, size_t n) {
 }
 
 // ---------------------------------------------------------------------------
+// Native save chain ("CCST"-family snapshot ring) parser — read-only
+// ---------------------------------------------------------------------------
+namespace {
+std::vector<std::string> ccst_scan_scene_tokens(const uint8_t* b, size_t n, size_t start) {
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    size_t i = start;
+    while (i + 6 <= n) {
+        // Scene-name strings are UTF-16LE ASCII inside the runtime object graph;
+        // preceding length fields are not always 4-aligned, so scan any phase.
+        size_t j = i;
+        std::string tok;
+        while (j + 1 < n && b[j] >= 0x30 && b[j] <= 0x7A && b[j + 1] == 0) {
+            tok.push_back((char)b[j]);
+            j += 2;
+        }
+        if (tok.size() >= 5) {
+            bool scene = (tok[0] == 'S' || tok[0] == 's') && tok[1] >= '0' && tok[1] <= '9' && tok[2] == '_' &&
+                         tok[3] >= '0' && tok[3] <= '9' && tok[4] >= '0' && tok[4] <= '9';
+            bool rest_ok = scene && tok.size() <= 9;
+            for (size_t k = 5; rest_ok && k < tok.size(); ++k)
+                if (!((tok[k] >= 'A' && tok[k] <= 'Z') || (tok[k] >= 'a' && tok[k] <= 'z') ||
+                      (tok[k] >= '0' && tok[k] <= '9'))) rest_ok = false;
+            if (rest_ok) {
+                for (char& c : tok)
+                    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+                if (seen.insert(tok).second) out.push_back(tok);
+            }
+        }
+        if (j > i) i = j; else ++i;
+    }
+    return out;
+}
+}  // namespace
+
+bool advhd_ccst_parse(const uint8_t* data, size_t size, AdvhdCcstSave& out, std::string* err) {
+    out = AdvhdCcstSave{};
+    auto fail = [&](const std::string& m) {
+        out.error = m;
+        if (err) *err = m;
+        return false;
+    };
+    if (!data || size < 0x1A) return fail("ccst: file too small");
+    for (int k = 0; k < 4; ++k) {
+        uint8_t c = data[k];
+        if (c < 0x20 || c > 0x7E) return fail("ccst: non-printable block magic");
+    }
+    const uint8_t* magic = data;
+    out.magic.assign((const char*)magic, 4);
+    std::vector<size_t> pos;
+    for (size_t i = 0; i + 4 <= size; ++i) {
+        if (std::memcmp(data + i, magic, 4) != 0) continue;
+        if (i == 0) {
+            if (i + 0x18 > size) return fail("ccst: truncated first block header");
+            pos.push_back(i);
+            continue;
+        }
+        if (i + 0x18 > size) continue;
+        bool zero = true;
+        for (int k = 8; k < 0x14; ++k)
+            if (data[i + k] != 0) { zero = false; break; }
+        if (!zero) continue;  // accidental magic inside object data
+        uint32_t tl = rd32(data + i + 0x14);
+        if (tl > 100000u || (uint64_t)i + 0x18 + (uint64_t)tl * 2ULL > size) continue;
+        pos.push_back(i);
+    }
+    if (pos.empty()) return fail("ccst: no block chain found");
+    out.blocks.reserve(pos.size());
+    std::set<std::string> texts;
+    int hz = 0;
+    for (size_t k = 0; k < pos.size(); ++k) {
+        size_t start = pos[k];
+        size_t end = (k + 1 < pos.size()) ? pos[k + 1] : size;
+        AdvhdCcstBlock b;
+        b.offset = (uint32_t)start;
+        b.size = (uint32_t)(end - start);
+        b.tick = rd32(data + start + 4);
+        bool zero = true;
+        for (int z = 8; z < 0x14; ++z)
+            if (data[start + z] != 0) { zero = false; break; }
+        b.header_zero = zero;
+        if (zero) ++hz;
+        b.text_len = rd32(data + start + 0x14);
+        if ((uint64_t)start + 0x18 + (uint64_t)b.text_len * 2 <= size) {
+            b.text = advhd_utf16le_to_utf8(data + start + 0x18, (size_t)b.text_len * 2);
+            while (!b.text.empty() && b.text.back() == '\0') b.text.pop_back();
+        }
+        texts.insert(b.text);
+        out.blocks.push_back(std::move(b));
+    }
+    out.header_zero_blocks = hz;
+    out.distinct_texts = (int)texts.size();
+    // Ring order: physical block 0 is the newest write; 1..N-1 are history old->new.
+    std::vector<size_t> order;
+    for (size_t k = 1; k < out.blocks.size(); ++k) order.push_back(k);
+    order.push_back(0);
+    int breaks = 0;
+    for (size_t k = 0; k + 1 < order.size(); ++k)
+        if (out.blocks[order[k]].tick > out.blocks[order[k + 1]].tick) ++breaks;
+    out.ring_breaks = breaks;
+    out.ring_monotonic = (breaks == 0);
+    size_t latest = 0;
+    if (!out.ring_monotonic) {
+        for (size_t k = 1; k < out.blocks.size(); ++k)
+            if (out.blocks[k].tick > out.blocks[latest].tick) latest = k;
+    }
+    const AdvhdCcstBlock& lb = out.blocks[latest];
+    out.latest_tick = lb.tick;
+    out.latest_text = lb.text;
+    size_t obj_off = (size_t)lb.offset + 0x18 + (size_t)std::min<uint32_t>(lb.text_len, (lb.size > 0x18 ? (lb.size - 0x18) / 2 : 0)) * 2;
+    if (obj_off < (size_t)lb.offset + lb.size) {
+        out.latest_scene_tokens = ccst_scan_scene_tokens(data + lb.offset, lb.size, obj_off - lb.offset);
+        if (!out.latest_scene_tokens.empty()) out.latest_scene = out.latest_scene_tokens.front();
+    }
+    out.ok = true;
+    if (err) err->clear();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Engine implementation
 // ---------------------------------------------------------------------------
 struct AdvhdEngine::ArcLayer {
@@ -735,6 +877,21 @@ bool AdvhdEngine::start(const GameSource& src, std::string* err) {
     src_ = src;
     err_.clear();
     log_.clear();
+    stats_ = AdvhdStats{};
+    g_cfg_encoding_used = 0;
+    g_cfg_decode_failed = 0;
+    // External per-game settings: vgemu_config.json > VGEMU_TEXT_ENCODING /
+    // VGEMU_FONT_FILE env > auto. Invalid config stops native start with the
+    // diagnostic (matches the game_config consumer contract).
+    game_cfg_ = VgemuConfig{};
+    if (!load_vgemu_config(src.root, game_cfg_)) {
+        g_advhd_text_cfg = nullptr;
+        err_ = "vgemu_config: " + game_cfg_.error;
+        if (err) *err = err_;
+        return false;
+    }
+    g_advhd_text_cfg = &game_cfg_;
+    for (const auto& n : game_cfg_.notes) log_line("[vgemu_config] " + n);
     std::string e;
     if (!scan_directory_layers(&e)) {
         err_ = e;
@@ -749,11 +906,48 @@ bool AdvhdEngine::start(const GameSource& src, std::string* err) {
     preload_flag_order();
     load_name_table();
     scan_language_pack();
+    // Save / native preview directories and external font fallback.
+    save_dir_ = resolve_save_dir();
+    native_save_dir_ = resolve_native_save_dir();
+    load_settings();
+    external_font_path_.clear();
+    stats_.cfg_font_external = 0;
+    {
+        std::string ferr, fpath;
+        if (game_cfg_.text.has_font_file) {
+            if (!ptf_family_.empty()) {
+                log_line("[vgemu_config] font_file configured (" + game_cfg_.text.font_file +
+                         ") but game PTF font [" + ptf_family_ + "] takes priority (game-first)");
+                stats_.cfg_font_external = 2;  // configured but game font wins
+            } else if (game_config_resolve_font(game_cfg_, src.root, fpath, &ferr)) {
+                external_font_path_ = fpath;
+                stats_.cfg_font_external = 1;
+                log_line("[vgemu_config] external font resolved: " + fpath + " (source=" + game_cfg_.text.font_source + ")");
+            } else {
+                log_line("[vgemu_config] font ignored: " + ferr);
+            }
+        }
+    }
+    menu_ = MenuScreen::None;
+    menu_parent_ = MenuScreen::None;
+    menu_sel_ = config_sel_ = slot_sel_ = gallery_sel_ = 0;
+    gallery_viewer_ = false;
+    gallery_page_ = 0;
+    save_slots_.clear();
+    native_saves_.clear();
+    save_status_.clear();
+    auto_text_frames_ = 0;
+    auto_last_msg_ = -1;
+    title_items_ = 6;
+    title_sel_ = 0;
     log_line("[start] arcs=" + std::to_string(stats_.arcs) + " patch_arcs=" + std::to_string(stats_.patch_arcs) +
              " entries=" + std::to_string(stats_.arc_entries) + " patch_entries=" + std::to_string(stats_.patch_entries) +
              " order=" + std::to_string(order_.size()));
     log_line("[start] lang_patch=" + std::string(lang_patch_ ? "yes" : "no") + " name_table=" +
              std::to_string(stats_.name_table_entries) + " lng=" + lng_report_ + " ptf=" + ptf_info_);
+    log_line("[start] save_dir=" + save_dir_ + " native_save_dir=" + native_save_dir_ +
+             " cfg(encoding=" + std::string(game_cfg_.text.has_encoding ? game_cfg_.text.encoding_name : "auto") +
+             " source=" + game_cfg_.text.encoding_source + " font=" + game_cfg_.text.font_source + ")");
     // Boot sequence: START -> MAINMENU (mainmenu.ws2) -> title.
     phase_ = Phase::MainMenu;
     scene_ = "START";
@@ -1338,11 +1532,33 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
         case 0x04: {
             std::string target = upper_ascii(S(0));
             if (target == "CASTOFF") {
-                // AdvHD side-routine that applies a costume/cast-off state from
-                // variable 140 to PNA sublayers. Not reimplemented: treated as a
-                // no-op so H-scenes continue (CastOff.ws2 calls it recursively).
-                static bool logged = false;
-                if (!logged) { log_line("[vm] RunFile CASTOFF treated as no-op (engine costume routine not reimplemented)"); logged = true; }
+                // Engine-side character/costume routine. Scripts set var[140]=N
+                // right before RunFile "CASTOFF" (CastOff.ws2 enumerates 1..30).
+                // Best-effort mapping: N -> layer "stNN" (the layer just primed
+                // by 0x34/0x39/0x46); the explicit 0x39 frame list is kept.
+                // The native routine's PNA group/cast-off frame selection is not
+                // reversed beyond this slot -> layer/asset mapping.
+                int slot = (int)var(140);
+                ++stats_.castoff_calls;
+                char lname[16];
+                std::snprintf(lname, sizeof(lname), "st%02d", slot);
+                auto itl = layers_.find(std::string(lname));
+                if (itl != layers_.end() && !itl->second.asset.empty()) {
+                    ++stats_.castoff_resolved;
+                    static std::set<std::string> logged;
+                    std::string key = std::string(lname) + ":" + itl->second.asset;
+                    if (logged.insert(key).second) {
+                        std::string idxs;
+                        for (int ix : itl->second.pna_indexes) idxs += (idxs.empty() ? "" : ",") + std::to_string(ix);
+                        log_line("[castoff] var[140]=" + std::to_string(slot) + " -> layer=" + lname + " asset=" +
+                                 itl->second.asset + " 0x39_frames=[" + idxs + "] (mapping recorded; native frame override not reversed)");
+                    }
+                } else {
+                    ++stats_.castoff_unresolved;
+                    static std::set<int> logged_unres;
+                    if (logged_unres.insert(slot).second)
+                        log_line("[castoff] var[140]=" + std::to_string(slot) + " -> no layer " + lname + " (unresolved)");
+                }
                 break;
             }
             if (stack_.size() >= 64) { log_line("[vm] call depth exceeded"); halted_ = true; break; }
@@ -1985,16 +2201,43 @@ void AdvhdEngine::update_title_selection(int delta) {
     title_sel_ = ((title_sel_ + delta) % title_items_ + title_items_) % title_items_;
 }
 
-void AdvhdEngine::handle_confirm() {
-    if (phase_ == Phase::Title) {
-        if (title_sel_ == 0) {
+void AdvhdEngine::title_confirm() {
+    switch (title_sel_) {
+        case 0:
+            log_line("[ui] title -> START GAME (S0_01)");
             start_story("S0_01");
-        } else if (title_sel_ == title_items_ - 1) {
+            break;
+        case 1:
+            log_line("[ui] title -> CONTINUE (latest VGADV slot)");
+            if (!continue_latest()) {
+                open_menu(MenuScreen::Load);
+                save_status_ = "没有可继续的 VGADV 存档（原生存档仅只读预览）";
+            }
+            break;
+        case 2:
+            open_menu(MenuScreen::Load);
+            break;
+        case 3:
+            open_menu(MenuScreen::Config);
+            break;
+        case 4:
+            open_menu(MenuScreen::Gallery);
+            break;
+        case 5:
+        default:
             exited_ = true;
             log_line("[flow] title EXIT -> quit");
-        } else {
-            log_line("[flow] title item " + std::to_string(title_sel_) + " not implemented");
-        }
+            break;
+    }
+}
+
+void AdvhdEngine::handle_confirm() {
+    if (menu_ != MenuScreen::None) {
+        handle_menu_confirm();
+        return;
+    }
+    if (phase_ == Phase::Title) {
+        title_confirm();
         return;
     }
     if (wait_.kind == WaitKind::Text) {
@@ -2039,17 +2282,16 @@ void AdvhdEngine::input(int key, bool down) {
         return;
     }
     if (!down) return;
+    if (menu_ != MenuScreen::None) {
+        handle_menu_key(key);
+        return;
+    }
     if (key == 1) {
         if (phase_ == Phase::Title) {
             exited_ = true;
         } else if (phase_ == Phase::Story) {
-            log_line("[flow] ESC -> title");
-            phase_ = Phase::Title;
-            title_sel_ = 0;
-            wait_ = WaitState{};
-            pending_exec_.reset();
-            msg_ = MessageState{};
-            halted_ = false;
+            open_menu(MenuScreen::Pause);
+            log_line("[ui] ESC in story -> pause menu");
         }
     } else if (key == 2 || key == 3) {
         int delta = key == 3 ? 1 : -1;
@@ -2068,10 +2310,57 @@ void AdvhdEngine::input(int key, bool down) {
 void AdvhdEngine::set_pointer(int x, int y) {
     pointer_x_ = x;
     pointer_y_ = y;
+    if (menu_ != MenuScreen::None) {
+        switch (menu_) {
+            case MenuScreen::Pause:
+                if (x >= 430 && x <= 850)
+                    for (int i = 0; i < 5; ++i)
+                        if (y >= 230 + i * 52 && y < 230 + i * 52 + 44) menu_sel_ = i;
+                break;
+            case MenuScreen::Config:
+                if (x >= 220 && x <= 1060)
+                    for (int i = 0; i < 8; ++i)
+                        if (y >= 190 + i * 52 && y < 190 + i * 52 + 44) config_sel_ = i;
+                break;
+            case MenuScreen::Save:
+            case MenuScreen::Load: {
+                int total = 8 + std::min<int>((int)native_saves_.size(), 4);
+                for (int i = 0; i < total; ++i) {
+                    int ry = (i < 8) ? (132 + i * 40) : (466 + (i - 8) * 36);
+                    if (y >= ry - 4 && y < ry + 36) { slot_sel_ = i; break; }
+                }
+                break;
+            }
+            case MenuScreen::Gallery:
+                if (!gallery_viewer_) {
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c) {
+                            int cx = 508 + c * 202, cy = 183 + r * 119;
+                            if (x >= cx && x < cx + 192 && y >= cy && y < cy + 109) {
+                                int idx = gallery_page_ * 9 + r * 3 + c;
+                                if (idx >= 0 && idx < (int)gallery_entries_.size()) gallery_sel_ = idx;
+                            }
+                        }
+                }
+                break;
+            default:
+                break;
+        }
+        return;
+    }
     if (phase_ == Phase::Title) {
-        if (x >= 140 && x <= 560 && y >= 300 && y < 300 + 28 * title_items_) {
-            int sel = (y - 300) / 28;
-            if (sel >= 0 && sel < title_items_) title_sel_ = sel;
+        if (x >= 110 && x <= 560)
+            for (int i = 0; i < title_items_; ++i)
+                if (y >= 270 + i * 48 && y < 270 + i * 48 + 42) title_sel_ = i;
+        return;
+    }
+    if (phase_ == Phase::Story && wait_.kind == WaitKind::Select && !select_items_.empty()) {
+        const int w = 560, h = 48, step = 58, x0 = (stats_.width - w) / 2, y0 = 250;
+        if (x >= x0 && x < x0 + w && y >= y0) {
+            int i = (y - y0) / step;
+            if (i >= 0 && i < (int)select_items_.size() && y >= y0 + i * step && y < y0 + i * step + h &&
+                select_items_[i].enabled)
+                select_sel_ = i;
         }
     }
 }
@@ -2129,7 +2418,10 @@ void AdvhdEngine::mix_audio(AudioChunk& audio) {
         const int ch = t.pcm.channels;
         const double step = (double)t.pcm.sample_rate / (double)kRate;
         double cur = t.cursor;
-        float g = (float)t.gain;
+        float vol_factor = tp == &bgm_ ? settings_.bgm_vol / 10.0f
+                           : tp == &voice_ ? settings_.voice_vol / 10.0f
+                                           : settings_.se_vol / 10.0f;
+        float g = (float)t.gain * vol_factor;
         for (int i = 0; i < kFrames; ++i) {
             if (cur >= (double)total) {
                 if (t.loop) cur = std::fmod(cur, (double)total);
@@ -2259,9 +2551,10 @@ void AdvhdEngine::draw_message_overlay(SoftSurface& surface) {
     }
     if (!msg_.text.empty()) {
         SoftTextStyle ts;
-        ts.size = 27;
+        int psize = std::max(16, std::min(48, settings_.text_size));
+        ts.size = psize;
         ts.r = 255; ts.g = 255; ts.b = 255; ts.a = 255;
-        ts.line_height = 36;
+        ts.line_height = psize + 9;
         ts.shadow = true;
         soft_draw_text(surface, glyph_, msg_.text, 178, base_y + 62, 930, ts, 4);
     }
@@ -2341,28 +2634,53 @@ bool AdvhdEngine::step(Frame& frame, AudioChunk& audio) {
     audio = AudioChunk{};
     ++frame_no_;
     now_ms_ += 16.0;
+    stats_.cfg_encoding_used = g_cfg_encoding_used;
+    stats_.cfg_decode_failed = g_cfg_decode_failed;
     bool clicked = confirm_press_;
     confirm_press_ = false;
     if (auto_click_frames_ > 0 && frame_no_ % auto_click_frames_ == 0) clicked = true;
+    if (clicked && auto_click_frames_ > 0 && auto_choice_ >= 0 && menu_ == MenuScreen::None &&
+        phase_ == Phase::Story && wait_.kind == WaitKind::Select && !select_items_.empty()) {
+        int idx = auto_choice_ % (int)select_items_.size();
+        if (idx < 0) idx += (int)select_items_.size();
+        if (select_items_[idx].enabled) select_sel_ = idx;
+    }
     if (clicked) handle_confirm();
     if (exited_) {
         frame = Frame{};
         return false;
     }
     const double now = now_ms_;
-    if (phase_ == Phase::MainMenu || phase_ == Phase::Story) step_vm(now);
+    if (phase_ == Phase::MainMenu || (phase_ == Phase::Story && menu_ == MenuScreen::None)) step_vm(now);
+    // Config "自动播放": advance text waits automatically using auto_speed.
+    if (settings_.auto_play && phase_ == Phase::Story && menu_ == MenuScreen::None && wait_.kind == WaitKind::Text) {
+        if (auto_last_msg_ != messages_shown_) {
+            auto_last_msg_ = messages_shown_;
+            auto_text_frames_ = 0;
+        }
+        ++auto_text_frames_;
+        int period = std::max(8, 72 - settings_.auto_speed * 6);
+        if (auto_text_frames_ >= period) {
+            auto_text_frames_ = 0;
+            handle_confirm();
+        }
+    }
     if (transition_active_ && now >= transition_start_ + transition_duration_) {
         transition_active_ = false;
         has_prev_ = false;
     }
-    if (phase_ == Phase::Title) {
-        if (!title_base_built_) build_title_base();
-        surface_.reset(stats_.width, stats_.height);
-        if (!title_base_rgba_.empty() && title_base_rgba_.size() == (size_t)stats_.width * stats_.height * 4)
-            surface_.rgba = title_base_rgba_;
-        else
-            surface_.clear(0, 0, 0, 255);
-        draw_title_overlay(surface_);
+    if (menu_ != MenuScreen::None) {
+        if (menu_ == MenuScreen::Gallery) {
+            draw_gallery_screen(surface_);
+        } else {
+            draw_menu_backdrop(surface_, now);
+            surface_.fill_rect(0, 0, stats_.width, stats_.height, 0, 0, 0, 140);
+            if (menu_ == MenuScreen::Pause) draw_pause_screen(surface_);
+            else if (menu_ == MenuScreen::Config) draw_config_screen(surface_);
+            else draw_save_screen(surface_);
+        }
+    } else if (phase_ == Phase::Title) {
+        draw_title_screen(surface_);
     } else if (phase_ == Phase::None) {
         surface_.reset(stats_.width, stats_.height);
         surface_.clear(0, 0, 0, 255);
@@ -2430,6 +2748,853 @@ std::string save_unescape(const std::string& in) {
     return out;
 }
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// Native menu state machine (equivalent UI layer for the Lua-driven menus)
+// ---------------------------------------------------------------------------
+namespace {
+std::string ui_env(const char* name) {
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+std::string ui_basename(const std::string& p) {
+    size_t cut = p.find_last_of("/\\");
+    std::string b = cut == std::string::npos ? p : p.substr(cut + 1);
+    while (!b.empty() && (b.back() == '/' || b.back() == '\\')) b.pop_back();
+    return b;
+}
+std::string ui_norm_key(const std::string& s) {
+    std::string out;
+    bool last_us = false;
+    for (unsigned char c : s) {
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { out.push_back((char)c); last_us = false; }
+        else if (!last_us) { out.push_back('_'); last_us = true; }
+    }
+    while (!out.empty() && out.front() == '_') out.erase(out.begin());
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    return out;
+}
+std::string ui_truncate(const std::string& s, size_t max_cp) {
+    std::string out;
+    size_t i = 0, count = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i];
+        size_t len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+        if (i + len > s.size()) len = s.size() - i;
+        if (count >= max_cp) { out += "…"; break; }
+        if (c == '\n' || c == '\r') out.push_back(' ');
+        else out.append(s, i, len);
+        i += len;
+        ++count;
+    }
+    return out;
+}
+void ui_draw_text(SoftSurface& s, const SoftGlyphRaster& g, const std::string& text, int x, int y, int max_w, int size,
+                  uint8_t r, uint8_t gg, uint8_t b, uint8_t a = 255, int max_lines = 1) {
+    if (!g || text.empty() || size <= 0) return;
+    // Menu text renderer with ink-trimmed advances: soft_draw_text uses a fixed
+    // size/2 advance for ASCII while GDI glyph bitmaps are size+4 wide, which
+    // makes Latin labels overlap. Trimming each glyph to its ink box fixes that
+    // without touching the shared soft_surface code used by story text.
+    const int line_h = size + size / 4 + 2;
+    int cx = x, cy = y, lines = 1;
+    std::vector<uint32_t> cps = utf8_codepoints(text);
+    for (size_t i = 0; i < cps.size(); ++i) {
+        uint32_t cp = cps[i];
+        if (cp == '\r') continue;
+        if (cp == '\n') {
+            if (max_lines > 0 && lines >= max_lines) break;
+            ++lines;
+            cx = x;
+            cy += line_h;
+            continue;
+        }
+        if (cp == ' ' || cp == 0x3000) {
+            int w = cp == 0x3000 ? size : std::max(2, size / 3);
+            if (max_w > 0 && cx > x && cx + w > x + max_w) {
+                if (max_lines > 0 && lines >= max_lines) break;
+                ++lines;
+                cx = x;
+                cy += line_h;
+                continue;
+            }
+            cx += w;
+            continue;
+        }
+        SoftGlyph gl;
+        if (!g(cp, size, gl) || gl.width <= 0 || gl.height <= 0) {
+            cx += cp < 0x80 ? std::max(2, size / 2) : size;
+            continue;
+        }
+        int x0 = gl.width, x1 = -1;
+        for (int gy = 0; gy < gl.height; ++gy) {
+            const uint8_t* row = gl.alpha.data() + (size_t)gy * gl.width;
+            for (int gx = 0; gx < gl.width; ++gx)
+                if (row[gx]) {
+                    if (gx < x0) x0 = gx;
+                    if (gx > x1) x1 = gx;
+                }
+        }
+        if (x1 < 0) {
+            cx += cp < 0x80 ? std::max(2, size / 2) : size;
+            continue;
+        }
+        int gw = x1 - x0 + 1;
+        int adv = cp < 0x80 ? gw + std::max(1, size / 10) : std::max(size, gw);
+        if (max_w > 0 && cx > x && cx + adv > x + max_w) {
+            if (max_lines > 0 && lines >= max_lines) break;
+            ++lines;
+            cx = x;
+            cy += line_h;
+        }
+        if (a < 255) {
+            uint8_t sa = (uint8_t)(a * 3 / 4);
+            s.draw_glyph(gl, cx - x0 + 2, cy - 2 + 2, 0, 0, 0, sa);
+        } else {
+            s.draw_glyph(gl, cx - x0 + 2, cy - 2 + 2, 0, 0, 0, 190);
+        }
+        s.draw_glyph(gl, cx - x0, cy - 2, r, gg, b, a);
+        cx += adv;
+    }
+}
+void ui_border(SoftSurface& s, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    s.fill_rect(x, y, w, 2, r, g, b, a);
+    s.fill_rect(x, y + h - 2, w, 2, r, g, b, a);
+    s.fill_rect(x, y, 2, h, r, g, b, a);
+    s.fill_rect(x + w - 2, y, 2, h, r, g, b, a);
+}
+}  // namespace
+
+std::string AdvhdEngine::resolve_save_dir() const {
+    if (save_dir_explicit_ && !save_dir_.empty()) return save_dir_;
+    std::string env = ui_env("VGEMU_ADVHD_SAVEDIR");
+    if (!env.empty()) return env;
+    std::string prof = ui_env("USERPROFILE");
+    if (prof.empty()) prof = ui_env("HOME");
+    if (!prof.empty()) return prof + "/VGEmuSaves/advhd";
+    return "vgemu_advhd_saves";
+}
+
+std::string AdvhdEngine::resolve_native_save_dir() const {
+    if (native_save_dir_explicit_) return native_save_dir_;
+    std::string env = ui_env("VGEMU_ADVHD_NATIVE_SAVEDIR");
+    if (!env.empty()) return env;
+    std::string prof = ui_env("USERPROFILE");
+    if (prof.empty()) prof = ui_env("HOME");
+    if (prof.empty()) return {};
+    std::string base = prof + "/Saved Games/WillPlus";
+    std::vector<DirEntry> ents;
+    if (!list_dir_utf8(base, ents)) return {};
+    std::string want = ui_norm_key(ui_basename(src_.root));
+    for (const auto& e : ents) {
+        if (!e.is_dir) continue;
+        if (ui_norm_key(e.name) == want) return base + "/" + e.name;
+    }
+    return {};
+}
+
+void AdvhdEngine::load_settings() {
+    if (save_dir_.empty()) return;
+    std::vector<uint8_t> b;
+    if (!read_file_utf8(save_dir_ + "/settings.cfg", b)) return;
+    std::istringstream iss(std::string((const char*)b.data(), b.size()));
+    std::string k;
+    double v = 0;
+    while (iss >> k >> v) {
+        if (k == "bgm_vol") settings_.bgm_vol = (int)v;
+        else if (k == "se_vol") settings_.se_vol = (int)v;
+        else if (k == "voice_vol") settings_.voice_vol = (int)v;
+        else if (k == "text_size") settings_.text_size = (int)v;
+        else if (k == "auto_play") settings_.auto_play = v != 0;
+        else if (k == "auto_speed") settings_.auto_speed = (int)v;
+        else if (k == "last_slot") settings_.last_slot = (int)v;
+    }
+    settings_.bgm_vol = std::max(0, std::min(10, settings_.bgm_vol));
+    settings_.se_vol = std::max(0, std::min(10, settings_.se_vol));
+    settings_.voice_vol = std::max(0, std::min(10, settings_.voice_vol));
+    settings_.text_size = std::max(20, std::min(38, settings_.text_size));
+    settings_.auto_speed = std::max(1, std::min(10, settings_.auto_speed));
+    settings_.last_slot = std::max(0, std::min(7, settings_.last_slot));
+}
+
+void AdvhdEngine::save_settings() {
+    if (save_dir_.empty()) return;
+    ensure_dir_utf8(save_dir_);
+    std::ostringstream os;
+    os << "bgm_vol " << settings_.bgm_vol << "\nse_vol " << settings_.se_vol << "\nvoice_vol " << settings_.voice_vol
+       << "\ntext_size " << settings_.text_size << "\nauto_play " << (settings_.auto_play ? 1 : 0) << "\nauto_speed "
+       << settings_.auto_speed << "\nlast_slot " << settings_.last_slot << "\n";
+    std::string s = os.str();
+    write_file_utf8(save_dir_ + "/settings.cfg", s.data(), s.size());
+}
+
+void AdvhdEngine::apply_settings_save() { save_settings(); }
+
+std::string AdvhdEngine::slot_path(int zero_based) const {
+    return save_dir_ + "/slot0" + std::to_string(zero_based + 1) + ".vgadv";
+}
+
+void AdvhdEngine::refresh_slots() {
+    save_slots_.assign(8, SaveSlotInfo{});
+    for (int i = 0; i < 8; ++i) {
+        SaveSlotInfo& s = save_slots_[i];
+        s.file = slot_path(i);
+        std::vector<uint8_t> b;
+        if (!read_file_utf8(s.file, b) || b.empty()) continue;
+        std::string t((const char*)b.data(), b.size());
+        if (t.rfind("VGADV1", 0) != 0) continue;
+        s.exists = true;
+        s.valid = true;
+        std::istringstream iss(t);
+        std::string line;
+        std::getline(iss, line);  // VGADV1
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            size_t sp = line.find(' ');
+            std::string tag = line.substr(0, sp);
+            std::string rest = sp == std::string::npos ? std::string() : line.substr(sp + 1);
+            if (tag == "scene") s.scene = save_unescape(rest);
+            else if (tag == "pc") s.pc = (uint32_t)std::strtoul(rest.c_str(), nullptr, 10);
+            else if (tag == "counters") s.messages = std::atoi(rest.c_str());
+            else if (tag == "msgtext") s.text = save_unescape(rest);
+        }
+    }
+}
+
+void AdvhdEngine::scan_native_saves() {
+    native_saves_.clear();
+    stats_.native_saves_parsed = 0;
+    stats_.native_blocks = 0;
+    if (native_save_dir_.empty()) return;
+    std::vector<DirEntry> ents;
+    if (!list_dir_utf8(native_save_dir_, ents)) {
+        log_line("[native] cannot list " + native_save_dir_);
+        return;
+    }
+    std::sort(ents.begin(), ents.end(), [](const DirEntry& a, const DirEntry& b) { return a.name < b.name; });
+    for (const auto& e : ents) {
+        if (e.is_dir) continue;
+        const std::string& n = e.name;
+        if (n.find("Save") == std::string::npos) continue;
+        if (ends_with_ci(n, ".png") || ends_with_ci(n, ".jpg")) continue;
+        if (n == "Save000" || n.rfind("Resume.", 0) == 0) continue;
+        if (n.find("Favorite") != std::string::npos || n.find("MessageFlag") != std::string::npos || ends_with_ci(n, "GS"))
+            continue;
+        std::vector<uint8_t> b;
+        if (!read_file_utf8(native_save_dir_ + "/" + n, b)) continue;
+        AdvhdCcstSave sv;
+        if (!advhd_ccst_parse(b.data(), b.size(), sv)) continue;
+        stats_.native_saves_parsed++;
+        stats_.native_blocks += (int)sv.blocks.size();
+        char buf[512];
+        std::string scenes;
+        for (const auto& t : sv.latest_scene_tokens) scenes += (scenes.empty() ? "" : ",") + t;
+        std::snprintf(buf, sizeof(buf),
+                      "[native] parsed %s magic=%s blocks=%zu ring_monotonic=%d ring_breaks=%d distinct_texts=%d "
+                      "latest_tick=%u latest=[%.40s] scenes=[%s]",
+                      n.c_str(), sv.magic.c_str(), sv.blocks.size(), sv.ring_monotonic ? 1 : 0, sv.ring_breaks,
+                      sv.distinct_texts, sv.latest_tick, sv.latest_text.c_str(), scenes.c_str());
+        log_line(buf);
+        NativeSaveInfo info;
+        info.file = n;
+        info.ccst = std::move(sv);
+        native_saves_.push_back(std::move(info));
+    }
+}
+
+void AdvhdEngine::ensure_gallery_entries() {
+    if (gallery_entries_loaded_) return;
+    gallery_entries_loaded_ = true;
+    gallery_entries_.clear();
+    std::set<std::string> seen;
+    for (const auto& layer : arc_layers_) {
+        if (layer->patch) continue;
+        std::string rel = lower_ascii(layer->rel);
+        if (rel.find("chip5.arc") == std::string::npos && rel.find("chip6.arc") == std::string::npos) continue;
+        for (const auto& ae : layer->info.entries) {
+            std::string ln = lower_ascii(ae.name);
+            if (ln.size() < 10 || ln.compare(ln.size() - 5, 5, "l.png") != 0) continue;
+            if (!seen.insert(ln).second) continue;
+            gallery_entries_.push_back({layer->rel, ae.name});
+        }
+    }
+    std::sort(gallery_entries_.begin(), gallery_entries_.end(),
+              [](const GalleryEntry& a, const GalleryEntry& b) { return lower_ascii(a.name) < lower_ascii(b.name); });
+    stats_.gallery_cgs = (int)gallery_entries_.size();
+    gallery_sel_ = 0;
+    gallery_page_ = 0;
+    log_line("[gallery] CG thumbnails (chip5/chip6 *L.png)=" + std::to_string(gallery_entries_.size()));
+}
+
+void AdvhdEngine::open_menu(MenuScreen screen) {
+    menu_parent_ = (menu_ != MenuScreen::None) ? menu_ : (phase_ == Phase::Story ? MenuScreen::Pause : MenuScreen::None);
+    menu_ = screen;
+    menu_sel_ = 0;
+    config_sel_ = 0;
+    slot_sel_ = 0;
+    gallery_sel_ = 0;
+    gallery_page_ = 0;
+    gallery_viewer_ = false;
+    save_status_.clear();
+    if (screen == MenuScreen::Save || screen == MenuScreen::Load) {
+        refresh_slots();
+        scan_native_saves();
+    } else if (screen == MenuScreen::Gallery) {
+        ensure_gallery_entries();
+    }
+    log_line("[ui] open menu screen=" + std::to_string((int)screen));
+}
+
+void AdvhdEngine::menu_back() {
+    if (menu_ == MenuScreen::Gallery) {
+        if (gallery_viewer_) {
+            gallery_viewer_ = false;
+            return;
+        }
+        menu_ = menu_parent_;
+        menu_parent_ = MenuScreen::None;
+        return;
+    }
+    if (menu_ == MenuScreen::Config) save_settings();
+    if (menu_ == MenuScreen::Pause) {
+        menu_ = MenuScreen::None;
+        menu_parent_ = MenuScreen::None;
+        return;
+    }
+    MenuScreen p = menu_parent_;
+    menu_parent_ = MenuScreen::None;
+    if (p == MenuScreen::Gallery) ensure_gallery_entries();
+    if (p == MenuScreen::Load || p == MenuScreen::Save) {
+        refresh_slots();
+        scan_native_saves();
+    }
+    menu_ = p;
+    menu_sel_ = 0;
+    save_status_.clear();
+}
+
+void AdvhdEngine::adjust_config(int dir) {
+    auto wrap = [&](int v, int lo, int hi) {
+        int step = dir >= 0 ? 1 : -1;
+        v += step;
+        if (v > hi) v = lo;
+        if (v < lo) v = hi;
+        return v;
+    };
+    switch (config_sel_) {
+        case 0: settings_.bgm_vol = wrap(settings_.bgm_vol, 0, 10); break;
+        case 1: settings_.se_vol = wrap(settings_.se_vol, 0, 10); break;
+        case 2: settings_.voice_vol = wrap(settings_.voice_vol, 0, 10); break;
+        case 3: settings_.text_size = wrap(settings_.text_size, 20, 38); break;
+        case 4: settings_.auto_play = !settings_.auto_play; auto_text_frames_ = 0; auto_last_msg_ = -1; break;
+        case 5: settings_.auto_speed = wrap(settings_.auto_speed, 1, 10); break;
+        case 6: {
+            Settings keep;
+            keep.last_slot = settings_.last_slot;
+            settings_ = keep;
+            save_status_ = "已恢复默认设置";
+            save_settings();
+            log_line("[ui] config restored defaults");
+            return;
+        }
+        case 7:
+        default:
+            menu_back();
+            return;
+    }
+    save_settings();
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "[ui] config item=%d bgm=%d se=%d voice=%d text_size=%d auto=%d auto_speed=%d",
+                  config_sel_, settings_.bgm_vol, settings_.se_vol, settings_.voice_vol, settings_.text_size,
+                  settings_.auto_play ? 1 : 0, settings_.auto_speed);
+    log_line(buf);
+}
+
+void AdvhdEngine::handle_menu_key(int key) {
+    if (key == 1) {
+        if (menu_ == MenuScreen::Gallery && gallery_viewer_) {
+            gallery_viewer_ = false;
+            return;
+        }
+        menu_back();
+        return;
+    }
+    if (key != 2 && key != 3) return;
+    int delta = key == 3 ? 1 : -1;
+    auto move = [&](int& sel, int count) {
+        if (count <= 0) return;
+        sel = ((sel + delta) % count + count) % count;
+    };
+    switch (menu_) {
+        case MenuScreen::Pause: move(menu_sel_, 5); break;
+        case MenuScreen::Config: move(config_sel_, 8); break;
+        case MenuScreen::Save:
+        case MenuScreen::Load: move(slot_sel_, 8 + std::min<int>((int)native_saves_.size(), 4)); break;
+        case MenuScreen::Gallery:
+            if (!gallery_viewer_ && !gallery_entries_.empty()) {
+                move(gallery_sel_, (int)gallery_entries_.size());
+                gallery_page_ = gallery_sel_ / 9;
+            }
+            break;
+        default: break;
+    }
+}
+
+void AdvhdEngine::handle_menu_confirm() {
+    switch (menu_) {
+        case MenuScreen::Pause:
+            if (menu_sel_ == 0) {
+                menu_ = MenuScreen::None;
+                menu_parent_ = MenuScreen::None;
+                log_line("[ui] resume game");
+            } else if (menu_sel_ == 1) {
+                open_menu(MenuScreen::Save);
+            } else if (menu_sel_ == 2) {
+                open_menu(MenuScreen::Load);
+            } else if (menu_sel_ == 3) {
+                open_menu(MenuScreen::Config);
+            } else if (menu_sel_ == 4) {
+                menu_ = MenuScreen::None;
+                menu_parent_ = MenuScreen::None;
+                phase_ = Phase::Title;
+                title_sel_ = 0;
+                wait_ = WaitState{};
+                pending_exec_.reset();
+                msg_ = MessageState{};
+                halted_ = false;
+                stack_.clear();
+                log_line("[ui] pause -> return to title");
+            }
+            break;
+        case MenuScreen::Config:
+            if (config_sel_ == 7) menu_back();
+            else if (config_sel_ == 6) adjust_config(+1);
+            else adjust_config(+1);
+            break;
+        case MenuScreen::Save:
+            if (slot_sel_ >= 0 && slot_sel_ < 8) {
+                debug_save_slot(slot_sel_);
+            } else {
+                save_status_ = "原生存档为只读，不能写入";
+            }
+            break;
+        case MenuScreen::Load:
+            if (slot_sel_ >= 0 && slot_sel_ < 8) {
+                debug_load_slot(slot_sel_);
+            } else {
+                int j = slot_sel_ - 8;
+                if (j >= 0 && j < (int)native_saves_.size()) {
+                    const NativeSaveInfo& ni = native_saves_[j];
+                    char buf[512];
+                    std::string scenes;
+                    for (const auto& t : ni.ccst.latest_scene_tokens) scenes += (scenes.empty() ? "" : ",") + t;
+                    std::snprintf(buf, sizeof(buf),
+                                  "[load] native read-only preview file=%s magic=%s blocks=%zu ring_monotonic=%d "
+                                  "distinct=%d latest=[%.40s] scenes=[%s]",
+                                  ni.file.c_str(), ni.ccst.magic.c_str(), ni.ccst.blocks.size(),
+                                  ni.ccst.ring_monotonic ? 1 : 0, ni.ccst.distinct_texts, ni.ccst.latest_text.c_str(),
+                                  scenes.c_str());
+                    log_line(buf);
+                    save_status_ = "原生 " + ui_truncate(ni.file, 24) + " 仅解析预览（只读，不恢复）";
+                }
+            }
+            break;
+        case MenuScreen::Gallery:
+            if (gallery_entries_.empty()) break;
+            if (gallery_viewer_) {
+                gallery_viewer_ = false;
+            } else if (gallery_sel_ >= 0 && gallery_sel_ < (int)gallery_entries_.size()) {
+                gallery_viewer_ = true;
+                log_line("[gallery] view " + gallery_entries_[gallery_sel_].name);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+bool AdvhdEngine::debug_save_slot(int zero_based_slot) {
+    if (zero_based_slot < 0 || zero_based_slot >= 8) return false;
+    if (phase_ != Phase::Story) {
+        save_status_ = "当前不在游戏中，无法保存";
+        return false;
+    }
+    if (!ensure_dir_utf8(save_dir_)) {
+        save_status_ = "无法创建存档目录";
+        return false;
+    }
+    std::string path = slot_path(zero_based_slot);
+    bool ok = debug_save_state(path);
+    if (ok) {
+        settings_.last_slot = zero_based_slot;
+        save_settings();
+    }
+    refresh_slots();
+    save_status_ = ok ? ("已保存到 No." + std::to_string(zero_based_slot + 1) + " (" + scene_ + ")") : "保存失败";
+    return ok;
+}
+
+bool AdvhdEngine::debug_load_slot(int zero_based_slot) {
+    if (zero_based_slot < 0 || zero_based_slot >= 8) return false;
+    std::string path = slot_path(zero_based_slot);
+    if (!path_exists_utf8(path)) {
+        save_status_ = "No." + std::to_string(zero_based_slot + 1) + " 为空";
+        return false;
+    }
+    bool ok = debug_load_state(path);
+    if (ok) {
+        settings_.last_slot = zero_based_slot;
+        save_settings();
+        menu_ = MenuScreen::None;
+        menu_parent_ = MenuScreen::None;
+        gallery_viewer_ = false;
+        save_status_.clear();
+        auto_text_frames_ = 0;
+        auto_last_msg_ = -1;
+        log_line("[ui] loaded VGADV slot No." + std::to_string(zero_based_slot + 1));
+    } else {
+        save_status_ = "读取失败";
+    }
+    return ok;
+}
+
+bool AdvhdEngine::continue_latest() {
+    refresh_slots();
+    int pick = settings_.last_slot;
+    if (pick < 0 || pick >= 8 || !save_slots_[pick].exists) {
+        pick = -1;
+        for (int i = 7; i >= 0; --i)
+            if (save_slots_[i].exists) { pick = i; break; }
+    }
+    if (pick < 0) return false;
+    return debug_load_slot(pick);
+}
+
+std::string AdvhdEngine::ui_state() const {
+    const char* scr = "Boot";
+    if (menu_ == MenuScreen::Pause) scr = "Pause";
+    else if (menu_ == MenuScreen::Config) scr = "Config";
+    else if (menu_ == MenuScreen::Save) scr = "Save";
+    else if (menu_ == MenuScreen::Load) scr = "Load";
+    else if (menu_ == MenuScreen::Gallery) scr = gallery_viewer_ ? "GalleryViewer" : "Gallery";
+    else if (phase_ == Phase::Title) scr = "TitleRoot";
+    else if (phase_ == Phase::Story) scr = "Story";
+    int existing = 0;
+    for (const auto& s : save_slots_) if (s.exists) ++existing;
+    std::ostringstream os;
+    os << "screen=" << scr << " title_sel=" << title_sel_ << " menu_sel=" << menu_sel_ << " config_sel=" << config_sel_
+       << " slot_sel=" << slot_sel_ << " bgm=" << settings_.bgm_vol << " se=" << settings_.se_vol
+       << " voice=" << settings_.voice_vol << " text_size=" << settings_.text_size
+       << " auto_play=" << (settings_.auto_play ? 1 : 0) << " auto_speed=" << settings_.auto_speed
+       << " vgadv_slots=" << existing << "/8 native_saves=" << native_saves_.size() << " native_blocks=" << stats_.native_blocks
+       << " gallery=" << gallery_entries_.size() << " gallery_page=" << gallery_page_ << " gallery_sel=" << gallery_sel_
+       << " castoff(calls=" << stats_.castoff_calls << ",resolved=" << stats_.castoff_resolved
+       << ",unresolved=" << stats_.castoff_unresolved << ")"
+       << " cfg(encoding=" << (game_cfg_.text.has_encoding ? game_cfg_.text.encoding_name : "auto")
+       << ",used=" << g_cfg_encoding_used << ",failed=" << g_cfg_decode_failed << ",font_state=" << stats_.cfg_font_external
+       << ",font=" << external_font_path_ << ") save_dir=" << save_dir_;
+    if (save_status_.size()) os << " status=[" << save_status_ << "]";
+    return os.str();
+}
+
+void AdvhdEngine::build_menu_backdrop() {
+    menu_bg_built_ = true;
+    menu_bg_rgba_.clear();
+    SoftSurface s;
+    s.reset(stats_.width, stats_.height);
+    s.clear(8, 8, 14, 255);
+    std::string source = "none";
+    bool placed = false;
+    // Clean academy/mansion backdrop from Chip3.arc (event background art).
+    auto bg = load_image("BG02AM.png");
+    if (bg && !bg->bgra.empty() && bg->width == stats_.width && bg->height == stats_.height) {
+        s.blit_bgra(*bg, 0, 0, 255);
+        placed = true;
+        source = "BG02AM.png@Chip3.arc";
+    }
+    if (!placed) {
+        auto pna = load_pna("sys_nms.pna");
+        if (pna && pna->ok) {
+            for (int i = (int)pna->parts.size() - 1; i >= 0; --i) {
+                const PnaPartImage& p = pna->parts[(size_t)i];
+                if (!p.ok || p.image.bgra.empty()) continue;
+                if (p.w == stats_.width && p.h == stats_.height) {
+                    s.blit_bgra(p.image, p.x, p.y, 255);
+                    placed = true;
+                    source = "sys_nms.pna";
+                    break;
+                }
+            }
+        }
+    }
+    menu_bg_rgba_ = s.rgba;
+    log_line("[ui] menu backdrop built from " + source + " placed=" + std::string(placed ? "yes" : "no"));
+}
+
+void AdvhdEngine::draw_title_backdrop(SoftSurface& surface) {
+    if (!menu_bg_built_) build_menu_backdrop();
+    surface.reset(stats_.width, stats_.height);
+    if (menu_bg_rgba_.size() == (size_t)stats_.width * stats_.height * 4) surface.rgba = menu_bg_rgba_;
+    else surface.clear(8, 8, 14, 255);
+    surface.fill_rect(0, 0, stats_.width, stats_.height, 4, 6, 14, 96);
+}
+
+void AdvhdEngine::draw_title_screen(SoftSurface& surface) {
+    static const char* kZh[6] = {"开始游戏", "继续游戏", "读取存档", "设置", "画廊", "退出"};
+    static const char* kJp[6] = {"はじめから", "つづきから", "ロード", "コンフィグ", "ギャラリー", "終了"};
+    draw_title_backdrop(surface);
+    // Left menu panel over the darkened academy backdrop.
+    surface.fill_rect(74, 86, 486, 556, 8, 10, 18, 212);
+    ui_border(surface, 74, 86, 486, 556, 206, 176, 102, 210);
+    ui_draw_text(surface, glyph_, "噩梦姐妹 ～淫狱的祭品～", 112, 112, 424, 36, 255, 226, 140);
+    ui_draw_text(surface, glyph_, "Nightmare×Sisters", 116, 170, 420, 20, 236, 232, 222);
+    ui_draw_text(surface, glyph_, "简体中文语言包 · 原生菜单 (Native UI)", 116, 202, 420, 16, 176, 172, 160);
+    surface.fill_rect(114, 232, 404, 1, 206, 176, 102, 150);
+    for (int i = 0; i < title_items_ && i < 6; ++i) {
+        int y = 270 + i * 48;
+        bool sel = (i == title_sel_);
+        if (sel) {
+            surface.fill_rect(98, y - 4, 438, 42, 255, 222, 110, 36);
+            surface.fill_rect(98, y - 4, 4, 42, 255, 222, 110, 235);
+        }
+        const char* label = lang_patch_ ? kZh[i] : kJp[i];
+        ui_draw_text(surface, glyph_, label, 150, y, 360, 26, sel ? 255 : 232, sel ? 222 : 232, sel ? 110 : 226, 255);
+        if (sel) ui_draw_text(surface, glyph_, "▶", 112, y + 1, 36, 22, 255, 222, 110);
+    }
+    int nsave = 0;
+    for (const auto& s : save_slots_) if (s.exists) ++nsave;
+    char info[160];
+    std::snprintf(info, sizeof(info), "VGADV 存档 %d/8 · 原生存档预览 %d", nsave, (int)native_saves_.size());
+    ui_draw_text(surface, glyph_, info, 114, 598, 420, 16, 168, 168, 160);
+    surface.fill_rect(802, 660, 454, 38, 0, 0, 0, 150);
+    ui_draw_text(surface, glyph_, "↑↓ 选择    Enter 确认    Esc 退出", 824, 668, 420, 19, 236, 224, 188);
+    ui_draw_text(surface, glyph_, "VGEmu · AdvHD", 1050, 22, 200, 16, 206, 196, 170);
+}
+
+void AdvhdEngine::draw_menu_backdrop(SoftSurface& surface, double now) {
+    if (phase_ == Phase::Story) {
+        compose(surface, now);
+        last_scene_rgba_ = surface_.rgba;
+        draw_message_overlay(surface);
+        if (wait_.kind == WaitKind::Select) draw_select_overlay(surface);
+    } else {
+        draw_title_backdrop(surface);
+    }
+}
+
+void AdvhdEngine::draw_pause_screen(SoftSurface& surface) {
+    static const char* kItems[5] = {"返回游戏", "保存进度", "读取进度", "设置", "返回标题"};
+    const int px = 430, py = 130, pw = 420, ph = 440;
+    surface.fill_rect(px, py, pw, ph, 10, 12, 20, 232);
+    ui_border(surface, px, py, pw, ph, 206, 176, 102, 220);
+    ui_draw_text(surface, glyph_, "游戏菜单", px + 148, py + 22, 240, 34, 255, 226, 140);
+    surface.fill_rect(px + 40, py + 74, pw - 80, 1, 206, 176, 102, 140);
+    for (int i = 0; i < 5; ++i) {
+        int y = 230 + i * 52;
+        bool sel = (i == menu_sel_);
+        if (sel) {
+            surface.fill_rect(px + 20, y - 6, pw - 40, 44, 255, 222, 110, 36);
+            surface.fill_rect(px + 20, y - 6, 4, 44, 255, 222, 110, 235);
+        }
+        ui_draw_text(surface, glyph_, kItems[i], px + 74, y, 300, 26, sel ? 255 : 232, sel ? 222 : 232, sel ? 110 : 226);
+    }
+    ui_draw_text(surface, glyph_, "↑↓ 选择   Enter 确认   Esc 返回游戏", px + 30, py + ph - 40, pw - 60, 17, 200, 196, 180);
+}
+
+void AdvhdEngine::draw_config_screen(SoftSurface& surface) {
+    static const char* kLabels[8] = {"BGM 音量", "SE 音量", "语音音量", "文字大小", "自动播放", "自动速度", "恢复默认设置", "返回"};
+    const int px = 170, py = 80, pw = 940, ph = 580;
+    surface.fill_rect(px, py, pw, ph, 10, 12, 20, 232);
+    ui_border(surface, px, py, pw, ph, 206, 176, 102, 220);
+    ui_draw_text(surface, glyph_, "设置 / CONFIG", px + 40, py + 22, 420, 34, 255, 226, 140);
+    ui_draw_text(surface, glyph_, "↑↓ 选择 · Enter 调整 · Esc 返回（设置实时生效并保存到 VGEmu 存档目录）", px + 380, py + 34, 540, 15, 176, 172, 160);
+    surface.fill_rect(px + 40, py + 76, pw - 80, 1, 206, 176, 102, 140);
+    for (int i = 0; i < 8; ++i) {
+        int y = 190 + i * 52;
+        bool sel = (i == config_sel_);
+        if (sel) {
+            surface.fill_rect(px + 40, y - 6, pw - 80, 44, 255, 222, 110, 34);
+            surface.fill_rect(px + 40, y - 6, 4, 44, 255, 222, 110, 235);
+        }
+        ui_draw_text(surface, glyph_, kLabels[i], px + 74, y, 320, 24, sel ? 255 : 232, sel ? 222 : 232, sel ? 110 : 226);
+        char vb[64];
+        if (i <= 2) {
+            int v = i == 0 ? settings_.bgm_vol : i == 1 ? settings_.se_vol : settings_.voice_vol;
+            std::snprintf(vb, sizeof(vb), "%d / 10", v);
+            ui_draw_text(surface, glyph_, vb, px + 640, y, 120, 24, 240, 236, 220);
+            surface.fill_rect(px + 760, y + 10, 170, 14, 52, 54, 66, 255);
+            surface.fill_rect(px + 760, y + 10, std::max(0, 170 * v / 10), 14, 255, 204, 102, 255);
+        } else if (i == 3) {
+            std::snprintf(vb, sizeof(vb), "%d px", settings_.text_size);
+            ui_draw_text(surface, glyph_, vb, px + 640, y, 120, 24, 240, 236, 220);
+            surface.fill_rect(px + 760, y + 10, 170, 14, 52, 54, 66, 255);
+            int wv = std::max(0, std::min(170, 170 * (settings_.text_size - 20) / 18));
+            surface.fill_rect(px + 760, y + 10, wv, 14, 255, 204, 102, 255);
+        } else if (i == 4) {
+            ui_draw_text(surface, glyph_, settings_.auto_play ? "开启" : "关闭", px + 640, y, 120, 24,
+                         settings_.auto_play ? 130 : 168, settings_.auto_play ? 230 : 168, settings_.auto_play ? 160 : 168);
+        } else if (i == 5) {
+            std::snprintf(vb, sizeof(vb), "%d / 10", settings_.auto_speed);
+            ui_draw_text(surface, glyph_, vb, px + 640, y, 120, 24, 240, 236, 220);
+            surface.fill_rect(px + 760, y + 10, 170, 14, 52, 54, 66, 255);
+            surface.fill_rect(px + 760, y + 10, std::max(0, 170 * settings_.auto_speed / 10), 14, 255, 204, 102, 255);
+        } else {
+            ui_draw_text(surface, glyph_, i == 6 ? (save_status_.empty() ? "按 Enter 重置" : save_status_.c_str()) : "Enter 返回",
+                         px + 600, y + 2, 260, 20, 186, 180, 166);
+        }
+    }
+    if (!save_status_.empty()) ui_draw_text(surface, glyph_, save_status_, px + 40, py + ph - 38, pw - 80, 18, 255, 222, 120);
+}
+
+void AdvhdEngine::draw_save_screen(SoftSurface& surface) {
+    const bool save_mode = (menu_ == MenuScreen::Save);
+    const int px = 130, py = 44, pw = 1020, ph = 632;
+    surface.fill_rect(px, py, pw, ph, 10, 12, 20, 232);
+    ui_border(surface, px, py, pw, ph, 206, 176, 102, 220);
+    ui_draw_text(surface, glyph_, save_mode ? "保存进度 / SAVE" : "读取进度 / LOAD", px + 36, py + 16, 420, 32, 255, 226, 140);
+    ui_draw_text(surface, glyph_, "VGADV1 自有格式（可存可读） · 原生 NXSC/CCST 存档仅只读解析预览", px + 430, py + 26, 560, 15, 176, 172, 160);
+    surface.fill_rect(px + 36, py + 68, pw - 72, 1, 206, 176, 102, 140);
+    for (int i = 0; i < 8; ++i) {
+        int y = 132 + i * 40;
+        bool sel = (i == slot_sel_);
+        if (sel) {
+            surface.fill_rect(px + 30, y - 2, pw - 60, 36, 255, 222, 110, 34);
+            surface.fill_rect(px + 30, y - 2, 4, 36, 255, 222, 110, 235);
+        }
+        const SaveSlotInfo* sl = i < (int)save_slots_.size() ? &save_slots_[(size_t)i] : nullptr;
+        std::string no = "No." + std::to_string(i + 1);
+        ui_draw_text(surface, glyph_, no, px + 56, y + 4, 90, 22, sel ? 255 : 240, sel ? 222 : 228, sel ? 110 : 190);
+        if (sl && sl->exists) {
+            ui_draw_text(surface, glyph_, "已保存", px + 140, y + 6, 80, 18, 120, 228, 150);
+            std::string line = sl->scene + "  " + std::to_string(sl->messages) + " 句  " + ui_truncate(sl->text, 26);
+            ui_draw_text(surface, glyph_, ui_truncate(line, 44), px + 236, y + 4, 780, 22, 242, 238, 230);
+        } else {
+            ui_draw_text(surface, glyph_, "—— 空存档槽 ——", px + 236, y + 4, 400, 22, 128, 126, 136);
+        }
+    }
+    int nmax = std::min<int>((int)native_saves_.size(), 4);
+    surface.fill_rect(px + 36, 462, pw - 72, 1, 120, 110, 76, 140);
+    for (int j = 0; j < nmax; ++j) {
+        int i = 8 + j;
+        int y = 466 + j * 36;
+        bool sel = (i == slot_sel_);
+        if (sel) {
+            surface.fill_rect(px + 30, y - 2, pw - 60, 34, 160, 200, 255, 30);
+            surface.fill_rect(px + 30, y - 2, 4, 34, 160, 200, 255, 220);
+        }
+        const NativeSaveInfo& ni = native_saves_[(size_t)j];
+        char label[64];
+        std::snprintf(label, sizeof(label), "[原生只读 No.%d]", j + 1);
+        ui_draw_text(surface, glyph_, label, px + 56, y + 5, 150, 19, sel ? 180 : 160, sel ? 224 : 206, 255);
+        ui_draw_text(surface, glyph_, ui_truncate(ni.file, 30), px + 216, y + 5, 290, 19, 236, 232, 224);
+        char info[128];
+        std::snprintf(info, sizeof(info), "%s %zu块 %d条命中区『%s』", ni.ccst.magic.c_str(), ni.ccst.blocks.size(),
+                      ni.ccst.distinct_texts, ui_truncate(ni.ccst.latest_text, 10).c_str());
+        ui_draw_text(surface, glyph_, info, px + 520, y + 5, 470, 19, 196, 192, 180);
+    }
+    if (native_saves_.empty()) {
+        ui_draw_text(surface, glyph_, "（未发现原生 NXSC/CCST 存档；--native-savedir 可指定只读目录）", px + 56, 476, 760, 17, 132, 130, 138);
+    }
+    surface.fill_rect(px + 36, 618, pw - 72, 44, 0, 0, 0, 120);
+    if (!save_status_.empty())
+        ui_draw_text(surface, glyph_, save_status_, px + 52, 628, 560, 20, 255, 222, 120);
+    else
+        ui_draw_text(surface, glyph_, std::string("↑↓ 选择   Enter ") + (save_mode ? "保存" : "读取") + "   Esc 返回", px + 52, 628, 560, 19, 220, 214, 196);
+    ui_draw_text(surface, glyph_, "原生存档：只解析显示，不写入、不恢复", px + 620, 630, 350, 17, 168, 166, 158);
+}
+
+void AdvhdEngine::draw_gallery_viewer(SoftSurface& surface) {
+    surface.reset(stats_.width, stats_.height);
+    surface.clear(0, 0, 0, 255);
+    if (gallery_sel_ < 0 || gallery_sel_ >= (int)gallery_entries_.size()) return;
+    const GalleryEntry& ge = gallery_entries_[(size_t)gallery_sel_];
+    auto img = load_image(ge.name);
+    int fw = stats_.width, fh = stats_.height - 46;
+    if (img && !img->bgra.empty() && img->width > 0 && img->height > 0) {
+        double sc = std::min((double)fw / img->width, (double)fh / img->height);
+        int dw = std::max(1, (int)std::lround(img->width * sc));
+        int dh = std::max(1, (int)std::lround(img->height * sc));
+        surface.blit_bgra_scaled(*img, (fw - dw) / 2, (fh - dh) / 2, dw, dh, 255);
+    } else {
+        ui_draw_text(surface, glyph_, "图片解码失败: " + ge.name, 80, 320, 1100, 28, 255, 120, 120);
+    }
+    surface.fill_rect(0, stats_.height - 46, stats_.width, 46, 0, 0, 0, 210);
+    char cap[256];
+    std::snprintf(cap, sizeof(cap), "%s   (%d / %d)    Enter / Esc 返回画廊", ge.name.c_str(), gallery_sel_ + 1,
+                  (int)gallery_entries_.size());
+    ui_draw_text(surface, glyph_, cap, 28, stats_.height - 36, 1180, 22, 255, 226, 140);
+}
+
+void AdvhdEngine::draw_gallery_screen(SoftSurface& surface) {
+    if (!gallery_base_built_) {
+        gallery_base_built_ = true;
+        gallery_base_rgba_.clear();
+        SoftSurface s;
+        s.reset(stats_.width, stats_.height);
+        s.clear(0, 0, 0, 255);
+        auto pna = load_pna("sys_nms.pna");
+        if (pna && pna->ok) {
+            for (int i = (int)pna->parts.size() - 1; i >= 0; --i) {
+                const PnaPartImage& p = pna->parts[(size_t)i];
+                if (!p.ok || p.image.bgra.empty()) continue;
+                uint8_t op = (uint8_t)std::lround(std::max(0.0, std::min(1.0, p.opacity)) * 255.0);
+                s.blit_bgra(p.image, p.x, p.y, op);
+            }
+        }
+        gallery_base_rgba_ = s.rgba;
+        log_line("[gallery] native NMS gallery frame composed (sys_nms.pna parts=" +
+                 std::to_string(pna ? pna->parts.size() : 0) + ")");
+    }
+    if (gallery_viewer_) {
+        draw_gallery_viewer(surface);
+        return;
+    }
+    surface.reset(stats_.width, stats_.height);
+    if (gallery_base_rgba_.size() == (size_t)stats_.width * stats_.height * 4)
+        surface.rgba = gallery_base_rgba_;
+    else
+        surface.clear(10, 10, 14, 255);
+    if (gallery_entries_.empty()) {
+        ui_draw_text(surface, glyph_, "画廊：未找到 chip5/chip6 的 *L.png CG 资源", 360, 330, 600, 26, 255, 180, 140);
+        return;
+    }
+    int n = (int)gallery_entries_.size();
+    if (gallery_sel_ >= n) gallery_sel_ = n - 1;
+    if (gallery_sel_ < 0) gallery_sel_ = 0;
+    gallery_page_ = gallery_sel_ / 9;
+    int pages = (n + 8) / 9;
+    for (int cell = 0; cell < 9; ++cell) {
+        int idx = gallery_page_ * 9 + cell;
+        if (idx >= n) break;
+        int r = cell / 3, c = cell % 3;
+        int cx = 508 + c * 202, cy = 183 + r * 119;
+        const GalleryEntry& ge = gallery_entries_[(size_t)idx];
+        auto img = load_image(ge.name);
+        if (img && !img->bgra.empty()) {
+            surface.blit_bgra_scaled(*img, cx + 1, cy + 1, 190, 107, 255);
+        } else {
+            surface.fill_rect(cx + 1, cy + 1, 190, 107, 28, 28, 34, 255);
+            ui_draw_text(surface, glyph_, ui_truncate(ge.name, 12), cx + 8, cy + 44, 180, 14, 170, 166, 160);
+        }
+        if (idx == gallery_sel_) {
+            uint8_t a = 240;
+            surface.fill_rect(cx - 2, cy - 2, 196, 3, 255, 222, 110, a);
+            surface.fill_rect(cx - 2, cy + 108, 196, 3, 255, 222, 110, a);
+            surface.fill_rect(cx - 2, cy - 2, 3, 113, 255, 222, 110, a);
+            surface.fill_rect(cx + 191, cy - 2, 3, 113, 255, 222, 110, a);
+        }
+        char badge[16];
+        std::snprintf(badge, sizeof(badge), "%d", idx + 1);
+        surface.fill_rect(cx + 1, cy + 1, 28, 20, 0, 0, 0, 150);
+        ui_draw_text(surface, glyph_, badge, cx + 6, cy + 2, 24, 14, 255, 226, 140);
+    }
+    char cap[320];
+    std::snprintf(cap, sizeof(cap), "↑↓ 选择  Enter 放大  Esc 返回   Page %d/%d · %s (%d/%d)", gallery_page_ + 1, pages,
+                  gallery_entries_[(size_t)gallery_sel_].name.c_str(), gallery_sel_ + 1, n);
+    surface.fill_rect(22, 666, 916, 40, 0, 0, 0, 185);
+    ui_draw_text(surface, glyph_, cap, 34, 675, 890, 19, 255, 226, 140);
+}
 
 // VGEmu-owned save format "VGADV1": snapshot at a text wait (scene/pc/call stack,
 // variables, flags, layer properties, current message). It is NOT the native
@@ -2659,6 +3824,18 @@ bool AdvhdEngine::debug_patch_report(std::string& out) const {
     std::snprintf(buf, sizeof(buf), "  audio(bgm=%d se=%d voice=%d decode_fail=%d nonzero_steps=%d peak=%d)\n", stats_.bgm_plays,
                   stats_.se_plays, stats_.voice_plays, stats_.audio_decode_fail, audio_nonzero_steps_, last_audio_peak_);
     out += buf;
+    std::snprintf(buf, sizeof(buf),
+                  "  castoff(calls=%d resolved=%d unresolved=%d) external_cfg(encoding=%s used=%d failed=%d font_state=%d "
+                  "font=[%s])\n",
+                  stats_.castoff_calls, stats_.castoff_resolved, stats_.castoff_unresolved,
+                  game_cfg_.text.has_encoding ? game_cfg_.text.encoding_name.c_str() : "auto", g_cfg_encoding_used,
+                  g_cfg_decode_failed, stats_.cfg_font_external, external_font_path_.c_str());
+    out += buf;
+    std::snprintf(buf, sizeof(buf), "  native_saves_parsed=%d native_blocks=%d gallery_cgs=%d save_dir=%s native_save_dir=%s\n",
+                  stats_.native_saves_parsed, stats_.native_blocks, stats_.gallery_cgs, save_dir_.c_str(),
+                  native_save_dir_.c_str());
+    out += buf;
+    out += "  ui_state: " + ui_state() + "\n";
     out += "-- overlay audit (layers) --\n";
     if (overlay_) {
         int shown = 0;

@@ -13,6 +13,7 @@
 
 #include "vgemu/audio.h"
 #include "vgemu/engine.h"
+#include "vgemu/game_config.h"
 #include "vgemu/krkrz_psb.h"
 #include "vgemu/xp3.h"
 
@@ -105,6 +106,7 @@ private:
     std::vector<std::string> logs_;
     Stats stats_{};
     GlyphRaster glyph_raster_;
+    VgemuConfig game_cfg_;   // per-game 外置编码/字体（json > env > auto）
     const GameSource* src_ = nullptr;
     std::string root_;
     // 音频：BGM（循环）与 voice（一次性）

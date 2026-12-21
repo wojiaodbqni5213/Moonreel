@@ -407,8 +407,10 @@ bool ain_parse(const std::vector<uint8_t>& b, Ain& a, std::string* err) {
             a.enums.resize(n);
             for (int k = 0; k < n && r.ok; k++) a.enums[k] = r.cstr();
         } else if (std::memcmp(tag, "FNCT", 4) == 0) {
-            r.i32();
+            // Function types (lambdas): count, then each = name, return type,
+            // nr_arguments, nr_variables, variables.
             int32_t n = r.i32();
+            if (n < 0 || n > 1000000) { r.ok = false; break; }
             for (int k = 0; k < n && r.ok; k++) {
                 r.cstr();
                 if (ver >= 11)
@@ -419,22 +421,30 @@ bool ain_parse(const std::vector<uint8_t>& b, Ain& a, std::string* err) {
                 }
                 r.i32();
                 int32_t nv = r.i32();
+                if (nv < 0 || nv > 1000000) { r.ok = false; break; }
                 for (int j = 0; j < nv && r.ok; j++) read_var(r, ver, false);
             }
         } else if (std::memcmp(tag, "DELG", 4) == 0) {
-            r.i32();
+            // Delegate function types: count, then each = name, return type,
+            // nr_arguments, nr_variables, variables. Keep them for delegate calls.
             int32_t n = r.i32();
+            if (n < 0 || n > 1000000) { r.ok = false; break; }
+            a.delegates.resize((size_t)n);
             for (int k = 0; k < n && r.ok; k++) {
-                r.cstr();
-                if (ver >= 11)
-                    read_type(r, ver);
-                else {
-                    r.i32();
-                    r.i32();
+                DelegateDef& d = a.delegates[(size_t)k];
+                d.name = r.cstr();
+                if (ver >= 11) {
+                    d.ret = read_type(r, ver);
+                } else {
+                    d.ret.data = r.i32();
+                    d.ret.struc = r.i32();
+                    d.ret.rank = 0;
                 }
-                r.i32();
-                int32_t nv = r.i32();
-                for (int j = 0; j < nv && r.ok; j++) read_var(r, ver, false);
+                d.nr_args = r.i32();
+                d.nr_vars = r.i32();
+                if (d.nr_vars < 0 || d.nr_vars > 1000000) { r.ok = false; break; }
+                d.vars.resize((size_t)d.nr_vars);
+                for (int j = 0; j < d.nr_vars && r.ok; j++) d.vars[(size_t)j] = read_var(r, ver, false);
             }
         } else {
             // Unknown trailing section (e.g. ENUM in System4.2 AINs): stop cleanly, keep what we have.

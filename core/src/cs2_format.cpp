@@ -13,6 +13,10 @@
 namespace vgemu {
 namespace cs2 {
 
+// R7-09: 外置编码配置（由 Cs2Engine::start 设置；nullptr = 自动检测原行为）
+static const VgemuConfig* g_cs2_cfg = nullptr;
+void set_text_config(const VgemuConfig* cfg) { g_cs2_cfg = cfg; }
+
 #ifdef _WIN32
 #define CS2_FSEEK _fseeki64
 #define CS2_FTELL _ftelli64
@@ -80,6 +84,15 @@ std::string decode_text_bytes(const uint8_t* p, size_t n, const char** enc_out) 
     auto set_enc = [&](const char* e) {
         if (enc_out) *enc_out = e;
     };
+    if (g_cs2_cfg && g_cs2_cfg->text.has_encoding) {
+        std::string out, derr; TextEncoding used = TextEncoding::Unknown;
+        if (game_config_decode_text(*g_cs2_cfg, p, n, out, &used, &derr)) {
+            std::fprintf(stderr, "[vgemu_config] text decoded as %s (%zu bytes)\n", text_encoding_name(used), n);
+            set_enc(text_encoding_name(used)); return out;
+        }
+        // 显式编码严格失败：不回退到 GBK/CP932 猜测；返回空串并输出诊断（与既有失败语义一致）
+        return {};
+    }
     if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) {
         p += 3;
         n -= 3;

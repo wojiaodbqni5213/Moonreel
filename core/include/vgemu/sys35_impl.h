@@ -18,6 +18,7 @@
 #include "vgemu/engine.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/sys35.h"
+#include "vgemu/game_config.h"
 #include "vgemu/sys35_audio.h"
 #include "vgemu/zip.h"
 
@@ -81,10 +82,23 @@ struct Counter {
 struct SactState;
 struct Sys35S3;
 
+// Thread-safe hand-off of log lines from background AMUS render workers to the engine log.
+struct AmusLogBuf {
+    std::mutex mu;
+    std::string pending;
+};
+
 struct Sys35Engine::Impl {
     Sys35Engine* o = nullptr;
     std::string root;
     bool log_enabled = false;
+    // External config (vgemu_config.json / VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE), read per start().
+    vgemu::VgemuConfig game_cfg;
+    std::mutex log_mu;  // serialises logf() between the VM thread and AMUS render threads
+    std::shared_ptr<AmusLogBuf> log_pending = std::make_shared<AmusLogBuf>();
+    void flush_pending_log();
+    long long cfg_text_decodes = 0, cfg_text_fallbacks = 0;
+    std::string cfg_font_path, cfg_font_family;
     std::shared_ptr<SactState> sact;  // SACT sprite/CG/message module (Rance5D etc.)
     std::shared_ptr<Sys35S3> s3;      // System 3.0 .DAT VM + graphics (Rance 4.1/4.2)
     std::shared_ptr<Sys35Audio> audio; // shared PCM/MP3 mixer (BGM + SE), output pulled by step()

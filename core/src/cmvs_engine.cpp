@@ -63,6 +63,22 @@ bool CmvsEngine::start(const GameSource& src, std::string* err) {
     exited_ = false;
     root_ = src.root;
     patch_stats_ = PatchStats{};
+    // R7-09: per-game 外置配置（json > env > auto）。
+    if (!load_vgemu_config(src.root, game_cfg_)) { err_ = "vgemu_config: " + game_cfg_.error; if (err) *err = err_; return false; }
+    cfg_note_.clear();
+    for (const auto& n : game_cfg_.notes) { cfg_note_ += n + "; "; std::fprintf(stderr, "[vgemu_config] %s\n", n.c_str()); }
+    if (game_cfg_.text.has_font_file) {
+        std::string fp, fe;
+        if (game_config_resolve_font(game_cfg_, src.root, fp, &fe)) { cfg_note_ += "font_file=" + fp + "; "; std::fprintf(stderr, "[vgemu_config] font_file=%s (由平台字形光栅/宿主消费)\n", fp.c_str()); }
+        else { cfg_note_ += "font ignored: " + fe + "; "; std::fprintf(stderr, "[vgemu_config] font ignored: %s\n", fe.c_str()); }
+    }
+    // 编码：仅在非汉化借字表模式（原版/外挂编码）下按显式编码选择字码空间；借字表玩法优先，不被外置设置覆盖。
+    if (game_cfg_.text.has_encoding && !cn_patch_) {
+        vgemu::TextEncoding enc = game_config_preferred_encoding(game_cfg_);
+        if (enc == vgemu::TextEncoding::Gbk || enc == vgemu::TextEncoding::Gb18030) { set_glyph_mode(2); cfg_note_ += "encoding=" + game_cfg_.text.encoding_name + "->glyph_mode2; "; std::fprintf(stderr, "[vgemu_config] %s\n", cfg_note_.c_str()); }
+        else if (enc == vgemu::TextEncoding::Cp932) { set_glyph_mode(0); cfg_note_ += "encoding=CP932->glyph_mode0; "; std::fprintf(stderr, "[vgemu_config] %s\n", cfg_note_.c_str()); }
+        else { cfg_note_ += "encoding=" + game_cfg_.text.encoding_name + " unsupported by CMVS code space (kept default); "; std::fprintf(stderr, "[vgemu_config] %s\n", cfg_note_.c_str()); }
+    }
     // 汉化补丁借字映射表（cn_sjis_map）：默认用 kCnSjisMap（ハピメア）；不同补丁的借字码位分配不同，
     // 可由游戏目录内 mai/cn_sjis_map.bin（65536×uint16 LE）或环境变量 VG_CN_MAP_FILE 覆盖。
     ps2a_reset_cn_map();

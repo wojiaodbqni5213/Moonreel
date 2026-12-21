@@ -944,6 +944,7 @@ void Vm::register_globals() {
         return Value::integer(tjs_struct_load(tv, a[0].asString(), vm) ? 1 : 0);
     });
     setg("Array", Value::object(arr_cls));
+    array_class_ = arr_cls;  // 宿主追加的 Array.load/save 等类方法在 get_member(Array) 里回退查找
 
     // Dictionary 类
     auto dict_cls = define_native_class("Dictionary", [](Vm& vm, const Value& tv, std::vector<Value>&) {
@@ -993,6 +994,7 @@ void Vm::register_globals() {
         return Value::integer(tjs_struct_load(tv, a[0].asString(), vm) ? 1 : 0);
     });
     setg("Dictionary", Value::object(dict_cls));
+    dict_class_ = dict_cls;
 
     // Date 类
     auto date_cls = define_native_class("Date", [](Vm& vm, const Value& tv, std::vector<Value>& args) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -91,6 +92,24 @@ public:
     // 诊断/验收辅助：直接进入指定场景（跳过标题/自动续接启发式）；按资源名播放 wav/ 下 SE（含 .nwa 解码）
     bool start_scene_direct(const std::string& name);
     bool play_sfx_by_name(const std::string& name);
+    // 手机聊天浮层（_00_mess / _00effects_smh）+ 位图字形内联标记 `_mj_SE<size>_<page>(0,0,<cut>)|` 运行期诊断
+    int chat_message_count() const;          // 当前会话消息数
+    int chat_message_events() const;         // 累计加入的消息数
+    int chat_farcall_count() const;
+    int chat_font_pages() const;             // 枚举的字形页总数（如 在月 57+388=445）
+    int chat_font_g01_pages_loaded() const;  // 经 .g01 覆盖层读入的页数（补丁位图字形页运行期消费）
+    int chat_font_pages_drawn() const;       // 实际解码并绘制过字形的页数
+    int chat_font_g01_pages_drawn() const;   // 其中 .g01 覆盖页数
+    uint64_t chat_glyphs_drawn() const;
+    uint64_t chat_markers_parsed() const;
+    bool chat_visible() const;
+    std::string chat_last_text() const;
+    // OMV/全屏滤镜与抖动/闪光（$$set_filter_color/$$create_movie_filter/$$delete_movie_filter_animation 等）
+    bool filter_active() const;
+    int filter_strength() const;
+    int filter_event_count() const;
+    // 外置辅助配置（game_config）诊断：present/encoding/font 与各计数
+    std::string config_diagnostics() const;
 
 private:
     struct Impl;

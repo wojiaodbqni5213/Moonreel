@@ -120,7 +120,20 @@ bool read_arc_member(const std::string& arc_path, const std::string& want_name, 
     return false;
 }
 
-vgemu::SoftGlyphRaster make_unicode_glyph_raster() {
+std::wstring widen_utf8(const std::string& s) {
+#ifdef _WIN32
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+    w.resize((size_t)n - 1);
+    return w;
+#else
+    return std::wstring(s.begin(), s.end());
+#endif
+}
+
+vgemu::SoftGlyphRaster make_unicode_glyph_raster(const std::wstring& preferred_face = L"") {
 #ifdef _WIN32
     struct GdiState {
         HDC dc = nullptr;
@@ -130,17 +143,21 @@ vgemu::SoftGlyphRaster make_unicode_glyph_raster() {
         int size = -1, w = 0, h = 0;
     };
     static GdiState st;
-    return [](uint32_t cp, int size, vgemu::SoftGlyph& out) -> bool {
+    return [preferred_face](uint32_t cp, int size, vgemu::SoftGlyph& out) -> bool {
         if (cp == 0 || cp > 0xFFFF) return false;
         if (!st.dc) st.dc = CreateCompatibleDC(nullptr);
         if (st.size != size || !st.bmp) {
             if (st.bmp) { DeleteObject(st.bmp); st.bmp = nullptr; }
             if (st.font) { DeleteObject(st.font); st.font = nullptr; }
-            const wchar_t* faces[] = {L"Microsoft YaHei", L"SimHei", L"MS Gothic", L"SimSun"};
-            for (const wchar_t* face : faces) {
+            std::vector<std::wstring> faces;
+            if (!preferred_face.empty()) faces.push_back(preferred_face);
+            for (const wchar_t* f : {(const wchar_t*)L"Microsoft YaHei", (const wchar_t*)L"SimHei",
+                                     (const wchar_t*)L"MS Gothic", (const wchar_t*)L"SimSun"})
+                faces.push_back(f);
+            for (const auto& face : faces) {
                 st.font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                      DEFAULT_PITCH, face);
+                                      DEFAULT_PITCH, face.c_str());
                 if (st.font) break;
             }
             int tm_h = size;
@@ -326,6 +343,43 @@ int run_selftest(const std::string& root) {
         std::string utf8 = vgemu::advhd_cp932_to_utf8(std::string("\x8F\x9C\x97\xEC", 4));
         report("cp932_decode", utf8 == "\xE9\x99\xA4\xE9\x9C\x8A", "bytes=4");
     }
+    // 8) CCST-family native save ring parser (synthetic chain, per-game magic)
+    {
+        auto put_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back((uint8_t)x); v.push_back((uint8_t)(x >> 8)); v.push_back((uint8_t)(x >> 16));
+            v.push_back((uint8_t)(x >> 24));
+        };
+        auto put_u16 = [](std::vector<uint8_t>& v, uint16_t x) {
+            v.push_back((uint8_t)x); v.push_back((uint8_t)(x >> 8));
+        };
+        auto add_block = [&](std::vector<uint8_t>& v, const char* magic, uint32_t tick, const std::u16string& text) {
+            v.insert(v.end(), magic, magic + 4);
+            put_u32(v, tick);
+            for (int k = 0; k < 12; ++k) v.push_back(0);
+            put_u32(v, (uint32_t)text.size());
+            for (char16_t c : text) put_u16(v, (uint16_t)c);
+            // tiny object graph: UTF-16LE "S0_23A" behind a non-aligned length byte
+            const char16_t* scene = u"S0_23A";
+            for (int k = 0; k < 3; ++k) v.push_back(k == 0 ? 0 : 0x40);
+            for (const char16_t* p = scene; *p; ++p) put_u16(v, (uint16_t)*p);
+            v.push_back(0); v.push_back(0);
+        };
+        std::vector<uint8_t> blob;
+        // physical order: block0 newest(tick 30), block1 oldest(10), block2(20) -> ring 1,2,0 monotonic
+        add_block(blob, "CCST", 30, u"三");
+        add_block(blob, "CCST", 10, u"一");
+        add_block(blob, "CCST", 20, u"二");
+        vgemu::AdvhdCcstSave sv;
+        std::string cerr;
+        bool ok = vgemu::advhd_ccst_parse(blob.data(), blob.size(), sv, &cerr);
+        bool pass_ok = ok && sv.magic == "CCST" && sv.blocks.size() == 3 && sv.ring_monotonic && sv.ring_breaks == 0 &&
+                       sv.header_zero_blocks == 3 && sv.distinct_texts == 3 && sv.latest_tick == 30 &&
+                       sv.latest_text == "\xE4\xB8\x89" && sv.latest_scene == "S0_23A";
+        report("ccst_chain_read", pass_ok,
+               "blocks=" + std::to_string(sv.blocks.size()) + " monotonic=" + (sv.ring_monotonic ? "1" : "0") +
+                   " distinct=" + std::to_string(sv.distinct_texts) + " latest_tick=" + std::to_string(sv.latest_tick) +
+                   " scene=[" + sv.latest_scene + "]" + (ok ? "" : " err=" + cerr));
+    }
     std::printf("ADVHD_SELFTEST_SUMMARY pass=%d fail=%d\n", pass, fail);
     return fail ? 1 : 0;
 }
@@ -349,14 +403,20 @@ int wmain(int argc, wchar_t** wargv) {
 int main(int argc, char** argv) {
 #endif
     std::string root, dump_prefix, out_dir, start_scene, dump_ptf, dump_lng, save_file, load_file;
-    int frames = 1200, auto_click = 0, save_at = 0, load_at = 0;
+    std::string savedir, native_savedir, ccst_file, keys_spec, clicks_spec;
+    int frames = 1200, auto_click = 0, save_at = 0, load_at = 0, auto_choice = -1;
     std::vector<int> shots, click_frames;
+    struct KeyEv { int frame; int key; };
+    struct ClickEv { int frame; int x; int y; };
+    std::vector<KeyEv> key_events;
+    std::vector<ClickEv> click_events;
     bool selftest = false, patch_report = false, quiet_log = false, no_glyph = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--frames") frames = std::atoi(next().c_str());
         else if (a == "--auto-click") auto_click = std::atoi(next().c_str());
+        else if (a == "--auto-choice") auto_choice = std::atoi(next().c_str());
         else if (a == "--start") start_scene = next();
         else if (a == "--dump-prefix") dump_prefix = next();
         else if (a == "--out-dir") out_dir = next();
@@ -366,6 +426,11 @@ int main(int argc, char** argv) {
         else if (a == "--save-at") save_at = std::atoi(next().c_str());
         else if (a == "--load-file") load_file = next();
         else if (a == "--load-at") load_at = std::atoi(next().c_str());
+        else if (a == "--savedir") savedir = next();
+        else if (a == "--native-savedir") native_savedir = next();
+        else if (a == "--ccst") ccst_file = next();
+        else if (a == "--keys") keys_spec = next();
+        else if (a == "--clicks") clicks_spec = next();
         else if (a == "--selftest") selftest = true;
         else if (a == "--patch-report") patch_report = true;
         else if (a == "--quiet-log") quiet_log = true;
@@ -389,14 +454,58 @@ int main(int argc, char** argv) {
                 for (int k = first; k <= last; k += stepn) click_frames.push_back(k);
             }
         } else if (a == "--help" || a == "-h") {
-            std::printf("usage: harness_advhd <game_dir> [--frames N] [--auto-click K] [--click-frames f1,f2] [--click-range a,b,s] [--start SCENE] [--shots f1,f2]\n"
-                        "       [--dump-prefix P] [--out-dir DIR] [--selftest] [--patch-report] [--dump-ptf FILE] [--dump-lng-texts FILE] [--no-glyph] [--quiet-log]\n");
+            std::printf("usage: harness_advhd <game_dir> [--frames N] [--auto-click K] [--auto-choice N] [--click-frames f1,f2] [--click-range a,b,s] [--start SCENE] [--shots f1,f2]\n"
+                        "       [--dump-prefix P] [--out-dir DIR] [--selftest] [--patch-report] [--dump-ptf FILE] [--dump-lng-texts FILE] [--no-glyph] [--quiet-log]\n"
+                        "       [--savedir DIR] [--native-savedir DIR] [--ccst FILE] [--keys f:key,...] [--clicks f:x:y,...]\n");
             return 0;
         } else if (root.empty()) root = a;
+    }
+    if (ccst_file.empty()) {
+        // (--ccst mode does not need a game dir)
+    } else if (root.empty()) {
+        root = ".";
     }
     if (root.empty()) {
         std::fprintf(stderr, "usage: harness_advhd <game_dir> [options]\n");
         return 2;
+    }
+    if (!keys_spec.empty()) {
+        size_t p = 0;
+        while (p < keys_spec.size()) {
+            size_t c = keys_spec.find(',', p);
+            std::string item = keys_spec.substr(p, c == std::string::npos ? std::string::npos : c - p);
+            int f = 0, k = 0;
+            if (std::sscanf(item.c_str(), "%d:%d", &f, &k) == 2) key_events.push_back({f, k});
+            if (c == std::string::npos) break;
+            p = c + 1;
+        }
+    }
+    if (!clicks_spec.empty()) {
+        size_t p = 0;
+        while (p < clicks_spec.size()) {
+            size_t c = clicks_spec.find(',', p);
+            std::string item = clicks_spec.substr(p, c == std::string::npos ? std::string::npos : c - p);
+            int f = 0, x = 0, y = 0;
+            if (std::sscanf(item.c_str(), "%d:%d:%d", &f, &x, &y) == 3) click_events.push_back({f, x, y});
+            if (c == std::string::npos) break;
+            p = c + 1;
+        }
+    }
+    if (!ccst_file.empty()) {
+        std::vector<uint8_t> bytes;
+        vgemu::AdvhdCcstSave sv;
+        std::string cerr;
+        bool got = vgemu::read_file_utf8(ccst_file, bytes);
+        bool ok = got && vgemu::advhd_ccst_parse(bytes.data(), bytes.size(), sv, &cerr);
+        std::string tokens;
+        for (const auto& t : sv.latest_scene_tokens) tokens += (tokens.empty() ? "" : ",") + t;
+        std::string err_suffix = got ? (ok ? std::string() : (" err=" + cerr)) : std::string(" READ_FAIL");
+        std::printf("CCST_PARSE ok=%d magic=%s blocks=%zu ring_monotonic=%d ring_breaks=%d header_zero=%d/%zu distinct_texts=%d "
+                    "latest_tick=%u latest_scene=[%s] scene_tokens=[%s] latest_text=[%s]%s\n",
+                    ok ? 1 : 0, sv.magic.c_str(), sv.blocks.size(), sv.ring_monotonic ? 1 : 0, sv.ring_breaks,
+                    sv.header_zero_blocks, sv.blocks.size(), sv.distinct_texts, sv.latest_tick, sv.latest_scene.c_str(),
+                    tokens.c_str(), sv.latest_text.c_str(), err_suffix.c_str());
+        return ok ? 0 : 1;
     }
     std::string out_dir_local = out_dir;
     if (out_dir_local.empty()) out_dir_local = dump_prefix.empty() ? std::string(".") : dump_prefix;
@@ -404,6 +513,8 @@ int main(int argc, char** argv) {
 
     vgemu::GameSource src = vgemu::make_dir_source(root);
     vgemu::AdvhdEngine eng;
+    if (!savedir.empty()) eng.set_save_dir(savedir);
+    if (!native_savedir.empty()) eng.set_native_save_dir(native_savedir);
     if (!no_glyph) eng.set_glyph_raster(make_unicode_glyph_raster());
     int probe = eng.probe(src);
     std::printf("PROBE=%d\n", probe);
@@ -413,6 +524,22 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("START_OK\n");
+    // Consume the engine's resolved external font config (game_config FONT_FILE
+    // when no game PTF exists) through the Windows GDI glyph raster.
+    if (!no_glyph && !eng.external_font_path().empty()) {
+#ifdef _WIN32
+        std::wstring wpath = widen_utf8(eng.external_font_path());
+        int added = AddFontResourceExW(wpath.c_str(), FR_PRIVATE, nullptr);
+        std::vector<uint8_t> fbytes;
+        std::string family = vgemu::read_file_utf8(eng.external_font_path(), fbytes)
+                                 ? vgemu::advhd_sfnt_family_name(fbytes.data(), fbytes.size())
+                                 : std::string();
+        std::wstring wface = widen_utf8(family);
+        eng.set_glyph_raster(make_unicode_glyph_raster(wface));
+        std::printf("EXTERNAL_FONT_APPLIED added=%d family=[%s] path=%s\n", added, family.c_str(),
+                    eng.external_font_path().c_str());
+#endif
+    }
     if (!dump_ptf.empty()) {
         std::vector<uint8_t> font;
         std::string info;
@@ -438,6 +565,7 @@ int main(int argc, char** argv) {
         std::printf("DEBUG_START=%s\n", start_scene.c_str());
     }
     if (auto_click > 0) eng.debug_set_auto_click(auto_click);
+    if (auto_choice >= 0) eng.debug_set_auto_choice(auto_choice);
 
     std::vector<int> shot_hashes;
     int steps_with_audio = 0, audio_peak = 0;
@@ -454,6 +582,19 @@ int main(int argc, char** argv) {
                         eng.message_text().c_str());
         }
         if (std::find(click_frames.begin(), click_frames.end(), f) != click_frames.end()) eng.debug_click();
+        for (const auto& ev : key_events) {
+            if (ev.frame == f) {
+                eng.input(ev.key, true);
+                eng.input(ev.key, false);
+            }
+        }
+        for (const auto& ev : click_events) {
+            if (ev.frame == f) {
+                eng.set_pointer(ev.x, ev.y);
+                eng.input(0, true);
+                eng.input(0, false);
+            }
+        }
         bool rc = eng.step(frame, audio);
         if (save_at > 0 && f == save_at && !save_file.empty()) {
             bool sok = eng.debug_save_state(save_file);
@@ -496,6 +637,14 @@ int main(int argc, char** argv) {
                 eng.language_patch_active() ? 1 : 0, st.name_table_entries, st.name_table_applied, st.lng_files, st.lng_parsed,
                 st.lng_messages_total, (unsigned)st.lng_xor_key, st.ptf_bytes, st.ptf_decoded);
     std::printf("TITLE_SELECTION=%d\n", eng.title_selection());
+    std::printf("UI_STATE %s\n", eng.ui_state().c_str());
+    std::printf("STATS_NEW castoff_calls=%d castoff_resolved=%d castoff_unresolved=%d cfg_encoding=%s cfg_encoding_used=%d "
+                "cfg_decode_failed=%d cfg_font_state=%d cfg_font_path=[%s] native_saves=%d native_blocks=%d gallery_cgs=%d "
+                "save_dir=[%s] native_save_dir=[%s]\n",
+                st.castoff_calls, st.castoff_resolved, st.castoff_unresolved,
+                eng.game_config().text.has_encoding ? eng.game_config().text.encoding_name.c_str() : "auto",
+                st.cfg_encoding_used, st.cfg_decode_failed, st.cfg_font_external, eng.external_font_path().c_str(),
+                st.native_saves_parsed, st.native_blocks, st.gallery_cgs, eng.save_dir().c_str(), eng.native_save_dir().c_str());
 
     if (!out_dir.empty()) {
         vgemu::ensure_dir_utf8(out_dir);

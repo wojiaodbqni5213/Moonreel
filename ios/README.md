@@ -10,7 +10,7 @@ ios/
   project.yml            XcodeGen 工程描述（直接编译 ../core 的 C++17 core）
   VGEmu/
     VGEmuApp.swift       App 入口
-    LibraryView.swift    游戏库：扫描 / 导入 ZIP（fileImporter + onOpenURL）/ 启动 / 详情页补丁清单与每游戏外置辅助
+    LibraryView.swift    游戏库：扫描 / 导入 ZIP（fileImporter + onOpenURL）/ 启动 / 详情页补丁清单与每游戏外置辅助（引擎中文标签含 14 个既有引擎 + 第七轮 yuris/renpy/haison）
     SettingsView.swift   中文设置界面（外置辅助：主音量总增益 / 文字速度辅助 / 默认启动模式 / 画质 / 触屏手势 / 诊断入口）
     DiagnosticsView.swift 诊断与日志：App/构建信息、最近启动与引擎面包屑、导出 VGLog 报告（ShareLink）
     PlayStats.swift      本地游玩统计：累计时长/次数/近 30 天/14 天趋势（UserDefaults，不写游戏目录）
@@ -21,7 +21,7 @@ ios/
     VirtualMouse.swift   虚拟鼠标面板（触控板 / 左键 / 右键 / 滚轮 / 功能键，按钮 ≥44pt，横竖屏自适应）
     MetalRenderer.swift  RGBA8 帧 → MTLTexture → 等比 letterbox 全屏四边形（viewportRect 与触摸映射共用）
     AudioOutput.swift    AVAudioEngine + AVAudioSourceNode + 环形缓冲（2s）+ 外置总输出增益（只衰减）
-    CoreBridge.h/.mm     Swift ↔ core 的 ObjC++ 桥接（VGGameSession / VGScanLibrary / VGImportArchive）
+    CoreBridge.h/.mm     Swift ↔ core 的 ObjC++ 桥接（VGGameSession / VGScanLibrary / VGImportArchive；含 Yu-Ris / Ren'Py / Haison 新引擎分支）
     GlyphRaster.h/.mm    CoreText 字形光栅（CP932 → Hiragino Sans → alpha 位图）
     VGEmu-Bridging-Header.h
 .github/workflows/ios-ipa.yml   macOS runner 构建 unsigned IPA 并上传 artifact
@@ -62,6 +62,12 @@ ios/
    - 启动前（`VGGameSession` 创建与 `startGame` 之前）设置 R6-01 环境变量通道：`VGEMU_TEXT_ENCODING`（仅显式选择编码时）与 `VGEMU_FONT_FILE`（仅有效的字体文件绝对路径），跟随游戏时 unset；字体方案还会按游戏作用于 iOS 字形回退映射（`VGApplyFontSettingsForRoot`）。每次启动写 `game.assist.apply`，退出/失败写 `game.assist.clear`；游戏内/`vgemu_config.json` 显式设置优先、外置仅最低优先级兜底；**当前多数 core 引擎尚未调用 `load_vgemu_config` 消费 env，未接入时仅保留记录，实际生效以引擎接入与 `game.assist.apply` 日志为准**。
 7. 统计概览：卡片显示游戏总数、已开始游戏、收藏、已检测补丁、累计时长、累计游玩次数、近 30 天次数与时长；「近 14 天游玩趋势」可用分段开关切换**时长（分钟）/次数**柱状图（自绘 SwiftUI，不依赖 Swift Charts）。判定统计：每游戏保留最近 240 次会话；时长只累计 App 前台时间（DisplayLink 暂停不计），每 15 秒写检查点，异常退出最多丢失约 15 秒；第五轮之前的 `lastPlayedRoot/lastPlayedAt` 首次启动迁移为 1 条历史记录（不虚构其他游戏次数）。
 8. 存档/配置写在 `Documents/Library/<游戏>/save/`（system.dat + saveNNN.dat）。
+
+## 第七轮新引擎（Yu-Ris / Ren'Py / Haison）
+
+- 识别：游戏库扫描直接遍历 core `EngineRegistry`，新增注册 `yuris`（Yu-Ris）、`renpy`（Ren'Py）、`haison`（ESCUDE Haison）后卡片自动显示中文/品牌标签「Yu-Ris / Ren'Py / Haison」并带独立配色；筛选、按引擎排序与搜索同步生效，无需改动 `project.yml`（`sources` 自动编译 `../core/src` 与 `../core/include`）。`CoreBridge.mm` 另在探测前 `VGEnsureRound7EnginesRegistered()` 兜底 `EngineRegistry::add`（core 已 `REGISTER_ENGINE` 时跳过，同 id 覆盖更新不重复），core 侧注册尚未补上时 iOS 仍可识别新引擎。
+- 桥接：`VGGameSession` 为三个新引擎注入 iOS CoreText 字形光栅（`make_ios_soft_glyph_raster()`，并遵守每游戏字体辅助回退方案）、`set_pointer` 触屏/虚拟鼠标坐标、`input` 左键/右键/滚轮动作与 `exited` 退出检测；`yuris` / `renpy` 在启动后关闭自动点击（`set_auto_click(false)`），`haison` 无该接口不调用；无功能键接口的引擎按现有模式忽略功能键。
+- 外置辅助：三个新引擎启动前同样经 `VGApplyGameAssistEnvironment` 注入 `VGEMU_TEXT_ENCODING` / `VGEMU_FONT_FILE`；`vgemu_config.json` 与游戏内显式设置始终优先，App 不写游戏目录。引擎侧消费情况：`yuris_engine.cpp` 已在 `start()` 调 `load_vgemu_config`（编码严格解码，字体路径解析/记录，iOS 字体文件未注册 CoreText）；`renpy` / `haison` 源码续跑中，消费点待其落盘后核对。**14 个既有引擎尚未接入 `load_vgemu_config`，其外置编码/字体 env 仍仅为记录（PARTIAL）**；详见本地 `G:/VGEmuTmp/ios7/SUMMARY.md`。
 
 ## 与桌面 core 的差异
 

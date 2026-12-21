@@ -158,6 +158,12 @@ public:
     // Audio diagnostics (mixer stats as "key=value" lines).
     std::string audio_stats_text() const;
     std::string sact_stats_text() const;
+    // External config (vgemu_config.json / VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE) diagnostics.
+    std::string config_stats_text() const;
+    // Resolved external font path / family name (for platform glyph rasters that choose to honour
+    // the per-game font_file setting; empty when not configured). Game-internal assets remain default.
+    std::string config_font_path() const;
+    std::string config_font_family() const;
     // Debug: force-run the VM ignoring wait states for N commands.
     void debug_text_stub() {}
     // Last executed S380 commands ("page:idx:c0" separated by spaces).

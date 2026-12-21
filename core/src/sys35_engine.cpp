@@ -20,6 +20,7 @@
 #include "vgemu/fsutil.h"
 #include "vgemu/sys35_audio.h"
 #include "vgemu/sys35_fm.h"
+#include "vgemu/game_config.h"
 #include "vgemu/sys35_impl.h"
 #include "vgemu/sys35_sact.h"
 #include "vgemu/sys35_s3.h"
@@ -27,6 +28,79 @@
 namespace vgemu {
 
 using namespace s35;
+
+// ===========================================================================
+// Small sfnt font helper for vgemu_config.json text.font_file (original code):
+// reads the family name (nameID 1, preferring Windows Unicode UTF-16BE) from TTF/OTF/TTC bytes.
+// ===========================================================================
+namespace {
+static std::string s35_ttf_family_name(const std::vector<uint8_t>& b) {
+    auto be16 = [&](size_t p) -> uint32_t { return p + 2 <= b.size() ? ((uint32_t)b[p] << 8) | b[p + 1] : 0; };
+    auto be32 = [&](size_t p) -> uint32_t {
+        return p + 4 <= b.size() ? ((uint32_t)b[p] << 24) | ((uint32_t)b[p + 1] << 16) | ((uint32_t)b[p + 2] << 8) | b[p + 3] : 0;
+    };
+    if (b.size() < 12) return std::string();
+    size_t base = 0;
+    if (memcmp(b.data(), "ttcf", 4) == 0) {
+        if (b.size() < 16) return std::string();
+        base = be32(12);
+        if (base + 12 > b.size()) return std::string();
+    }
+    uint32_t ver = be32(base);
+    if (ver != 0x00010000u && memcmp(b.data() + base, "OTTO", 4) != 0 && memcmp(b.data() + base, "true", 4) != 0 &&
+        memcmp(b.data() + base, "typ1", 4) != 0)
+        return std::string();
+    uint32_t ntables = be16(base + 4);
+    std::string best_win, best_mac;
+    for (uint32_t i = 0; i < ntables && i < 512; i++) {
+        size_t rec = base + 12 + (size_t)i * 16;
+        if (rec + 16 > b.size()) break;
+        if (memcmp(b.data() + rec, "name", 4) != 0) continue;
+        size_t noff = be32(rec + 8), nlen = be32(rec + 12);
+        if (noff > b.size() || nlen > b.size() - noff || nlen < 6) break;
+        size_t count = be16(noff + 2), soff = noff + be16(noff + 4);
+        for (size_t k = 0; k < count; k++) {
+            size_t r = noff + 6 + k * 12;
+            if (r + 12 > noff + nlen) break;
+            uint32_t plat = be16(r), lang = be16(r + 4), nid = be16(r + 6);
+            size_t len = be16(r + 8), off = soff + be16(r + 10);
+            if (nid != 1 && nid != 16) continue;
+            if (off > b.size() || len > b.size() - off) continue;
+            std::string name;
+            if (plat == 3 || plat == 0) {
+                for (size_t q = 0; q + 1 < len; q += 2) {
+                    uint32_t cp = ((uint32_t)b[off + q] << 8) | b[off + q + 1];
+                    if (cp >= 0xd800 && cp <= 0xdbff && q + 3 < len) {
+                        uint32_t lo = ((uint32_t)b[off + q + 2] << 8) | b[off + q + 3];
+                        if (lo >= 0xdc00 && lo <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00); q += 2; }
+                    }
+                    if (cp < 0x80) name.push_back((char)cp);
+                    else if (cp < 0x800) { name.push_back((char)(0xc0 | (cp >> 6))); name.push_back((char)(0x80 | (cp & 0x3f))); }
+                    else if (cp < 0x10000) {
+                        name.push_back((char)(0xe0 | (cp >> 12))); name.push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
+                        name.push_back((char)(0x80 | (cp & 0x3f)));
+                    } else {
+                        name.push_back((char)(0xf0 | (cp >> 18))); name.push_back((char)(0x80 | ((cp >> 12) & 0x3f)));
+                        name.push_back((char)(0x80 | ((cp >> 6) & 0x3f))); name.push_back((char)(0x80 | (cp & 0x3f)));
+                    }
+                }
+                if (!name.empty() && (lang == 0x0409 || best_win.empty())) best_win = name;
+            } else if (plat == 1) {
+                for (size_t q = 0; q < len; q++) if (b[off + q] >= 0x20 && b[off + q] < 0x7f) name.push_back((char)b[off + q]);
+                if (!name.empty() && best_mac.empty()) best_mac = name;
+            }
+        }
+        break;
+    }
+    return !best_win.empty() ? best_win : best_mac;
+}
+
+static std::string s35_ttf_family_name_from_file(const std::string& path) {
+    std::vector<uint8_t> b;
+    if (!read_file_utf8(path, b)) return std::string();
+    return s35_ttf_family_name(b);
+}
+}  // namespace
 
 // ===========================================================================
 // Audio decoding (WAV / MS-ADPCM / IMA-ADPCM / MP3 / Ogg Vorbis) + mixer
@@ -310,6 +384,7 @@ struct Sys35Audio::Impl {
     std::map<int, Play> ses;
     std::map<int, std::shared_ptr<const S35Sound>> loaded;  // SE channels preloaded via wavLoad
     Stats st;
+    double lim_env = 1.0;  // smooth limiter gain envelope (persists across mix() calls)
 
     void begin_fade(Play& ch, double target, int fade_ms, bool stop_after) {
         double cur = ch.active ? ch.vol : 0.0;
@@ -479,6 +554,7 @@ void Sys35Audio::reset() {
     p_->ses.clear();
     p_->loaded.clear();
     p_->st = Stats{};
+    p_->lim_env = 1.0;
 }
 
 void Sys35Audio::note_decode(bool ok, const std::string& err) {
@@ -506,11 +582,21 @@ void Sys35Audio::mix(int frames, std::vector<int16_t>& out) {
     int pre_peak = 0;
     long long clipped = 0;
     int16_t* dst = out.data();
-    // Headroom limiter (fixes Rance5D BGM+SE overload, previously hard-clipped at +-32768):
-    // scan the raw sum of the block; if its peak exceeds 16-bit full scale, scale the whole
-    // block by 32767/max. This is a transparent peak limiter at 16 ms granularity: waveform
-    // shape of every channel is preserved (no per-sample clipping distortion), only the
-    // momentary gain is reduced. Blocks that already fit are passed through bit-exact.
+    // Smooth headroom limiter (Rance5D BGM+SE overload). The earlier version scaled a whole
+    // 16 ms block to 32767/max whenever its raw peak exceeded full scale; that left output
+    // samples pinned at +/-32767 (saturation plateaus) and stepped the gain at block
+    // boundaries. The limiter now uses a per-sample stereo-linked gain envelope:
+    //   attack  : instantaneous pull-down to threshold/|x| whenever a frame exceeds the
+    //             threshold (32000, ~0.7 dB headroom below full scale);
+    //   release : first-order recovery (~8 ms time constant) carried across blocks;
+    //   bypass  : when the envelope is at unity and the block fits, samples pass bit-exact
+    //             (normal mixes are unchanged).
+    // No output sample reaches +/-32767; hard_clips stays 0.
+    const int kLimThreshold = 32000;
+    double env = p_->lim_env;
+    if (env > 1.0) env = 1.0;
+    if (env < 0.0) env = 0.0;
+    const double env_alpha = 1.0 - std::exp(-1.0 / (0.008 * (double)AUD_OUT_RATE));
     int block_max = 0;
     for (int i = 0; i < frames; i++) {
         int l = accL[(size_t)i], r = accR[(size_t)i];
@@ -521,32 +607,57 @@ void Sys35Audio::mix(int frames, std::vector<int16_t>& out) {
         if (ar > 32767) clipped++;
     }
     if (block_max > pre_peak) pre_peak = block_max;
-    const bool over = block_max > 32767;
-    const double gain = over ? 32767.0 / (double)block_max : 1.0;
-    if (over) {
+    const bool over = block_max > kLimThreshold;
+    if (over || env < 1.0) {
         p_->st.limited_blocks++;
-        p_->st.limited_frames += frames;
-    }
-    for (int i = 0; i < frames; i++) {
-        int l, r;
-        if (over) {
-            l = (int)lrint((double)accL[(size_t)i] * gain);
-            r = (int)lrint((double)accR[(size_t)i] * gain);
-        } else {
-            l = accL[(size_t)i];
-            r = accR[(size_t)i];
-        }
-        if (l < -32767) l = -32767; else if (l > 32767) l = 32767;
-        if (r < -32767) r = -32767; else if (r > 32767) r = 32767;
-        dst[i * 2] = (int16_t)l;
-        dst[i * 2 + 1] = (int16_t)r;
-        if (l || r) {
-            nonzero++;
+        long long lim_frames = 0;
+        for (int i = 0; i < frames; i++) {
+            int l = accL[(size_t)i], r = accR[(size_t)i];
             int al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
-            if (al > peak) peak = al;
-            if (ar > peak) peak = ar;
+            int m = al > ar ? al : ar;
+            if (m > kLimThreshold) {
+                double need = (double)kLimThreshold / (double)m;
+                if (need < env) env = need;
+            } else if (env < 1.0) {
+                env += (1.0 - env) * env_alpha;
+                if (env > 0.99999) env = 1.0;
+            }
+            if (env < 1.0) {
+                l = (int)lrint((double)l * env);
+                r = (int)lrint((double)r * env);
+                lim_frames++;
+                int permille = (int)lrint(env * 1000.0);
+                if (permille < p_->st.limiter_min_gain_permille) p_->st.limiter_min_gain_permille = permille;
+            }
+            if (l < -32767) { l = -32767; p_->st.hard_clips++; }
+            else if (l > 32767) { l = 32767; p_->st.hard_clips++; }
+            if (r < -32767) { r = -32767; p_->st.hard_clips++; }
+            else if (r > 32767) { r = 32767; p_->st.hard_clips++; }
+            dst[i * 2] = (int16_t)l;
+            dst[i * 2 + 1] = (int16_t)r;
+            if (l || r) {
+                nonzero++;
+                int al2 = l < 0 ? -l : l, ar2 = r < 0 ? -r : r;
+                if (al2 > peak) peak = al2;
+                if (ar2 > peak) peak = ar2;
+            }
+        }
+        p_->st.limited_frames += lim_frames;
+        p_->st.limited_samples += lim_frames;
+    } else {
+        for (int i = 0; i < frames; i++) {
+            int l = accL[(size_t)i], r = accR[(size_t)i];
+            dst[i * 2] = (int16_t)l;
+            dst[i * 2 + 1] = (int16_t)r;
+            if (l || r) {
+                nonzero++;
+                int al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+                if (al > peak) peak = al;
+                if (ar > peak) peak = ar;
+            }
         }
     }
+    p_->lim_env = env;
     p_->st.mixed_frames += frames;
     p_->st.nonzero_frames += nonzero;
     if (bgm_aud > 0) p_->st.bgm_frames += bgm_aud;
@@ -873,10 +984,27 @@ void Sys35Engine::Impl::logf(const char* fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    std::lock_guard<std::mutex> lk(log_mu);
     if (std::getenv("VG_SYS35_STDERR")) fputs(buf, stderr);
     if (log_enabled || o->log_enabled_) {
         o->logbuf_ += buf;
         if (o->logbuf_.size() > (1u << 20)) o->logbuf_.erase(0, o->logbuf_.size() - (1u << 19));
+    }
+    if (log_pending) {
+        std::lock_guard<std::mutex> pl(log_pending->mu);
+        if (!log_pending->pending.empty()) {
+            if (log_enabled || o->log_enabled_) o->logbuf_ += log_pending->pending;
+            log_pending->pending.clear();
+        }
+    }
+}
+
+void Sys35Engine::Impl::flush_pending_log() {
+    if (!log_pending) return;
+    std::lock_guard<std::mutex> pl(log_pending->mu);
+    if (!log_pending->pending.empty()) {
+        if (log_enabled || o->log_enabled_) o->logbuf_ += log_pending->pending;
+        log_pending->pending.clear();
     }
 }
 
@@ -1897,6 +2025,18 @@ void Sys35Engine::Impl::del_region(int id) {
 std::string Sys35Engine::Impl::to_utf8_text(const std::string& raw) const {
     if (raw.empty()) return raw;
     bool ok = false;
+    // Explicit user setting (vgemu_config.json text.encoding > env VGEMU_TEXT_ENCODING) takes
+    // priority over every auto-detection heuristic; decoding is strict (no replacement chars,
+    // no silent fallback to another encoding on success).
+    if (game_cfg.text.has_encoding) {
+        std::string out, derr;
+        vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
+        if (vgemu::game_config_decode_text(game_cfg, (const uint8_t*)raw.data(), raw.size(), out, &used, &derr)) {
+            const_cast<Impl*>(this)->cfg_text_decodes++;
+            return out;
+        }
+        const_cast<Impl*>(this)->cfg_text_fallbacks++;
+    }
     if (is_valid_utf8(raw)) return raw;
     std::string u = cp932_to_utf8(raw, &ok);
     if (ok) return u;
@@ -2598,6 +2738,35 @@ bool Sys35Engine::start(const GameSource& src, std::string* err) {
     I.errmsg.clear();
     error_.clear();
     logbuf_.clear();
+    // External per-game config: vgemu_config.json (explicit) > env VGEMU_TEXT_ENCODING /
+    // VGEMU_FONT_FILE (lowest-priority assist) > engine auto detection. Game-internal text and
+    // fonts stay the default; no game file is written. Invalid config stops startup with diagnostics.
+    I.game_cfg = vgemu::VgemuConfig{};
+    I.cfg_text_decodes = 0;
+    I.cfg_text_fallbacks = 0;
+    I.cfg_font_path.clear();
+    I.cfg_font_family.clear();
+    if (!vgemu::load_vgemu_config(src.root, I.game_cfg)) {
+        error_ = "sys35: vgemu_config: " + I.game_cfg.error;
+        if (err) *err = error_;
+        return false;
+    }
+    for (const auto& n : I.game_cfg.notes) I.logf("[vgemu_config] %s\n", n.c_str());
+    SactState::s_cfg = &I.game_cfg;  // SactState::decode_best (S3 .dat + SACT text paths) consumes the same config
+    SactState::s_cfg_decodes = 0;
+    SactState::s_cfg_fallbacks = 0;
+    if (I.game_cfg.text.has_encoding)
+        I.logf("[vgemu_config] text encoding=%s source=%s\n", I.game_cfg.text.encoding_name.c_str(), I.game_cfg.text.encoding_source.c_str());
+    if (I.game_cfg.text.has_font_file) {
+        std::string ferr;
+        if (vgemu::game_config_resolve_font(I.game_cfg, src.root, I.cfg_font_path, &ferr)) {
+            I.cfg_font_family = s35_ttf_family_name_from_file(I.cfg_font_path);
+            I.logf("[vgemu_config] font_file=%s family=%s\n", I.cfg_font_path.c_str(), I.cfg_font_family.c_str());
+        } else {
+            I.cfg_font_path.clear();
+            I.logf("[vgemu_config] font_file ignored: %s\n", ferr.c_str());
+        }
+    }
     I.quit = false;
     I.restart = false;
     I.started = false;
@@ -3101,6 +3270,7 @@ void Sys35Engine::set_text_input(const std::string& s) {
 
 std::string Sys35Engine::audio_stats_text() const {
     const Impl& I = *impl_;
+    const_cast<Impl&>(I).flush_pending_log();
     std::string o;
         char b[900];
     if (I.audio) {
@@ -3110,10 +3280,12 @@ std::string Sys35Engine::audio_stats_text() const {
                  "audio.decode_ok=%lld\naudio.decode_fail=%lld\naudio.mixed_frames=%lld\naudio.nonzero_frames=%lld\n"
                  "audio.bgm_frames=%lld\naudio.se_frames=%lld\naudio.peak=%lld\naudio.bgm_kind=%d\naudio.bgm_id=%d\n"
                  "audio.preclip_peak=%lld\naudio.limited_blocks=%lld\naudio.clipped_samples=%lld\naudio.limited_frames=%lld\n"
+                 "audio.limited_samples=%lld\naudio.hard_clips=%lld\naudio.limiter_min_gain_permille=%d\n"
                  "audio.bgm_name=%s\naudio.se_active=%d\naudio.last_error=%s\n",
                  a.bgm_plays, a.bgm_stops, a.se_plays, a.se_stops, a.decode_ok, a.decode_fail, a.mixed_frames,
                  a.nonzero_frames, a.bgm_frames, a.se_frames, a.peak, a.bgm_kind, a.bgm_id,
-                 a.preclip_peak, a.limited_blocks, a.clipped_samples, a.limited_frames, a.bgm_name.c_str(),
+                 a.preclip_peak, a.limited_blocks, a.clipped_samples, a.limited_frames,
+                 a.limited_samples, a.hard_clips, a.limiter_min_gain_permille, a.bgm_name.c_str(),
                  a.se_active, a.last_error.c_str());
         o += b;
     } else {
@@ -3141,6 +3313,18 @@ std::string Sys35Engine::audio_stats_text() const {
                  S.cursor_loads, S.cursor_selects, S.cursor_drawn, S.dialogs, S.type_chars, S.type_waits,
                  S.verb_menus, S.obj_menus, S.menus_shown, S.sel_count);
         o += b;
+        {
+            AmusShared& A = *S.amus_sh;
+            std::lock_guard<std::mutex> amus_lk(A.mu);
+            snprintf(b, sizeof(b),
+                     "s3.amus_fm=%d\ns3.amus_pages=%d\ns3.amus_plays=%lld\ns3.amus_fails=%lld\ns3.amus_last_page=%d\n"
+                     "s3.amus_last_tempo=%d\ns3.amus_last_peak=%d\ns3.amus_last_clipped=%d\ns3.amus_last_ms=%d\n"
+                     "s3.amus_last_notes=%d\ns3.amus_last_rms=%.1f\ns3.amus_last_error=%s\n",
+                     S.amus_fm_enabled ? 1 : 0, S.amus_pages, A.plays, A.fails, A.last_page,
+                     A.last_tempo, A.last_peak, A.last_clipped, A.last_ms,
+                     A.last_notes, A.last_rms, A.last_error.c_str());
+            o += b;
+        }
         std::string sd = "s3.s_used=";
         for (auto& kv : S.s_used) { char t[32]; snprintf(t, sizeof(t), "%d:%d,", kv.first, kv.second); sd += t; }
         o += sd + "\n";
@@ -3170,6 +3354,22 @@ std::string Sys35Engine::sact_stats_text() const {
     }
     return o;
 }
+
+std::string Sys35Engine::config_stats_text() const {
+    const Impl& I = *impl_;
+    char b[1024];
+    snprintf(b, sizeof(b),
+             "cfg.present=%d\ncfg.valid=%d\ncfg.encoding=%s\ncfg.encoding_source=%s\n"
+             "cfg.font=%s\ncfg.font_family=%s\ncfg.text_decodes=%lld\ncfg.text_fallbacks=%lld\n"
+             "cfg.sact_text_decodes=%lld\ncfg.sact_text_fallbacks=%lld\n",
+             I.game_cfg.present ? 1 : 0, I.game_cfg.valid ? 1 : 0, I.game_cfg.text.encoding_name.c_str(),
+             I.game_cfg.text.encoding_source.c_str(), I.cfg_font_path.c_str(), I.cfg_font_family.c_str(),
+             I.cfg_text_decodes, I.cfg_text_fallbacks, SactState::s_cfg_decodes, SactState::s_cfg_fallbacks);
+    return std::string(b);
+}
+
+std::string Sys35Engine::config_font_path() const { return impl_ ? impl_->cfg_font_path : std::string(); }
+std::string Sys35Engine::config_font_family() const { return impl_ ? impl_->cfg_font_family : std::string(); }
 
 std::string Sys35Engine::s3_selftest(const std::string& which) {
     Impl& I = *impl_;

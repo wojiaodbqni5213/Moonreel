@@ -9,6 +9,7 @@
 
 #include "vgemu/audio.h"
 #include "vgemu/engine.h"
+#include "vgemu/game_config.h"
 #include "vgemu/overlay.h"
 #include "vgemu/pac_sv20.h"
 #include "vgemu/soft_surface.h"
@@ -109,6 +110,15 @@ public:
     Sv20Vm& sv20() { return *sv20_; }
     const Sv20Vm& sv20() const { return *sv20_; }
     bool sv20_loaded() const { return sv20_ && sv20_->stats().loaded; }
+    // R7-06: drive the Sv20 VM natively from the title screen (click -> button callback -> opening).
+    // Enabled by default when Script.src is present; harness preview modes may disable it.
+    void set_vm_runtime(bool on) { vm_runtime_ = on; }
+    bool vm_runtime() const { return vm_runtime_; }
+    bool vm_scene_active() const { return vm_scene_active_; }
+    // game_config external text/font overrides (json > env > auto; game explicit settings stay first)
+    const VgemuConfig& game_config() const { return game_cfg_; }
+    const std::string& configured_font_path() const { return font_path_; }
+    bool config_encoding_used() const { return config_encoding_used_; }
 
 private:
     struct ArchiveLayer;
@@ -119,6 +129,7 @@ private:
                      OverlayReadProvenance* provenance = nullptr);
     void render_title();
     void render_resource_gallery();
+    void step_vm_runtime();
     void log_line(const std::string& text);
 
     GameSource src_;
@@ -137,6 +148,14 @@ private:
     bool clicked_ = false;
     bool in_gallery_ = false;
     bool exited_ = false;
+    bool vm_runtime_ = false;
+    bool vm_scene_active_ = false;
+    bool vm_release_pending_ = false;
+    bool vm_halt_logged_ = false;
+    VgemuConfig game_cfg_;
+    std::string font_path_;
+    bool config_encoding_used_ = false;
+    SoftSurface title_base_;
     std::unique_ptr<Sv20Vm> sv20_;
 };
 

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "vgemu/engine.h"
+#include "vgemu/game_config.h"
 #include "vgemu/pb3.h"
 #include "vgemu/sys4_opcodes.h"
 #include "vgemu/soft_surface.h"
@@ -62,6 +63,14 @@ struct StructDef {
     std::vector<Var> members;
     // AIN v11+: implemented interfaces as (interface struct no, vtable offset).
     std::vector<std::pair<int32_t, int32_t>> ifaces;
+};
+
+struct DelegateDef {
+    std::string name;
+    Type ret;
+    int32_t nr_args = 0;
+    int32_t nr_vars = 0;
+    std::vector<Var> vars;
 };
 
 struct SwitchDef {
@@ -112,6 +121,7 @@ struct Ain {
     std::vector<std::string> fnames;
     std::vector<HllLib> libs;
     std::vector<SwitchDef> switches;
+    std::vector<DelegateDef> delegates;  // DELG section (delegate function types)
     std::vector<std::pair<std::string, int32_t>> scenario_labels;
     std::vector<std::string> enums;  // AIN v12+ ENUM section (enum type names)
     std::unordered_map<std::string, int> func_index;
@@ -119,6 +129,11 @@ struct Ain {
     std::unordered_map<std::string, int> lib_index;
     bool msg1 = false;
 };
+
+// MainEXFile data (.ex files: HEAD/EXTF/DATA container with typed blocks).
+struct ExFile;
+std::shared_ptr<ExFile> sys4_ex_load_file(const std::string& path);
+std::shared_ptr<ExFile> sys4_ex_parse_bytes(const std::vector<uint8_t>& raw);
 
 // AIN container decode: "AI2\0" zlib container or MT19937-XOR encrypted file.
 bool ain_decode_container(const std::vector<uint8_t>& raw, std::vector<uint8_t>& plain, std::string* err);
@@ -334,6 +349,39 @@ struct SpriteState {
     int text_line_space = 0, text_char_space = 0;
     int text_line_height = 0;
     int draw_method = 0;
+    // GUI parts (GUIEngine/GoatGUIEngine) additions:
+    int32_t parent = -1;       // parent parts number for relative position
+    bool text_overlay = false;  // img + text: rasterize text into text_img overlay
+    int32_t add_r = 0, add_g = 0, add_b = 0;
+    int32_t mul_r = 255, mul_g = 255, mul_b = 255;
+};
+
+// A GUI part tracked by the legacy parts engine (GUIEngine.Parts_* / GoatGUIEngine.*)
+struct HllPart {
+    bool exists = false;
+    int32_t x = 0, y = 0, z = 0, alpha = 255;
+    bool show = true;
+    int32_t parent = -1;
+    int32_t origin_mode = 0;
+    bool clickable = true, drag = false, pass_cursor = false;
+    int32_t group = -1;
+    std::string cg_name;
+    std::shared_ptr<Image> img;
+    std::shared_ptr<Image> build_img;
+    std::string text;
+    bool dirty = true;
+    int32_t font_type = 0, font_size = 24;
+    int32_t font_r = 255, font_g = 255, font_b = 255;
+    int32_t bold = 0;
+    int32_t edge_r = 0, edge_g = 0, edge_b = 0, edge_w = 0;
+    int32_t char_space = 0, line_space = 0;
+    int32_t area_x = 0, area_y = 0, area_w = 0, area_h = 0;
+    int32_t loop_start = 0, loop_n = 0, loop_time = 0, loop_base = 0;
+    int32_t number = 0;
+    float mag_x = 1.0f, mag_y = 1.0f;
+    int32_t msg_link = 0;
+    int32_t add_r = 0, add_g = 0, add_b = 0;
+    int32_t mul_r = 255, mul_g = 255, mul_b = 255;
 };
 
 struct GfxState {
@@ -359,6 +407,9 @@ public:
     std::string root_dir;
     std::string game_name;
     std::string encoding = "cp932";  // native script text encoding
+    vgemu::VgemuConfig game_cfg;     // per-game external config (vgemu_config.json / env)
+    std::shared_ptr<ExFile> exfile;  // MainEXFile (.ex) data, loaded in init()
+    std::vector<std::shared_ptr<ExFile>> ex_extra;  // additional EX readers (AddEXReader)
     std::string last_error;
     bool trace_hll = false;
     int hll_log_limit = 4000;
@@ -526,6 +577,8 @@ public:
     float hfloat(int i) { return bits_to_float(hargs[i].raw); }
     const std::string& hraw(int i);
     std::string hutf8(int i);
+    // Decode native string bytes honoring game_cfg.text encoding (json > env > auto).
+    std::string decode_native(const std::string& raw);
     int32_t hpage_slot(int i) { return hargs[i].raw; }
     Page* hpage(int i) { return page(hargs[i].raw); }
     int32_t& href_i(int i) { return heap[hargs[i].ref_page].page->v[hargs[i].ref_var]; }
@@ -608,6 +661,12 @@ public:
         std::map<int, int64_t> sound_until;
         std::map<int, bool> music_playing;
         int32_t text_home_x = 0, text_home_y = 0, text_pos_x = 0, text_pos_y = 0, text_line_space = 0, text_char_space = 0;
+        // GUI parts (GUIEngine.Parts_* / GoatGUIEngine.*)
+        std::map<int32_t, HllPart> parts;
+        int32_t next_part_no = 100000;
+        std::map<std::string, int32_t> part_next;  // per-library GetFreeNumber counter
+        int32_t active_controller = 0;
+        int32_t click_parts_no = 0;
     };
     std::unique_ptr<HllState> hs;
 

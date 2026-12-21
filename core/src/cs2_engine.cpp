@@ -281,6 +281,15 @@ bool Cs2Engine::start(const GameSource& src, std::string* err) {
     log_.clear();
     err_.clear();
     stats_ = Cs2Stats();
+    // R7-09: per-game 外置配置（json > env > auto）
+    if (!load_vgemu_config(src.root, game_cfg_)) { cs2::set_text_config(nullptr); err_ = "vgemu_config: " + game_cfg_.error; if (err) *err = err_; return false; }
+    cs2::set_text_config(&game_cfg_);
+    for (const auto& n : game_cfg_.notes) log_line("[vgemu_config] " + n);
+    if (game_cfg_.text.has_font_file) {
+        std::string fp, fe;
+        if (game_config_resolve_font(game_cfg_, src.root, fp, &fe)) log_line("[vgemu_config] font_file=" + fp + " (字体族覆盖由平台字形光栅/宿主消费)");
+        else log_line("[vgemu_config] font ignored: " + fe);
+    }
     state_ = State::Title;
     vcode_.clear();
     vcode_key_ = 0;
