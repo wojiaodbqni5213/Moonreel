@@ -8,8 +8,8 @@ workflows:
     environment:
       xcode: latest
       vars:
-        XCODE_PROJECT: "VGEmu.xcodeproj"
-        XCODE_SCHEME: "VGEmu"
+        XCODE_PROJECT: "Moonreel.xcodeproj"
+        XCODE_SCHEME: "Moonreel"
     scripts:
       - name: Install XcodeGen
         script: |
@@ -22,8 +22,8 @@ workflows:
         script: |
           cd ios
           xcodebuild \
-            -project VGEmu.xcodeproj \
-            -scheme VGEmu \
+            -project Moonreel.xcodeproj \
+            -scheme Moonreel \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
@@ -35,12 +35,12 @@ workflows:
       - name: Package unsigned IPA
         script: |
           cd ios
-          rm -rf build/Payload build/VGEmu-unsigned.ipa
+          rm -rf build/Payload build/Moonreel-unsigned.ipa
           mkdir -p build/Payload
-          cp -R build/dd/Build/Products/Release-iphoneos/VGEmu.app build/Payload/
+          cp -R build/dd/Build/Products/Release-iphoneos/Moonreel.app build/Payload/
           cd build
-          zip -qry VGEmu-unsigned.ipa Payload
-          ls -lh VGEmu-unsigned.ipa
+          zip -qry Moonreel-unsigned.ipa Payload
+          ls -lh Moonreel-unsigned.ipa
     artifacts:
-      - ios/build/VGEmu-unsigned.ipa
-      - ios/build/dd/Build/Products/Release-iphoneos/VGEmu.app
+      - ios/build/Moonreel-unsigned.ipa
+      - ios/build/dd/Build/Products/Release-iphoneos/Moonreel.app

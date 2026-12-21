@@ -1,0 +1,610 @@
+// Moonreel iOS — 分组设置（外置辅助；游戏内设置优先）
+// R8-IOS-6：新增全局兜底「外置编码与字体文件」（单游戏未设置时生效；游戏内 / vgemu_config.json 始终优先）
+// 与显示层滤镜/后处理（键名与取值与 ios-metal-dev 约定一致，MetalRenderer 直接读取 UserDefaults）。
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @AppStorage(VGSettingsKey.volumePercent) private var volumePercent: Double = 100
+    @AppStorage(VGSettingsKey.muted) private var muted: Bool = false
+    @AppStorage(VGSettingsKey.textAssistEnabled) private var textAssistEnabled: Bool = false
+    @AppStorage(VGSettingsKey.textSpeed) private var textSpeed: Int = VGTextAssistSpeed.medium.rawValue
+    @AppStorage(VGSettingsKey.defaultUseCn) private var defaultUseCn: Bool = true
+    @AppStorage(VGSettingsKey.renderQuality) private var renderQuality: Int = VGRenderQuality.standard.rawValue
+    @AppStorage(VGSettingsKey.displayScaleMode) private var displayScaleMode: Int = VGDisplayScaleMode.fit.rawValue
+    @AppStorage(VGSettingsKey.customScalePercent) private var customScalePercent: Double = 100
+    @AppStorage(VGSettingsKey.superResolution) private var superResolution: Bool = false
+    @AppStorage(VGSettingsKey.fontPreset) private var fontPreset: Int = VGFontPreset.followGame.rawValue
+    @AppStorage(VGSettingsKey.chineseFont) private var chineseFont: String = "苹方-简"
+    @AppStorage(VGSettingsKey.glyphSmoothing) private var glyphSmoothing: Int = VGGlyphSmoothing.followGame.rawValue
+    @AppStorage(VGSettingsKey.dragHoldsLeft) private var dragHoldsLeft: Bool = false
+    @AppStorage(VGSettingsKey.hapticFeedback) private var hapticFeedback: Bool = true
+
+    // R8 全局兜底外置编码/字体文件
+    @AppStorage(VGSettingsKey.defaultEncoding) private var defaultEncoding: Int = VGTextEncodingAssist.followGame.rawValue
+    @AppStorage(VGSettingsKey.defaultFontFile) private var defaultFontFile: String = ""
+
+    // R8 显示层滤镜/后处理（键名与取值见 AppSettings.swift VGSettingsKey；MetalRenderer 直接读取）
+    @AppStorage(VGSettingsKey.scaleFilter) private var scaleFilter: Int = VGScaleFilter.auto.rawValue
+    @AppStorage(VGSettingsKey.fsrSharpness) private var fsrSharpness: Double = 20
+    @AppStorage(VGSettingsKey.sharpen) private var sharpen: Double = 0
+    @AppStorage(VGSettingsKey.scanline) private var scanline: Double = 0
+    @AppStorage(VGSettingsKey.vignette) private var vignette: Double = 0
+    @AppStorage(VGSettingsKey.gamma) private var gamma: Double = 1.0
+    @AppStorage(VGSettingsKey.dither) private var dither: Bool = false
+
+    @State private var showGlobalFontImporter = false
+    @State private var globalFontError: String?
+    @State private var fontStoreFiles: [VGFontStoredFile] = []
+    @State private var cleanupMessage: String?
+
+    private var speed: VGTextAssistSpeed { VGTextAssistSpeed(rawValue: textSpeed) ?? .medium }
+    private var quality: VGRenderQuality { VGRenderQuality(rawValue: renderQuality) ?? .standard }
+    private var scaleMode: VGDisplayScaleMode { VGDisplayScaleMode(rawValue: displayScaleMode) ?? .fit }
+    private var selectedFont: VGFontPreset { VGFontPreset(rawValue: fontPreset) ?? .followGame }
+    private var smoothing: VGGlyphSmoothing { VGGlyphSmoothing(rawValue: glyphSmoothing) ?? .followGame }
+    private var selectedFilter: VGScaleFilter { VGScaleFilter(rawValue: scaleFilter) ?? .auto }
+    private var selectedDefaultEncoding: VGTextEncodingAssist { VGTextEncodingAssist(rawValue: defaultEncoding) ?? .followGame }
+    private var filterUsesFSR1: Bool { selectedFilter.usesFSR1(superResolution: superResolution) }
+
+    private var globalFontDisplayName: String? {
+        let path = defaultFontFile
+        guard !path.isEmpty, VGFontFileStore.isValidFontFile(path: path) else { return nil }
+        return VGFontFileStore.displayName(forPath: path)
+    }
+
+    private var globalFontStale: Bool {
+        let path = defaultFontFile
+        return !path.isEmpty && !VGFontFileStore.isValidFontFile(path: path)
+    }
+
+    private var globalStatusText: String {
+        let encText = selectedDefaultEncoding == .followGame ? "跟随游戏（自动检测）" : selectedDefaultEncoding.title
+        let fileText = globalFontDisplayName ?? (globalFontStale ? "原文件缺失或无效（已忽略）" : "未设置")
+        return "默认编码 " + encText + "；默认字体文件 " + fileText + "。"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                noticeSection
+                pictureSection
+                fontSection
+                assistSection
+                volumeSection
+                textAssistSection
+                launchSection
+                inputSection
+                diagnosticsSection
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .accessibilityLabel("完成并关闭设置")
+                }
+            }
+        }
+        .onAppear {
+            refreshFontStore()
+        }
+        .onChange(of: volumePercent) { _ in VGSettings.notifyChange() }
+        .onChange(of: muted) { _ in VGSettings.notifyChange() }
+        .onChange(of: textAssistEnabled) { _ in VGSettings.notifyChange() }
+        .onChange(of: textSpeed) { _ in VGSettings.notifyChange() }
+        .onChange(of: defaultUseCn) { _ in VGSettings.notifyChange() }
+        .onChange(of: renderQuality) { _ in VGSettings.notifyChange() }
+        .onChange(of: displayScaleMode) { _ in VGSettings.notifyChange() }
+        .onChange(of: customScalePercent) { value in
+            customScalePercent = min(200, max(50, value))
+            VGSettings.notifyChange()
+        }
+        .onChange(of: superResolution) { _ in VGSettings.notifyChange() }
+        .onChange(of: fontPreset) { _ in VGSettings.notifyChange() }
+        .onChange(of: chineseFont) { _ in VGSettings.notifyChange() }
+        .onChange(of: glyphSmoothing) { _ in VGSettings.notifyChange() }
+        .onChange(of: dragHoldsLeft) { _ in VGSettings.notifyChange() }
+        .onChange(of: hapticFeedback) { _ in VGSettings.notifyChange() }
+        .onChange(of: defaultEncoding) { value in
+            let enc = VGTextEncodingAssist(rawValue: value) ?? .followGame
+            VGPerGameAssist.setDefaultEncoding(enc)
+            cleanupMessage = nil
+            VGSettings.notifyChange()
+        }
+        .onChange(of: defaultFontFile) { _ in
+            refreshFontStore()
+            VGSettings.notifyChange()
+        }
+        .onChange(of: scaleFilter) { value in
+            if value < VGScaleFilter.auto.rawValue || value > VGScaleFilter.fsr1.rawValue {
+                scaleFilter = VGScaleFilter.auto.rawValue
+            }
+            VGSettings.notifyChange()
+        }
+        .onChange(of: fsrSharpness) { value in
+            let fixed = min(200, max(0, value))
+            if fixed != value { fsrSharpness = fixed }
+            VGSettings.notifyChange()
+        }
+        .onChange(of: sharpen) { value in
+            let fixed = min(100, max(0, value))
+            if fixed != value { sharpen = fixed }
+            VGSettings.notifyChange()
+        }
+        .onChange(of: scanline) { value in
+            let fixed = min(100, max(0, value))
+            if fixed != value { scanline = fixed }
+            VGSettings.notifyChange()
+        }
+        .onChange(of: vignette) { value in
+            let fixed = min(100, max(0, value))
+            if fixed != value { vignette = fixed }
+            VGSettings.notifyChange()
+        }
+        .onChange(of: gamma) { value in
+            let fixed = min(2.5, max(0.5, value))
+            if fixed != value { gamma = fixed }
+            VGSettings.notifyChange()
+        }
+        .onChange(of: dither) { _ in VGSettings.notifyChange() }
+        .fileImporter(isPresented: $showGlobalFontImporter, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+            handleGlobalFontImport(result)
+        }
+    }
+
+    private var noticeSection: some View {
+        Section {
+            HStack(spacing: 10) {
+                Image(systemName: "info.circle.fill").foregroundStyle(Color.orange)
+                Text("外置设置仅作辅助，游戏内设置优先。")
+                    .font(.footnote.weight(.semibold))
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("提示：外置设置仅作辅助，游戏内设置优先")
+        }
+    }
+
+    // MARK: - 画面 / 显示层滤镜
+
+    private var pictureSection: some View {
+        Section {
+            Picker("缩放方式", selection: $displayScaleMode) {
+                ForEach(VGDisplayScaleMode.allCases) { item in
+                    Text(item.title).tag(item.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("画面缩放方式")
+            Text(scaleMode.detail).font(.footnote).foregroundStyle(.secondary)
+
+            if scaleMode == .custom {
+                HStack {
+                    Text("自定义比例")
+                    Slider(value: $customScalePercent, in: 50...200, step: 5)
+                    Text("\(Int(customScalePercent.rounded()))%")
+                        .monospacedDigit().frame(width: 50, alignment: .trailing)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("自定义画面缩放比例")
+            }
+
+            Toggle("超分辨率放大", isOn: $superResolution)
+                .accessibilityLabel("超分辨率放大")
+            Text("适应、整数倍和自定义会保持游戏画面中心对齐；拉伸会铺满屏幕。超分辨率只作用于 App 渲染层，不修改游戏内画质选项。")
+                .font(.footnote).foregroundStyle(.secondary)
+
+            Picker("渲染性能", selection: $renderQuality) {
+                ForEach(VGRenderQuality.allCases) { item in
+                    Text(item.title).tag(item.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text(quality.detail).font(.footnote).foregroundStyle(.secondary)
+
+            Divider()
+
+            filterOptionsRows
+        } header: {
+            Text("画面")
+        } footer: {
+            Text("缩放、滤镜与后处理均为显示层外置辅助，实时生效；游戏自己的分辨率、宽高比和画质设置优先，不会修改游戏文件或帧数据。")
+        }
+    }
+
+    // R8 显示层滤镜/后处理（键名与取值与 ios-metal-dev 约定一致；缺键时 MetalRenderer 取默认=保持旧行为）
+    @ViewBuilder
+    private var filterOptionsRows: some View {
+        Picker("缩放滤镜", selection: $scaleFilter) {
+            ForEach(VGScaleFilter.allCases) { item in
+                Text(item.title).tag(item.rawValue)
+            }
+        }
+        .pickerStyle(.menu)
+        .frame(minHeight: 36)
+        .accessibilityLabel("缩放滤镜")
+        Text(selectedFilter.detail).font(.footnote).foregroundStyle(.secondary)
+
+        if filterUsesFSR1 {
+            sliderRow(title: "FSR1 锐度", value: $fsrSharpness, range: 0...200, step: 5,
+                      valueText: String(Int(fsrSharpness.rounded())), accessibility: "FSR1 锐度")
+            Text("默认 20；数值越高画面越柔和，越低边缘越锐利。仅 FSR1 路径（含「自动」且开启超分）生效。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } else {
+            sliderRow(title: "后处理锐化", value: $sharpen, range: 0...100, step: 1,
+                      valueText: String(Int(sharpen.rounded())) + "%", accessibility: "后处理锐化")
+            Text("0 为关闭；非 FSR1 模式下使用图案自适应锐化（CAS 风格），只作用于 App 显示层。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+
+        sliderRow(title: "扫描线", value: $scanline, range: 0...100, step: 1,
+                  valueText: String(Int(scanline.rounded())) + "%", accessibility: "扫描线强度")
+        Text("0 关闭；100 为隔行行压暗 15%。仅作用于 App 显示层，类似 CRT 扫描线效果。")
+            .font(.footnote).foregroundStyle(.secondary)
+
+        sliderRow(title: "暗角", value: $vignette, range: 0...100, step: 1,
+                  valueText: String(Int(vignette.rounded())) + "%", accessibility: "暗角强度")
+        Text("0 关闭；100 为四角压暗至 87.5%。仅作用于 App 显示层，中间画面保持原亮度。")
+            .font(.footnote).foregroundStyle(.secondary)
+
+        sliderRow(title: "输出 Gamma", value: $gamma, range: 0.5...2.5, step: 0.05,
+                  valueText: String(format: "%.2f", gamma), accessibility: "输出 Gamma")
+        Text("1.00 为关闭；大于 1 提亮暗部，小于 1 加深对比。只影响显示输出，不改游戏内亮度设置与帧数据。")
+            .font(.footnote).foregroundStyle(.secondary)
+
+        Toggle("有序抖动（去色带）", isOn: $dither)
+            .accessibilityLabel("有序抖动去色带")
+        Text("4×4 Bayer 有序抖动，减轻天空与渐变 CG 的色带；默认关闭。")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+
+    private func sliderRow(title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double,
+                           valueText: String, accessibility: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(valueText).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: step)
+                .accessibilityLabel(accessibility)
+        }
+    }
+
+    // MARK: - 字体（字形回退方案）
+
+    private var fontSection: some View {
+        Section {
+            Picker("字体方案", selection: $fontPreset) {
+                ForEach(VGFontPreset.allCases) { item in
+                    Text(item.title).tag(item.rawValue)
+                }
+            }
+            .pickerStyle(.menu)
+            .accessibilityLabel("字体方案")
+
+            if selectedFont == .chinese {
+                HStack(spacing: 8) {
+                    TextField("中文字体映射", text: $chineseFont)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                    Button("恢复") {
+                        chineseFont = "苹方-简"
+                        fontPreset = VGFontPreset.chinese.rawValue
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("恢复默认中文字体映射")
+                }
+                Text("可填系统字体名称，例如“苹方-简”或 PingFangSC-Regular。找不到字体时会回退到系统中文字体。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+
+            FontPreviewCard(preset: selectedFont, chineseFont: chineseFont)
+
+            Picker("字形平滑", selection: $glyphSmoothing) {
+                ForEach(VGGlyphSmoothing.allCases) { item in
+                    Text(item.title).tag(item.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("字形平滑")
+            Text(smoothing == .followGame ? "跟随游戏自己的抗锯齿设置。" : (smoothing == .on ? "强制开启 CoreText 字形平滑。" : "关闭 CoreText 字形平滑，保留清晰像素边缘。"))
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            Text("字体")
+        } footer: {
+            Text("MS Gothic 与 MS Mincho 会映射到 iOS 日文字体；中文字体映射只影响外置字形光栅，游戏内字体选择优先。每游戏可在游戏详情页单独覆盖字体方案。")
+        }
+    }
+
+    // MARK: - 外置编码与字体文件（全局兜底）
+
+    private var assistSection: some View {
+        Section {
+            assistEncodingBox
+            Divider()
+            assistFontFileBox
+            Divider()
+            Text("当前全局兜底：" + globalStatusText)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            fontStoreBox
+        } header: {
+            Text("外置编码与字体文件")
+        } footer: {
+            Text("全局兜底只对没有单独设置编码/字体文件的游戏生效；每游戏设置（游戏详情页 → 每游戏外置辅助）优先于这里。全部为启动前外置辅助，不修改游戏文件。")
+        }
+    }
+
+    @ViewBuilder
+    private var assistEncodingBox: some View {
+        Picker("默认外置编码", selection: $defaultEncoding) {
+            ForEach(VGTextEncodingAssist.allCases) { item in
+                Text(item.title).tag(item.rawValue)
+            }
+        }
+        .pickerStyle(.menu)
+        .frame(minHeight: 36)
+        .accessibilityLabel("默认外置文本编码（全局兜底）")
+        Text(selectedDefaultEncoding.detail).font(.footnote).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private var assistFontFileBox: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("默认外置字体文件（可选）")
+                .font(.footnote.weight(.semibold))
+            if let name = globalFontDisplayName {
+                Text("已选择：" + name)
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            } else if globalFontStale {
+                Text("原字体文件缺失或无效，已忽略；请重新选择。")
+                    .font(.footnote).foregroundStyle(.orange)
+            } else {
+                Text("未选择：不向引擎传递 VGEMU_FONT_FILE。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 10) {
+                Button {
+                    showGlobalFontImporter = true
+                } label: {
+                    Label(globalFontDisplayName == nil ? "选择字体文件" : "更换字体文件", systemImage: "folder")
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("选择全局外置字体文件")
+                if globalFontDisplayName != nil || globalFontStale {
+                    Button(role: .destructive) {
+                        clearGlobalFontFile()
+                    } label: {
+                        Label("清除", systemImage: "trash")
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("清除全局外置字体文件")
+                }
+            }
+            if let error = globalFontError {
+                Text(error)
+                    .font(.footnote).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("支持 TTF / OTF / TTC，1 字节至 32 MB；只复制到 App 文档目录 FontAssist/，不写入游戏目录。启动前经 VGEMU_FONT_FILE 作为最低优先级兜底；单游戏设置优先于全局兜底，游戏内显式字体与 vgemu_config.json 始终优先。")
+                .font(.footnote).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var fontStoreBox: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("外置字体副本")
+                .font(.footnote.weight(.semibold))
+            if fontStoreFiles.isEmpty {
+                Text("Documents/FontAssist/ 中暂无字体副本。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(fontStoreFiles) { file in
+                    HStack(spacing: 8) {
+                        Text(file.name)
+                            .font(.footnote)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Text(file.isValid ? file.sizeText : "无效文件")
+                            .font(.caption)
+                            .foregroundStyle(file.isValid ? Color.secondary : Color.red)
+                            .monospacedDigit()
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("字体副本 " + file.name + "，" + (file.isValid ? file.sizeText : "无效文件"))
+                }
+                let totalBytes = fontStoreFiles.reduce(0) { $0 + $1.byteCount }
+                Text("共 " + String(fontStoreFiles.count) + " 个副本，占用 " + VGFontFileStore.bytesText(totalBytes) + "；仅保存在 App 文档目录，不写入游戏目录。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    cleanupUnreferencedFonts()
+                } label: {
+                    Label("清理未使用的副本", systemImage: "trash")
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("清理未使用的字体副本")
+            }
+            if let message = cleanupMessage {
+                Text(message)
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - Audio / text / launch / input / diagnostics
+
+    private var volumeSection: some View {
+        Section {
+            HStack {
+                Text("总输出音量")
+                Spacer()
+                Text(muted ? "已静音" : "\(Int(volumePercent.rounded()))%")
+                    .foregroundStyle(muted ? .secondary : .primary).monospacedDigit()
+            }
+            Slider(value: $volumePercent, in: 0...100, step: 1)
+                .disabled(muted)
+                .accessibilityLabel("总输出音量")
+            Toggle("静音", isOn: $muted).accessibilityLabel("静音")
+        } header: {
+            Text("音频")
+        } footer: {
+            Text("只作 App 总输出增益（0–100%），只能衰减或静音，不会放大音量，也不会改写游戏内音量平衡。")
+        }
+    }
+
+    private var textAssistSection: some View {
+        Section {
+            Toggle("启用外置自动推进辅助", isOn: $textAssistEnabled)
+                .accessibilityLabel("启用外置自动推进辅助")
+            Picker("推进节奏", selection: $textSpeed) {
+                ForEach(VGTextAssistSpeed.allCases) { item in Text(item.title).tag(item.rawValue) }
+            }
+            .pickerStyle(.segmented).disabled(!textAssistEnabled)
+            Text(textAssistEnabled ? "已开启：每 \(String(format: "%.1f", speed.interval)) 秒辅助点按一次。" : "当前关闭，文字速度与自动播放完全跟随游戏。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            Text("文字")
+        } footer: {
+            Text("仅在显式开启后推进对白，不修改游戏内文字速度、自动播放或快进。遇到选择支、菜单、过场时请关闭；打开虚拟鼠标或进行手势时会自动暂停。")
+        }
+    }
+
+    private var launchSection: some View {
+        Section {
+            Picker("新游戏默认启动", selection: $defaultUseCn) {
+                Text("汉化优先").tag(true)
+                Text("原版（日文）").tag(false)
+            }
+            .pickerStyle(.segmented)
+            Text(defaultUseCn ? "当前默认：汉化优先（优先加载汉化补丁）" : "当前默认：原版（日文）")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            Text("补丁与启动")
+        } footer: {
+            Text("仅作为没有单独选择过的游戏的默认启动方式。详情页可以为单个游戏选择汉化补丁或原版资源，并设置每游戏的文本编码/字体外置辅助（启动前经环境变量交给核心，或由 iOS 字形层作回退兜底）；游戏内补丁、编码与字体设置始终优先。")
+        }
+    }
+
+    private var inputSection: some View {
+        Section {
+            Toggle("拖动时按住左键", isOn: $dragHoldsLeft)
+                .accessibilityLabel("拖动时按住左键")
+            Toggle("长按触觉反馈", isOn: $hapticFeedback)
+                .accessibilityLabel("长按触觉反馈")
+        } header: {
+            Text("输入")
+        } footer: {
+            Text("点按、长按、拖动、滑动和双指手势仍由游戏画面处理。默认拖动只移动指针，不抢占游戏内点击。")
+        }
+    }
+
+    private var diagnosticsSection: some View {
+        Section {
+            NavigationLink {
+                DiagnosticsView()
+            } label: {
+                Label("诊断与日志", systemImage: "doc.text.magnifyingglass")
+            }
+            .accessibilityLabel("打开诊断与日志")
+            Text("查看 App 版本与构建、最近启动和引擎面包屑、每游戏与全局外置辅助记录、字体副本占用，并可导出 VGLog 文本。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            Text("诊断")
+        } footer: {
+            Text("日志只保存在本机 Documents/vgemu.log；导出与分享由你主动发起。")
+        }
+    }
+
+    // MARK: - 外置字体文件操作
+
+    private func refreshFontStore() {
+        fontStoreFiles = VGFontFileStore.storedFiles()
+    }
+
+    private func handleGlobalFontImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let outcome = VGFontFileStore.importFont(from: url, forRoot: VGFontFileStore.globalRootKey)
+            if let path = outcome.path {
+                VGPerGameAssist.setDefaultFontFilePath(path)
+                defaultFontFile = path
+                globalFontError = nil
+                cleanupMessage = nil
+                refreshFontStore()
+            } else {
+                let message = outcome.error ?? "字体文件导入失败"
+                globalFontError = message
+                VGLog.write("game.assist.fontfile.fail scope=global reason=\(message)")
+            }
+        case .failure(let error):
+            let message = ChineseError.map(error)
+            globalFontError = "选择字体文件失败：" + message
+            VGLog.write("game.assist.fontfile.fail scope=global reason=\(message)")
+        }
+    }
+
+    private func clearGlobalFontFile() {
+        VGPerGameAssist.setDefaultFontFilePath(nil)
+        defaultFontFile = ""
+        globalFontError = nil
+        cleanupMessage = nil
+        refreshFontStore()
+    }
+
+    private func cleanupUnreferencedFonts() {
+        let removed = VGPerGameAssist.cleanupUnreferencedFontFiles()
+        cleanupMessage = removed > 0 ? "已清理 " + String(removed) + " 个未使用的字体副本。" : "没有未使用的字体副本。"
+        refreshFontStore()
+    }
+}
+
+private struct FontPreviewCard: View {
+    let preset: VGFontPreset
+    let chineseFont: String
+
+    private var fontName: String {
+        switch preset {
+        case .followGame: return "系统默认"
+        case .msGothic: return "HiraginoSans-W3"
+        case .msMincho: return "HiraginoMinchoProN-W3"
+        case .chinese: return chineseFont.isEmpty ? "苹方-简" : chineseFont
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Label("字体预览", systemImage: "textformat.size")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Text(fontName).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Text("明日、また会いましょう。\n中文补丁已经准备好了。")
+                .font(preset == .followGame ? .body : .custom(fontName, size: 18))
+                .foregroundStyle(Color(red: 0.24, green: 0.16, blue: 0.12))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color(red: 1.0, green: 0.93, blue: 0.84), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .padding(12)
+        .background(Color(red: 0.98, green: 0.91, blue: 0.82), in: RoundedRectangle(cornerRadius: 13))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("字体预览卡：\(fontName)")
+    }
+}

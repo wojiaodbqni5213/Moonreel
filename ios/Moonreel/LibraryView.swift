@@ -1,14 +1,22 @@
-// VGEmu iOS — 游戏库（卡牌网格 + 自定义封面：App 既是解压器又是启动器）
+// Moonreel iOS — 游戏库（卡牌网格 + 自定义封面：App 既是解压器又是启动器）
 import SwiftUI
 import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
 struct LibraryItem: Identifiable, Hashable {
-    let id = UUID()
     let title: String
     let root: String
     let engine: String
+
+    /// 稳定标识：以游戏根目录路径作为 id，重新扫描后卡片身份不变（避免列表状态与动画被重置）
+    var id: String { root }
+
+    init(title: String, root: String, engine: String) {
+        self.title = title
+        self.root = root
+        self.engine = engine
+    }
 
     var engineName: String {
         switch engine.lowercased() {
@@ -55,6 +63,17 @@ struct LibraryItem: Identifiable, Hashable {
         case "haison": return Color(red: 0.62, green: 0.36, blue: 0.46)
         default: return Color(red: 0.55, green: 0.55, blue: 0.60)
         }
+    }
+
+    /// 已内置的引擎标识（与 core EngineRegistry 的 id 对应；新增引擎时在此登记中文品牌名与配色）
+    static let supportedEngineIDs: [String] = [
+        "cmvs", "krkr", "ons", "tyrano", "generic", "siglus", "cs2", "krkrz", "sys4",
+        "sys35", "artemis", "bgi", "pac", "advhd", "yuris", "renpy", "haison"
+    ]
+
+    /// 引擎 id → 显示名称（诊断页 / 统计页 / 空库提示共用）
+    static func displayName(forEngine engine: String) -> String {
+        return LibraryItem(title: "", root: "", engine: engine).engineName
     }
 }
 
@@ -297,6 +316,7 @@ final class LibraryModel: ObservableObject {
     @Published var patchInfo: [String: PatchInventory] = [:]
     @Published var importing = false
     @Published var status: String?
+    @Published var notice: String?          // 成功提示（如导入完成），数秒后自动消失
     @Published var importProgress: String = "导入中…"
     @Published var needPassword: String?   // 正在等用户输入密码的压缩包路径
     @Published var passwordError: String?
@@ -305,6 +325,18 @@ final class LibraryModel: ObservableObject {
     private var lastArchiveURLs: [URL] = []   // 上次导入的压缩包（分卷时包含全部 part）
     private var layerPasswords: [Int: String] = [:]
     private var passwordDepth = 1
+    private var noticeToken = 0
+
+    /// 显示一条成功提示，4 秒后自动消失（期间若有新提示则只保留最新一条）
+    func showNotice(_ text: String) {
+        notice = text
+        noticeToken += 1
+        let token = noticeToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let strong = self, strong.noticeToken == token else { return }
+            strong.notice = nil
+        }
+    }
 
     func cancelPassword() {
         layerPasswords.removeAll()
@@ -383,8 +415,11 @@ final class LibraryModel: ObservableObject {
             CoverStore.shared.remove(game.root)
             GameLaunchMode.clearOverride(for: game.root)
             VGSettings.forget(root: game.root)
+            reload()
+            showNotice("已从库中删除：" + game.title)
+        } else {
+            reload()
         }
-        reload()
     }
 
     /// 从多选/单选的压缩包里找出「主卷」：xxx.part1.rar（part 序号最小）/ 老式 xxx.rar（非 partN）
@@ -416,6 +451,7 @@ final class LibraryModel: ObservableObject {
         if importing || urls.isEmpty { return }
         importing = true
         status = nil
+        notice = nil
         passwordError = nil
         needPassword = nil
         lastArchiveURLs = urls
@@ -505,7 +541,16 @@ final class LibraryModel: ObservableObject {
                 switch st {
                 case .ok:
                     self.status = nil
+                    let before = Set(self.games.map { $0.root })
                     self.reload()
+                    let added = self.games.filter { !before.contains($0.root) }
+                    if added.isEmpty {
+                        self.showNotice("导入完成，未新增游戏目录（可能已存在同名游戏）")
+                    } else if added.count == 1, let first = added.first {
+                        self.showNotice("导入完成：" + first.title + "（" + first.engineName + "）")
+                    } else {
+                        self.showNotice("导入完成，新增 " + String(added.count) + " 个游戏")
+                    }
                 case .needPassword, .badPassword:
                     // 弹出密码框（记住上次的压缩包列表，用户输入后重试）
                     self.needPassword = urls.first?.path ?? archivePath
@@ -513,10 +558,14 @@ final class LibraryModel: ObservableObject {
                 default:
                     let raw = (err as String?) ?? ""
                     var msg = ChineseError.map(raw)
+                    // 未识别的英文错误会带「操作失败：」前缀；这里统一由下面的「导入失败」前缀引导，避免重复
+                    if msg.hasPrefix("操作失败：") { msg = String(msg.dropFirst("操作失败：".count)) }
                     if raw.contains("分卷") || raw.contains("EOPEN") || raw.contains("part") || raw.contains("volume") {
                         msg += "（分卷压缩包请把所有 part 一起选中导入）"
                     }
-                    self.status = "导入失败：\(msg)"
+                    let statusText = ChineseError.importStatusText(rawValue: st.rawValue)
+                    let detailText = msg.contains(statusText) ? msg : (statusText + "：" + msg)
+                    self.status = detailText.hasPrefix("导入失败") ? detailText : ("导入失败：" + detailText)
                 }
             }
         }
@@ -727,7 +776,7 @@ private struct LegacyLibraryView: View {
                     }
                 }
             }
-            .navigationTitle("VGEmu")
+            .navigationTitle("Moonreel")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
@@ -975,6 +1024,7 @@ private struct GameDetailView: View {
     let onPickFile: () -> Void
     let onDelete: () -> Void
 
+    @Environment(\.dismiss) private var dismiss
     @State private var encodingAssist: VGTextEncodingAssist
     @State private var fontAssist: VGFontAssist
     @State private var fontAssistFile: String?
@@ -1072,6 +1122,12 @@ private struct GameDetailView: View {
             }
             .navigationTitle("游戏详情")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .accessibilityLabel("完成并关闭游戏详情")
+                }
+            }
         }
     }
 
@@ -1131,7 +1187,16 @@ private struct GameDetailView: View {
         let lastText = VGPlayStats.formattedDateTime(stats.lastPlayedAt)
         let durationText = VGPlayStats.formattedDuration(stats.totalSeconds)
         let totalText = String(stats.playCount) + " 次"
-        let recentText = String(VGPlayStats.last30Count(for: stats)) + " 次"
+        let recentText = String(VGPlayStats.last30Count(for: stats)) + " 次 · " + VGPlayStats.formattedDuration(VGPlayStats.last30Seconds(for: stats))
+        let today = VGPlayStats.window(for: game.root)
+        let todayText = today.isEmpty ? "今日尚未游玩" : (VGPlayStats.formattedDuration(today.seconds) + " · " + String(today.count) + " 次")
+        let lastSession = VGPlayStats.lastSession(for: game.root)
+        let lastSessionText: String
+        if let lastSession, lastSession.seconds >= 1 {
+            lastSessionText = VGPlayStats.formattedDuration(lastSession.seconds)
+        } else {
+            lastSessionText = "暂无完整记录"
+        }
         let encStatus = encodingStatusText
         return GroupBox("游玩记录与外置编码状态") {
             VStack(alignment: .leading, spacing: 8) {
@@ -1139,6 +1204,8 @@ private struct GameDetailView: View {
                 infoRow("累计时长", durationText)
                 infoRow("累计游玩", totalText)
                 infoRow("近 30 天", recentText)
+                infoRow("今日游玩", todayText)
+                infoRow("最近一次", lastSessionText)
                 Divider()
                 infoRow("编码辅助", encStatus)
             }
@@ -1334,6 +1401,17 @@ private struct GameDetailView: View {
         VStack(alignment: .leading, spacing: 18) {
             Text("补丁说明：汉化、字体、修正、升级与容器覆盖文件会显示在这里，仅表示已发现；是否加载与生效由核心引擎决定（可对照诊断日志）。EVB 等容器补丁同样以引擎实际解包结果为准，外置设置不会替换游戏内补丁选项。")
                 .font(.footnote).foregroundStyle(.secondary)
+            NavigationLink {
+                DiagnosticsView(showsDoneButton: false)
+            } label: {
+                Label("查看诊断与日志（本机）", systemImage: "doc.text.magnifyingglass")
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Color(red: 0.98, green: 0.91, blue: 0.83), in: RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color(red: 0.52, green: 0.25, blue: 0.18))
+            .accessibilityLabel("查看诊断与日志")
             Button(role: .destructive, action: onDelete) {
                 Label("从库中删除游戏", systemImage: "trash")
                     .frame(maxWidth: .infinity, minHeight: 44)
@@ -1361,6 +1439,7 @@ struct LibraryView: View {
     @State private var filter: LibraryFilter = .all
     @State private var sort: LibrarySort = .lastPlayed
     @State private var statsMetric: Int = 0
+    @State private var statsRange: Int = 14
     @State private var query = ""
     @State private var selectedGame: LibraryItem?
     @State private var pendingDetailAction: LibraryDetailFollowUp?
@@ -1451,12 +1530,12 @@ struct LibraryView: View {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var isRecentEmptyState: Bool {
-        section == .recent && trimmedQuery.isEmpty && filter == .all && visibleGames.isEmpty
+    private func isRecentEmptyState(_ games: [LibraryItem]) -> Bool {
+        section == .recent && trimmedQuery.isEmpty && filter == .all && games.isEmpty
     }
 
-    private var isUnplayedEmptyState: Bool {
-        section == .unplayed && trimmedQuery.isEmpty && filter == .all && !model.games.isEmpty && visibleGames.isEmpty
+    private func isUnplayedEmptyState(_ games: [LibraryItem]) -> Bool {
+        section == .unplayed && trimmedQuery.isEmpty && filter == .all && !model.games.isEmpty && games.isEmpty
     }
 
     private var lastPlayedGame: LibraryItem? {
@@ -1469,7 +1548,7 @@ struct LibraryView: View {
             // iPhone / iPad 窄分屏：用 NavigationStack + 顶部分区条，侧栏不会把内容挡在第二列。
             NavigationStack {
                 libraryContent
-                    .navigationTitle("VGEmu")
+                    .navigationTitle("Moonreel")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItemGroup(placement: .navigationBarTrailing) {
@@ -1524,8 +1603,12 @@ struct LibraryView: View {
         .tint(Color(red: 0.69, green: 0.30, blue: 0.21))
         .background(Color(red: 0.99, green: 0.96, blue: 0.91))
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !model.importing, let status = model.status {
-                statusToast(status)
+            if !model.importing {
+                if let status = model.status {
+                    statusToast(status, isError: true)
+                } else if let notice = model.notice {
+                    statusToast(notice, isError: false)
+                }
             }
         }
         .sheet(item: $selectedGame, onDismiss: { handlePendingDetailAction() }) { game in
@@ -1587,23 +1670,28 @@ struct LibraryView: View {
         .onAppear { model.reload() }
     }
 
-    private func statusToast(_ status: String) -> some View {
+    private func statusToast(_ status: String, isError: Bool = true) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.orange)
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(isError ? Color.orange : Color.green)
             Text(status)
                 .font(.footnote)
                 .foregroundStyle(Color(red: 0.27, green: 0.17, blue: 0.12))
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button {
-                model.status = nil
+                if isError {
+                    model.status = nil
+                } else {
+                    model.notice = nil
+                }
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(.secondary)
                     .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("关闭导入提示")
+            .accessibilityLabel(isError ? "关闭错误提示" : "关闭提示")
         }
         .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 4)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
@@ -1638,7 +1726,7 @@ struct LibraryView: View {
             HStack(spacing: 10) {
                 Image(systemName: "books.vertical.fill").font(.title2).foregroundStyle(Color(red: 0.70, green: 0.30, blue: 0.22))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("VGEmu").font(.title3.weight(.bold))
+                    Text("Moonreel").font(.title3.weight(.bold))
                     Text("我的游戏库").font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -1664,6 +1752,16 @@ struct LibraryView: View {
                 Label("补丁 \(model.patchInfo.values.filter { !$0.entries.isEmpty }.count) 个", systemImage: "square.stack.3d.up").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
             }
             Spacer()
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Moonreel 版本 " + VGLog.appVersion + "（构建 " + VGLog.appBuild + "）")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text("内置 " + String(LibraryItem.supportedEngineIDs.count) + " 个引擎 · 需要 iOS 16 及以上")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .accessibilityElement(children: .combine)
             Button { showDiagnostics = true } label: {
                 Label("诊断与日志", systemImage: "doc.text.magnifyingglass")
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -1685,7 +1783,9 @@ struct LibraryView: View {
     }
 
     private var libraryContent: some View {
-        ScrollView {
+        // 每次刷新界面只计算一次可见列表（筛选 / 搜索 / 排序），避免多次重复排序与读取统计
+        let games = visibleGames
+        return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if horizontalSizeClass == .compact {
                     compactSectionBar
@@ -1747,9 +1847,9 @@ struct LibraryView: View {
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
-                if section == .statistics { statisticsView } else if visibleGames.isEmpty { emptyView } else {
+                if section == .statistics { statisticsView } else if games.isEmpty { emptyView(games) } else {
                     LazyVGrid(columns: gridColumns, spacing: 20) {
-                        ForEach(visibleGames) { game in
+                        ForEach(games) { game in
                             WarmGameCard(game: game, cover: model.covers[game.root], patch: model.patchInfo[game.root] ?? PatchInventory(entries: []), useCn: GameLaunchMode.useCn(for: game.root), favorite: VGSettings.isFavorite(game.root), onLaunch: { launch(game) }, onSelect: { selectedGame = game }, onToggleFavorite: { VGSettings.setFavorite(!VGSettings.isFavorite(game.root), root: game.root); model.objectWillChange.send() })
                         }
                     }
@@ -1759,6 +1859,7 @@ struct LibraryView: View {
             .padding(.top, horizontalSizeClass == .compact ? 14 : 26)
             .padding(.bottom, 34)
         }
+        .refreshable { model.reload() }
         .background(Color(red: 0.99, green: 0.96, blue: 0.91).ignoresSafeArea())
         .overlay(alignment: .top) {
             if model.importing { ProgressView(model.importProgress).padding(12).background(.white, in: Capsule()).shadow(radius: 8).padding(.top, 10) }
@@ -1775,39 +1876,55 @@ struct LibraryView: View {
             }
             .padding(16).background(Color(red: 1.0, green: 0.90, blue: 0.78), in: RoundedRectangle(cornerRadius: 16))
         }.buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("继续游戏：" + game.title)
     }
 
-    private var emptyTitle: String {
+    private func emptyTitle(_ games: [LibraryItem]) -> String {
         if model.games.isEmpty { return "游戏库还是空的" }
-        if isUnplayedEmptyState { return "所有游戏都已开始" }
-        if isRecentEmptyState { return "还没有游玩记录" }
+        if isUnplayedEmptyState(games) { return "所有游戏都已开始" }
+        if isRecentEmptyState(games) { return "还没有游玩记录" }
         return "没有符合条件的游戏"
     }
 
-    private var emptyMessage: String {
+    private func emptyMessage(_ games: [LibraryItem]) -> String {
         if model.games.isEmpty { return "导入压缩包后，作品会出现在这里。" }
-        if isUnplayedEmptyState { return "未开始的游戏会出现在这里；可切换其他分区或导入新游戏。" }
-        if isRecentEmptyState { return "从游戏卡片成功启动一部作品后，它会出现在最近游玩中。" }
+        if isUnplayedEmptyState(games) { return "未开始的游戏会出现在这里；可切换其他分区或导入新游戏。" }
+        if isRecentEmptyState(games) { return "从游戏卡片成功启动一部作品后，它会出现在最近游玩中。" }
         return "试试更换筛选条件或搜索关键词。"
     }
 
-    private var emptyView: some View {
+    private func emptyView(_ games: [LibraryItem]) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "books.vertical").font(.system(size: 48, weight: .light)).foregroundStyle(Color(red: 0.73, green: 0.48, blue: 0.38))
-            Text(emptyTitle).font(.title3.weight(.semibold))
-            Text(emptyMessage).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text(emptyTitle(games)).font(.title3.weight(.semibold))
+            Text(emptyMessage(games)).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
             if model.games.isEmpty {
                 Button("导入第一部游戏") { showImporter = true }
                     .buttonStyle(.borderedProminent)
                     .frame(minHeight: 44)
+                Text("支持 " + String(LibraryItem.supportedEngineIDs.count) + " 个引擎：" + LibraryItem.supportedEngineIDs.prefix(6).map { LibraryItem.displayName(forEngine: $0) }.joined(separator: " · ") + " 等；导入后自动识别引擎。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }.frame(maxWidth: .infinity).padding(.vertical, 70)
+    }
+
+    private struct EngineCount: Identifiable {
+        let id: String
+        let name: String
+        let count: Int
     }
 
     private var statisticsView: some View {
         let patched = model.patchInfo.values.filter { !$0.entries.isEmpty }.count
         let favorites = model.games.filter { VGSettings.isFavorite($0.root) }.count
         let totals = VGPlayStats.totals()
+        let today = VGPlayStats.windowAll()
+        let streak = VGPlayStats.currentStreak()
         let gameCountText = String(model.games.count)
         let playedText = String(totals.playedGames) + " / " + String(model.games.count)
         let favoriteText = String(favorites)
@@ -1815,6 +1932,9 @@ struct LibraryView: View {
         let durationText = VGPlayStats.formattedDuration(totals.totalSeconds)
         let sessionsText = String(totals.totalSessions) + " 次"
         let last30Text = String(totals.last30Count) + " 次 · " + VGPlayStats.formattedDuration(totals.last30Seconds)
+        let todayText = today.isEmpty ? "0 分钟" : VGPlayStats.formattedDuration(today.seconds)
+        let streakText = String(streak) + " 天"
+        let engineCounts: [EngineCount] = statisticsEngineCounts()
         return VStack(alignment: .leading, spacing: 14) {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: horizontalSizeClass == .compact ? 138 : 168, maximum: 240), spacing: 10)], spacing: 10) {
                 statCard(title: "游戏总数", value: gameCountText, icon: "gamecontroller.fill")
@@ -1824,6 +1944,8 @@ struct LibraryView: View {
                 statCard(title: "累计时长", value: durationText, icon: "clock.fill")
                 statCard(title: "累计游玩", value: sessionsText, icon: "arrow.clockwise.circle.fill")
                 statCard(title: "近 30 天", value: last30Text, icon: "calendar")
+                statCard(title: "今日游玩", value: todayText, icon: "sun.max.fill")
+                statCard(title: "连续游玩", value: streakText, icon: "flame.fill")
             }
             trendBox
             GroupBox("补丁覆盖概况") {
@@ -1841,11 +1963,40 @@ struct LibraryView: View {
                     }
                 }.padding(.vertical, 4)
             }
+            if !engineCounts.isEmpty {
+                GroupBox("引擎分布") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(engineCounts) { item in
+                            HStack {
+                                Text(item.name).lineLimit(1)
+                                Spacer()
+                                Text(String(item.count) + " 个").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("按游戏库扫描结果统计（仅展示，不改变引擎识别与启动方式）。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }.padding(.vertical, 4)
+                }
+            }
         }
     }
 
+    /// 按引擎显示名称汇总游戏数量（数量多的在前，同数量按名称排序）
+    private func statisticsEngineCounts() -> [EngineCount] {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for game in model.games {
+            let name = game.engineName
+            if counts[name] == nil { order.append(name) }
+            counts[name] = (counts[name] ?? 0) + 1
+        }
+        return order.map { EngineCount(id: $0, name: $0, count: counts[$0] ?? 0) }
+            .sorted { lhs, rhs in lhs.count != rhs.count ? lhs.count > rhs.count : lhs.name < rhs.name }
+    }
+
     private var trendBox: some View {
-        let points = VGPlayStats.dailyPoints(days: 14)
+        let days = [7, 14, 30].contains(statsRange) ? statsRange : 14
+        let points = VGPlayStats.dailyPoints(days: days)
         let isDuration = statsMetric == 0
         let values = points.map { isDuration ? ($0.seconds / 60.0) : Double($0.count) }
         let peak = values.max() ?? 0
@@ -1863,7 +2014,26 @@ struct LibraryView: View {
             totalText = String(totalCount) + " 次"
             peakText = String(peakCount) + " 次"
         }
-        return GroupBox("近 14 天游玩趋势") {
+        let activeDays = points.filter { $0.count > 0 }.count
+        let bestPoint = points.max { lhs, rhs in
+            let lv = isDuration ? lhs.seconds : Double(lhs.count)
+            let rv = isDuration ? rhs.seconds : Double(rhs.count)
+            return lv < rv
+        }
+        let bestText: String?
+        if let best = bestPoint, best.count > 0 {
+            let bestValue = isDuration ? VGPlayStats.formattedDuration(best.seconds) : (String(best.count) + " 次")
+            bestText = "最活跃的一天：" + best.fullLabel + "（" + bestValue + "）· 有游玩记录 " + String(activeDays) + " 天"
+        } else {
+            bestText = nil
+        }
+        let titleText: String
+        switch days {
+        case 7: titleText = "近 7 天游玩趋势"
+        case 30: titleText = "近 30 天游玩趋势"
+        default: titleText = "近 14 天游玩趋势"
+        }
+        return GroupBox(titleText) {
             VStack(alignment: .leading, spacing: 10) {
                 Picker("趋势指标", selection: $statsMetric) {
                     Text("游玩时长（分钟）").tag(0)
@@ -1872,14 +2042,28 @@ struct LibraryView: View {
                 .pickerStyle(.segmented)
                 .frame(minHeight: 44)
                 .accessibilityLabel("趋势图指标")
-                Text("近 14 天合计 " + totalText + " · 单日峰值 " + peakText)
+                Picker("趋势范围", selection: $statsRange) {
+                    Text("近 7 天").tag(7)
+                    Text("近 14 天").tag(14)
+                    Text("近 30 天").tag(30)
+                }
+                .pickerStyle(.segmented)
+                .frame(minHeight: 44)
+                .accessibilityLabel("趋势图时间范围")
+                Text("近 " + String(days) + " 天合计 " + totalText + " · 单日峰值 " + peakText)
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(Color(red: 0.42, green: 0.21, blue: 0.15))
                     .fixedSize(horizontal: false, vertical: true)
+                if let bestText {
+                    Text(bestText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if points.isEmpty {
                     Text("暂无趋势数据").font(.footnote).foregroundStyle(.secondary)
                 } else {
-                    HStack(alignment: .bottom, spacing: 4) {
+                    HStack(alignment: .bottom, spacing: points.count > 14 ? 2 : 4) {
                         ForEach(points) { point in
                             trendBar(point: point, isDuration: isDuration, maxValue: maxValue)
                         }
@@ -1910,7 +2094,7 @@ struct LibraryView: View {
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.55)
         }
         .frame(maxWidth: .infinity)
         .frame(height: 126, alignment: .bottom)
@@ -1923,7 +2107,12 @@ struct LibraryView: View {
             Image(systemName: icon).foregroundStyle(Color(red: 0.70, green: 0.30, blue: 0.22))
             Text(value).font(.title3.weight(.bold)).lineLimit(1).minimumScaleFactor(0.55)
             Text(title).font(.caption).foregroundStyle(.secondary)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(14).background(.white.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(.white.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title + "：" + value)
     }
 
     private func launch(_ game: LibraryItem) {

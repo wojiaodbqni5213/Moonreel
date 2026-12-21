@@ -1,13 +1,15 @@
-// VGEmu iOS — 轻量日志 + 启动面包屑 + 诊断导出（写到 Documents/vgemu.log，方便真机排查）
+// Moonreel iOS — 轻量日志 + 启动面包屑 + 诊断导出（写到 Documents/vgemu.log，方便真机排查）
 // 纯 Swift / Foundation + UIKit，不涉及 core 与 ObjC++ 接口。
 import Foundation
 import UIKit
 
 /// 解析后的一行日志（时间戳为 Unix 秒）
 struct VGLogEntry: Identifiable, Hashable {
-    let id = UUID()
     let time: Double
     let message: String
+
+    /// 稳定标识：同一行日志（毫秒时间戳 + 内容）在重复解析时保持一致，刷新诊断页不会把整列表当作新行重建
+    var id: String { String(time) + "|" + message }
 
     var timeText: String {
         if time <= 0 { return "--:--:--" }
@@ -21,12 +23,13 @@ enum VGLog {
     // 单个日志上限 2 MB；超过后轮转为 vgemu.log.1（只保留 1 个备份）
     private static let maxBytes = 2_000_000
     private static let maxExportLogBytes = 400_000
+    private static let launchCountKey = "vgemu.app.launchCount"
 
     // 诊断页「最近启动与引擎」只展示这些面包屑前缀
     static let breadcrumbMarkers: [String] = [
-        "app.launch", "game.launch", "game.start", "game.firstframe",
+        "app.launch", "app.lifecycle", "game.launch", "game.start", "game.firstframe",
         "game.error", "game.exit", "game.close", "game.assist",
-        "import:", "import-fail", "diag.export"
+        "import:", "import-fail", "diag.export", "perf.memoryWarning"
     ]
 
     private static let url: URL = {
@@ -77,6 +80,21 @@ enum VGLog {
               size + incoming > maxBytes else { return }
         try? fm.removeItem(at: rotatedURL)
         try? fm.moveItem(at: url, to: rotatedURL)
+    }
+
+    /// 清空当前日志与轮转备份（诊断页需用户确认后才会调用）；返回是否成功删除
+    @discardableResult
+    static func clearAllLogs() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        var ok = true
+        for target in [url, rotatedURL] {
+            if fm.fileExists(atPath: target.path) {
+                do { try fm.removeItem(at: target) } catch { ok = false }
+            }
+        }
+        return ok
     }
 
     /// 读取日志尾部（最多 maxBytes 字节，按字节截断后丢弃首行残片再按 UTF-8 解码）
@@ -131,6 +149,35 @@ enum VGLog {
         return Array(matched.suffix(n))
     }
 
+    /// 面包屑前缀 → 中文分类标签（诊断页展示用；按最长前缀优先匹配）
+    static func markerLabel(for message: String) -> String {
+        let table: [(String, String)] = [
+            ("app.launch", "启动"),
+            ("app.lifecycle", "前后台"),
+            ("game.launch", "启动游戏"),
+            ("game.start.fail", "启动失败"),
+            ("game.start", "启动流程"),
+            ("game.firstframe", "首帧"),
+            ("game.error", "错误"),
+            ("game.exit", "退出"),
+            ("game.close", "关闭"),
+            ("game.assist.fontfile", "字体文件"),
+            ("game.assist.apply", "辅助生效"),
+            ("game.assist.clear", "辅助清理"),
+            ("game.assist.set", "辅助设置"),
+            ("game.assist", "外置辅助"),
+            ("import-fail", "导入失败"),
+            ("import:", "导入"),
+            ("diag.export", "诊断导出"),
+            ("diag.clear", "清空日志"),
+            ("perf.memoryWarning", "内存警告")
+        ]
+        for (prefix, label) in table where message.hasPrefix(prefix) {
+            return label
+        }
+        return "日志"
+    }
+
     static func fileSizeBytes() -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -163,6 +210,27 @@ enum VGLog {
         return value.isEmpty ? "1" : value
     }
 
+    static var appBundleID: String {
+        let raw = Bundle.main.bundleIdentifier ?? ""
+        return raw.isEmpty ? "com.moonreel.app" : raw
+    }
+
+    static var deviceIdiomText: String {
+        switch UIDevice.current.userInterfaceIdiom {
+        case .phone: return "iPhone"
+        case .pad: return "iPad"
+        case .tv: return "Apple TV"
+        case .mac: return "Mac（Catalyst）"
+        case .carPlay: return "CarPlay"
+        default: return "其他设备"
+        }
+    }
+
+    /// 应用启动次数（保存在本机 UserDefaults，仅用于诊断）
+    static var launchCount: Int {
+        return UserDefaults.standard.integer(forKey: launchCountKey)
+    }
+
     static func appInfoLine() -> String {
         let version = appVersion
         let build = appBuild
@@ -171,9 +239,74 @@ enum VGLog {
         return "app.launch version=\(version) build=\(build) ios=\(system) model=\(model)"
     }
 
-    /// 在 VGEmuApp 启动时写入一条精简面包屑
+    /// 启动时的外置设置快照（只读 AppSettings，不修改任何设置；供诊断对照）
+    static func launchSettingsLine() -> String {
+        let quality = VGSettings.renderQuality
+        let scaleMode = VGSettings.displayScaleMode
+        let ext = VGSettings.superResolution ? "on" : "off"
+        let mute = VGSettings.muted ? "on" : "off"
+        let textAssist = VGSettings.textAssistEnabled ? "on" : "off"
+        let cnDefault = VGSettings.defaultUseCn ? "cn" : "jp"
+        let volumeText = String(Int(VGSettings.volumePercent.rounded()))
+        var line = "app.launch.settings quality=" + quality.title
+        line += " fps=" + String(Int(quality.maxFramesPerSecond))
+        line += " scaleMode=" + scaleMode.title
+        line += " superRes=" + ext
+        line += " font=" + VGSettings.fontPreset.title
+        line += " smoothing=" + VGSettings.glyphSmoothing.title
+        line += " volume=" + volumeText + "% muted=" + mute
+        line += " textAssist=" + textAssist + " defaultMode=" + cnDefault
+        // R8：显示层滤镜 / 后处理参数快照（只读 UserDefaults；与 MetalRenderer 实际读取的一致）
+        line += " " + VGFilterSettings.load().summary(superResolution: VGSettings.superResolution)
+        return line
+    }
+
+    /// 在 MoonreelApp 启动时写入一条精简面包屑（启动次数 +1），并附带一行外置设置快照
     static func writeAppLaunch() {
-        write(appInfoLine())
+        let count = launchCount + 1
+        UserDefaults.standard.set(count, forKey: launchCountKey)
+        write(appInfoLine() + " launches=" + String(count) + " idiom=" + deviceIdiomText)
+        write(launchSettingsLine())
+    }
+
+    // MARK: - 设备与运行环境（诊断展示与导出共用）
+
+    private static func formatGB(_ bytes: Int64) -> String {
+        let gb = Double(bytes) / (1024.0 * 1024.0 * 1024.0)
+        return String(format: "%.1f", gb) + " GB"
+    }
+
+    private static func thermalText(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "正常"
+        case .fair: return "略热"
+        case .serious: return "较热"
+        case .critical: return "严重过热"
+        @unknown default: return "未知"
+        }
+    }
+
+    /// 设备 / 系统 / 存储 / 热状态等运行环境（每行一个「标题：值」）
+    static func deviceInfoLines() -> [String] {
+        let device = UIDevice.current
+        let process = ProcessInfo.processInfo
+        var lines: [String] = []
+        lines.append("应用标识：" + appBundleID + " · 版本 " + appVersion + "（构建 " + appBuild + "）")
+        lines.append("设备：" + device.model + " / " + device.localizedModel + "（" + deviceIdiomText + "）")
+        lines.append("系统：" + device.systemName + " " + device.systemVersion)
+        let lang = Locale.preferredLanguages.first ?? Locale.current.identifier
+        lines.append("语言与地区：" + Locale.current.identifier + " · 首选语言 " + lang + " · 时区 " + TimeZone.current.identifier)
+        lines.append("处理器核心：" + String(process.processorCount) + " · 物理内存 " + formatGB(Int64(process.physicalMemory)))
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        if let values = try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey]) {
+            var parts: [String] = []
+            if let total = values.volumeTotalCapacity { parts.append("总容量 " + formatGB(Int64(total))) }
+            if let free = values.volumeAvailableCapacityForImportantUsage { parts.append("可用（含可清理）" + formatGB(free)) }
+            if !parts.isEmpty { lines.append("存储空间：" + parts.joined(separator: " · ")) }
+        }
+        lines.append("低电量模式：" + (process.isLowPowerModeEnabled ? "已开启" : "未开启") + " · 热状态：" + thermalText(process.thermalState))
+        lines.append("本次启动次数：第 " + String(max(1, launchCount)) + " 次")
+        return lines
     }
 
     // MARK: - 诊断报告导出
@@ -198,7 +331,7 @@ enum VGLog {
         }
     }
 
-    /// 生成一份纯文本诊断报告（App/构建信息 + 外置偏好摘要 + VGLog 最近原文）。
+    /// 生成一份纯文本诊断报告（App/构建信息 + 设备环境 + 诊断摘要 + VGLog 最近原文）。
     /// 写到 Documents/Diagnostics/vgemu-diagnostics-<时间>.txt，供 ShareLink / 文件 App 取用。
     static func exportDiagnostics(extraLines: [String] = []) -> URL? {
         let fm = FileManager.default
@@ -225,11 +358,12 @@ enum VGLog {
         let logBytes = fileSizeBytes()
 
         var parts: [String] = []
-        parts.append("VGEmu iOS 诊断报告")
+        parts.append("Moonreel iOS 诊断报告")
         parts.append("生成时间：" + ISO8601DateFormatter().string(from: now))
         parts.append("")
         parts.append("=== 应用与构建 ===")
         parts.append("应用版本：" + version + "（构建 " + build + "）")
+        parts.append("应用标识：" + appBundleID)
         parts.append("系统：iOS " + system)
         parts.append("设备：" + model)
         parts.append("日志文件：Documents/vgemu.log")
@@ -237,9 +371,12 @@ enum VGLog {
         if hasRotatedLog {
             parts.append("另有轮转日志：Documents/vgemu.log.1（旧日志，不含在本报告内）")
         }
+        parts.append("")
+        parts.append("=== 设备与运行环境 ===")
+        parts.append(contentsOf: deviceInfoLines())
         if !extraLines.isEmpty {
             parts.append("")
-            parts.append("=== 外置辅助与最近设置（仅记录，不覆盖游戏内设置） ===")
+            parts.append("=== 诊断摘要（外置设置 / 引擎与渲染 / 游玩统计 / 每游戏外置辅助；仅记录，不覆盖游戏内设置） ===")
             parts.append(contentsOf: extraLines)
         }
         parts.append("")
@@ -255,7 +392,7 @@ enum VGLog {
         pruneExports(dir: dir, keeping: 6)
         let name = file.lastPathComponent
         let bytes = text.utf8.count
-        write("diag.export file=\(name) bytes=\(bytes)")
+        write("diag.export file=" + name + " bytes=" + String(bytes))
         return file
     }
 }

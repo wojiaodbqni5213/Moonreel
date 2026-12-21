@@ -1,4 +1,4 @@
-// VGEmu iOS — Swift ↔ C++ core 桥接（ObjC++）
+// Moonreel iOS — Swift ↔ C++ core 桥接（ObjC++）
 #import <Foundation/Foundation.h>
 #include <stdint.h>
 
@@ -13,6 +13,15 @@ void VGApplyFontSettingsForRoot(NSString *_Nullable root);
 // R6-01 外置辅助环境变量通道：启动前设置/清理 VGEMU_TEXT_ENCODING 与 VGEMU_FONT_FILE；
 // 参数为 nil 或空串时 unset；返回实际设置的环境变量个数（0/1/2）。
 int32_t VGApplyGameAssistEnvironment(NSString *_Nullable encoding, NSString *_Nullable fontFile);
+// R8-IOS-2 每游戏 game_config 消费（vgemu_config.json + 外置 env VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE）：
+// 只读诊断快照（不写游戏目录）。键：root/loaded/present/valid/path/error/encodingConfigured/encodingName/
+// encodingSource/fontConfigured/fontFile/fontSource/fontResolved/fontPath/fontError/envEncoding/envFontFile/notes。
+NSDictionary<NSString *, id> *VGInspectGameConfig(NSString *gameRoot);
+// 用该游戏的 game_config 严格解码原始文本字节（json 显式编码 > env 兜底 > 自动严格检测）；
+// 显式编码失败不回退：返回 nil，usedEncodingOut 给出尝试的编码名，errorOut 给出中文前缀 + 原始诊断。
+NSString *_Nullable VGDecodeGameText(NSString *gameRoot, NSData *data,
+                                     NSString *_Nullable *_Nullable usedEncodingOut,
+                                     NSString *_Nullable *_Nullable errorOut);
 #ifdef __cplusplus
 }
 #endif
@@ -36,6 +45,9 @@ int32_t VGApplyGameAssistEnvironment(NSString *_Nullable encoding, NSString *_Nu
 @property (nonatomic, readonly) const void * _Nullable audioPcm;  // int16 交错采样
 @property (nonatomic, readonly) NSUInteger audioSamples;        // int16 样本数（含声道）
 @property (nonatomic, copy, readonly) NSString *lastError;
+// R8-IOS-2：最近一次 startGame 时 CoreBridge 侧加载/交接的 per-game 配置摘要（日志键 [vgemu.config]）。
+// 引擎 start() 内部对同一份 vgemu_config.json + env 的消费结果以 core 的 [vgemu_config] 日志为准。
+@property (nonatomic, copy, readonly) NSString *configSummary;
 
 - (void)setPointerX:(int)x y:(int)y;
 - (void)pressAction:(int)action down:(BOOL)down;

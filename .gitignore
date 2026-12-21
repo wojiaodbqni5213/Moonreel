@@ -2,8 +2,8 @@
 core/build/
 core/builddbg/
 ios/build/
-ios/VGEmu.xcodeproj/
-ios/VGEmu/Info.plist
+ios/Moonreel.xcodeproj/
+ios/Moonreel/Info.plist
 __pycache__/
 *.pyc
 

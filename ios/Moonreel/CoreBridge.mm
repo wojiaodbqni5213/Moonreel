@@ -1,11 +1,14 @@
-// VGEmu iOS — Swift ↔ C++ core 桥接实现（ObjC++）
+// Moonreel iOS — Swift ↔ C++ core 桥接实现（ObjC++）
 #import "CoreBridge.h"
+
+#import <dispatch/dispatch.h>
 
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "GlyphRaster.h"
+#include "vgemu/game_config.h"
 #include "vgemu/artemis_engine.h"
 #include "vgemu/bgi_engine.h"
 #include "vgemu/pac_engine.h"
@@ -29,6 +32,72 @@
 #include "vgemu/haison_engine.h"
 
 using namespace vgemu;
+
+// ---------------------------------------------------------------------------
+// R8-IOS-2：per-game game_config 消费（vgemu_config.json + 外置 env 通道）
+//   - core 的 17 个引擎中 16 个已在 start() 内调用 load_vgemu_config / game_config_decode_text
+//     （generic 兜底引擎未接，见 SUMMARY_bridge.md）；iOS CoreBridge 负责：
+//       1) startGame 前只读加载并校验配置（非法 json → 中文诊断并停止启动，不静默吞掉）；
+//       2) game_config_resolve_font 解析外置字体文件 → set_ios_font_file_path 交给 CoreText 字形光栅；
+//       3) 把 core 的 [vgemu_config] 诊断统一转到 NSLog；
+//       4) 给 Swift 侧提供只读快照 VGInspectGameConfig 与严格解码 VGDecodeGameText。
+//   - 优先级沿用 core：游戏内/引擎显式 > vgemu_config.json 显式字段 > env（VGEMU_*）> 自动检测。
+//   - 全程只读，不写游戏目录。
+// ---------------------------------------------------------------------------
+
+// std::string(UTF-8) → NSString；非法 UTF-8 诊断串用 Latin-1 保底，避免 nil 吞掉诊断。
+static NSString *VGStringFromUTF8(const std::string &s) {
+    if (s.empty()) return @"";
+    NSString *str = [NSString stringWithUTF8String:s.c_str()];
+    if (str) return str;
+    NSString *lossy = [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSISOLatin1StringEncoding];
+    return lossy ?: @"";
+}
+
+// core 的 game_config 日志（notes / 严格解码失败 / font ignored 等）默认写 stderr；iOS 转到 NSLog 便于真机日志复核。
+static void VGInstallGameConfigLogSinkOnce(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        vgemu::game_config_set_log_sink([](const std::string &line) {
+            NSLog(@"[vgemu_config] %@", VGStringFromUTF8(line));
+        });
+    });
+}
+
+static NSString *VGConfigSummaryMake(const std::string &root, const vgemu::VgemuConfig &cfg, bool cfg_ok,
+                                     const vgemu::GameConfigEnv &env, const std::string &font_path,
+                                     const std::string &font_state, bool font_loaded) {
+    NSString *encName = cfg.text.has_encoding ? VGStringFromUTF8(cfg.text.encoding_name) : @"auto";
+    NSString *fontCfg = cfg.text.has_font_file ? VGStringFromUTF8(cfg.text.font_file) : @"none";
+    NSString *envEnc = env.text_encoding.empty() ? @"none" : VGStringFromUTF8(env.text_encoding);
+    NSString *envFont = env.font_file.empty() ? @"none" : VGStringFromUTF8(env.font_file);
+    return [NSString stringWithFormat:
+        @"root=%@ loaded=%d json=%d valid=%d encoding=%@ source=%@ font=%@ source=%@ fontPath=%@ fontState=%@ fontLoaded=%d envEncoding=%@ envFontFile=%@",
+        VGStringFromUTF8(root), cfg_ok ? 1 : 0, cfg.present ? 1 : 0, cfg.valid ? 1 : 0, encName,
+        VGStringFromUTF8(cfg.text.encoding_source), fontCfg, VGStringFromUTF8(cfg.text.font_source),
+        font_path.empty() ? @"none" : VGStringFromUTF8(font_path), VGStringFromUTF8(font_state),
+        font_loaded ? 1 : 0, envEnc, envFont];
+}
+
+// 库标题解码：正常 UTF-8 路径名直接返回；非 UTF-8 名称且该游戏显式配置了编码时，用 game_config_decode_text
+// 严格解码（失败不换编码猜测，回退 Latin-1 容错显示）。
+static NSString *VGDecodeLibraryTitle(const std::string &raw, const std::string &root) {
+    if (raw.empty()) return @"";
+    NSString *utf8 = [NSString stringWithUTF8String:raw.c_str()];
+    if (utf8) return utf8;
+    vgemu::VgemuConfig cfg;
+    vgemu::GameConfigEnv noEnv;  // 库扫描只按该游戏的 vgemu_config.json，不读可能残留在进程里的上一局 env
+    if (!root.empty() && vgemu::load_vgemu_config(root, cfg, &noEnv) && cfg.text.has_encoding) {
+        std::string out, derr;
+        vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
+        if (vgemu::game_config_decode_text(cfg, (const uint8_t *)raw.data(), raw.size(), out, &used, &derr)) {
+            NSString *decoded = [NSString stringWithUTF8String:out.c_str()];
+            if (decoded) return decoded;
+        }
+    }
+    NSString *lossy = [[NSString alloc] initWithBytes:raw.data() length:raw.size() encoding:NSISOLatin1StringEncoding];
+    return lossy ?: @"";
+}
 
 // 第七轮新引擎（yuris / renpy / haison）：iOS 侧在探测前兜底登记。
 // core 的 REGISTER_ENGINE 若已登记则直接跳过；若尚未补上也不会导致 iOS 无法识别。
@@ -86,6 +155,7 @@ extern "C" void VGApplyFontSettings(void) {
     AudioChunk _audio;
     int _serial;
     NSString *_lastError;
+    NSString *_configSummary;
 }
 
 - (nullable instancetype)initWithRoot:(NSString *)root {
@@ -170,12 +240,56 @@ extern "C" void VGApplyFontSettings(void) {
     }
     VGApplyFontSettings();
     _serial = 0;
+    _configSummary = @"";
     return self;
 }
 
 - (BOOL)startGame:(NSString * _Nullable * _Nullable)errorOut {
     if (!_holder) {
         if (errorOut) *errorOut = @"游戏引擎未创建";
+        return NO;
+    }
+    VGInstallGameConfigLogSinkOnce();
+    // ---- R8-IOS-2：每游戏外置配置（vgemu_config.json + VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE env）----
+    // 只读，不写游戏目录。env 由 App 在会话创建前 setenv（VGApplyGameAssistEnvironment），这里实时 getenv；
+    // 优先级（core）：游戏内/引擎显式 > json 显式字段 > env 兜底 > 自动检测。
+    const vgemu::GameConfigEnv cfgEnv = vgemu::game_config_env_from_process();
+    vgemu::VgemuConfig cfg;
+    const bool cfg_ok = vgemu::load_vgemu_config(_root, cfg, &cfgEnv);
+    // 字体交接：解析外置字体文件（json > env）→ 交给 iOS CoreText 字形光栅（GlyphRaster 的全局外置字体，
+    // 由 GlyphRaster 内部按「游戏内明确字体优先、外置文件作首选/缺字回退、字体方案 preset 次选」处理）。
+    // 未配置或解析失败时传空串，清掉上一局的外置字体，避免跨游戏串字体。
+    std::string fontPath, fontErr, fontState = "none";
+    if (cfg_ok && cfg.text.has_font_file) {
+        if (vgemu::game_config_resolve_font(cfg, _root, fontPath, &fontErr)) {
+            fontState = "handed-off";
+        } else {
+            fontState = "ignored: " + (fontErr.empty() ? std::string("resolve failed") : fontErr);
+            fontPath.clear();
+        }
+    }
+    vgemu::set_ios_font_file_path(fontPath);
+    const bool fontLoaded = vgemu::ios_font_file_loaded();
+    // 解析成功但 CoreText 注册失败（魔数/大小/无 face 等）时以 GlyphRaster 的 loaded 结果为准，日志见 [ios.font]。
+    if (!fontPath.empty() && !fontLoaded) fontState = "handoff-failed";
+    _configSummary = VGConfigSummaryMake(_root, cfg, cfg_ok, cfgEnv, fontPath, fontState, fontLoaded);
+    NSDictionary<NSString *, id> *summaryLog = @{
+        @"encoding": cfg.text.has_encoding ? VGStringFromUTF8(cfg.text.encoding_name) : @"auto",
+        @"encodingSource": VGStringFromUTF8(cfg.text.encoding_source),
+        @"fontSource": VGStringFromUTF8(cfg.text.font_source),
+        @"fontPath": fontPath.empty() ? @"none" : VGStringFromUTF8(fontPath),
+        @"fontState": VGStringFromUTF8(fontState),
+        @"fontLoaded": @(fontLoaded),
+        @"fontName": VGStringFromUTF8(vgemu::ios_font_file_name()),
+        @"envEncoding": cfgEnv.text_encoding.empty() ? @"none" : VGStringFromUTF8(cfgEnv.text_encoding),
+        @"envFontFile": cfgEnv.font_file.empty() ? @"none" : VGStringFromUTF8(cfgEnv.font_file),
+    };
+    NSLog(@"[vgemu.config] %@ %@", _configSummary, summaryLog);
+    if (!cfg_ok) {
+        // 非法 vgemu_config.json：按 game_config 契约报告诊断并停止启动（core 引擎 start() 同样会拒绝）。
+        NSString *detail = VGStringFromUTF8(cfg.error.empty() ? std::string("配置文件内容非法") : cfg.error);
+        _lastError = [NSString stringWithFormat:@"外置配置错误（vgemu_config.json）：%@", detail];
+        if (errorOut) *errorOut = _lastError;
         return NO;
     }
     try {
@@ -253,6 +367,7 @@ extern "C" void VGApplyFontSettings(void) {
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
 - (NSUInteger)audioSamples { return (NSUInteger)_audio.pcm.size(); }
 - (NSString *)lastError { return _lastError ?: @""; }
+- (NSString *)configSummary { return _configSummary ?: @""; }
 
 - (void)setPointerX:(int)x y:(int)y {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->set_pointer(x, y);
@@ -320,11 +435,92 @@ extern "C" void VGApplyFontSettings(void) {
 
 @end
 
+extern "C" NSDictionary<NSString *, id> *VGInspectGameConfig(NSString *gameRoot) {
+    VGInstallGameConfigLogSinkOnce();
+    const std::string root = gameRoot ? std::string(gameRoot.UTF8String ?: "") : std::string();
+    const vgemu::GameConfigEnv env = vgemu::game_config_env_from_process();
+    vgemu::VgemuConfig cfg;
+    const bool loaded = vgemu::load_vgemu_config(root, cfg, &env);
+    std::string fontPath, fontErr;
+    bool fontResolved = false;
+    if (loaded && cfg.text.has_font_file) {
+        fontResolved = vgemu::game_config_resolve_font(cfg, root, fontPath, &fontErr);
+    }
+    NSMutableArray<NSString *> *notes = [NSMutableArray array];
+    for (const auto &n : cfg.notes) [notes addObject:VGStringFromUTF8(n)];
+    return @{
+        @"root": gameRoot ?: @"",
+        @"loaded": @(loaded),
+        @"present": @(cfg.present),
+        @"valid": @(cfg.valid),
+        @"path": VGStringFromUTF8(cfg.path),
+        @"error": VGStringFromUTF8(cfg.error),
+        @"encodingConfigured": @(cfg.text.has_encoding),
+        @"encodingName": cfg.text.has_encoding ? VGStringFromUTF8(cfg.text.encoding_name) : @"auto",
+        @"encodingSource": VGStringFromUTF8(cfg.text.encoding_source),
+        @"fontConfigured": @(cfg.text.has_font_file),
+        @"fontFile": VGStringFromUTF8(cfg.text.font_file),
+        @"fontSource": VGStringFromUTF8(cfg.text.font_source),
+        @"fontResolved": @(fontResolved),
+        @"fontPath": VGStringFromUTF8(fontPath),
+        @"fontError": VGStringFromUTF8(fontErr),
+        @"envEncoding": VGStringFromUTF8(env.text_encoding),
+        @"envFontFile": VGStringFromUTF8(env.font_file),
+        @"engineCoverage": @"16/17 core 引擎 start() 已接 game_config（generic 未接）；CoreBridge 负责校验/诊断与字体文件交接",
+        @"notes": notes,
+    };
+}
+
+extern "C" NSString * _Nullable VGDecodeGameText(NSString *gameRoot, NSData *data,
+                                                 NSString * _Nullable * _Nullable usedEncodingOut,
+                                                 NSString * _Nullable * _Nullable errorOut) {
+    VGInstallGameConfigLogSinkOnce();
+    if (usedEncodingOut) *usedEncodingOut = nil;
+    if (errorOut) *errorOut = nil;
+    if (!data) {
+        if (errorOut) *errorOut = @"文本数据为空";
+        return nil;
+    }
+    const std::string root = gameRoot ? std::string(gameRoot.UTF8String ?: "") : std::string();
+    vgemu::VgemuConfig cfg;
+    if (!vgemu::load_vgemu_config(root, cfg)) {
+        if (errorOut) {
+            *errorOut = [NSString stringWithFormat:@"外置配置错误（vgemu_config.json）：%@",
+                         VGStringFromUTF8(cfg.error.empty() ? std::string("配置文件内容非法") : cfg.error)];
+        }
+        return nil;
+    }
+    const uint8_t *bytes = data.length > 0 ? (const uint8_t *)data.bytes : (const uint8_t *)"";
+    std::string out, derr;
+    vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
+    const bool ok = vgemu::game_config_decode_text(cfg, bytes, (size_t)data.length, out, &used, &derr);
+    if (usedEncodingOut) {
+        const char *name = vgemu::text_encoding_name(used);
+        *usedEncodingOut = name ? VGStringFromUTF8(name) : @"unknown";
+    }
+    if (!ok) {
+        // 严格解码失败：不回退到其他编码，只给出诊断（调用方决定如何展示/降级）。
+        if (errorOut) {
+            *errorOut = [NSString stringWithFormat:@"文本解码失败：%@",
+                         VGStringFromUTF8(derr.empty() ? std::string("无法按配置编码严格解码") : derr)];
+        }
+        return nil;
+    }
+    NSString *decoded = [[NSString alloc] initWithBytes:out.data() length:out.size() encoding:NSUTF8StringEncoding];
+    if (!decoded) {
+        if (errorOut) *errorOut = @"文本解码失败：结果不是合法 UTF-8";
+        return nil;
+    }
+    return decoded;
+}
+
 NSArray<NSDictionary<NSString *, id> *> *VGScanLibrary(NSString *libraryRoot) {
     NSMutableArray *arr = [NSMutableArray array];
     if (!libraryRoot) return arr;
+    VGInstallGameConfigLogSinkOnce();
     for (const auto &g : scan_library(std::string(libraryRoot.UTF8String))) {
-        NSString *title = [NSString stringWithUTF8String:g.title.c_str()] ?: @"";
+        // R8-IOS-2：非 UTF-8 标题按该游戏 game_config 的显式编码严格解码；UTF-8 标题保持原路径。
+        NSString *title = VGDecodeLibraryTitle(g.title, g.path);
         NSString *path = [NSString stringWithUTF8String:g.path.c_str()] ?: @"";
         NSString *engine = [NSString stringWithUTF8String:g.engine.c_str()] ?: @"";
         [arr addObject:@{
