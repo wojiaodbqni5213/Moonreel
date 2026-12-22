@@ -54,6 +54,13 @@ struct YurisStats {
     int ybn_files = 0, ybn_instructions = 0, ybn_words = 0;
     int ybn_key_ok = 0, ybn_key_none = 0, ybn_parse_failed = 0;
     int ybn_version = 0;
+    // R9: layout coverage + decoded-object counters (split 474/481/500/555, interleaved 247/290).
+    int ybn_split = 0, ybn_interleaved = 0;
+    int ybn_expr_ok = 0, ybn_expr_bad = 0;   // expression token streams that decoded cleanly / failed
+    int ybn_macros = 0;                       // constant macro GOSUB calls decoded by the script walker
+    int ybn_bg_events = 0, ybn_ev_events = 0, ybn_bgm_events = 0, ybn_se_events = 0, ybn_voice_events = 0;
+    int ymv_frames_decoded = 0;               // YMV frames decoded to RGBA for overlay playback
+    std::string ymv_overlay;                  // active YMV overlay resource name ("" = none)
     int yscm_commands = 0, yslb_labels = 0, ystl_scripts = 0, yser_messages = 0;
 
     int scenario_files = 0, scenario_dialogues = 0;
@@ -87,6 +94,26 @@ struct YurisYmvInfo {
 bool yuris_ymv_parse(const uint8_t* data, size_t size, YurisYmvInfo& out);
 bool yuris_ymv_frame_planes(const uint8_t* data, size_t size, int index, std::vector<uint8_t>& color,
                             std::vector<uint8_t>& alpha);
+// R9: decode one YSMV frame to BGRA pixels (color JPEG + grayscale alpha JPEG when alpha_mode != 0).
+// `out.bgra` is BGRA8; alpha byte = grayscale mask (opaque when alpha_mode == 0).
+bool yuris_ymv_decode_frame(const uint8_t* data, size_t size, int index, Image& out, std::string* err = nullptr);
+
+// R9 YSTB layout probe / expression helpers (also used by harness self-tests).
+// Layout kinds reported by yuris_ystb_layout(): 0 = unknown, 1 = split (474/481/500/555),
+// 2 = interleaved (247/290).
+int yuris_ystb_layout(const uint8_t* data, size_t size);
+
+struct YurisYstbInfo {
+    int layout = 0;            // 1 split, 2 interleaved
+    uint32_t version = 0, key = 0;
+    int instructions = 0, words = 0, expr_ok = 0, expr_bad = 0;
+    bool parsed = false, key_ok = false, key_none = false;
+    std::string err;
+    std::string first_word;    // first WORD argument slice (raw bytes)
+};
+// Full decode probe: parses YSCM + YSTB (split or interleaved), verifies the XOR key, decodes
+// every expression argument and gathers WORD slices. No files, no execution of script code.
+bool yuris_ystb_inspect(const uint8_t* data, size_t size, const uint8_t* yscm, size_t yscm_size, YurisYstbInfo& out);
 
 class YurisEngine : public IEngine {
 public:
@@ -126,6 +153,10 @@ public:
 
     // Read pac/<rel> (e.g. "ym0003.ymv") as a YSMV container.
     bool ymv_probe(const std::string& rel, YurisYmvInfo& out) const;
+    // R9: play a YSMV animation as an overlay over the story screen (frames advance at fps/60).
+    // `rel` is a resource name under the YPF overlay (e.g. "ym0003.ymv" or "ym0003"); -1 = centered.
+    bool ymv_play(const std::string& rel, int x = -1, int y = -1, std::string* err = nullptr);
+    void ymv_stop();
 
 private:
     struct Impl;

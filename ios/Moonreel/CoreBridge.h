@@ -22,6 +22,11 @@ NSDictionary<NSString *, id> *VGInspectGameConfig(NSString *gameRoot);
 NSString *_Nullable VGDecodeGameText(NSString *gameRoot, NSData *data,
                                      NSString *_Nullable *_Nullable usedEncodingOut,
                                      NSString *_Nullable *_Nullable errorOut);
+// R9-IOS-BRIDGE 外部数据层（App 文档目录 OverlayAssist，经 Swift @objc VGOverlayLookup 只读查询；不写游戏目录）：
+// 只读快照。键：root/hasOverlay/layerCount/summary。
+NSDictionary<NSString *, id> *VGInspectOverlay(NSString *gameRoot);
+// 按相对路径解析外部数据层中的只读文件绝对路径；未命中返回 nil（调用方回退原游戏目录）。
+NSString *_Nullable VGResolveOverlayPath(NSString *gameRoot, NSString *relativePath);
 #ifdef __cplusplus
 }
 #endif
@@ -48,6 +53,27 @@ NSString *_Nullable VGDecodeGameText(NSString *gameRoot, NSData *data,
 // R8-IOS-2：最近一次 startGame 时 CoreBridge 侧加载/交接的 per-game 配置摘要（日志键 [vgemu.config]）。
 // 引擎 start() 内部对同一份 vgemu_config.json + env 的消费结果以 core 的 [vgemu_config] 日志为准。
 @property (nonatomic, copy, readonly) NSString *configSummary;
+
+// R9-IOS-BRIDGE：外部数据层只读状态（会话创建时经 VGOverlayLookup 探测）。
+// 存在外部数据层时，probe/start 的 GameSource 先按相对路径读 overlay，未命中回退游戏目录；不写游戏目录。
+// 日志键：[vgemu.overlay]。
+@property (nonatomic, readonly) NSInteger overlayLayerCount;
+@property (nonatomic, copy, readonly) NSString *overlaySummary;
+@property (nonatomic, readonly) NSUInteger overlayHits;
+
+// R9-IOS-BRIDGE：过场视频 URL 转发（供 VGVideoOutput / GameController 轮询；只记录请求，不自行播放）：
+//   - requestVideoPlaybackAtPath:loop:muted: 入队（空路径忽略）；
+//   - pendingVideoURL 取队首并出队（读后清空；无请求返回 nil），读取时同步更新 pendingVideoLoop/pendingVideoMuted；
+//   - 播放结束或停止后由 Swift 侧回调 videoPlaybackDidFinish（清活动项并计数）。日志键：[vgemu.video]。
+@property (nonatomic, copy, readonly) NSString *_Nullable pendingVideoURL;
+@property (nonatomic, readonly) BOOL pendingVideoLoop;
+@property (nonatomic, readonly) BOOL pendingVideoMuted;
+@property (nonatomic, readonly) NSUInteger videoRequestCount;
+@property (nonatomic, readonly) NSUInteger videoFinishedCount;
+- (void)requestVideoPlaybackAtPath:(NSString *)path loop:(BOOL)loop muted:(BOOL)muted;
+- (void)videoPlaybackDidFinish;
+// 相对路径解析（只读）：overlay 命中优先，其次游戏目录内普通文件；均为绝对路径，不存在返回 nil。
+- (NSString *_Nullable)resolveFileAtRelativePath:(NSString *)relativePath;
 
 - (void)setPointerX:(int)x y:(int)y;
 - (void)pressAction:(int)action down:(BOOL)down;

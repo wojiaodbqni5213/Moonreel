@@ -667,6 +667,11 @@ public:
         std::map<std::string, int32_t> part_next;  // per-library GetFreeNumber counter
         int32_t active_controller = 0;
         int32_t click_parts_no = 0;
+        // ChipmunkSpriteEngine / Stoat SP_SetTextSprite* style state (shared text style)
+        int32_t ts_type = 0, ts_size = 16;
+        int32_t ts_r = 255, ts_g = 255, ts_b = 255;
+        float ts_bold = 0.0f, ts_edge = 0.0f;
+        int32_t ts_er = 0, ts_eg = 0, ts_eb = 0;
     };
     std::unique_ptr<HllState> hs;
 

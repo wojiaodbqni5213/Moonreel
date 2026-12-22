@@ -861,6 +861,7 @@ bool PacEngine::step(Frame& frame, AudioChunk& audio) {
     ++frame_no_;
     if (vm_runtime_ && sv20_loaded()) {
         step_vm_runtime();
+        if (!exited_) sv20_->mix_audio(audio, 16);  // R9-03: BGM/SE/voice Ogg Vorbis PCM, 16 ms per frame
         if (exited_) { frame = Frame{}; return false; }
         surface_.to_frame(frame);
         return true;
@@ -1110,6 +1111,210 @@ struct Sv20Vm::Impl {
     uint64_t spr_seq = 0;
     // audio
     std::string bgm_name, last_se_name, last_voice_name;
+    // ---- R9-03 PCM audio (Ogg Vorbis decoded through stb_vorbis / decode_ogg) ----
+    struct AudioChannel {
+        std::string name;
+        std::shared_ptr<OggPcm> pcm;
+        size_t pos = 0;      // frame cursor
+        int volume = 100;    // percent
+        bool active = false;
+        bool loop = false;
+    };
+    struct DecodedClip {
+        std::shared_ptr<OggPcm> pcm;   // null when decode failed
+        bool ok = false;
+    };
+    std::map<std::string, DecodedClip> pcm_cache;   // upper-case resource name -> decoded PCM
+    AudioChannel bgm_ch, bgm_preload, voice_ch;
+    std::vector<AudioChannel> se_chs;
+    int bgm_volume = 100, se_volume = 100, voice_volume = 100, master_volume = 100;
+    bool bgm_muted = false;
+    int n_bgm_decoded = 0, n_voice_decoded = 0, n_se_decoded = 0;
+    int n_bgm_decode_failed = 0, n_voice_decode_failed = 0, n_se_decode_failed = 0;
+    int last_bgm_pcm_frames = 0, last_voice_pcm_frames = 0;
+    uint64_t mixed_frames = 0, clipped_samples = 0;
+    int mixed_peak = 0;
+    static constexpr int kAudioRate = 44100;
+    // Loads (and caches) NAME(.OGG) from the overlay and decodes Ogg Vorbis to PCM.
+    // is_new is set when this call performed the decode; ok reports whether PCM is available.
+    std::shared_ptr<OggPcm> decode_clip(const std::string& raw_name, bool* is_new = nullptr, bool* ok_out = nullptr) {
+        if (is_new) *is_new = false;
+        if (ok_out) *ok_out = false;
+        if (raw_name.empty() || !res_loader_) return nullptr;
+        std::string up = raw_name;
+        for (char& ch : up) if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+        auto it = pcm_cache.find(up);
+        if (it != pcm_cache.end()) { if (ok_out) *ok_out = it->second.ok; return it->second.pcm; }
+        std::vector<uint8_t> raw;
+        std::vector<std::string> cands;
+        const bool has_ext = up.size() >= 4 && up.substr(up.size() - 4) == ".OGG";
+        if (has_ext) { cands.push_back(up); }
+        else { cands.push_back(up + ".OGG"); cands.push_back(up); }
+        bool got = false;
+        for (const auto& cd : cands) { if (res_loader_(cd, raw) && !raw.empty()) { got = true; break; } }
+        DecodedClip clip;
+        if (got && raw.size() >= 4 && std::memcmp(raw.data(), "OggS", 4) == 0) {
+            auto pcm = std::make_shared<OggPcm>();
+            if (decode_ogg(raw.data(), raw.size(), *pcm) && pcm->sample_rate > 0 && pcm->channels > 0 && pcm->frames() > 0) {
+                clip.pcm = std::move(pcm); clip.ok = true;
+            }
+        }
+        pcm_cache[up] = clip;
+        if (is_new) *is_new = true;
+        if (ok_out) *ok_out = clip.ok;
+        return clip.pcm;
+    }
+    void start_channel(AudioChannel& ch, const std::string& name, bool loop, int volume, int* decoded_ctr, int* failed_ctr) {
+        ch = AudioChannel{};
+        ch.name = name; ch.loop = loop; ch.volume = volume; ch.pos = 0;
+        if (name.empty()) return;
+        bool is_new = false, ok = false;
+        auto pcm = decode_clip(name, &is_new, &ok);
+        if (pcm) {
+            ch.pcm = pcm; ch.active = true;
+            if (is_new && decoded_ctr) ++*decoded_ctr;
+            if (&ch == &bgm_ch) last_bgm_pcm_frames = (int)pcm->frames();
+            else if (&ch == &voice_ch) last_voice_pcm_frames = (int)pcm->frames();
+        } else if (is_new && failed_ctr) {
+            ++*failed_ctr;
+        }
+    }
+    // ---- R9-03 dynamic strings / INI / file tables (Sv20 category 0x12) ----
+    struct OpenFile {
+        std::string name;
+        std::vector<uint8_t> bytes;
+        bool table = false;                    // parsed as CSV table (entries are 32-bit words)
+        std::vector<int32_t> entries;
+        std::map<uint32_t, std::string> strings;
+        size_t cursor = 0;                     // byte cursor (raw mode)
+        size_t table_cursor = 0;               // byte cursor inside the 32-bit entry table
+    };
+    std::vector<OpenFile> open_files;          // handle = index + 1
+    std::map<std::string, std::map<std::string, std::string>> ini_data;  // section -> key -> raw value
+    bool ini_loaded = false;
+    int n_openfile_ok = 0, n_openfile_fail = 0, n_readfile_calls = 0;
+    static bool is_dyn_str(uint32_t v) { return (v & 0xf0000000u) == 0x10000000u; }
+    static std::string lower_ascii_str(std::string s) { for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a'); return s; }
+    void ensure_dyn(uint32_t slot) { if (dyn_strings.size() <= slot) dyn_strings.resize((size_t)slot + 1); }
+    uint32_t alloc_dyn_str(const std::string& v) {
+        const size_t slot = dyn_strings.size();
+        dyn_strings.push_back(v);
+        return 0x10000000u | (uint32_t)slot;
+    }
+    bool dyn_get(uint32_t v, std::string* out) const {
+        if (!is_dyn_str(v)) return false;
+        const uint32_t slot = v & 0x0fffffffu;
+        if (out) *out = slot < dyn_strings.size() ? dyn_strings[slot] : std::string();
+        return true;
+    }
+    // Script string: dynamic-string handle, 0x0FFFFFFF = empty, otherwise a Text.dat record.
+    std::string resolve_str(uint32_t v) {
+        if (v == 0x0fffffffu) return std::string();
+        std::string d;
+        if (dyn_get(v, &d)) return d;
+        std::string t = resolve_text_value(v);
+        if (!t.empty()) return t;
+        return resolve_resource_name(v);
+    }
+    // Resource string: dynamic-string handle, 0x0FFFFFFF = empty, otherwise a File.dat slot.
+    std::string resolve_res_str(uint32_t v) {
+        if (v == 0x0fffffffu) return std::string();
+        std::string d;
+        if (dyn_get(v, &d)) return d;
+        std::string r = resolve_resource_name(v);
+        if (!r.empty()) return r;
+        return resolve_text_value(v);
+    }
+    void load_ini_once() {
+        if (ini_loaded) return;
+        ini_loaded = true;
+        if (!res_loader_) return;
+        std::vector<uint8_t> raw;
+        if (!res_loader_("SYSTEM.INI", raw) || raw.empty()) {
+            for (const char* alt : {"system.ini", "System.ini"}) if (res_loader_(alt, raw) && !raw.empty()) break;
+        }
+        if (raw.empty()) return;
+        std::string text((const char*)raw.data(), raw.size()), section;
+        size_t pos = 0;
+        while (pos <= text.size()) {
+            const size_t nl = text.find('\n', pos);
+            std::string line = text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = nl == std::string::npos ? text.size() + 1 : nl + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+            size_t b = 0; while (b < line.size() && (line[b] == ' ' || line[b] == '\t')) ++b;
+            line = line.substr(b);
+            if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '\xEF' || line[0] == '\xFF' || line[0] == '\xFE') continue;
+            if (line.front() == '[') { const size_t e = line.find(']'); if (e != std::string::npos) section = lower_ascii_str(line.substr(1, e - 1)); continue; }
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = lower_ascii_str(line.substr(0, eq));
+            std::string val = line.substr(eq + 1);
+            while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+            size_t vb = 0; while (vb < val.size() && (val[vb] == ' ' || val[vb] == '\t')) ++vb;
+            val = val.substr(vb);
+            if (val.size() >= 2 && val.front() == '"' && val.back() == '"') val = val.substr(1, val.size() - 2);
+            if (!key.empty()) ini_data[section][key] = val;
+        }
+    }
+    bool ini_lookup(const std::string& section, const std::string& key, std::string* out) {
+        load_ini_once();
+        auto s = ini_data.find(lower_ascii_str(section));
+        if (s == ini_data.end()) return false;
+        auto k = s->second.find(lower_ascii_str(key));
+        if (k == s->second.end()) return false;
+        if (out) *out = k->second;
+        return true;
+    }
+    // CSV/table parse (behavior: strip // comments and whitespace outside quotes; comma/newline split;
+    // quoted token -> 0x80000000|string_offset entry; numeric -> int).
+    static void parse_table(OpenFile& f) {
+        std::string text((const char*)f.bytes.data(), f.bytes.size());
+        std::string compact; compact.reserve(text.size());
+        bool inq = false;
+        for (size_t i = 0; i < text.size(); ++i) {
+            const char ch = text[i];
+            if (!inq && ch == '/' && i + 1 < text.size() && text[i + 1] == '/') {
+                while (i < text.size() && text[i] != '\n') ++i;
+                if (i < text.size()) compact.push_back('\n');
+                continue;
+            }
+            if (ch == '"') { inq = !inq; compact.push_back(ch); continue; }
+            if (!inq && (ch == ' ' || ch == '\t' || ch == '\r')) continue;
+            compact.push_back(ch);
+        }
+        std::vector<std::string> tokens; std::string cur; inq = false;
+        for (size_t i = 0; i < compact.size(); ++i) {
+            const char ch = compact[i];
+            if (ch == '"') {
+                cur.push_back(ch);
+                if (inq && i + 1 < compact.size() && compact[i + 1] == '"') { cur.push_back('"'); ++i; }
+                else inq = !inq;
+                continue;
+            }
+            if (!inq && (ch == ',' || ch == '\n')) { tokens.push_back(cur); cur.clear(); continue; }
+            cur.push_back(ch);
+        }
+        if (!cur.empty()) tokens.push_back(cur);
+        int32_t string_offset = 0;
+        for (auto tok : tokens) {
+            auto trim = [](std::string& s) { size_t b = 0, e = s.size(); while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r')) ++b; while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) --e; s = s.substr(b, e - b); };
+            trim(tok);
+            if (tok.empty()) continue;
+            if (tok.size() >= 2 && tok.front() == '"' && tok.back() == '"') {
+                std::string value = tok.substr(1, tok.size() - 2);
+                std::string un; for (size_t i = 0; i < value.size(); ++i) { if (value[i] == '"' && i + 1 < value.size() && value[i + 1] == '"') { un.push_back('"'); ++i; } else un.push_back(value[i]); }
+                f.entries.push_back((int32_t)(0x80000000u + (uint32_t)string_offset));
+                f.strings[(uint32_t)string_offset] = un;
+                string_offset = (int32_t)((uint32_t)string_offset + 2u + std::min<uint32_t>((uint32_t)un.size(), 0x7fffffffu));
+            } else {
+                int32_t v = 0;
+                if (tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) v = (int32_t)std::strtoul(tok.c_str() + 2, nullptr, 16);
+                else v = (int32_t)std::strtol(tok.c_str(), nullptr, 10);
+                f.entries.push_back(v);
+            }
+        }
+        f.table = true; f.table_cursor = 0;
+    }
     // external config (game_config)
     const VgemuConfig* vcfg_ = nullptr;
     bool config_encoding_used_ = false;
@@ -1443,16 +1648,34 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             dyn_strings[slot].clear();
             vars[param] = 0x10000000u | slot; return;
         }
-        case 0x120009: {                                                                                              // script printf (10 args)
+        case 0x120009: {  // wsprint(dst_dyn, format, v0..v7): wsprintf-style formatter into a dynamic string
             std::vector<uint32_t> a; a.reserve(10);
             for (int i = 0; i < 10; ++i) a.push_back(pop());
-            std::reverse(a.begin(), a.end());
-            // push order: 8 varargs (nil=0x0fffffff), fmt id, value -> reversed: [v0..v7, fmt, val]
-            const uint32_t fmt_id = a[8];
-            const std::string fmt = (texts_ && fmt_id < texts_->size()) ? (*texts_)[fmt_id] : std::string();
-            std::vector<uint32_t> va(a.begin(), a.begin() + 8);
-            logf(format_text(fmt, va, 0));
-            return;
+            const std::string fmt = resolve_str(a[1]);
+            std::string out; size_t vi = 2;
+            for (size_t i = 0; i < fmt.size(); ++i) {
+                if (fmt[i] != '%') { out += fmt[i]; continue; }
+                size_t j = i + 1; bool zero_pad = false; int width = 0;
+                if (j < fmt.size() && fmt[j] == '%') { out += '%'; i = j; continue; }
+                if (j < fmt.size() && fmt[j] == '0') { zero_pad = true; ++j; }
+                while (j < fmt.size() && fmt[j] >= '0' && fmt[j] <= '9') { width = width * 10 + (fmt[j] - '0'); ++j; }
+                if (j >= fmt.size()) { out += fmt.substr(i); break; }
+                const char spec = fmt[j];
+                const uint32_t av = vi < 10 ? a[vi++] : 0;
+                char buf[64];
+                int32_t num = (int32_t)av;
+                std::string dstr;
+                if (dyn_get(av, &dstr)) { char* e = nullptr; long pv = std::strtol(dstr.c_str(), &e, 10); if (e && e != dstr.c_str()) num = (int32_t)pv; }
+                if (spec == 's' || spec == 'S' || spec == 'f' || spec == 'F') out += resolve_str(av);
+                else if (spec == 'd' || spec == 'i' || spec == 'D' || spec == 'I') { std::snprintf(buf, sizeof buf, zero_pad ? "%0*d" : "%*d", width, num); out += buf; }
+                else if (spec == 'x') { std::snprintf(buf, sizeof buf, zero_pad ? "%0*x" : "%*x", width, num); out += buf; }
+                else if (spec == 'X') { std::snprintf(buf, sizeof buf, zero_pad ? "%0*X" : "%*X", width, num); out += buf; }
+                else { out += '%'; if (zero_pad) out += '0'; if (width) out += std::to_string(width); out += spec; }
+                i = j;
+            }
+            if (is_dyn_str(a[0])) { ensure_dyn(a[0] & 0x0fffffffu); dyn_strings[a[0] & 0x0fffffffu] = out; }
+            if (std::getenv("VG_PAC_DBG_EXTCALL")) std::fprintf(stderr, "[ext] wsprint fmt=[%s] -> [%s]\n", fmt.c_str(), out.c_str());
+            vars[param] = 1; return;
         }
         // ---- text pipeline (behavior facts only; independently written) ----
         // text(mode, text_value, name_value, voice_value): 4 args pushed in source order.
@@ -1681,8 +1904,11 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             if (g == -1) locked_groups.clear(); else locked_groups.erase(std::remove(locked_groups.begin(), locked_groups.end(), g), locked_groups.end());
             vars[param] = 1; return;
         }
-        case 0x080015: {  // btn_set_anim(group,index,anim,flag)
-            (void)take(4); vars[param] = 1; return;
+        case 0x080015: {  // btn_set_anim(group,index,anim_resource,play_flag)
+            const auto a = take(4);
+            const std::string an = resolve_resource_name(a[2]);
+            log_audio("btn_set_anim group=" + std::to_string((int)a[0]) + " index=" + std::to_string((int)a[1]) + " anim=" + an + " play=" + std::to_string((int)a[3]));
+            vars[param] = 1; return;
         }
         case 0x080016: {  // btn_set_hit(group,index): synthetic click reaction
             const auto a = take(2);
@@ -1699,44 +1925,293 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             for (auto& kv : buttons) if (kv.first.first == (int)a[0] && kv.first.second == (int)a[1]) { kv.second.enabled = a[2] != 0; kv.second.toggle = (int)a[3]; }
             vars[param] = 1; return;
         }
-        // ---- R7-06 audio extcalls (best effort: track state; OGG decode handled by engine) ----
-        case 0x040000: {  // bgm_play(slot, name_value, flags, fade_ms, start, loop_start, loop_end)
+        // ---- R9-03 audio extcalls: R7 state tracking + Ogg Vorbis PCM decode/mixing ----
+        case 0x040000: {  // bgm_play(slot, name_value, flags, fade_units, initial_bytes, loop_start_bytes, loop_end_bytes)
             const auto a = take(7);
             bgm_name = resolve_resource_name(a[1]); ++n_bgm_plays;
-            log_audio("bgm_play id=" + std::to_string(a[1]) + " name=" + bgm_name + " flags=" + std::to_string((int)a[2]));
+            start_channel(bgm_ch, bgm_name, true, bgm_volume, &n_bgm_decoded, &n_bgm_decode_failed);
+            log_audio("bgm_play id=" + std::to_string(a[1]) + " name=" + bgm_name + " flags=" + std::to_string((int)a[2]) +
+                      " pcm=" + (bgm_ch.pcm ? std::to_string(bgm_ch.pcm->frames()) + "f/" + std::to_string(bgm_ch.pcm->sample_rate) + "Hz/" + std::to_string(bgm_ch.pcm->channels) + "ch" : std::string("none")));
             vars[param] = 1; return;
         }
         case 0x040001: {  // bgm_stop(slot, fade_ms)
-            (void)take(2); log_audio("bgm_stop"); vars[param] = 1; return;
+            (void)take(2); bgm_ch.active = false; bgm_ch.pcm.reset(); log_audio("bgm_stop"); vars[param] = 1; return;
         }
-        case 0x040009: {  // bgm_load(slot, name_value, start, loop_start, loop_end)
+        case 0x040009: {  // bgm_load(slot, name_value, initial_bytes, loop_start_bytes, loop_end_bytes)
             const auto a = take(5);
             bgm_name = resolve_resource_name(a[1]);
-            log_audio("bgm_load id=" + std::to_string(a[1]) + " name=" + bgm_name);
+            bgm_preload = AudioChannel{};
+            bgm_preload.name = bgm_name; bgm_preload.loop = true; bgm_preload.volume = bgm_volume;
+            { bool is_new = false, ok = false; auto pcm = decode_clip(bgm_name, &is_new, &ok);
+              if (pcm) { bgm_preload.pcm = pcm; last_bgm_pcm_frames = (int)pcm->frames(); if (is_new) ++n_bgm_decoded; }
+              else if (is_new) ++n_bgm_decode_failed; }
+            log_audio("bgm_load id=" + std::to_string(a[1]) + " name=" + bgm_name + " pcm=" + (bgm_preload.pcm ? std::to_string(bgm_preload.pcm->frames()) + "f" : std::string("none")));
             vars[param] = 1; return;
         }
         case 0x04000a: {  // bgm_play2(slot, flags, fade_ms) — plays the preloaded track
             (void)take(3);
-            ++n_bgm_plays; log_audio("bgm_play2 name=" + bgm_name); vars[param] = 1; return;
+            ++n_bgm_plays;
+            if (bgm_preload.pcm) { bgm_ch = bgm_preload; bgm_ch.pos = 0; bgm_ch.active = true; bgm_ch.volume = bgm_volume; }
+            else start_channel(bgm_ch, bgm_name, true, bgm_volume, &n_bgm_decoded, &n_bgm_decode_failed);
+            log_audio("bgm_play2 name=" + bgm_name + " pcm=" + (bgm_ch.pcm ? std::to_string(bgm_ch.pcm->frames()) + "f" : std::string("none")));
+            vars[param] = 1; return;
         }
-        case 0x040002: { (void)take(1); log_audio("bgm_set_volume"); vars[param] = 1; return; }
-        case 0x040003: { log_audio("bgm_get_volume"); vars[param] = 100; return; }
-        case 0x050000: case 0x050001: {  // se_load / se_play (3 args: slot,id,volume/flags)
+        case 0x040002: {  // bgm_set_volume(volume) — global BGM percent
+            const auto a = take(1);
+            const int v = (int)a[0];
+            if (v >= 0 && v <= 100) bgm_volume = v;
+            log_audio("bgm_set_volume value=" + std::to_string(v)); vars[param] = 1; return;
+        }
+        case 0x040003: { log_audio("bgm_get_volume"); vars[param] = (uint32_t)bgm_volume; return; }
+        case 0x04000b: {  // set_master_volume(volume)
+            const auto a = take(1);
+            const int v = (int)a[0];
+            if (v >= 0 && v <= 100) master_volume = v;
+            log_audio("set_master_volume value=" + std::to_string(v)); vars[param] = 1; return;
+        }
+        case 0x04000d: { (void)take(1); log_audio("mute_master_volume"); vars[param] = 1; return; }
+        case 0x04000e: {  // bgm_mute(muted)
+            const auto a = take(1);
+            bgm_muted = a[0] != 0;
+            log_audio(std::string("bgm_mute value=") + (bgm_muted ? "1" : "0")); vars[param] = 1; return;
+        }
+        case 0x050000: case 0x050001: {  // se_load / se_play (3 args: slot, id, volume/flags)
             const auto a = take(3);
             last_se_name = resolve_resource_name(a[1]);
-            if (c == 0x050001) { ++n_se_plays; log_audio("se_play id=" + std::to_string(a[1]) + " name=" + last_se_name); }
+            if (c == 0x050001) {
+                ++n_se_plays;
+                if (!last_se_name.empty()) {
+                    AudioChannel ch;
+                    bool is_new = false, ok = false; auto pcm = decode_clip(last_se_name, &is_new, &ok);
+                    if (pcm) {
+                        if (is_new) ++n_se_decoded;
+                        if (se_chs.size() >= 4) se_chs.erase(se_chs.begin());
+                        ch.name = last_se_name; ch.pcm = pcm; ch.active = true; ch.loop = false; ch.volume = se_volume;
+                        se_chs.push_back(std::move(ch));
+                    } else if (is_new) ++n_se_decode_failed;
+                }
+                log_audio("se_play id=" + std::to_string(a[1]) + " name=" + last_se_name);
+            }
             vars[param] = 1; return;
         }
-        case 0x050003: { (void)take(2); log_audio("se_stop"); vars[param] = 1; return; }
+        case 0x050003: { (void)take(2); if (c == 0x050003) { se_chs.clear(); log_audio("se_stop"); } vars[param] = 1; return; }
+        case 0x050004: {  // se_set_volume(volume, slot)
+            const auto a = take(2);
+            const int v = (int)a[0];
+            if (v >= 0 && v <= 100) se_volume = v;
+            log_audio("se_set_volume value=" + std::to_string(v)); vars[param] = 1; return;
+        }
+        case 0x05000e: { (void)take(2); log_audio("se_mute"); vars[param] = 1; return; }
         case 0x050006: { (void)take(1); vars[param] = 1; return; }  // se_unload
-        case 0x0d0000: {  // voice_play(slot, name/id, volume, fade)
+        case 0x0d0000: {  // voice_play(slot, name/id, flags, volume)
             const auto a = take(4);
             last_voice_name = resolve_resource_name(a[1]); ++n_voice_plays;
-            log_audio("voice_play id=" + std::to_string(a[1]) + " name=" + last_voice_name);
+            start_channel(voice_ch, last_voice_name, false, voice_volume, &n_voice_decoded, &n_voice_decode_failed);
+            if (n_voice_decode_failed && !voice_ch.pcm) log_audio("voice_decode_failed name=" + last_voice_name);
+            log_audio("voice_play id=" + std::to_string(a[1]) + " name=" + last_voice_name +
+                      " pcm=" + (voice_ch.pcm ? std::to_string(voice_ch.pcm->frames()) + "f/" + std::to_string(voice_ch.pcm->sample_rate) + "Hz/" + std::to_string(voice_ch.pcm->channels) + "ch" : std::string("none")));
             vars[param] = 1; return;
         }
-        case 0x0d0001: { (void)take(2); vars[param] = 1; return; }
+        case 0x0d0001: {  // voice_stop(slot, fade_ms)
+            (void)take(2); voice_ch.active = false; voice_ch.pcm.reset(); log_audio("voice_stop"); vars[param] = 1; return;
+        }
+        case 0x0d0002: {  // voice_set_volume(volume)
+            const auto a = take(1);
+            const int v = (int)a[0];
+            if (v >= 0 && v <= 100) voice_volume = v;
+            log_audio("voice_set_volume value=" + std::to_string(v)); vars[param] = 1; return;
+        }
         case 0x0d0012: { (void)take(1); vars[param] = 1; return; }  // voice_wait -> complete
+        // ---- R9-03 string / file / ini extcalls (category 0x12; behavior facts from the MPL reference, reimplemented) ----
+        case 0x120003: {  // string_not_equal(lhs, rhs): case-insensitive inequality
+            const auto a = take(2);
+            vars[param] = lower_ascii_str(resolve_str(a[0])) != lower_ascii_str(resolve_str(a[1])) ? 1u : 0u; return;
+        }
+        case 0x120004: {  // strcatf_string(dst_dyn, src)
+            const auto a = take(2);
+            std::string cur;
+            if (dyn_get(a[0], &cur)) { cur += resolve_str(a[1]); dyn_strings[a[0] & 0x0fffffffu] = cur; }
+            vars[param] = 1; return;
+        }
+        case 0x120005: {  // strgetcf(text, offset, length): byte at offset, or digit-run integer when length > 0
+            const auto a = take(3);
+            const std::string text = resolve_str(a[0]);
+            const int32_t off = (int32_t)a[1], len = (int32_t)a[2];
+            uint32_t out = 0;
+            if (off >= 0 && (size_t)off < text.size()) {
+                if (len <= 0) out = (uint8_t)text[(size_t)off];
+                else {
+                    const size_t end = std::min(text.size(), (size_t)off + (size_t)len);
+                    bool digits = end > (size_t)off;
+                    for (size_t i = (size_t)off; i < end; ++i) if (!(text[i] >= '0' && text[i] <= '9')) { digits = false; break; }
+                    if (digits) out = (uint32_t)std::strtoul(text.substr((size_t)off, end - (size_t)off).c_str(), nullptr, 10);
+                }
+            }
+            vars[param] = out; return;
+        }
+        case 0x120007: {  // strcpyf_string(dst_dyn, src, len) — len < 0 copies the whole string
+            const auto a = take(3);
+            std::string val = resolve_str(a[1]);
+            const int32_t len = (int32_t)a[2];
+            if (len >= 0 && (size_t)len < val.size()) val.resize((size_t)len);
+            if (is_dyn_str(a[0])) { ensure_dyn(a[0] & 0x0fffffffu); dyn_strings[a[0] & 0x0fffffffu] = val; }
+            vars[param] = 1; return;
+        }
+        case 0x120008: {  // file_exist(path)
+            const auto a = take(1);
+            const std::string name = resolve_res_str(a[0]);
+            bool ex = false;
+            if (!name.empty() && res_loader_) {
+                std::vector<uint8_t> raw;
+                ex = res_loader_(name, raw) && !raw.empty();
+            }
+            vars[param] = ex ? 1u : 0u; return;
+        }
+        case 0x12000c: case 0x120015: {  // strlen / strlenf: byte length of the resolved string
+            const auto a = take(1);
+            vars[param] = (uint32_t)resolve_str(a[0]).size(); return;
+        }
+        case 0x120012: {  // strreplace_string(dst_dyn, needle, replacement)
+            const auto a = take(3);
+            std::string cur;
+            if (dyn_get(a[0], &cur)) {
+                const std::string needle = resolve_str(a[1]), repl = resolve_str(a[2]);
+                const size_t p = needle.empty() ? std::string::npos : cur.find(needle);
+                if (p != std::string::npos) { cur.replace(p, needle.size(), repl); dyn_strings[a[0] & 0x0fffffffu] = cur; }
+            }
+            vars[param] = 1; return;
+        }
+        case 0x12001e: {  // openfile(name) -> handle (>= 1) or 0
+            const uint32_t namev = pop();
+            std::string name = resolve_res_str(namev);
+            int handle = 0;
+            std::vector<uint8_t> raw;
+            if (!name.empty() && res_loader_) {
+                std::vector<std::string> cands = {name};
+                std::string up = name; for (char& ch : up) if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+                if (up != name) cands.push_back(up);
+                for (const auto& cd : cands) if (res_loader_(cd, raw) && !raw.empty()) { name = cd; break; }
+            }
+            if (!raw.empty()) {
+                OpenFile f; f.name = name; f.bytes = std::move(raw); parse_table(f);
+                open_files.push_back(std::move(f)); handle = (int)open_files.size(); ++n_openfile_ok;
+            } else ++n_openfile_fail;
+            if (std::getenv("VG_PAC_DBG_EXTCALL") || !handle) log_audio("openfile name=" + name + " handle=" + std::to_string(handle) + (handle ? " entries=" + std::to_string(open_files.back().entries.size()) : std::string()));
+            vars[param] = (uint32_t)handle; return;
+        }
+        case 0x12001f: {  // read_file(handle, temp_index, count): table mode returns 32-bit entries, raw mode bytes
+            const auto a = take(3);
+            ++n_readfile_calls;
+            uint32_t out = 0;
+            const int hi = (int)a[0];
+            if (hi >= 1 && (size_t)hi <= open_files.size()) {
+                OpenFile& f = open_files[(size_t)hi - 1];
+                const uint32_t base = a[1];
+                const size_t count = (size_t)(int32_t)a[2] > 0 ? (size_t)(int32_t)a[2] : 0;
+                if (f.table) {
+                    const size_t start = f.table_cursor / 4, avail = f.entries.size() > start ? f.entries.size() - start : 0;
+                    const size_t n = std::min(avail, count);
+                    for (size_t i = 0; i < n; ++i) temp_write(base + (uint32_t)i, (uint32_t)f.entries[start + i]);
+                    f.table_cursor += n * 4;
+                    out = n == count ? 1u : 0u;
+                } else {
+                    const size_t n = std::min(f.bytes.size() > f.cursor ? f.bytes.size() - f.cursor : 0, count);
+                    for (size_t i = 0; i < n; ++i) temp_write(base + (uint32_t)i, (uint32_t)f.bytes[f.cursor + i]);
+                    f.cursor += n;
+                    out = n == count ? 1u : 0u;
+                }
+            }
+            if (std::getenv("VG_PAC_DBG_EXTCALL")) std::fprintf(stderr, "[ext] read_file h=%u off=0x%x n=%u -> %u\n", a[0], a[1], a[2], out);
+            vars[param] = out; return;
+        }
+        case 0x120020: {  // close_file_not_handle(handle)
+            const uint32_t h = pop();
+            if (h >= 1 && (size_t)h <= open_files.size()) open_files[(size_t)h - 1] = OpenFile{};
+            vars[param] = 1; return;
+        }
+        case 0x120021: {  // set_file_pointer(handle, offset, origin) — offset counts 32-bit table entries
+            const auto a = take(3);
+            const int hi = (int)a[0];
+            uint32_t out = 0;
+            if (hi >= 1 && (size_t)hi <= open_files.size()) {
+                OpenFile& f = open_files[(size_t)hi - 1];
+                const int64_t total = f.table ? (int64_t)f.entries.size() * 4 : (int64_t)f.bytes.size();
+                int64_t base = 0;
+                const int org = (int)a[2];
+                if (org == 1) base = (int64_t)(f.table ? f.table_cursor : f.cursor);
+                else if (org == 2) base = total;
+                int64_t next = base + (int64_t)(int32_t)a[1] * 4;
+                if (next < 0) next = 0;
+                if (next > total) next = total;
+                if (f.table) { f.table_cursor = (size_t)next; f.cursor = std::min(f.table_cursor, f.bytes.size()); }
+                else { f.cursor = (size_t)next; }
+                out = 1;
+            }
+            vars[param] = out; return;
+        }
+        case 0x120022: {  // file_string(handle, entry, dst_dyn) -> handle with string stored
+            const auto a = take(3);
+            uint32_t out = 0;
+            const int hi = (int)a[0];
+            if (hi >= 1 && (size_t)hi <= open_files.size()) {
+                OpenFile& f = open_files[(size_t)hi - 1];
+                const uint32_t off = a[1] & 0x7fffffffu;
+                auto it = f.strings.find(off);
+                const std::string val = it == f.strings.end() ? std::string() : it->second;
+                if (is_dyn_str(a[2])) { ensure_dyn(a[2] & 0x0fffffffu); dyn_strings[a[2] & 0x0fffffffu] = val; out = a[2]; }
+                else out = alloc_dyn_str(val);
+            }
+            vars[param] = out; return;
+        }
+        case 0x120023: { (void)take(1); vars[param] = 1; return; }  // set_last_process
+        case 0x120024: {  // sz_buf(section, key, default, dst_dyn, filename) -> dyn handle
+            const auto a = take(5);
+            const std::string def = resolve_str(a[2]);
+            std::string val = def;
+            const std::string file = resolve_str(a[4]);
+            if (file.empty() || lower_ascii_str(file).size() >= 4 && lower_ascii_str(file).substr(lower_ascii_str(file).size() - 4) == ".ini") {
+                std::string found; if (ini_lookup(resolve_str(a[0]), resolve_str(a[1]), &found)) val = found;
+            }
+            uint32_t out = 0;
+            if (is_dyn_str(a[3])) { ensure_dyn(a[3] & 0x0fffffffu); dyn_strings[a[3] & 0x0fffffffu] = val; out = a[3]; }
+            else out = alloc_dyn_str(val);
+            vars[param] = out; return;
+        }
+        case 0x120025: {  // getprivateprofileint(section, key, default, filename)
+            const auto a = take(4);
+            uint32_t out = a[2];
+            const std::string file = resolve_str(a[3]);
+            const std::string lf = lower_ascii_str(file);
+            if (file.empty() || (lf.size() >= 4 && lf.substr(lf.size() - 4) == ".ini")) {
+                std::string found;
+                if (ini_lookup(resolve_str(a[0]), resolve_str(a[1]), &found) && !found.empty()) {
+                    char* end = nullptr; long v = std::strtol(found.c_str(), &end, 0);
+                    if (end && end != found.c_str()) out = (uint32_t)(int32_t)v;
+                }
+            }
+            vars[param] = out; return;
+        }
+        case 0x120026: {  // write_private_profile_int(section, key, value, filename) — in-memory shadow
+            const auto a = take(4);
+            ini_data[lower_ascii_str(resolve_str(a[0]))][lower_ascii_str(resolve_str(a[1]))] = std::to_string((int32_t)a[2]);
+            vars[param] = 1; return;
+        }
+        case 0x120027: {  // write_private_profile_string(section, key, value, filename)
+            const auto a = take(4);
+            ini_data[lower_ascii_str(resolve_str(a[0]))][lower_ascii_str(resolve_str(a[1]))] = resolve_str(a[2]);
+            vars[param] = 1; return;
+        }
+        case 0x120028: { (void)take(1); vars[param] = 1; return; }  // access_clear
+        case 0x120061: case 0x120062: {  // 2-arg string helpers (diagnostic)
+            const auto a = take(2);
+            if (std::getenv("VG_PAC_DBG_EXTCALL")) std::fprintf(stderr, "[ext] cmd=0x%x a=0x%x b=0x%x str=[%s]\n", c, a[0], a[1], resolve_str(a[0]).c_str());
+            vars[param] = 0; return;
+        }
+        case 0x120063: {  // 1-arg (diagnostic)
+            const uint32_t a = pop();
+            if (std::getenv("VG_PAC_DBG_EXTCALL")) std::fprintf(stderr, "[ext] cmd=0x120063 a=0x%x str=[%s]\n", a, resolve_str(a).c_str());
+            vars[param] = 0; return;
+        }
         // ---- R7-06 save extcalls (minimal read/write of SoftPAL save family) ----
         case 0x0a0000: {  // save(slot, remember)
             const auto a = take(2);
@@ -1929,6 +2404,16 @@ void Sv20Vm::reset(uint32_t entry_pc) {
     impl_->dyn_strings.clear(); impl_->dyn_cursor = 0; impl_->btn_seq = 0; impl_->spr_seq = 0;
     impl_->n_buttons_clicked = impl_->n_callbacks = impl_->n_sprites_loaded = 0;
     impl_->n_bgm_plays = impl_->n_se_plays = impl_->n_voice_plays = impl_->n_saves_written = impl_->n_saves_read = 0;
+    // R9-03: stop every PCM lane and drop decoded clips on reset (res_loader_ is preserved).
+    impl_->bgm_ch = Impl::AudioChannel{}; impl_->bgm_preload = Impl::AudioChannel{}; impl_->voice_ch = Impl::AudioChannel{};
+    impl_->se_chs.clear(); impl_->pcm_cache.clear();
+    impl_->bgm_volume = impl_->se_volume = impl_->voice_volume = impl_->master_volume = 100; impl_->bgm_muted = false;
+    impl_->n_bgm_decoded = impl_->n_voice_decoded = impl_->n_se_decoded = 0;
+    impl_->n_bgm_decode_failed = impl_->n_voice_decode_failed = impl_->n_se_decode_failed = 0;
+    impl_->last_bgm_pcm_frames = impl_->last_voice_pcm_frames = 0;
+    impl_->mixed_frames = impl_->clipped_samples = 0; impl_->mixed_peak = 0;
+    impl_->open_files.clear(); impl_->ini_data.clear(); impl_->ini_loaded = false;
+    impl_->n_openfile_ok = impl_->n_openfile_fail = impl_->n_readfile_calls = 0;
     impl_->resource_names_ = &resource_names; impl_->audio_events_ = &audio_events;
     resource_names.clear(); audio_events.clear(); impl_->bgm_name.clear(); impl_->last_se_name.clear(); impl_->last_voice_name.clear();
     impl_->save_title_value = 0; impl_->last_save_snapshot.clear();
@@ -1966,9 +2451,14 @@ bool Sv20Vm::step() {
     if (m.pc + 4 > N) { m.halted = true; m.halt_reason = "pc out of range"; stats_.halted = true; stats_.halt_reason = m.halt_reason; return false; }
     const uint32_t pc0 = m.pc; const uint32_t cmd = m.rd();
     const uint32_t g = cmd >> 16, lo = cmd & 0xffffu;
+    const char* wmem_env = std::getenv("VG_PAC_WATCH_MEM");
+    const uint32_t wmem_idx = wmem_env ? (uint32_t)std::strtoul(wmem_env, nullptr, 0) : 0xffffffffu;
+    uint32_t wmem_old = (wmem_env && wmem_idx != 0xffffffffu) ? m.memd_read(wmem_idx) : 0;
     if (const char* tfp = std::getenv("VG_PAC_TRACE")) {
-        if (stats_.steps < 3000) {
-            if (FILE* tf = std::fopen(tfp, stats_.steps == 0 ? "w" : "a")) {
+        static const uint64_t trace_start = [] { const char* e = std::getenv("VG_PAC_TRACE_START"); return e ? (uint64_t)std::strtoull(e, nullptr, 10) : 0ull; }();
+        static const uint64_t trace_limit = [] { const char* e = std::getenv("VG_PAC_TRACE_LIMIT"); return e ? (uint64_t)std::strtoull(e, nullptr, 10) : 3000ull; }();
+        if (stats_.steps >= trace_start && stats_.steps < trace_start + trace_limit) {
+            if (FILE* tf = std::fopen(tfp, stats_.steps == trace_start ? "w" : "a")) {
                 std::fprintf(tf, "%x\n", pc0);
                 std::fclose(tf);
             }
@@ -1978,9 +2468,9 @@ bool Sv20Vm::step() {
     if (const char* wp = std::getenv("VG_PAC_WATCH_PC")) {
         const uint32_t watch = (uint32_t)std::strtoul(wp, nullptr, 16);
         if (pc0 == watch) {
-            std::fprintf(stderr, "[watch] pc=%x step=%llu tick=%u mbase=%u v0=%u v1=%u v2=%u v3=%u argtop=%u stksize=%zu\n", pc0,
+            std::fprintf(stderr, "[watch] pc=%x step=%llu tick=%u mbase=%u v0=%u v1=%u v2=%u v3=%u argtop=%u stksize=%zu m45f=%x m45e=%x temp=%u param=%u\n", pc0,
                          (unsigned long long)stats_.steps, m.tick, m.mbase, m.vars[0], m.vars[1], m.vars[2], m.vars[3],
-                         m.argstk.empty() ? 0 : m.argstk.back(), m.stk.size());
+                         m.argstk.empty() ? 0 : m.argstk.back(), m.stk.size(), m.memd_read(0x45f), m.memd_read(0x45e), m.temp, m.param);
         }
     }
     if (g != 1) { m.halted = true; m.halt_reason = "bad top-level command"; stats_.halted = true; stats_.halt_reason = m.halt_reason; return false; }
@@ -2035,6 +2525,10 @@ bool Sv20Vm::step() {
         }
         default: m.halted = true; m.halt_reason = "unimplemented group-1 opcode"; break;
     }
+    if (wmem_env && wmem_idx != 0xffffffffu) {
+        const uint32_t now = m.memd_read(wmem_idx);
+        if (now != wmem_old) std::fprintf(stderr, "[wmem] idx=%x pc=%x step=%llu %x -> %x\n", wmem_idx, pc0, (unsigned long long)stats_.steps, wmem_old, now);
+    }
     if (m.halted) { stats_.halted = true; stats_.halt_reason = m.halt_reason; }
     (void)pc0;
     return !m.halted;
@@ -2052,6 +2546,11 @@ void Sv20Vm::run(int max_steps) {
     stats_.sprites_loaded = impl_->n_sprites_loaded;
     stats_.bgm_plays = impl_->n_bgm_plays; stats_.se_plays = impl_->n_se_plays; stats_.voice_plays = impl_->n_voice_plays;
     stats_.saves_written = impl_->n_saves_written; stats_.saves_read = impl_->n_saves_read;
+    stats_.bgm_decoded = impl_->n_bgm_decoded; stats_.voice_decoded = impl_->n_voice_decoded; stats_.se_decoded = impl_->n_se_decoded;
+    stats_.bgm_decode_failed = impl_->n_bgm_decode_failed; stats_.voice_decode_failed = impl_->n_voice_decode_failed; stats_.se_decode_failed = impl_->n_se_decode_failed;
+    stats_.bgm_pcm_frames = impl_->last_bgm_pcm_frames; stats_.voice_pcm_frames = impl_->last_voice_pcm_frames;
+    stats_.audio_sample_rate = impl_->mixed_frames ? Impl::kAudioRate : 0;
+    stats_.audio_mixed_frames = impl_->mixed_frames; stats_.audio_peak = impl_->mixed_peak; stats_.audio_clipped = impl_->clipped_samples;
     stats_.interactive = impl_->interactive;
 }
 
@@ -2128,6 +2627,59 @@ bool Sv20Vm::render_scene(SoftSurface& surface, const SoftGlyphRaster& glyph, in
 }
 
 uint32_t Sv20Vm::debug_var(uint32_t slot) const { return slot < impl_->vars.size() ? impl_->vars[slot] : 0; }
+void Sv20Vm::mix_audio(AudioChunk& audio, uint32_t elapsed_ms) {
+    Impl& m = *impl_;
+    audio = AudioChunk{};
+    if (elapsed_ms == 0 || elapsed_ms > 1000) elapsed_ms = elapsed_ms ? 16 : 0;
+    if (!elapsed_ms) return;
+    bool any = m.bgm_ch.active || m.voice_ch.active;
+    for (const auto& ch : m.se_chs) if (ch.active) any = true;
+    if (!any) return;
+    const uint32_t frames = (uint32_t)((uint64_t)elapsed_ms * (uint64_t)Impl::kAudioRate / 1000ull);
+    if (!frames) return;
+    std::vector<int32_t> acc((size_t)frames * 2, 0);
+    bool produced = false;
+    auto add = [&](Impl::AudioChannel& ch, bool is_bgm) {
+        if (!ch.active || !ch.pcm) return;
+        OggPcm& p = *ch.pcm;
+        const size_t total = p.frames();
+        const int chn = p.channels;
+        if (total == 0 || chn <= 0) { ch.active = false; return; }
+        int vol = ch.volume;
+        if (is_bgm && m.bgm_muted) vol = 0;
+        const double gain = (double)vol * (double)m.master_volume / 10000.0;
+        for (uint32_t i = 0; i < frames; ++i) {
+            if (ch.pos >= total) {
+                if (ch.loop) ch.pos = 0;
+                else { ch.active = false; break; }
+            }
+            int32_t l, r;
+            if (chn == 1) { l = r = p.pcm[ch.pos]; }
+            else { l = p.pcm[ch.pos * (size_t)chn]; r = p.pcm[ch.pos * (size_t)chn + 1]; }
+            acc[(size_t)i * 2] += (int32_t)((double)l * gain);
+            acc[(size_t)i * 2 + 1] += (int32_t)((double)r * gain);
+            ++ch.pos;
+            produced = true;
+        }
+    };
+    add(m.bgm_ch, true);
+    add(m.voice_ch, false);
+    for (auto& ch : m.se_chs) add(ch, false);
+    for (auto it = m.se_chs.begin(); it != m.se_chs.end();) { if (!it->active) it = m.se_chs.erase(it); else ++it; }
+    if (!produced) return;
+    audio.sample_rate = Impl::kAudioRate;
+    audio.channels = 2;
+    audio.pcm.resize((size_t)frames * 2);
+    for (size_t i = 0; i < acc.size(); ++i) {
+        int32_t v = acc[i];
+        if (v > 32767) { v = 32767; ++m.clipped_samples; }
+        else if (v < -32768) { v = -32768; ++m.clipped_samples; }
+        audio.pcm[i] = (int16_t)v;
+        const int a = v < 0 ? -v : v;
+        if (a > m.mixed_peak) m.mixed_peak = a;
+    }
+    m.mixed_frames += frames;
+}
 void Sv20Vm::set_interactive(bool on) { impl_->interactive = on; }
 void Sv20Vm::set_config(const VgemuConfig* cfg) { impl_->vcfg_ = cfg; }
 bool Sv20Vm::config_encoding_used() const { return impl_->config_encoding_used_; }

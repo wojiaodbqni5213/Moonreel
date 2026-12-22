@@ -8,6 +8,7 @@
 #include <functional>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/io64.h"
 #include "../third_party/miniz.h"
 
 namespace vgemu {
@@ -599,9 +600,9 @@ bool CpzArchive::open(const std::string& path, std::string* err, const Cpz7Param
     close();
     fp_ = open_file_utf8(path, "rb");
     if (!fp_) { if (err) *err = "cannot open " + path; return false; }
-    fseek(fp_, 0, SEEK_END);
-    long file_len = ftell(fp_);
-    fseek(fp_, 0, SEEK_SET);
+    fseek64(fp_, 0, SEEK_END);
+    int64_t file_len = ftell64(fp_);
+    fseek64(fp_, 0, SEEK_SET);
     uint8_t hb[0x48] = {0};
     size_t got = fread(hb, 1, 0x48, fp_);
     if (file_len < 0x10 || got < 0x10) { if (err) *err = "short header"; close(); return false; }
@@ -617,7 +618,7 @@ bool CpzArchive::open(const std::string& path, std::string* err, const Cpz7Param
             close();
             return false;
         }
-        fseek(fp_, 16, SEEK_SET);
+        fseek64(fp_, 16, SEEK_SET);
         std::vector<uint8_t> idx(index_bytes);
         if (index_bytes && fread(idx.data(), 1, index_bytes, fp_) != index_bytes) {
             if (err) *err = "short CPZ1 index";
@@ -647,7 +648,7 @@ bool CpzArchive::open(const std::string& path, std::string* err, const Cpz7Param
             close();
             return false;
         }
-        fseek(fp_, 20, SEEK_SET);
+        fseek64(fp_, 20, SEEK_SET);
         std::vector<uint8_t> idx(index_bytes);
         if (index_bytes && fread(idx.data(), 1, index_bytes, fp_) != index_bytes) {
             if (err) *err = "short CPZ2 index";
@@ -682,7 +683,7 @@ bool CpzArchive::open(const std::string& path, std::string* err, const Cpz7Param
             close();
             return false;
         }
-        fseek(fp_, 20, SEEK_SET);
+        fseek64(fp_, 20, SEEK_SET);
         std::vector<uint8_t> idx(index_bytes);
         if (index_bytes && fread(idx.data(), 1, index_bytes, fp_) != index_bytes) {
             if (err) *err = "short CPZ3 index";
@@ -896,7 +897,7 @@ bool CpzArchive::open(const std::string& path, std::string* err, const Cpz7Param
         return true;
     }
     if (memcmp(hb, "CPZ6", 4) == 0) {
-        fseek(fp_, 0x40, SEEK_SET);  // 头部多读了 8 字节（兼容 CPZ7），CPZ5/6 索引从 64 开始
+        fseek64(fp_, 0x40, SEEK_SET);  // 头部多读了 8 字节（兼容 CPZ7），CPZ5/6 索引从 64 开始
         cpz6_ = true;
         hdr_.version = 6;
         uint32_t dir_count = rd32(hb + 4) ^ 0xfe3a53dau;
@@ -1002,7 +1003,7 @@ bool CpzArchive::open(const std::string& path, std::string* err, const Cpz7Param
     // ---- CPZ5（打包模式 5..9 自动探测；cmvs-rs cpz5.rs 移植）----
     legacy_ver_ = 5;
     hdr_.version = 5;
-    fseek(fp_, 0x40, SEEK_SET);
+    fseek64(fp_, 0x40, SEEK_SET);
     hdr_.dir_count = (-0x1C5AC27) ^ (uint32_t)(int32_t)rd32(hb + 4);
     hdr_.dir_entries_size = 0x37F298E7 ^ rd32(hb + 8);
     hdr_.file_entries_size = 0x7A6F3A2C ^ rd32(hb + 0x0C);
@@ -1118,7 +1119,7 @@ bool CpzArchive::open(const std::string& path, std::string* err, const Cpz7Param
 bool CpzArchive::extract(const CpzEntry& e, std::vector<uint8_t>& out) const {
     if (!fp_) return false;
     out.resize(e.size);
-    if (fseek(fp_, (long)e.offset, SEEK_SET) != 0) return false;
+    if (fseek64(fp_, (int64_t)e.offset, SEEK_SET) != 0) return false;
     if (e.size && fread(out.data(), 1, e.size, fp_) != e.size) return false;
     if (cpz6_ && cpz7_) {
         if (c6_enc_mode_ == 1) {
@@ -1197,10 +1198,11 @@ bool PkpArchive::open(const std::string& path, std::string* err) {
     uint32_t count = rd32(hdr + 8);
     if (count == 0 || count > 100000) { if (err) *err = "bad PKP count"; close(); return false; }
     std::vector<uint8_t> recs((size_t)count * 0xb0);
-    fseek(fp_, 0, SEEK_SET);
+    fseek64(fp_, 0, SEEK_SET);
     if (fread(recs.data(), 1, recs.size(), fp_) != recs.size()) { if (err) *err = "short PKP index"; close(); return false; }
-    fseek(fp_, 0, SEEK_END);
-    long file_len = ftell(fp_);
+    fseek64(fp_, 0, SEEK_END);
+    int64_t file_len = ftell64(fp_);
+    if (file_len < 0) { if (err) *err = "PKP size query failed"; close(); return false; }
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* r = recs.data() + (size_t)i * 0xb0;
         PkpEntry e;
@@ -1231,7 +1233,7 @@ const PkpEntry* PkpArchive::find(const std::string& name) const {
 bool PkpArchive::extract(const PkpEntry& e, std::vector<uint8_t>& out, bool ps2_unpack) const {
     if (!fp_ || e.csize == 0 || e.csize > (1u << 30)) return false;
     std::vector<uint8_t> comp(e.csize);
-    fseek(fp_, (long)e.offset, SEEK_SET);
+    if (fseek64(fp_, (int64_t)e.offset, SEEK_SET) != 0) return false;
     if (fread(comp.data(), 1, comp.size(), fp_) != comp.size()) return false;
     // raw deflate 解压
     mz_stream st;
@@ -1333,7 +1335,7 @@ bool LonginusDat::extract(const std::string& name, std::vector<uint8_t>& out) co
     uint32_t sz = it->second.first, off = it->second.second;
     if (sz == 0 || sz > (1u << 30)) return false;
     out.resize(sz);
-    if (fseek(fp_, (long)off, SEEK_SET) != 0) return false;
+    if (fseek64(fp_, (int64_t)off, SEEK_SET) != 0) return false;
     if (fread(out.data(), 1, sz, fp_) != sz) return false;
     return true;
 }

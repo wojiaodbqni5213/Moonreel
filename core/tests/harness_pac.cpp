@@ -211,6 +211,7 @@ int run_harness(int argc, char** argv) {
     bool vm_scene_full = false;
     std::string save_dir;
     bool save_test = false;
+    std::string audio_wav;
     std::vector<std::pair<std::string, std::string>> images;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -242,6 +243,7 @@ int run_harness(int argc, char** argv) {
         else if (arg == "--vm-scene-full") vm_scene_full = true;
         else if (arg == "--save-dir" && i + 1 < argc) save_dir = argv[++i];
         else if (arg == "--save-test") save_test = true;
+        else if (arg == "--audio-wav" && i + 1 < argc) audio_wav = argv[++i];
         else if (arg == "--out" && i + 1 < argc) out_dir = argv[++i];
         else if (arg == "--read" && i + 1 < argc) reads.push_back(argv[++i]);
         else if (arg == "--image" && i + 1 < argc) {
@@ -398,6 +400,22 @@ int run_harness(int argc, char** argv) {
         }
     }
     Frame frame; AudioChunk audio; int shown = 0;
+    // R9-03 audio capture: accumulate every AudioChunk the engine emits.
+    long long audio_chunks = 0, audio_samples = 0, audio_nonzero = 0, audio_clipped = 0;
+    int audio_peak = 0, audio_rate = 0, audio_channels = 0;
+    std::vector<int16_t> audio_capture;
+    auto capture_audio = [&]() {
+        if (audio.pcm.empty()) return;
+        ++audio_chunks; audio_rate = audio.sample_rate; audio_channels = audio.channels;
+        for (int16_t s : audio.pcm) {
+            ++audio_samples;
+            if (s) ++audio_nonzero;
+            const int v = s < 0 ? -s : s;
+            if (v > audio_peak) audio_peak = v;
+            if (s == 32767 || s == -32768) ++audio_clipped;
+        }
+        if (!audio_wav.empty() && audio_capture.size() < (size_t)audio.sample_rate * 2 * 30) audio_capture.insert(audio_capture.end(), audio.pcm.begin(), audio.pcm.end());
+    };
     auto write_shot = [&](int i) {
         if (i != shot_frame || shot_path.empty()) return;
         const std::string path = shot_path.find(':') == std::string::npos && !out_dir.empty() ? out_dir + "/" + shot_path : shot_path;
@@ -416,6 +434,7 @@ int run_harness(int argc, char** argv) {
                 engine.input(0, true); engine.input(0, false);
             }
             if (!engine.step(frame, audio)) break;
+            capture_audio();
             if (frame.width > 0 && frame.height > 0) ++shown;
             write_shot(i);
         }
@@ -423,14 +442,33 @@ int run_harness(int argc, char** argv) {
         for (int i = 0; i < frames; ++i) {
             if (auto_click && i % 45 == 44) { engine.input(0, true); engine.input(0, false); }
             if (!engine.step(frame, audio)) break;
+            capture_audio();
             if (i == shot_frame) { engine.input(0, true); engine.input(0, false); }
             if (!engine.step(frame, audio)) break;
+            capture_audio();
             if (frame.width > 0 && frame.height > 0) ++shown;
             write_shot(i);
         }
     }
     std::cout << "FRAMES=" << shown << " current=" << engine.current_resource() << " images_ok=" << engine.stats().image_decoded
               << " images_failed=" << engine.stats().image_failed << " scripts=" << engine.stats().scripts << " audio=" << engine.stats().audio << "\n";
+    std::cout << "AUDIO_PCM chunks=" << audio_chunks << " rate=" << audio_rate << " channels=" << audio_channels
+              << " samples=" << audio_samples << " nonzero=" << audio_nonzero << " peak=" << audio_peak
+              << " clipped=" << audio_clipped << "\n";
+    if (!audio_wav.empty() && audio_rate > 0 && audio_channels > 0 && !audio_capture.empty()) {
+        const uint32_t data_bytes = (uint32_t)(audio_capture.size() * 2), riff_size = 36 + data_bytes;
+        const uint16_t fmt = 1, ch = (uint16_t)audio_channels, align = (uint16_t)(ch * 2), bits = 16;
+        const uint32_t sr = (uint32_t)audio_rate, byte_rate = sr * align, fmt_size = 16;
+        std::vector<uint8_t> w;
+        auto put = [&](const void* p, size_t n) { const uint8_t* b = (const uint8_t*)p; w.insert(w.end(), b, b + n); };
+        put("RIFF", 4); put(&riff_size, 4); put("WAVEfmt ", 8); put(&fmt_size, 4); put(&fmt, 2); put(&ch, 2);
+        put(&sr, 4); put(&byte_rate, 4); put(&align, 2); put(&bits, 2); put("data", 4); put(&data_bytes, 4);
+        put(audio_capture.data(), audio_capture.size() * 2);
+        const std::filesystem::path parent = std::filesystem::u8path(audio_wav).parent_path();
+        if (!parent.empty()) ensure_dir_utf8(parent.u8string());
+        if (write_file_utf8(audio_wav, w.data(), w.size())) std::cout << "AUDIO_WAV path=" << audio_wav << " bytes=" << w.size() << " frames=" << audio_capture.size() / (size_t)ch << "\n";
+        else std::cout << "AUDIO_WAV_FAIL path=" << audio_wav << "\n";
+    }
     if (engine.sv20_loaded()) {
         Sv20Vm& vm = engine.sv20(); const Sv20Stats& vs = vm.stats();
         std::cout << "VM_RUNTIME runtime=" << (engine.vm_runtime() ? 1 : 0) << " pc=0x" << std::hex << vs.pc << std::dec
@@ -441,6 +479,10 @@ int run_harness(int argc, char** argv) {
                   << " bgm_plays=" << vs.bgm_plays << " se_plays=" << vs.se_plays << " voice_plays=" << vs.voice_plays
                   << " saves_written=" << vs.saves_written << " saves_read=" << vs.saves_read
                   << " scene=" << (engine.vm_scene_active() ? 1 : 0) << " halted=" << (vs.halted ? 1 : 0) << " reason=" << vs.halt_reason << "\n";
+        std::cout << "VM_AUDIO_PCM bgm_decoded=" << vs.bgm_decoded << " voice_decoded=" << vs.voice_decoded << " se_decoded=" << vs.se_decoded
+                  << " bgm_failed=" << vs.bgm_decode_failed << " voice_failed=" << vs.voice_decode_failed << " se_failed=" << vs.se_decode_failed
+                  << " bgm_frames=" << vs.bgm_pcm_frames << " voice_frames=" << vs.voice_pcm_frames
+                  << " mixed_frames=" << vs.audio_mixed_frames << " peak=" << vs.audio_peak << " clipped=" << vs.audio_clipped << "\n";
         if (!vm.cur_name.empty() || !vm.cur_text.empty()) std::cout << "VM_CURRENT name=" << vm.cur_name << " | text=" << vm.cur_text << "\n";
         const auto& rn = vm.resource_names;
         for (size_t i = 0; i < rn.size() && i < 80; ++i) std::cout << "VM_RESOURCE " << rn[i] << "\n";

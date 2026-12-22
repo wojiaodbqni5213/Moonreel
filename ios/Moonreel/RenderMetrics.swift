@@ -89,6 +89,10 @@ struct VGFrameDiffResult: Equatable {
     var totalRows: Int
     /// 精确模式且非基线重置时的最小变化矩形（左上原点）；nil 表示需要整帧上传。
     var damage: VGDamageRect?
+    /// R9（F-05）：精确模式下按「连续变化行带」拆分的 damage 矩形列表（最多 maxDamageBands 个）。
+    /// 仅非基线重置且带数不超过上限时非空；调用方优先按 bands 逐带局部 replace，减少文字框等局部更新的上传字节。
+    /// 为空时回退到 damage 单矩形；damage 也为 nil 时整帧上传。
+    var damageBands: [VGDamageRect] = []
     /// 变化比例：exactRows = changedRows / totalRows；sampled = 变化采样点 / 总采样点。
     var changeRatio: Double
     var elapsedMs: Double
@@ -99,7 +103,20 @@ struct VGFrameDiffResult: Equatable {
 /// 用法：每帧对 `session.framePixels` 调 `evaluate(pixels:width:height:bytesPerRow:)`；
 /// 未变化 → 跳过上传与呈现（配合心跳）；变化 → 按 damage 做局部 replace 或整帧上传。
 final class VGFrameDiffDetector {
-    var mode: VGFrameDiffMode
+    /// 单帧最多拆分的 damage 行带数量；超过则回退单矩形（避免大量小块 replace 的驱动开销）。
+    static let maxDamageBands = 8
+
+    private var storedMode: VGFrameDiffMode = .exactRows
+    /// 运行中切换检测模式时自动丢弃基线（下一次 evaluate 整帧重建，避免用过期影子行误判 damage）。
+    var mode: VGFrameDiffMode {
+        get { storedMode }
+        set {
+            if newValue != storedMode {
+                storedMode = newValue
+                reset()   // 丢弃基线：下一次 evaluate 整帧重建，避免用过期影子行误判 damage
+            }
+        }
+    }
 
     // exactRows 影子缓冲（打包行，UInt32 视图，要求源指针 4 字节对齐；core 帧缓冲由 C++ 分配，满足对齐）
     private var shadow: UnsafeMutablePointer<UInt32>?
@@ -119,7 +136,7 @@ final class VGFrameDiffDetector {
     private(set) var resetCount = 0
 
     init(mode: VGFrameDiffMode = .exactRows) {
-        self.mode = mode
+        self.storedMode = mode
     }
 
     deinit {
@@ -198,11 +215,28 @@ final class VGFrameDiffDetector {
         var lastRow = -1
         var minX = width
         var maxX = -1
+        // R9（F-05）：连续变化行带（band）收集；仅非基线重置时有效
+        var bands: [VGDamageRect] = []
+        var runStart = -1
+        var runEnd = -1
+        var runMinX = width
+        var runMaxX = -1
+        var bandsOverflow = false
         var y = 0
         while y < height {
             let dstRow = dst + y * rowWords
             let srcRow = src + y * srcWordStride
             if !baselineReset && memcmp(dstRow, srcRow, rowBytes) == 0 {
+                // 行未变：结束当前变化行带
+                if runStart >= 0 {
+                    if bands.count < VGFrameDiffDetector.maxDamageBands {
+                        bands.append(VGDamageRect(x: runMinX, y: runStart, width: runMaxX - runMinX + 1,
+                                                  height: runEnd - runStart + 1))
+                    } else {
+                        bandsOverflow = true
+                    }
+                    runStart = -1
+                }
                 y += 1
                 continue
             }
@@ -218,10 +252,28 @@ final class VGFrameDiffDetector {
                     while r > l && dstRow[r] == srcRow[r] { r -= 1 }
                     if l < minX { minX = l }
                     if r > maxX { maxX = r }
+                    if runStart < 0 {
+                        runStart = y
+                        runMinX = l
+                        runMaxX = r
+                    } else {
+                        if l < runMinX { runMinX = l }
+                        if r > runMaxX { runMaxX = r }
+                    }
+                    runEnd = y
                 }
             }
             _ = memcpy(dstRow, srcRow, rowBytes)
             y += 1
+        }
+        if runStart >= 0 {
+            if bands.count < VGFrameDiffDetector.maxDamageBands {
+                bands.append(VGDamageRect(x: runMinX, y: runStart, width: runMaxX - runMinX + 1,
+                                          height: runEnd - runStart + 1))
+            } else {
+                bandsOverflow = true
+            }
+            runStart = -1
         }
         let elapsed = (CACurrentMediaTime() - t0) * 1000.0
         if changedRows == 0 && !baselineReset {
@@ -229,17 +281,20 @@ final class VGFrameDiffDetector {
                                      damage: nil, changeRatio: 0, elapsedMs: elapsed, mode: .exactRows)
         }
         var damage: VGDamageRect?
+        var outBands: [VGDamageRect] = []
         if baselineReset {
             // 新基线：纹理可能是新分配的，必须整帧上传
             damage = nil
         } else if maxX >= minX && lastRow >= firstRow {
             damage = VGDamageRect(x: minX, y: firstRow, width: maxX - minX + 1, height: lastRow - firstRow + 1)
+            if !bandsOverflow && !bands.isEmpty { outBands = bands }
         } else {
             damage = nil
         }
         let ratio = height > 0 ? Double(changedRows) / Double(height) : 1.0
         return VGFrameDiffResult(unchanged: false, baselineReset: baselineReset, changedRows: changedRows,
-                                 totalRows: height, damage: damage, changeRatio: ratio, elapsedMs: elapsed, mode: .exactRows)
+                                 totalRows: height, damage: damage, damageBands: outBands, changeRatio: ratio,
+                                 elapsedMs: elapsed, mode: .exactRows)
     }
 
     // MARK: 稀疏采样（低内存启发式）

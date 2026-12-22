@@ -14,6 +14,7 @@
 
 #include "vgemu/audio.h"
 #include "vgemu/engine.h"
+#include "vgemu/game_config.h"
 #include "vgemu/pb3.h"
 #include "vgemu/soft_surface.h"
 
@@ -87,8 +88,8 @@ private:
     static void scan_dir(const std::string& root, const std::string& rel, int depth, Scan& out, bool probe_mode);
     static std::string to_lower_ascii(std::string s);
     static std::string base_name(const std::string& path);
-    static bool decode_text(const std::vector<uint8_t>& raw, std::string& out, std::string* enc = nullptr,
-                            bool* tie = nullptr);
+    bool decode_text(const std::vector<uint8_t>& raw, std::string& out, std::string* enc = nullptr,
+                     bool* tie = nullptr) const;
     static std::vector<std::string> wrap_lines(const std::string& text, int size, int max_width);
     void build_text_scenes(const std::string& rel);
     void advance_scene(int delta);
@@ -127,6 +128,8 @@ private:
     SoftSurface surface_;
     int font_size_ = 28;
     Bgm bgm_;
+    VgemuConfig game_cfg_;   // per-game 外置编码/字体（json > env > auto；只读，不写游戏目录）
+    int cfg_text_strict_fail_ = 0;  // 显式编码严格解码失败的文件数（不回退到其他编码）
 };
 
 }  // namespace vgemu

@@ -3,6 +3,7 @@
 #include "vgemu/kag_parser.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include "vgemu/jpeg.h"
 #include "vgemu/png.h"
 #include "vgemu/webp.h"
+#include "opus_multistream.h"  // libopus 1.3.1 解码子集（third_party/opus，BSD-3-Clause）
 
 namespace vgemu {
 
@@ -139,6 +141,129 @@ bool decode_wave_pcm(const std::vector<uint8_t>& raw, OggPcm& out) {
     return true;
 }
 
+// Ogg Opus（RFC 7845）：部分 KiriKiri 2 游戏（如《冥契のルペルカリア》）的 BGM/语音为 Opus 编码。
+// 自写 Ogg 页/包拆包器 + libopus 1.3.1（BSD-3-Clause，core/third_party/opus 仅解码子集，定点构建）。
+// 输出 48 kHz 交错 int16 PCM；按 granule position - pre_skip 截断，支持头部 output_gain。
+bool decode_ogg_opus(const uint8_t* data, size_t size, OggPcm& out) {
+    out = OggPcm{};
+    if (!data || size < 27) return false;
+    struct Packet {
+        std::vector<uint8_t> data;
+        uint64_t granule = ~0ull;
+    };
+    std::vector<Packet> packets;
+    std::vector<uint8_t> current;
+    uint32_t serial = 0;
+    bool have_serial = false;
+    size_t pos = 0;
+    while (pos + 27 <= size) {
+        if (std::memcmp(data + pos, "OggS", 4) != 0) {
+            // 重新同步到下一个 OggS 页
+            size_t q = pos + 1;
+            while (q + 4 <= size && std::memcmp(data + q, "OggS", 4) != 0) ++q;
+            if (q + 27 > size) break;
+            pos = q;
+        }
+        const uint8_t* h = data + pos;
+        if (h[4] != 0) return false;  // 仅支持 Ogg 版本 0
+        const uint8_t htype = h[5];
+        uint64_t granule = 0;
+        for (int i = 0; i < 8; ++i) granule |= uint64_t(h[6 + i]) << (8 * i);
+        const uint32_t ser = uint32_t(h[14]) | (uint32_t(h[15]) << 8) | (uint32_t(h[16]) << 16) | (uint32_t(h[17]) << 24);
+        const uint8_t nseg = h[26];
+        const size_t seg_table = pos + 27;
+        if (seg_table + nseg > size) break;
+        size_t body = seg_table + nseg, body_len = 0;
+        for (uint8_t i = 0; i < nseg; ++i) body_len += h[27 + i];
+        if (body + body_len > size) break;  // 截断页：忽略尾部
+        if (!have_serial) { serial = ser; have_serial = true; }
+        if (ser == serial) {
+            if (!(htype & 0x01)) current.clear();
+            size_t p = body;
+            for (uint8_t i = 0; i < nseg; ++i) {
+                const size_t l = h[27 + i];
+                current.insert(current.end(), data + p, data + p + l);
+                p += l;
+                if (l < 255) {
+                    Packet pk;
+                    pk.data.swap(current);
+                    current.clear();
+                    if (i + 1 == nseg) pk.granule = granule;  // 页 granule 属于本页最后一个完成的包
+                    packets.push_back(std::move(pk));
+                }
+            }
+        }
+        pos = body + body_len;
+    }
+    if (packets.size() < 2 || packets[0].data.size() < 19 ||
+        std::memcmp(packets[0].data.data(), "OpusHead", 8) != 0)
+        return false;
+    const uint8_t* head = packets[0].data.data();
+    const int channels = head[9];
+    const int pre_skip = int(head[10]) | (int(head[11]) << 8);
+    const int16_t gain_q8 = int16_t(uint16_t(head[16]) | (uint16_t(head[17]) << 8));
+    const int family = head[18];
+    if (channels < 1 || channels > 2) return false;
+    int streams = 1, coupled = channels - 1;
+    unsigned char mapping[8] = {0, 1, 0, 0, 0, 0, 0, 0};
+    if (family != 0) {
+        if (packets[0].data.size() < size_t(21 + channels)) return false;
+        streams = head[19];
+        coupled = head[20];
+        if (streams < 1 || coupled < 0 || coupled > streams) return false;
+        for (int i = 0; i < channels; ++i) mapping[i] = head[21 + i];
+    }
+    int err = 0;
+    OpusMSDecoder* dec = opus_multistream_decoder_create(48000, channels, streams, coupled, mapping, &err);
+    if (!dec || err != OPUS_OK) {
+        if (dec) opus_multistream_decoder_destroy(dec);
+        return false;
+    }
+    if (gain_q8 != 0) opus_multistream_decoder_ctl(dec, OPUS_SET_GAIN(int(gain_q8)));
+    std::vector<opus_int16> frame_buf(size_t(5760) * (size_t)channels);
+    std::vector<int16_t> pcm;
+    uint64_t last_granule = ~0ull;
+    bool any_ok = false;
+    for (size_t i = 1; i < packets.size(); ++i) {
+        const auto& pk = packets[i];
+        if (pk.data.size() >= 8 && std::memcmp(pk.data.data(), "OpusTags", 8) == 0) continue;
+        if (pk.data.empty() || pk.data.size() > 8 * 1024 * 1275) continue;
+        const int got = opus_multistream_decode(dec, pk.data.data(), (opus_int32)pk.data.size(), frame_buf.data(), 5760, 0);
+        if (got < 0) continue;
+        if (pk.granule != ~0ull) last_granule = pk.granule;
+        if (got > 0) {
+            pcm.insert(pcm.end(), frame_buf.begin(), frame_buf.begin() + size_t(got) * (size_t)channels);
+            any_ok = true;
+        }
+    }
+    opus_multistream_decoder_destroy(dec);
+    if (!any_ok) return false;
+    const size_t decoded = pcm.size() / (size_t)channels;
+    const size_t start = std::min<size_t>((size_t)pre_skip, decoded);
+    size_t play = decoded - start;
+    if (last_granule != ~0ull) {
+        const int64_t want = int64_t(last_granule) - pre_skip;
+        if (want >= 0 && uint64_t(want) < play) play = size_t(want);
+    }
+    if (play == 0) return false;
+    if (start) std::memmove(pcm.data(), pcm.data() + start * (size_t)channels, play * (size_t)channels * sizeof(int16_t));
+    pcm.resize(play * (size_t)channels);
+    out.sample_rate = 48000;
+    out.channels = channels;
+    out.pcm = std::move(pcm);
+    return true;
+}
+
+// 首个 Ogg 页的包负载是否以 "OpusHead" 开头（区分 Ogg Opus 与 Ogg Vorbis）
+bool ogg_first_packet_is_opus(const std::vector<uint8_t>& d) {
+    if (d.size() < 28 || std::memcmp(d.data(), "OggS", 4) != 0) return false;
+    const size_t nseg = d[26];
+    if (nseg == 0) return false;
+    const size_t body = 27 + nseg;
+    if (body + 8 > d.size()) return false;
+    return std::memcmp(d.data() + body, "OpusHead", 8) == 0;
+}
+
 }  // namespace
 
 void KrkrHost::wave_status(const std::shared_ptr<Object>& owner, const char* status) {
@@ -165,6 +290,7 @@ void KrkrHost::wave_status(const std::shared_ptr<Object>& owner, const char* sta
 }
 
 void KrkrHost::mix_audio(unsigned elapsed_ms, AudioChunk& audio) {
+    const auto perf_t0 = std::chrono::steady_clock::now();
     const unsigned scaled = elapsed_ms * krkr_audio_rate + audio_remainder_;
     const unsigned frames = scaled / 1000;
     audio_remainder_ = scaled % 1000;
@@ -261,6 +387,55 @@ void KrkrHost::mix_audio(unsigned elapsed_ms, AudioChunk& audio) {
         std::transform(mix.begin(), mix.end(), audio.pcm.begin(), [](int64_t sample) {
             return static_cast<int16_t>(std::clamp<int64_t>(sample, -32768, 32767));
         });
+    }
+    perf_mix_ns_ += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - perf_t0)
+                        .count();
+}
+
+// ============================================================ 图层转场（异步 beginTransition）
+
+void KrkrHost::complete_transition(PendingTransition pt) {
+    auto self = pt.self_layer.lock();
+    auto src = pt.src_layer.lock();
+    const bool have_layers = self && src && self != src && self->tjs;
+    if (have_layers) exchange_layers(self, src, pt.with_children);
+    if (pt.self_obj.isObj() && self && self->tjs) {
+        Value m = vm_.get_property(pt.self_obj, "onTransitionCompleted");
+        if (m.isObj() && (m.o->func || m.o->native)) {
+            try {
+                vm_.call_method(pt.self_obj, "onTransitionCompleted", {pt.self_obj, pt.src_obj});
+            } catch (tjs2::ThrowSignal& ts) {
+                std::string msg = ts.v.asString();
+                if (ts.v.isObj()) {
+                    Value mm = vm_.get_property(ts.v, "message");
+                    if (!mm.isVoid()) msg = mm.asString();
+                }
+                log_line("onTransitionCompleted exception: " + msg);
+            } catch (const std::exception& ex) {
+                log_line(std::string("onTransitionCompleted exception: ") + ex.what());
+            }
+        }
+    }
+}
+
+void KrkrHost::process_transitions() {
+    if (pending_transitions_.empty()) return;
+    std::vector<PendingTransition> due, keep;
+    due.reserve(pending_transitions_.size());
+    for (auto& p : pending_transitions_) {
+        if (p.end_ms <= now_ms_) due.push_back(std::move(p));
+        else keep.push_back(std::move(p));
+    }
+    pending_transitions_ = std::move(keep);
+    for (auto& p : due) {
+        try {
+            complete_transition(std::move(p));
+        } catch (const std::exception& ex) {
+            log_line(std::string("transition completion exception: ") + ex.what());
+        } catch (...) {
+            log_line("transition completion exception");
+        }
     }
 }
 

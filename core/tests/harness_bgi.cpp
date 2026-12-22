@@ -242,6 +242,9 @@ int main(int argc, char** argv) {
                     r.halted_clean ? 1 : 0, r.yielded ? 1 : 0, r.loops_detected, r.threads_started,
                     r.code_calls, r.code_rets, r.yields_seen, r.modules_loaded, r.modules_called, r.sentences_registered,
                     r.namespaces_registered, r.messages_seen, r.native_utf8_mode, r.error.c_str());
+        std::printf("BP_SCHED script=%s passes=%d resumes=%d switches=%d preemptions=%d threads_active=%d threads_done=%d tick=%d msg_enq=%d msg_deq=%d\n",
+                    item.first.c_str(), r.sim_passes, r.sim_resumes, r.sim_switches, r.sim_preemptions, r.threads_active,
+                    r.threads_done, r.sim_tick, r.msg_enqueued, r.msg_dequeued);
         if (!r.selector_hits.empty()) std::printf("BP_SELECTOR_HITS script=%s hits=%s\n", item.first.c_str(), r.selector_hits.c_str());
         if (!r.trace.empty()) std::printf("BP_TRACE_BEGIN\n%sBP_TRACE_END\n", r.trace.c_str());
         if (!r.tail.empty()) std::printf("BP_TAIL script=%s tail=%s\n", item.first.c_str(), r.tail.c_str());

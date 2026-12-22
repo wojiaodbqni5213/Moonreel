@@ -32,6 +32,17 @@ final class GameController: NSObject, ObservableObject {
     private var lastPlayProgressCheckpoint: Double = 0
     var settingsOpen = false   // 游戏内设置 sheet 打开时暂停外置文字速度辅助
 
+    // R9（F-05/VideoOutput）：渲染指标采集、空闲节流、性能浮层数据源与过场视频输出（全部主线程）
+    private let metrics = VGRenderMetrics.shared
+    let perfOverlay = VGPerfOverlayModel()
+    /// 过场视频覆盖层（attach 到 GameMTKView.layer 最上层；由 playVideo/pushVideoFrame 驱动）
+    let videos = VGVideoOutput()
+    /// CoreBridge 过场 URL 提供者（可选扩展：每 tick 轮询一次，返回非 nil 即在无视频播放时自动播放）；
+    /// 默认 nil；主路径使用 VGGameSession.pendingVideoURL 队列（ios-bridge9-dev R9 已提供）。
+    var videoURLProvider: (() -> URL?)?
+    /// 正在播放的过场请求所属会话（播放结束/失败时回调 videoPlaybackDidFinish）
+    private weak var activeVideoSession: VGGameSession?
+
     @Published var failed = false
     @Published var errorText = ""
 
@@ -93,6 +104,67 @@ final class GameController: NSObject, ObservableObject {
         renderer?.bind(view: view)
         renderer?.session = session
         gameView?.applyRenderScale(currentDisplayScale())
+        // VideoOutput：挂载到 MTKView.layer 最上层（AVSampleBufferDisplayLayer / AVPlayerLayer 覆盖层）
+        if let gv = view as? GameMTKView, gv.bounds.width > 0, gv.bounds.height > 0 {
+            _ = videos.attach(to: gv.layer, bounds: gv.bounds)
+        }
+    }
+
+    // MARK: - 过场视频输出（R9 VideoOutput 接线；CoreBridge 可在 tick 通过 videoURLProvider 喂 URL）
+
+    /// 播放过场视频：按 VGVideoSupport 探测结果自动选路（原生 AVPlayer / core 软解帧注入 / 需转码）。
+    @discardableResult
+    func playVideo(url: URL, loop: Bool = false, muted: Bool = false) -> VGVideoRoute {
+        if !videos.isAttached, let gv = gameView, gv.bounds.width > 0, gv.bounds.height > 0 {
+            _ = videos.attach(to: gv.layer, bounds: gv.bounds)
+        }
+        metrics.throttle.noteVisualActivity()
+        let route = videos.play(url: url, loop: loop, muted: muted)
+        VGLog.write("video.play route=" + route.rawValue + " name=" + url.lastPathComponent)
+        return route
+    }
+
+    /// 帧注入：core 软解（Mp4VideoFile / OgvVideoFile / OMV Theora）得到 BGRA/RGBA 帧后逐帧推入
+    @discardableResult
+    func pushVideoFrame(_ pixels: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int,
+                        pixelFormat: VGVideoPixelFormat = .bgra8) -> Bool {
+        videos.pushFrame(pixels, width: width, height: height, bytesPerRow: bytesPerRow, pixelFormat: pixelFormat)
+    }
+
+    func stopVideo() {
+        videos.stop()
+    }
+
+    /// 每 tick 轮询过场视频请求：无视频在播时取队首（pendingVideoURL 读后出队）并按探测路线播放
+    private func pollSessionVideo(_ s: VGGameSession) {
+        guard videos.mode == .idle else { return }
+        if let provider = videoURLProvider, let url = provider() {
+            _ = playVideo(url: url)
+            return
+        }
+        guard let path = s.pendingVideoURL, !path.isEmpty else { return }
+        activeVideoSession = s
+        let route = playVideo(url: URL(fileURLWithPath: path), loop: s.pendingVideoLoop, muted: s.pendingVideoMuted)
+        VGLog.write("video.request path=\(path) route=\(route.rawValue) loop=\(s.pendingVideoLoop ? 1 : 0) muted=\(s.pendingVideoMuted ? 1 : 0)")
+        // route == .transcodeRequired 时 playVideo 内已同步回调 onError → finishActiveVideo 通知桥接
+    }
+
+    /// 过场播放结束/失败：通知桥接会话（videoPlaybackDidFinish），允许引擎继续
+    private func finishActiveVideo() {
+        guard let s = activeVideoSession else { return }
+        activeVideoSession = nil
+        s.videoPlaybackDidFinish()
+        VGLog.write("video.finish root=\(root) finished=\(s.videoFinishedCount)")
+    }
+
+    /// @internal GameMTKView.layoutSubviews / didMoveToWindow 回传：同步覆盖层尺寸（全屏视图 bounds）
+    func videoViewDidLayout(_ bounds: CGRect) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if videos.isAttached {
+            videos.layout(bounds)
+        } else if let gv = gameView {
+            _ = videos.attach(to: gv.layer, bounds: bounds)
+        }
     }
 
     func start() {
@@ -102,6 +174,9 @@ final class GameController: NSObject, ObservableObject {
         // R6-10：启动前应用每游戏外置辅助——env 通道（R6-01 约定）与 iOS 字形回退字体；游戏内/配置显式优先
         _ = VGPerGameAssist.prepareEnvironment(for: root)
         assistEnvPrepared = true
+        // R9（F-06 / F-08）：独立存档目录（VGEMU_SAVEDIR，未启用时 unset）与手柄映射回调，均在创建会话前准备好
+        VGSaveSetManager.prepareEnvironment(for: root)
+        attachGamepad()
         guard let s = VGGameSession(root: root, useCnPatch: useCn) else {
             VGLog.write("controller.start: session init failed")
             VGLog.write("game.error phase=session root=\(root) reason=无法创建游戏引擎（未识别的游戏目录）")
@@ -143,8 +218,21 @@ final class GameController: NSObject, ObservableObject {
         // 外置画质辅助：CADisplayLink 刷新率上限（核心仍按固定 16ms 步进，仅限制画面刷新）
         let quality = VGSettings.renderQuality
         let fps = quality.maxFramesPerSecond
+        // R9（F-05）：每局开始重置渲染指标/节流状态机/帧差基线/性能浮层，并读取外置节流与浮层开关
+        metrics.reset(now: CACurrentMediaTime(), baseFPS: fps)
+        perfOverlay.reloadVisibility()
+        // 过场视频结束/失败回调：通知桥接会话出队并允许引擎继续
+        videos.onEnded = { [weak self] in self?.finishActiveVideo() }
+        videos.onError = { [weak self] reason in
+            VGLog.write("video.error " + reason)
+            // 失败后复位覆盖层（mode → idle），避免后续过场请求被卡住
+            self?.videos.stop()
+            self?.finishActiveVideo()
+        }
+        activeVideoSession = nil
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: max(Float(15), fps / 2), maximum: fps, preferred: fps)
+        let initialRate = metrics.recommendedPresentRate()
+        link.preferredFrameRateRange = initialRate.caRange
         link.add(to: .main, forMode: .common)
         displayLink = link
         lastTime = CACurrentMediaTime()
@@ -156,6 +244,12 @@ final class GameController: NSObject, ObservableObject {
         gameView?.resumeKeyboardFocus()
         applySettings()
         VGLog.write("controller.start: displaylink added quality=\(quality.title) fps=\(fps) gain=\(VGSettings.outputGain)")
+        VGLog.write("controller.start: metrics " + filterSettingsSummaryForLog())
+    }
+
+    /// 当前外置滤镜一行摘要（日志用；与 MetalRenderer 读取同一组 UserDefaults 键）
+    private func filterSettingsSummaryForLog() -> String {
+        VGFilterSettings.load().summary(superResolution: VGSettings.superResolution)
     }
 
     func stop() {
@@ -173,6 +267,9 @@ final class GameController: NSObject, ObservableObject {
         displayLink?.invalidate()
         displayLink = nil
         suspended = false
+        metrics.maybeWritePeriodicLog(force: true)
+        activeVideoSession = nil
+        videos.detach()
         audio.stop()
         session = nil
         checkpointPlayDuration()
@@ -194,6 +291,7 @@ final class GameController: NSObject, ObservableObject {
         if holdLeft { setHoldLeft(false) }
         if rightHeld { endRightHold() }
         audio.pause()
+        videos.pause()
         checkpointPlayDuration()
         VGLog.write("game.lifecycle event=resign-active root=\(root) ticks=\(tickCount) paused=1")
     }
@@ -210,6 +308,7 @@ final class GameController: NSObject, ObservableObject {
             VGLog.write("game.lifecycle event=background root=\(root) ticks=\(tickCount) paused=1")
         }
         audio.pause()
+        videos.pause()
         checkpointPlayDuration()
     }
 
@@ -224,13 +323,31 @@ final class GameController: NSObject, ObservableObject {
         lastInteraction = lastTime
         link.isPaused = false
         audio.resume()
+        videos.resume()
         gameView?.resumeKeyboardFocus()
         VGLog.write("game.lifecycle event=resume root=\(root) ticks=\(tickCount) resumes=\(resumeCount) catchup=0")
+    }
+
+    /// R9（F-05）：按 VGIdleThrottler 建议把节流档位写入 CADisplayLink（画面/触摸/音频静默后降刷新率；任何活动立即恢复）
+    private func applyThrottle(_ link: CADisplayLink, now: Double) {
+        let rate = metrics.recommendedPresentRate(now: now)
+        if rate.differs(from: link.preferredFrameRateRange) {
+            link.preferredFrameRateRange = rate.caRange
+            VGLog.write("perf.throttle activeFPS=" + String(Int(rate.preferred.rounded())) + " idle=" + (rate.isIdle ? "1" : "0"))
+        }
+        metrics.maybeWritePeriodicLog(now: now)
     }
 
     @objc private func tick(_ link: CADisplayLink) {
         guard let s = session, !suspended else { return }
         let now = CACurrentMediaTime()
+        // R9（F-05）：显示节拍统计 + 节流写入 + 浮层刷新（均主线程、O(1)）
+        let activeFPS = link.preferredFrameRateRange.preferred ?? Float(VGSettings.renderQuality.maxFramesPerSecond)
+        metrics.recordDisplayTick(now: now, activeFPS: activeFPS)
+        applyThrottle(link, now: now)
+        perfOverlay.refresh(now: now)
+        // 过场视频请求：轮询 CoreBridge 队列（VGGameSession.pendingVideoURL，读后出队）
+        pollSessionVideo(s)
         var dt = now - lastTime
         lastTime = now
         if dt > 0.25 { dt = 0.25 }
@@ -253,6 +370,7 @@ final class GameController: NSObject, ObservableObject {
             ran += 1
             var rate: Int32 = 44100
             var ch: Int32 = 2
+            metrics.beginStep(now: CACurrentMediaTime())
             if !s.stepFrame(&rate, channels: &ch) {
                 let raw = s.lastError
                 let mapped = ChineseError.map(raw)
@@ -267,7 +385,11 @@ final class GameController: NSObject, ObservableObject {
             if let pcm = s.audioPcm, s.audioSamples > 0 {
                 audio.push(pcm: pcm.assumingMemoryBound(to: Int16.self), count: Int(s.audioSamples),
                            sampleRate: Int(rate), channels: Int(ch))
+                if VGRenderMetrics.pcmIsAudible(pcm.assumingMemoryBound(to: Int16.self), count: Int(s.audioSamples)) {
+                    metrics.noteAudioActive()
+                }
             }
+            metrics.endStep(now: CACurrentMediaTime(), serial: s.frameSerial, width: Int(s.frameWidth), height: Int(s.frameHeight))
             tickCount += 1
             // 帧尺寸更新（用于触屏 letterbox 坐标映射与虚拟鼠标范围）
             let fw = Int(s.frameWidth)
@@ -312,6 +434,9 @@ final class GameController: NSObject, ObservableObject {
         gameView?.applyRenderScale(currentDisplayScale())
         gameView?.applyDisplayMode(VGSettings.displayScaleMode, scale: VGSettings.displayScale)
         renderer?.setDisplayMode(VGSettings.displayScaleMode, scale: VGSettings.displayScale)
+        metrics.baseFPS = quality.maxFramesPerSecond
+        metrics.reloadSettings()
+        perfOverlay.reloadVisibility()
         if let link = displayLink {
             let fps = quality.maxFramesPerSecond
             link.preferredFrameRateRange = CAFrameRateRange(minimum: max(Float(15), fps / 2), maximum: fps, preferred: fps)
@@ -324,6 +449,9 @@ final class GameController: NSObject, ObservableObject {
     }
 
     private func clearAssistEnvironmentIfNeeded() {
+        // R9（F-06 / F-08）：同时清理独立存档目录 env 并卸载手柄回调（可重复调用）
+        VGSaveSetManager.clearEnvironment()
+        detachGamepad()
         guard assistEnvPrepared else { return }
         assistEnvPrepared = false
         VGPerGameAssist.clearEnvironment(for: root)
@@ -360,6 +488,7 @@ final class GameController: NSObject, ObservableObject {
     func noteUserInteraction() {
         lastInteraction = CACurrentMediaTime()
         assistAccum = 0
+        metrics.noteInteraction()
     }
 
     /// 由 GameScreen 在设置面板关闭后调用：让游戏视图重新成为第一响应者以接收外接键盘
@@ -384,18 +513,21 @@ final class GameController: NSObject, ObservableObject {
     func setPointer(_ x: Int32, _ y: Int32) {
         lastInteraction = CACurrentMediaTime()
         assistAccum = 0
+        metrics.noteInteraction()
         session?.setPointerX(x, y: y)
     }
 
     func press(_ action: Int32, down: Bool) {
         lastInteraction = CACurrentMediaTime()
         assistAccum = 0
+        metrics.noteInteraction()
         session?.pressAction(action, down: down)
     }
 
     func pressKey(_ key: Int32) {
         lastInteraction = CACurrentMediaTime()
         assistAccum = 0
+        metrics.noteInteraction()
         session?.pressFunctionKey(key)
     }
 
@@ -442,6 +574,119 @@ final class GameController: NSObject, ObservableObject {
         let generator = UIImpactFeedbackGenerator(style: .light)
         generator.prepare()
         generator.impactOccurred()
+    }
+
+    // MARK: - R9（F-08 / F-15）：手柄映射、快捷存读档与截图
+
+    /// 游戏会话开始时挂载手柄回调（VGGamepadHub 主线程调用 closure；与设置页共用同一中枢）
+    private func attachGamepad() {
+        let hub = VGGamepadHub.shared
+        hub.onAction = { [weak self] action in
+            self?.handleGamepad(action)
+        }
+        hub.onPointer = { [weak self] dx, dy in
+            self?.gamepadMovePointer(dx: dx, dy: dy)
+        }
+        hub.onHoldLeft = { [weak self] down in
+            guard let self else { return }
+            self.noteUserInteraction()
+            self.setHoldLeft(down)
+        }
+        hub.activate()
+        VGLog.write("input.gamepad.session root=\(root) connected=" + String(hub.connectedNames.count) + " enabled=" + (VGPadSettings.enabled ? "1" : "0"))
+    }
+
+    private func detachGamepad() {
+        VGGamepadHub.shared.deactivate()
+    }
+
+    /// 手柄动作 → 与触屏 / 虚拟鼠标 / 外接键盘等价的输入（不修改游戏内设置）
+    private func handleGamepad(_ action: VGPadAction) {
+        guard session != nil, !suspended else { return }
+        noteUserInteraction()
+        switch action {
+        case .confirm:
+            leftClick()
+        case .cancel:
+            rightClick()
+        case .wheelUp:
+            wheel(true)
+        case .wheelDown:
+            wheel(false)
+        case .toggleMouse:
+            toggleMouse()
+        case .holdLeft:
+            break   // 由 onHoldLeft 直接驱动按下 / 松开
+        case .screenshot:
+            saveScreenshot(nil)
+        case .quickSave:
+            quickSave()
+        case .quickLoad:
+            quickLoad()
+        case .none:
+            break
+        }
+    }
+
+    /// 左摇杆 → 相对移动虚拟鼠标指针（首次使用时自动打开虚拟鼠标面板并显示光标）
+    private func gamepadMovePointer(dx: Double, dy: Double) {
+        guard session != nil, !suspended else { return }
+        noteUserInteraction()
+        if !mouseEnabled {
+            mouseEnabled = true
+            VGLog.write("input.gamepad mouse=on root=\(root)")
+        }
+        let step = Double(max(8, frameWidth / 40)) * VGPadSettings.stickSpeed
+        moveVirtualPointer(dx: dx * step, dy: dy * step)
+    }
+
+    /// 快捷存档：向核心发送设置里选定的功能键（等效外接键盘 F5；仅对绑定该功能键的引擎 / 游戏生效）
+    func quickSave() {
+        let key = Int32(VGPadSettings.quickSaveKey)
+        let fw = frameWidth
+        let fh = frameHeight
+        VGLog.write("input.quick action=save key=\(key) root=\(root) frame=\(fw)x\(fh)")
+        session?.pressFunctionKey(key)
+        noteUserInteraction()
+    }
+
+    /// 快捷读档：向核心发送设置里选定的功能键（等效外接键盘 F9；仅对绑定该功能键的引擎 / 游戏生效）
+    func quickLoad() {
+        let key = Int32(VGPadSettings.quickLoadKey)
+        let fw = frameWidth
+        let fh = frameHeight
+        VGLog.write("input.quick action=load key=\(key) root=\(root) frame=\(fw)x\(fh)")
+        session?.pressFunctionKey(key)
+        noteUserInteraction()
+    }
+
+    /// 取当前核心软件帧（RGBA8，原始分辨率）的拷贝；未启动或尚无帧时返回 nil。仅主线程调用。
+    func currentFrameSnapshot() -> (data: Data, width: Int, height: Int)? {
+        guard let s = session, let pixels = s.framePixels else { return nil }
+        let w = Int(s.frameWidth)
+        let h = Int(s.frameHeight)
+        guard w > 0, h > 0 else { return nil }
+        return (Data(bytes: pixels, count: w * h * 4), w, h)
+    }
+
+    /// 保存当前画面到 Documents/Screenshots/（PNG 编码与写盘在后台队列，完成后回主线程回调）
+    func saveScreenshot(_ completion: ((VGScreenshotRecord?) -> Void)?) {
+        guard let shot = currentFrameSnapshot() else {
+            VGLog.write("shot.save.fail reason=no-frame root=\(root)")
+            completion?(nil)
+            return
+        }
+        let rootPath = root
+        let title = VGToolbox.games().first(where: { $0.root == root })?.displayTitle ?? URL(fileURLWithPath: root).lastPathComponent
+        DispatchQueue.global(qos: .userInitiated).async {
+            let record = VGScreenshotStore.save(rgba: shot.data, width: shot.width, height: shot.height, gameRoot: rootPath, gameTitle: title)
+            DispatchQueue.main.async {
+                if let record {
+                    VGLog.write("shot.save.done root=\(rootPath) file=\(record.name) bytes=\(record.byteCount)")
+                }
+                completion?(record)
+            }
+        }
     }
 
     // ---- 虚拟鼠标（坐标范围按当前 frame 尺寸）----
@@ -621,12 +866,15 @@ final class GameMTKView: MTKView {
         super.layoutSubviews()
         updateDrawableSize()
         reportSafeAreaIfNeeded()
+        // R9 VideoOutput：覆盖层（视频）与全屏视图 bounds 同步
+        controller?.videoViewDidLayout(bounds)
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         updateDrawableSize()
         reportSafeAreaIfNeeded()
+        controller?.videoViewDidLayout(bounds)
         // 视图进入窗口后异步取回第一响应者（窗口尚未就绪时同步调用会失败）
         if window != nil {
             DispatchQueue.main.async { [weak self] in
@@ -1134,6 +1382,9 @@ struct GameScreen: View {
     @StateObject private var controller: GameController
     @Environment(\.dismiss) private var dismiss
     @State private var showSettings = false
+    // R9（F-15）：截图完成提示（短暂显示后自动消失）
+    @State private var shotNotice: String?
+    @State private var shotNoticeToken = 0
 
     init(game: LibraryItem, useCn: Bool = true) {
         self.game = game
@@ -1174,6 +1425,11 @@ struct GameScreen: View {
                             .position(virtualCursorPosition(in: geo.size))
                             .animation(.linear(duration: 0.04), value: controller.virtualCursorNorm)
                     }
+                    // R9（F-05）：性能调试浮层（外置键 vgemu.setting.perfOverlay 开启时显示；不拦截触摸）
+                    VGPerfOverlayView(model: controller.perfOverlay)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(.leading, insets.leading + 58)
+                        .padding(.top, insets.top + 8)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
             }
@@ -1190,6 +1446,22 @@ struct GameScreen: View {
             // 右上角：设置 + 虚拟鼠标开关（各 ≥44×44pt，按真实安全区内缩）
             if !controller.failed {
                 HStack(spacing: 4) {
+                    // R9（F-15）：保存当前画面到 Documents/Screenshots/（与手柄「截图」键、设置 → 截图管理同一存储）
+                    OverlayIconButton(systemName: "camera.viewfinder", size: 22,
+                                      tint: .white.opacity(0.72), label: "保存当前画面到截图画廊") {
+                        controller.saveScreenshot { record in
+                            shotNoticeToken += 1
+                            let token = shotNoticeToken
+                            if let record {
+                                shotNotice = "已保存截图：" + record.name
+                            } else {
+                                shotNotice = "截图失败：当前没有可用画面"
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                if shotNoticeToken == token { shotNotice = nil }
+                            }
+                        }
+                    }
                     OverlayIconButton(systemName: "gearshape.fill", size: 22,
                                       tint: .white.opacity(0.72), label: "设置") {
                         showSettings = true
@@ -1223,6 +1495,19 @@ struct GameScreen: View {
                     .padding(.bottom, max(insets.bottom, 8) + 6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            // R9（F-15）：截图完成提示（顶部居中，短暂显示，不拦截触摸）
+            if let shotNotice {
+                Text(shotNotice)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.66), in: Capsule())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, insets.top + 54)
+                    .allowsHitTesting(false)
+                    .accessibilityLabel(shotNotice)
             }
         }
         .ignoresSafeArea()

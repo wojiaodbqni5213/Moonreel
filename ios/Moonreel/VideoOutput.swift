@@ -75,6 +75,26 @@ enum VGVideoSettings {
     }
 }
 
+// MARK: - F-14：E-mote / Live2D 运行时评估（仅评估与占位，不提供解码）
+
+/// R9（F-14）结论：core 无 E-mote（.moe / M2 动画序列）与 Live2D Cubism（.moc3 / .model3.json）运行时；
+/// Live2D Cubism SDK 为专有许可（需向 Live2D 单独申请授权），不随 App 分发，也不链接；
+/// E-mote 运行时为商用 SDK。两者均不内置，立绘/短动画统一走 core 的 OMV/Theora 或静态差分呈现。
+/// 本类型只提供能力位与中文说明（诊断/设置页可读），真实支持待后续（PARTIAL）。
+enum VGAnimeRuntimeSupport {
+    /// E-mote 运行时：未内置
+    static let emoteSupported = false
+    /// Live2D Cubism 运行时：未内置（专有 SDK 不链接）
+    static let live2DSupported = false
+    /// 兼容占位：识别到 E-mote / Live2D 资产时不崩溃，按静态立绘 / 跳过动画处理
+    static let placeholderOnly = true
+
+    static var summaryText: String {
+        return "E-mote/Live2D（F-14 评估）：E-mote=" + (emoteSupported ? "支持" : "未内置") + " Live2D=" + (live2DSupported ? "支持" : "未内置")
+            + "；仅评估占位（遇到对应资产按静态立绘/跳过动画处理，不崩溃）；Live2D Cubism SDK 为专有许可不链接。状态：PARTIAL（仅评估）"
+    }
+}
+
 // MARK: - 视频能力探测（静态，无副作用）
 
 enum VGVideoSupport {
@@ -174,12 +194,14 @@ enum VGVideoSupport {
     /// 中文支持矩阵（诊断页导出 / 日志用）
     static func supportMatrixText() -> String {
         var lines: [String] = []
-        lines.append("iOS 视频/媒体支持评估（R8-IOS-13，静态探测，未真机验证）")
+        lines.append("iOS 视频/媒体支持评估（R8-IOS-13 原型 + R9 接入，静态探测，未真机验证）")
         lines.append("硬解能力: H.264=" + (hardwareH264 ? "支持" : "未探测到") + " HEVC=" + (hardwareHEVC ? "支持" : "未探测到"))
         lines.append("H.264/HEVC/MPEG-4 Part 2 + MP4/MOV/M4V: 原生 AVPlayer（VideoToolbox 硬解）可直出；关闭外置原生优先后改走 core edge264 软解帧注入")
         lines.append("Ogg Theora(.ogv / Siglus OMV): iOS 原生不支持；core 软解（ogv_video.cpp / OMV Theora）帧注入可播")
         lines.append("WMV3/WMV2/VC-1(ASF)、MPEG-1/2(.mpg / PS / TS)、AVI、MKV/WebM、VP9/AV1: iOS 原生与 core 均无解码器，FFmpeg(LGPL) 不引入 -> 外部转码 MP4(H.264)")
+        lines.append("R9 接入: VGVideoOutput 覆盖层挂到 GameMTKView.layer（attach/layout/detach 随控制器与视图布局）；GameController.playVideo/pushVideoFrame/stopVideo 对外；视频请求由 videoURLProvider 每 tick 轮询（CoreBridge 过场 URL 接口片段见 SUMMARY）")
         lines.append("许可: FFmpeg LGPL-2.1/GPL-2.0 不引不拷；AVFoundation/VideoToolbox/CoreMedia/CoreVideo 为 iOS 系统自带框架，仅链接调用")
+        lines.append(VGAnimeRuntimeSupport.summaryText)
         return lines.joined(separator: "\n")
     }
 

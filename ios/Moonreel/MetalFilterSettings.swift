@@ -5,8 +5,9 @@
 import Foundation
 import CoreGraphics
 
-// 注：`VGScaleFilter`（0 自动 / 1 最近邻 / 2 双线性 / 3 双三次 / 4 Lanczos3 / 5 锐利双线性 / 6 FSR1）
-//     由 ios-assist-dev 在 AppSettings.swift（R8 约定）中定义，本文件直接复用同模块类型，不重复声明。
+// 注：`VGScaleFilter`（0 自动 / 1 最近邻 / 2 双线性 / 3 双三次 / 4 Lanczos3 / 5 锐利双线性 / 6 FSR1 /
+//     7 xBRZ 风格 / 8 Anime4K 风格）由 ios-assist-dev 在 AppSettings.swift（R8 约定）中定义，本文件直接复用同模块类型，不重复声明。
+// R9（F-04）：新增 Deband 去色带、xBRZ 风格 2x/4x 像素平滑等级、Anime4K 风格边缘推采样强度；缺省值保持旧行为。
 
 /// 滤镜 / 缩放 / 外置后处理设置快照（纯值类型；与 MSL uniform 一一对应）
 struct VGFilterSettings: Equatable {
@@ -23,6 +24,12 @@ struct VGFilterSettings: Equatable {
     var gamma: Double = 1.0
     /// 4×4 有序抖动去色带，默认 false
     var dither: Bool = false
+    /// R9：Deband 去色带强度 0...100（%，默认 0 关；低幅度阶梯向 4 邻域均值混合，保留文字硬边）
+    var deband: Double = 0.0
+    /// R9：xBRZ 风格像素平滑倍率：2 = 2x（默认），4 = 4x（两次 2x 迭代）
+    var xbrzLevel: Int = 2
+    /// R9：Anime4K 风格梯度推采样强度 0...100（%，默认 50；0 = 仅双线性，100 = 最强边缘推挤）
+    var animeStrength: Double = 50.0
 
     // MARK: - UserDefaults 键（与 SettingsView / ios-assist-dev 约定；全部 vgemu.setting.*）
     enum Key {
@@ -33,6 +40,9 @@ struct VGFilterSettings: Equatable {
         static let vignette = "vgemu.setting.vignette"
         static let gamma = "vgemu.setting.gamma"
         static let dither = "vgemu.setting.dither"
+        static let deband = "vgemu.setting.deband"
+        static let xbrzLevel = "vgemu.setting.xbrzLevel"
+        static let animeStrength = "vgemu.setting.animeStrength"
     }
 
     static let fsrSharpnessRange: ClosedRange<Double> = 0.0...200.0
@@ -52,6 +62,11 @@ struct VGFilterSettings: Equatable {
         s.vignette = clampDouble(defaults, Key.vignette, fallback: 0.0, range: percentRange)
         s.gamma = clampDouble(defaults, Key.gamma, fallback: 1.0, range: gammaRange)
         s.dither = defaults.bool(forKey: Key.dither)
+        s.deband = clampDouble(defaults, Key.deband, fallback: 0.0, range: percentRange)
+        // xBRZ 等级仅接受 2 / 4，其他值（含缺键）回落 2
+        let rawLevel = defaults.object(forKey: Key.xbrzLevel) == nil ? 2 : defaults.integer(forKey: Key.xbrzLevel)
+        s.xbrzLevel = rawLevel == 4 ? 4 : 2
+        s.animeStrength = clampDouble(defaults, Key.animeStrength, fallback: 50.0, range: percentRange)
         return s
     }
 
@@ -69,12 +84,21 @@ struct VGFilterSettings: Equatable {
         return scaleFilter
     }
 
-    /// 是否需要后处理（扫描线 / 暗角 / gamma / 抖动 / 非 FSR 锐化）
+    /// 是否需要后处理（扫描线 / 暗角 / gamma / 抖动 / deband / 非 FSR 锐化）
     func needsPostProcess(for resolved: VGScaleFilter) -> Bool {
         if scanline > 0.001 || vignette > 0.001 || dither { return true }
+        if deband > 0.001 { return true }
         if abs(gamma - 1.0) > 0.0005 { return true }
-        if resolved != .fsr1 && sharpen > 0.001 { return true }
+        if resolved != .fsr1 && resolved != .anime4k && sharpen > 0.001 { return true }
         return false
+    }
+
+    /// 是否启用独立中间纹理多 pass 路径（FSR1 / Anime4K 风格 / xBRZ 风格）
+    var usesMultiPass: Bool {
+        switch scaleFilter {
+        case .fsr1, .anime4k, .xbrz: return true
+        default: return false
+        }
     }
 
     /// 调试/日志用一行摘要
@@ -84,5 +108,6 @@ struct VGFilterSettings: Equatable {
         return "filter=\(r.title) raw=\(scaleFilter.rawValue) sr=\(superResolution ? 1 : 0)"
             + " fsrSharp=\(fmt(fsrSharpness)) sharpen=\(fmt(sharpen)) scanline=\(fmt(scanline))"
             + " vignette=\(fmt(vignette)) gamma=\(fmt(gamma)) dither=\(dither ? 1 : 0)"
+            + " deband=\(fmt(deband)) xbrz=\(xbrzLevel)x anime=\(fmt(animeStrength))"
     }
 }

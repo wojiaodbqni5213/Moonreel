@@ -158,6 +158,41 @@ struct GameSettingsView: View {
                     Text("画面与滤镜")
                 }
 
+                // R9 工具箱（F-03/F-06/F-15）：本游戏的存档管理、VNDB 元数据与截图画廊（外置辅助，不写游戏目录）
+                Section {
+                    NavigationLink {
+                        GameSaveView(game: VGToolGame(title: game.title, root: game.root, engine: game.engine))
+                    } label: {
+                        Label("存档管理…", systemImage: "archivebox")
+                    }
+                    .accessibilityLabel("打开本游戏的存档管理")
+
+                    NavigationLink {
+                        VNDBMetadataView(game: VGToolGame(title: game.title, root: game.root, engine: game.engine))
+                    } label: {
+                        Label("VNDB 元数据…", systemImage: "book.closed")
+                    }
+                    .accessibilityLabel("打开本游戏的 VNDB 元数据")
+
+                    NavigationLink {
+                        ScreenshotGalleryView()
+                    } label: {
+                        Label("截图管理…", systemImage: "photo.stack")
+                    }
+                    .accessibilityLabel("打开截图管理")
+
+                    NavigationLink {
+                        GamepadSettingsView()
+                    } label: {
+                        Label("手柄与快捷存读档…", systemImage: "gamecontroller")
+                    }
+                    .accessibilityLabel("打开手柄与快捷存读档设置")
+                } header: {
+                    Text("工具与资料")
+                } footer: {
+                    Text("存档管理与元数据只是外置辅助：备份写到 Documents/SaveBackups/，元数据保存在本机 UserDefaults，都不会写入游戏目录；恢复存档时才会写回并先自动备份当前存档。")
+                }
+
                 Section {
                     Button(role: .destructive) {
                         resetGameDefaults()

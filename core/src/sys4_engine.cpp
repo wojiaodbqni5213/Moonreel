@@ -235,6 +235,48 @@ static std::string sys4_ini_codename(const std::string& root) {
     return std::string();
 }
 
+// Read `ViewWidth` / `ViewHeight` from the game's own AliceStart.ini / System40.ini.
+// Values are plain ASCII digits in both Shift-JIS and GBK INIs. Out-of-range or
+// missing values leave the 800x600 default in place.
+static void sys4_ini_view_size(const std::string& root, int& w, int& h) {
+    std::vector<DirEntry> ents;
+    if (!list_dir_utf8(root, ents)) return;
+    int vw = w, vh = h;
+    const char* ini_names[] = {"alicestart.ini", "system40.ini"};
+    for (const char* want : ini_names) {
+        std::string ini_path;
+        for (const auto& e : ents) {
+            if (e.is_dir) continue;
+            if (lower_str(e.name) == want) { ini_path = root + "/" + e.name; break; }
+        }
+        if (ini_path.empty()) continue;
+        std::vector<uint8_t> raw;
+        if (!read_file_utf8(ini_path, raw) || raw.empty()) continue;
+        std::string txt((const char*)raw.data(), raw.size());
+        size_t pos = 0;
+        while (pos <= txt.size()) {
+            size_t nl = txt.find_first_of("\r\n", pos);
+            std::string line = txt.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = nl == std::string::npos ? txt.size() + 1 : nl + 1;
+            auto trim = [](std::string x) {
+                size_t a = x.find_first_not_of(" \t");
+                size_t b = x.find_last_not_of(" \t");
+                return a == std::string::npos ? std::string() : x.substr(a, b - a + 1);
+            };
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = lower_str(trim(line.substr(0, eq)));
+            if (key != "viewwidth" && key != "viewheight") continue;
+            std::string val = trim(line.substr(eq + 1));
+            int n = std::atoi(val.c_str());
+            if (n < 1) continue;
+            if (key == "viewwidth") vw = n;
+            else vh = n;
+        }
+    }
+    if (vw >= 320 && vw <= 4096 && vh >= 240 && vh <= 4096) { w = vw; h = vh; }
+}
+
 int Sys4Engine::probe(const GameSource& src) const {
     std::vector<DirEntry> ents;
     if (!list_dir_utf8(src.root, ents)) return 0;
@@ -377,15 +419,19 @@ bool Sys4Engine::start_impl(const GameSource& src, std::string* err) {
         if (err) *err = im.err;
         return false;
     }
-    im.gfx.width = 800;
-    im.gfx.height = 600;
+    // View size: AliceStart.ini / System40.ini `ViewWidth` / `ViewHeight`
+    // (Rance8 1024x768, Rance9 1280x720, Rance6 640x480, ...); default 800x600.
+    int view_w = 800, view_h = 600;
+    sys4_ini_view_size(src.root, view_w, view_h);
+    im.gfx.width = view_w;
+    im.gfx.height = view_h;
     ensure_screen:
     {
         std::lock_guard<std::recursive_mutex> lk(im.gfx.mu);
-        im.gfx.screen.width = 800;
-        im.gfx.screen.height = 600;
-        im.gfx.screen.bgra.assign(800 * 600 * 4, 0);
-        for (size_t i = 0; i < 800 * 600; i++) im.gfx.screen.bgra[i * 4 + 3] = 255;
+        im.gfx.screen.width = view_w;
+        im.gfx.screen.height = view_h;
+        im.gfx.screen.bgra.assign((size_t)view_w * view_h * 4, 0);
+        for (size_t i = 0; i < (size_t)view_w * view_h; i++) im.gfx.screen.bgra[i * 4 + 3] = 255;
     }
     // External font (vgemu_config.json / VGEMU_FONT_FILE): game-internal fonts are
     // not parsed by this engine, so an explicit external font overrides the default
@@ -615,6 +661,14 @@ bool Sys4Engine::step(Frame& frame, AudioChunk& audio) {
             return a->id < b->id;
         });
         if (dbg) std::fprintf(stderr, "[step] sprites=%zu\n", order.size());
+        if (std::getenv("VG_SYS4_STEPDBG") && im.frame_count.load() % 500 == 0) {
+            int shown = 0, withalpha = 0;
+            for (SpriteState* sp : order) {
+                shown++;
+                if (sp->img) for (size_t k = 3; k < sp->img->bgra.size(); k += 4) if (sp->img->bgra[k]) { withalpha++; break; }
+            }
+            std::fprintf(stderr, "[step %d] shown=%d withalpha=%d\n", im.frame_count.load(), shown, withalpha);
+        }
         for (SpriteState* sp : order) {
             // GUI parts (GUIEngine/GoatGUIEngine) can carry a text overlay on top of a CG
             if (sp->img && sp->img->width > 0 && sp->img->height > 0 && !sp->text.empty() && !sp->text_img) {

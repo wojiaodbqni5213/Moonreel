@@ -2,11 +2,17 @@
 //   edge264 支持 Progressive High profile（AVG 过场动画常见 avc1 High@L4.1），
 //   输出 8bit 4:2:0 YUV，这里直接转 BGRA 供软件画布合成。
 //   （h264bsd 只支持 Baseline，实测该视频 SPS 为 High profile 会直接报错，故弃用）
+//
+//   R9 流式改造：open_file() 不再把整文件读入内存——只扫描顶层 box、读入 moov（含在文件尾的
+//   情况）和当前解码所需的样本字节；支持 64 位 box 大小 / 多个 mdat / co64。
+//   open(bytes) 保留内存模式（归档内视频）；open_raw 保留裸流模式。
 #include "vgemu/mp4_video.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+
+#include "vgemu/io64.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -56,9 +62,19 @@ struct Box {
     size_t end = 0;
 };
 
+struct TopBox {
+    uint32_t type = 0;
+    uint64_t off = 0;
+    uint64_t size = 0;
+};
+
 uint32_t fourcc(const char* s) {
     return ((uint32_t)(uint8_t)s[0] << 24) | ((uint32_t)(uint8_t)s[1] << 16) |
            ((uint32_t)(uint8_t)s[2] << 8) | (uint32_t)(uint8_t)s[3];
+}
+
+uint32_t rd32be(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
 std::vector<Box> boxes(const uint8_t* d, size_t pos, size_t end) {
@@ -66,19 +82,20 @@ std::vector<Box> boxes(const uint8_t* d, size_t pos, size_t end) {
     while (pos + 8 <= end) {
         Reader r{d, end};
         r.pos = pos;
-        uint32_t sz = r.u32();
+        uint32_t sz32 = r.u32();
         uint32_t ty = r.u32();
+        uint64_t sz = sz32;
         size_t hdr = 8;
-        if (sz == 1) {
+        if (sz32 == 1) {
             uint64_t big = r.u64();
-            sz = (uint32_t)std::min<uint64_t>(big, end - pos);
+            sz = std::min<uint64_t>(big, (uint64_t)(end - pos));
             hdr = 16;
-        } else if (sz == 0) {
-            sz = (uint32_t)(end - pos);
+        } else if (sz32 == 0) {
+            sz = (uint64_t)(end - pos);
         }
-        if (sz < hdr || pos + sz > end) break;
-        out.push_back(Box{ty, pos + hdr, pos + sz});
-        pos += sz;
+        if (sz < hdr || (uint64_t)(end - pos) < sz) break;
+        out.push_back(Box{ty, pos + hdr, pos + (size_t)sz});
+        pos += (size_t)sz;
     }
     return out;
 }
@@ -90,6 +107,36 @@ const Box* find_box(const std::vector<Box>& v, const char* name) {
     return nullptr;
 }
 
+// 从 FILE* 顺序扫描顶层 box（只读每个 box 的头 8/16 字节，64 位大小，支持 size==0 到文件尾）
+bool scan_top_boxes(FILE* f, uint64_t file_size, std::vector<TopBox>& out, uint64_t* bytes_read) {
+    if (!f) return false;
+    uint64_t pos = 0;
+    while (pos + 8 <= file_size) {
+        uint8_t h[16];
+        if (fseek64(f, (int64_t)pos, SEEK_SET) != 0) break;
+        size_t got = std::fread(h, 1, 8, f);
+        if (bytes_read) *bytes_read += got;
+        if (got < 8) break;
+        uint32_t sz32 = rd32be(h);
+        uint32_t ty = rd32be(h + 4);
+        uint64_t hsz = 8, sz = sz32;
+        if (sz32 == 1) {
+            got = std::fread(h + 8, 1, 8, f);
+            if (bytes_read) *bytes_read += got;
+            if (got < 8) break;
+            sz = 0;
+            for (int i = 0; i < 8; ++i) sz = (sz << 8) | h[8 + i];
+            hsz = 16;
+        } else if (sz32 == 0) {
+            sz = file_size - pos;
+        }
+        if (sz < hsz || sz > file_size - pos) break;  // 损坏/截断
+        out.push_back(TopBox{ty, pos, sz});
+        pos += sz;
+    }
+    return !out.empty();
+}
+
 // BT.601 有限范围 YUV→RGB
 inline uint8_t clampi(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
@@ -98,9 +145,20 @@ inline uint8_t clampi(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); 
 Mp4VideoFile::Mp4VideoFile() = default;
 Mp4VideoFile::~Mp4VideoFile() { close(); }
 
+void Mp4VideoFile::close_file() {
+    if (fp_) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+    }
+    stream_mode_ = false;
+}
+
 void Mp4VideoFile::close() {
     shutdown_decoder();
+    close_file();
     data_.clear();
+    data_.shrink_to_fit();
+    sample_buf_.clear();
     samples_.clear();
     sample_sizes_.clear();
     sync_samples_.clear();
@@ -117,9 +175,35 @@ void Mp4VideoFile::close() {
     format_.clear();
     width_ = height_ = 0;
     fps_ = duration_ms_ = 0.0;
+    file_size_ = 0;
+    bytes_read_ = 0;
+}
+
+bool Mp4VideoFile::read_sample_bytes(uint64_t off, uint32_t size, std::vector<uint8_t>& out, std::string* err) {
+    if (off > file_size_ || (uint64_t)size > file_size_ - off) {
+        if (err) *err = "mp4: sample out of range";
+        return false;
+    }
+    if (fp_) {
+        if (fseek64(fp_, (int64_t)off, SEEK_SET) != 0) {
+            if (err) *err = "mp4: seek failed";
+            return false;
+        }
+        out.resize(size);
+        size_t got = size ? std::fread(out.data(), 1, size, fp_) : 0;
+        bytes_read_ += got;
+        if (got != size) {
+            if (err) *err = "mp4: short read";
+            return false;
+        }
+        return true;
+    }
+    out.assign(data_.begin() + (size_t)off, data_.begin() + (size_t)off + size);
+    return true;
 }
 
 bool Mp4VideoFile::open_file(const std::string& path, std::string* err) {
+    close();
     FILE* f = nullptr;
 #ifdef _WIN32
     {
@@ -131,34 +215,88 @@ bool Mp4VideoFile::open_file(const std::string& path, std::string* err) {
         }
     }
 #endif
-    if (!f) f = fopen(path.c_str(), "rb");
+    if (!f) f = std::fopen(path.c_str(), "rb");
     if (!f) {
         if (err) *err = "mp4: cannot open " + path;
         return false;
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0) {
-        fclose(f);
+    // 64 位：_fseeki64/_ftelli64（POSIX fseeko/ftello），long 在 Windows 仅 32 位会截断 >2GiB
+    if (fseek64(f, 0, SEEK_END) != 0) { std::fclose(f); if (err) *err = "mp4: seek failed"; return false; }
+    int64_t sz64 = ftell64(f);
+    if (fseek64(f, 0, SEEK_SET) != 0) { std::fclose(f); if (err) *err = "mp4: seek failed"; return false; }
+    if (sz64 <= 0) {
+        std::fclose(f);
         if (err) *err = "mp4: empty file";
         return false;
     }
-    std::vector<uint8_t> buf((size_t)sz);
-    size_t got = fread(buf.data(), 1, buf.size(), f);
-    fclose(f);
-    buf.resize(got);
-    return open(buf, err);
+    const uint64_t total = (uint64_t)sz64;
+    file_size_ = total;
+    fp_ = f;
+    bytes_read_ = 0;
+
+    // 1) 顶层 box 头扫描（O(box 数)，~几十字节）
+    std::vector<TopBox> top;
+    scan_top_boxes(f, total, top, &bytes_read_);
+    uint64_t moov_off = 0, moov_size = 0;
+    bool have_moov = false;
+    for (const auto& b : top) {
+        if (b.type == fourcc("moov")) {
+            moov_off = b.off;
+            moov_size = b.size;
+            have_moov = true;
+            break;
+        }
+    }
+    if (!have_moov) {
+        close();
+        if (err) *err = "mp4: no moov";
+        return false;
+    }
+    if (moov_size < 8 || moov_size > (512ull << 20)) {
+        close();
+        if (err) *err = "mp4: bad moov size";
+        return false;
+    }
+    // 2) 只读 moov（许多录像/转码文件 moov 在文件尾）
+    std::vector<uint8_t> moov((size_t)moov_size);
+    if (fseek64(f, (int64_t)moov_off, SEEK_SET) != 0) {
+        close();
+        if (err) *err = "mp4: seek moov failed";
+        return false;
+    }
+    size_t got = std::fread(moov.data(), 1, moov.size(), f);
+    bytes_read_ += got;
+    if (got != moov.size()) {
+        close();
+        if (err) *err = "mp4: short read moov";
+        return false;
+    }
+    // 3) 解析 moov（样本偏移为绝对文件偏移，供后续按需 seek+read）
+    bool ok = parse_moov(moov.data(), moov.size(), err);
+    if (!ok || samples_.empty()) {
+        if (ok && err) *err = "mp4: no video samples";
+        close();
+        return false;
+    }
+    if (!start_decoder(err)) {
+        close();
+        return false;
+    }
+    stream_mode_ = true;
+    valid_ = true;
+    return true;
 }
 
-bool Mp4VideoFile::open(const std::vector<uint8_t>& f, std::string* err) {
+bool Mp4VideoFile::open_memory(const std::vector<uint8_t>& f, std::string* err) {
     close();
     if (f.size() < 32) {
         if (err) *err = "mp4: too small";
         return false;
     }
     data_ = f;
-    if (!parse_moov(data_, err)) return false;
+    file_size_ = data_.size();
+    bytes_read_ = data_.size();
+    if (!parse_moov(data_.data(), data_.size(), err)) return false;
     if (samples_.empty()) {
         if (err) *err = "mp4: no video samples";
         return false;
@@ -166,6 +304,10 @@ bool Mp4VideoFile::open(const std::vector<uint8_t>& f, std::string* err) {
     if (!start_decoder(err)) return false;
     valid_ = true;
     return true;
+}
+
+bool Mp4VideoFile::open(const std::vector<uint8_t>& f, std::string* err) {
+    return open_memory(f, err);
 }
 
 bool Mp4VideoFile::open_raw(std::vector<uint8_t> stream, std::string* err) {
@@ -176,6 +318,8 @@ bool Mp4VideoFile::open_raw(std::vector<uint8_t> stream, std::string* err) {
     }
     raw_mode_ = true;
     raw_stream_ = std::move(stream);
+    file_size_ = raw_stream_.size();
+    bytes_read_ = raw_stream_.size();
     next_sample_ = 0;
     format_ = "h264-raw";
     if (!start_decoder(err)) return false;
@@ -183,18 +327,18 @@ bool Mp4VideoFile::open_raw(std::vector<uint8_t> stream, std::string* err) {
     return true;
 }
 
-bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
-    auto top = boxes(d.data(), 0, d.size());
+bool Mp4VideoFile::parse_moov(const uint8_t* d, size_t n, std::string* err) {
+    auto top = boxes(d, 0, n);
     const Box* moov = find_box(top, "moov");
     if (!moov) {
         if (err) *err = "mp4: no moov";
         return false;
     }
-    auto mboxes = boxes(d.data(), moov->start, moov->end);
+    auto mboxes = boxes(d, moov->start, moov->end);
 
     double movie_ms = 0.0;
     if (const Box* mvhd = find_box(mboxes, "mvhd")) {
-        Reader r{d.data(), mvhd->end};
+        Reader r{d, mvhd->end};
         r.pos = mvhd->start;
         uint8_t ver = r.u8();
         r.skip(3);
@@ -214,19 +358,19 @@ bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
     std::vector<uint8_t> sps_pps;
     for (const auto& trak : mboxes) {
         if (trak.type != fourcc("trak")) continue;
-        auto tboxes = boxes(d.data(), trak.start, trak.end);
+        auto tboxes = boxes(d, trak.start, trak.end);
         const Box* mdia = find_box(tboxes, "mdia");
         if (!mdia) continue;
-        auto mdboxes = boxes(d.data(), mdia->start, mdia->end);
+        auto mdboxes = boxes(d, mdia->start, mdia->end);
         const Box* hdlr = find_box(mdboxes, "hdlr");
         if (!hdlr) continue;
         {
-            Reader r{d.data(), hdlr->end};
+            Reader r{d, hdlr->end};
             r.pos = hdlr->start + 8;
             if (r.u32() != fourcc("vide")) continue;
         }
         if (const Box* tkhd = find_box(tboxes, "tkhd")) {
-            Reader r{d.data(), tkhd->end};
+            Reader r{d, tkhd->end};
             r.pos = tkhd->start;
             uint8_t ver = r.u8();
             r.skip(3);
@@ -242,15 +386,15 @@ bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
         }
         const Box* minf = find_box(mdboxes, "minf");
         if (!minf) continue;
-        auto miboxes = boxes(d.data(), minf->start, minf->end);
+        auto miboxes = boxes(d, minf->start, minf->end);
         const Box* stbl = find_box(miboxes, "stbl");
         if (!stbl) continue;
-        auto sboxes = boxes(d.data(), stbl->start, stbl->end);
+        auto sboxes = boxes(d, stbl->start, stbl->end);
 
         double track_ms = 0.0;
         for (const auto& b : mdboxes) {
             if (b.type != fourcc("mdhd")) continue;
-            Reader r{d.data(), b.end};
+            Reader r{d, b.end};
             r.pos = b.start;
             uint8_t ver = r.u8();
             r.skip(3);
@@ -269,22 +413,22 @@ bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
         duration_ms_ = track_ms > 0 ? track_ms : movie_ms;
 
         if (const Box* stsd = find_box(sboxes, "stsd")) {
-            Reader r{d.data(), stsd->end};
+            Reader r{d, stsd->end};
             r.pos = stsd->start + 4;
             uint32_t count = r.u32();
             size_t ent_pos = r.pos;
             for (uint32_t i = 0; i < count && ent_pos + 8 <= stsd->end; ++i) {
-                Reader er{d.data(), stsd->end};
+                Reader er{d, stsd->end};
                 er.pos = ent_pos;
                 uint32_t sz = er.u32();
                 uint32_t ty = er.u32();
                 size_t ent_start = er.pos;
                 if (ty == fourcc("avc1") || ty == fourcc("avc3") || ty == fourcc("avc2")) {
                     size_t sub = ent_start + 78;  // VisualSampleEntry 固定头
-                    auto eb = boxes(d.data(), sub, std::min(stsd->end, ent_start + sz));
+                    auto eb = boxes(d, sub, std::min(stsd->end, ent_start + sz));
                     for (const auto& ab : eb) {
                         if (ab.type != fourcc("avcC")) continue;
-                        Reader cr{d.data(), ab.end};
+                        Reader cr{d, ab.end};
                         cr.pos = ab.start;
                         cr.u8();
                         cr.u8();
@@ -297,7 +441,7 @@ bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
                             uint16_t len = cr.u16();
                             if (!cr.has(len)) break;
                             sps_pps.insert(sps_pps.end(), sc, sc + 4);
-                            sps_pps.insert(sps_pps.end(), d.begin() + cr.pos, d.begin() + cr.pos + len);
+                            sps_pps.insert(sps_pps.end(), d + cr.pos, d + cr.pos + len);
                             cr.skip(len);
                         }
                         if (cr.has(1)) {
@@ -306,7 +450,7 @@ bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
                                 uint16_t len = cr.u16();
                                 if (!cr.has(len)) break;
                                 sps_pps.insert(sps_pps.end(), sc, sc + 4);
-                                sps_pps.insert(sps_pps.end(), d.begin() + cr.pos, d.begin() + cr.pos + len);
+                                sps_pps.insert(sps_pps.end(), d + cr.pos, d + cr.pos + len);
                                 cr.skip(len);
                             }
                         }
@@ -318,7 +462,7 @@ bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
         }
 
         if (const Box* stsz = find_box(sboxes, "stsz")) {
-            Reader r{d.data(), stsz->end};
+            Reader r{d, stsz->end};
             r.pos = stsz->start + 4;
             uint32_t fixed = r.u32();
             uint32_t count = r.u32();
@@ -326,7 +470,7 @@ bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
             for (uint32_t i = 0; i < count; ++i) sample_sizes_.push_back(fixed ? fixed : r.u32());
         }
         if (const Box* stss = find_box(sboxes, "stss")) {
-            Reader r{d.data(), stss->end};
+            Reader r{d, stss->end};
             r.pos = stss->start + 4;
             uint32_t count = r.u32();
             for (uint32_t i = 0; i < count; ++i) sync_samples_.push_back(r.u32());
@@ -334,7 +478,7 @@ bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
         struct StscEntry { uint32_t first_chunk, samples_per_chunk; };
         std::vector<StscEntry> stsc;
         if (const Box* b = find_box(sboxes, "stsc")) {
-            Reader r{d.data(), b->end};
+            Reader r{d, b->end};
             r.pos = b->start + 4;
             uint32_t count = r.u32();
             for (uint32_t i = 0; i < count; ++i) {
@@ -346,12 +490,12 @@ bool Mp4VideoFile::parse_moov(const std::vector<uint8_t>& d, std::string* err) {
         }
         std::vector<uint64_t> chunk_offsets;
         if (const Box* b = find_box(sboxes, "stco")) {
-            Reader r{d.data(), b->end};
+            Reader r{d, b->end};
             r.pos = b->start + 4;
             uint32_t count = r.u32();
             for (uint32_t i = 0; i < count; ++i) chunk_offsets.push_back(r.u32());
         } else if (const Box* b2 = find_box(sboxes, "co64")) {
-            Reader r{d.data(), b2->end};
+            Reader r{d, b2->end};
             r.pos = b2->start + 4;
             uint32_t count = r.u32();
             for (uint32_t i = 0; i < count; ++i) chunk_offsets.push_back(r.u64());
@@ -492,13 +636,22 @@ bool Mp4VideoFile::decode_next(std::string* err) {
         } else if (next_sample_ < samples_.size()) {
             const Sample& s = samples_[next_sample_];
             ++next_sample_;
-            if (s.off + s.size > data_.size()) {
-                if (err) *err = "mp4: sample out of range";
-                return false;
+            const uint8_t* p = nullptr;
+            size_t n = 0;
+            if (stream_mode_) {
+                // 流式：只读当前样本（访问单元）的字节
+                if (!read_sample_bytes(s.off, s.size, sample_buf_, err)) return false;
+                p = sample_buf_.data();
+                n = sample_buf_.size();
+            } else {
+                if (s.off + s.size > data_.size()) {
+                    if (err) *err = "mp4: sample out of range";
+                    return false;
+                }
+                p = data_.data() + (size_t)s.off;
+                n = s.size;
             }
             static const uint8_t sc[4] = {0, 0, 0, 1};
-            const uint8_t* p = data_.data() + s.off;
-            size_t n = s.size;
             size_t i = 0;
             bool has_param = false;
             while (i + 5 <= n) {

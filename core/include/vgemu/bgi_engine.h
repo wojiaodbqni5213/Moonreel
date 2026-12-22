@@ -177,6 +177,16 @@ struct BgiBpResult {
     int namespaces_registered = 0; // 80:da string namespaces registered
     int messages_seen = 0;     // 0x79 message() + b0:80 ShowMessage texts
     int native_utf8_mode = -1; // 81:00 argument observed (-1 = never called)
+    // ---- round 9: cooperative threads / waits / message pump ----
+    int sim_passes = 0;        // scheduler passes (each pass ~ one engine frame)
+    int sim_resumes = 0;       // wait procedures resumed (80:5C / 80:5A deadline or input)
+    int sim_switches = 0;      // 80:5E SwitchThread calls accepted
+    int sim_preemptions = 0;   // per-thread time-slice preemptions of polling loops
+    int threads_active = 0;    // threads that executed at least one instruction
+    int threads_done = 0;      // threads that returned from their entry cleanly
+    int sim_tick = 0;          // simulated engine clock at stop (ms)
+    int msg_enqueued = 0;      // 80:48/4A/4C messages queued
+    int msg_dequeued = 0;      // 80:49/4B messages delivered
     std::string observations;  // newline separated evidence: modules, file queries, tables, messages
     std::string error;
 };

@@ -2188,8 +2188,71 @@ bool Vm::hll_impl(int libno, int fno) {
             ret_void();
             return true;
         }
-        if (fn == "SP_SetTextSprite" || fn == "SP_SetTextSpriteType" || fn == "SP_SetTextSpriteSize" || fn == "SP_SetTextSpriteColor" ||
-            fn == "SP_SetTextSpriteBoldWeight" || fn == "SP_SetTextSpriteEdgeWeight" || fn == "SP_SetTextSpriteEdgeColor") {
+        if (fn == "SP_SetTextSpriteType") { hs->ts_type = A(0); ret_void(); return true; }
+        if (fn == "SP_SetTextSpriteSize") { hs->ts_size = std::clamp(A(0), 1, 200); ret_void(); return true; }
+        if (fn == "SP_SetTextSpriteColor") { hs->ts_r = A(0); hs->ts_g = A(1); hs->ts_b = A(2); ret_void(); return true; }
+        if (fn == "SP_SetTextSpriteBoldWeight") { hs->ts_bold = hargs.size() > 0 ? hfloat(0) : 0.0f; ret_void(); return true; }
+        if (fn == "SP_SetTextSpriteEdgeWeight") { hs->ts_edge = hargs.size() > 0 ? hfloat(0) : 0.0f; ret_void(); return true; }
+        if (fn == "SP_SetTextSpriteEdgeColor") { hs->ts_er = A(0); hs->ts_eg = A(1); hs->ts_eb = A(2); ret_void(); return true; }
+        // SP_SetTextSprite(sp_no, text): replaces/creates sprite `sp_no` with an image
+        // sized to the first native character (width x size) rendered from the shared
+        // text style (type/size/color/bold/edge).
+        if (fn == "SP_SetTextSprite") {
+            int no = A(0);
+            std::string u8 = hargs.size() > 1 ? hutf8(1) : std::string();
+            auto cps = utf8_codepoints(u8);
+            if (cps.empty() || !glyph) { ret_bool(false); return true; }
+            uint32_t cp = cps[0];
+            int size = std::clamp(hs->ts_size, 1, 200);
+            SoftGlyph gl;
+            bool ok = glyph(cp, size, gl) && gl.width > 0 && gl.height > 0;
+            int maxx = -1;
+            if (ok) {
+                for (int yy = 0; yy < gl.height; yy++)
+                    for (int xx = 0; xx < gl.width; xx++)
+                        if (gl.alpha[(size_t)yy * gl.width + xx] > 16 && xx > maxx) maxx = xx;
+            }
+            int w = cp >= 0x80 ? size : std::max(size / 2, maxx - 2 + 1);
+            if (maxx >= 0) w = std::max(w, std::min(size, maxx - 2 + 1));
+            int h = size;
+            if (w < 1) w = 1;
+            auto& spr = g->sprites[no];
+            spr = SpriteState();
+            spr.id = no; spr.exists = true; spr.show = true; spr.blend_rate = 255; spr.alpha = 255;
+            spr.img = std::make_shared<Image>();
+            spr.img->width = w; spr.img->height = h; spr.img->has_alpha = true;
+            spr.img->bgra.assign((size_t)w * h * 4, 0);
+            spr.w = w; spr.h = h;
+            if (ok) {
+                Image& im = *spr.img;
+                auto put = [&](int x, int y, int r, int gg, int b, int cov) {
+                    if (x < 0 || y < 0 || x >= im.width || y >= im.height || cov <= 0) return;
+                    blend_px(im, x, y, (uint8_t)std::clamp(b, 0, 255), (uint8_t)std::clamp(gg, 0, 255), (uint8_t)std::clamp(r, 0, 255), cov);
+                };
+                int ew = std::clamp((int)std::lround(hs->ts_edge), 0, 8);
+                if (ew > 0) {
+                    for (int oy = -ew; oy <= ew; oy++)
+                        for (int ox = -ew; ox <= ew; ox++) {
+                            if (!ox && !oy) continue;
+                            if (ox * ox + oy * oy > ew * ew + 1) continue;
+                            for (int yy = 0; yy < gl.height; yy++)
+                                for (int xx = 0; xx < gl.width; xx++) {
+                                    uint8_t cov = gl.alpha[(size_t)yy * gl.width + xx];
+                                    if (cov) put(xx - 2 + ox, yy - 2 + oy, hs->ts_er, hs->ts_eg, hs->ts_eb, cov);
+                                }
+                        }
+                }
+                for (int yy = 0; yy < gl.height; yy++)
+                    for (int xx = 0; xx < gl.width; xx++) {
+                        uint8_t cov = gl.alpha[(size_t)yy * gl.width + xx];
+                        if (cov) put(xx - 2, yy - 2, hs->ts_r, hs->ts_g, hs->ts_b, cov);
+                    }
+            }
+            if (std::getenv("VG_SYS4_TSDBG")) {
+                int an = 0;
+                for (size_t k = 3; k < spr.img->bgra.size(); k += 4) if (spr.img->bgra[k]) an++;
+                std::fprintf(stderr, "[SP_SetTextSprite] no=%d cp=U+%04X size=%d ok=%d glyph=%d w=%d h=%d alpha_px=%d color=%d,%d,%d\n", no, cp, size, (int)ok, (int)(bool)glyph, w, h, an, hs->ts_r, hs->ts_g, hs->ts_b);
+            }
             ret_bool(true);
             return true;
         }

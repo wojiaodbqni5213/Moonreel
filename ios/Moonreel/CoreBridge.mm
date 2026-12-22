@@ -3,8 +3,14 @@
 
 #import <dispatch/dispatch.h>
 
+#include <sys/stat.h>
+
+#include <atomic>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "GlyphRaster.h"
@@ -30,15 +36,114 @@
 #include "vgemu/yuris_engine.h"
 #include "vgemu/renpy_engine.h"
 #include "vgemu/haison_engine.h"
+#include "vgemu/qlie_engine.h"
+#include "vgemu/blackcyc_engine.h"
 
 using namespace vgemu;
 
 // ---------------------------------------------------------------------------
+// R9-IOS-BRIDGE：外部数据层（OverlayAssist）+ 过场视频 URL 转发
+//   - Swift 侧 @objc(VGOverlayLookup)（ImportSupport.swift）是只读查询入口；这里仅声明 selector 直接消息发送。
+//     类由 Swift 运行时注册；若某构建裁剪了该文件，发给 nil 类返回 0/nil，自动降级为无 overlay。
+//   - 会话 GameSource：有 overlay 时「先读 overlay，未命中回退游戏目录」，与 make_dir_source 语义一致（只读）。
+//   - 过场视频：CoreBridge 只做 URL 请求队列转发（入队 / 取队首出队 / 结束回调），实际播放由 Swift
+//     VGVideoOutput（AVPlayer / AVSampleBufferDisplayLayer）负责；不写游戏目录。
+// ---------------------------------------------------------------------------
+@interface VGOverlayLookup : NSObject
++ (BOOL)hasOverlayForGameRoot:(NSString *)gameRoot;
++ (NSString * _Nullable)resolvePathForGameRoot:(NSString *)gameRoot relativePath:(NSString *)relativePath;
++ (NSInteger)layerCountForGameRoot:(NSString *)gameRoot;
++ (NSString *)overlaySummaryForGameRoot:(NSString *)gameRoot;
+@end
+
+static NSString *VGStringFromUTF8(const std::string &s);  // 定义见下方 R8 辅助
+
+struct VGOverlayStats {
+    std::atomic<uint64_t> hits{0};     // overlay read_file 命中次数
+    std::atomic<uint64_t> lookups{0};  // 实际向 VGOverlayLookup 查询的次数（去重后）
+    std::mutex mu;
+    std::unordered_map<std::string, std::string> cache;  // rel -> overlay 绝对路径（"" = 未命中）
+};
+
+struct VGVideoRequest {
+    std::string path;
+    bool loop = false;
+    bool muted = false;
+};
+
+static BOOL VGOverlayHasLayer(NSString * _Nullable root) {
+    if (!root || root.length == 0) return NO;
+    return [VGOverlayLookup hasOverlayForGameRoot:root] ? YES : NO;
+}
+
+static NSString * _Nullable VGOverlayResolve(NSString * _Nullable root, const std::string &rel) {
+    if (rel.empty() || !root || root.length == 0) return nil;
+    NSString *relNS = VGStringFromUTF8(rel);
+    if (relNS.length == 0) return nil;
+    return [VGOverlayLookup resolvePathForGameRoot:root relativePath:relNS];
+}
+
+// 带会话级缓存的 overlay 解析：同一相对路径只向 VGOverlayLookup 查询一次（命中/未命中都缓存）。
+// 缓存只在本会话生命周期内有效（App 内 OverlayAssist 安装层后需重进游戏会话才可见）。
+static std::string VGOverlayResolveCached(NSString *root, const std::string &rel,
+                                          const std::shared_ptr<VGOverlayStats> &stats) {
+    {
+        std::lock_guard<std::mutex> lk(stats->mu);
+        auto it = stats->cache.find(rel);
+        if (it != stats->cache.end()) return it->second;
+    }
+    std::string resolved;
+    @autoreleasepool {
+        NSString *ov = VGOverlayResolve(root, rel);
+        if (ov.length > 0) resolved = std::string(ov.UTF8String ?: "");
+    }
+    stats->lookups.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(stats->mu);
+    auto ins = stats->cache.emplace(rel, resolved);
+    return ins.first->second;
+}
+
+// 会话 GameSource：overlayAware 时按相对路径先查 overlay（只读），命中即读 overlay 文件；否则回退 make_dir_source。
+static GameSource VGMakeSessionSource(const std::string &root, bool overlayAware,
+                                      const std::shared_ptr<VGOverlayStats> &stats) {
+    GameSource base = make_dir_source(root);
+    if (!overlayAware || !stats) return base;
+    NSString *rootNS = VGStringFromUTF8(root);
+    GameSource src = base;
+    src.read_file = [rootNS, base, stats](const std::string &rel, std::vector<uint8_t> &out) -> bool {
+        if (!rel.empty()) {
+            std::string p = VGOverlayResolveCached(rootNS, rel, stats);
+            std::vector<uint8_t> tmp;
+            if (!p.empty() && read_file_utf8(p, tmp)) {
+                uint64_t n = stats->hits.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 32) NSLog(@"[vgemu.overlay] hit rel=%@ -> %@", VGStringFromUTF8(rel), VGStringFromUTF8(p));
+                out.swap(tmp);
+                return true;
+            }
+        }
+        return base.read_file(rel, out);
+    };
+    src.file_size = [rootNS, base, stats](const std::string &rel, uint64_t &size) -> bool {
+        if (!rel.empty()) {
+            std::string p = VGOverlayResolveCached(rootNS, rel, stats);
+            uint64_t sz = 0;
+            if (!p.empty() && file_size_utf8(p, sz)) {
+                size = sz;
+                return true;
+            }
+        }
+        return base.file_size(rel, size);
+    };
+    return src;
+}
+
+// ---------------------------------------------------------------------------
 // R8-IOS-2：per-game game_config 消费（vgemu_config.json + 外置 env 通道）
 //   - core 的 17 个引擎中 16 个已在 start() 内调用 load_vgemu_config / game_config_decode_text
-//     （generic 兜底引擎未接，见 SUMMARY_bridge.md）；iOS CoreBridge 负责：
+//     （R8 时 generic 兜底引擎未接，见 SUMMARY_bridge.md；R9 generic 已由 existing-dev 接入）；iOS CoreBridge 负责：
 //       1) startGame 前只读加载并校验配置（非法 json → 中文诊断并停止启动，不静默吞掉）；
-//       2) game_config_resolve_font 解析外置字体文件 → set_ios_font_file_path 交给 CoreText 字形光栅；
+//       2) R9：实际调用 GlyphRaster 的 ios_font_load_for_game(root) 完成外置字体解析/交接
+//          （json 显式 > 进程 env VGEMU_FONT_FILE（单游戏/全局外置辅助）> 无；未配置/非法即清除，跨局不串字体）；
 //       3) 把 core 的 [vgemu_config] 诊断统一转到 NSLog；
 //       4) 给 Swift 侧提供只读快照 VGInspectGameConfig 与严格解码 VGDecodeGameText。
 //   - 优先级沿用 core：游戏内/引擎显式 > vgemu_config.json 显式字段 > env（VGEMU_*）> 自动检测。
@@ -118,6 +223,12 @@ static void VGEnsureRound7EnginesRegistered(void) {
     if (!has("haison")) {
         reg.add("haison", "ESCUDE Haison", []() -> std::unique_ptr<IEngine> { return std::make_unique<HaisonEngine>(); });
     }
+    if (!has("qlie")) {
+        reg.add("qlie", "QLIE (Warmth/Ko-Ta)", []() -> std::unique_ptr<IEngine> { return std::make_unique<QlieEngine>(); });
+    }
+    if (!has("blackcyc")) {
+        reg.add("blackcyc", "Black Cyc (SaDistic BlooD)", []() -> std::unique_ptr<IEngine> { return std::make_unique<BlackCycEngine>(); });
+    }
 }
 
 extern "C" void VGApplyFontSettings(void) {
@@ -150,12 +261,25 @@ extern "C" void VGApplyFontSettings(void) {
     YurisEngine *_yuris;
     RenpyEngine *_renpy;
     HaisonEngine *_haison;
+    QlieEngine *_qlie;
+    BlackCycEngine *_blackcyc;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
     int _serial;
     NSString *_lastError;
     NSString *_configSummary;
+    // R9-IOS-BRIDGE：外部数据层 + 过场视频转发
+    std::shared_ptr<VGOverlayStats> _overlayStats;
+    bool _overlayAware;
+    NSInteger _overlayLayerCount;
+    NSString *_overlaySummary;
+    std::deque<VGVideoRequest> _videoQueue;
+    std::string _activeVideoPath;
+    bool _pendingVideoLoop;
+    bool _pendingVideoMuted;
+    uint64_t _videoRequestCount;
+    uint64_t _videoFinishedCount;
 }
 
 - (nullable instancetype)initWithRoot:(NSString *)root {
@@ -166,10 +290,26 @@ extern "C" void VGApplyFontSettings(void) {
     self = [super init];
     if (!self) return nil;
     _root = std::string(root.UTF8String ?: "");
+    // R9-IOS-BRIDGE：外部数据层（OverlayAssist）只读探测（hasOverlay / layerCount / overlaySummary）。
+    _overlayStats = std::make_shared<VGOverlayStats>();
+    _overlayLayerCount = 0;
+    _overlaySummary = @"";
+    _videoRequestCount = 0;
+    _videoFinishedCount = 0;
+    _pendingVideoLoop = false;
+    _pendingVideoMuted = false;
+    _overlayAware = VGOverlayHasLayer(root) ? true : false;
+    if (_overlayAware) {
+        _overlayLayerCount = (NSInteger)[VGOverlayLookup layerCountForGameRoot:root];
+        _overlaySummary = [VGOverlayLookup overlaySummaryForGameRoot:root] ?: @"";
+    }
+    NSLog(@"[vgemu.overlay] root=%@ layers=%ld mode=%@ summary=%@", root, (long)_overlayLayerCount,
+          _overlayAware ? @"overlay-first" : @"dir-only", _overlaySummary);
     // 第七轮：确保新引擎在注册表中（core 已 REGISTER_ENGINE 时为无操作）
     VGEnsureRound7EnginesRegistered();
     // 遍历已注册引擎按 probe 选最佳（cmvs / krkr / ons / tyrano / 第七轮新引擎）
-    GameSource src = make_dir_source(_root);
+    // R9：有 overlay 时 probe 也走 overlay 优先的 GameSource（补丁新增/替换的文件参与识别）。
+    GameSource src = VGMakeSessionSource(_root, _overlayAware, _overlayStats);
     std::string best_id;
     int best = 0;
     std::unique_ptr<IEngine> best_eng;
@@ -182,6 +322,10 @@ extern "C" void VGApplyFontSettings(void) {
             best_id = id;
             best_eng = std::move(e);
         }
+    }
+    if (_overlayStats) {
+        NSLog(@"[vgemu.overlay] probe engine=%@ score=%d hits=%llu lookups=%llu", VGStringFromUTF8(best_id), best,
+              (unsigned long long)_overlayStats->hits.load(), (unsigned long long)_overlayStats->lookups.load());
     }
     if (!best_eng) {
         _lastError = @"未识别的游戏引擎";
@@ -205,6 +349,8 @@ extern "C" void VGApplyFontSettings(void) {
     _yuris = dynamic_cast<YurisEngine *>(_holder.get());
     _renpy = dynamic_cast<RenpyEngine *>(_holder.get());
     _haison = dynamic_cast<HaisonEngine *>(_holder.get());
+    _qlie = dynamic_cast<QlieEngine *>(_holder.get());
+    _blackcyc = dynamic_cast<BlackCycEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
@@ -226,6 +372,8 @@ extern "C" void VGApplyFontSettings(void) {
     if (_yuris) _yuris->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_renpy) _renpy->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_haison) _haison->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_qlie) _qlie->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_blackcyc) _blackcyc->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_krkrz) {
         SoftGlyphRaster base = make_ios_soft_glyph_raster();
         _krkrz->set_glyph_raster([base](uint32_t cp, int size, KrkrzEngine::Glyph &g) -> bool {
@@ -256,22 +404,26 @@ extern "C" void VGApplyFontSettings(void) {
     const vgemu::GameConfigEnv cfgEnv = vgemu::game_config_env_from_process();
     vgemu::VgemuConfig cfg;
     const bool cfg_ok = vgemu::load_vgemu_config(_root, cfg, &cfgEnv);
-    // 字体交接：解析外置字体文件（json > env）→ 交给 iOS CoreText 字形光栅（GlyphRaster 的全局外置字体，
-    // 由 GlyphRaster 内部按「游戏内明确字体优先、外置文件作首选/缺字回退、字体方案 preset 次选」处理）。
-    // 未配置或解析失败时传空串，清掉上一局的外置字体，避免跨游戏串字体。
-    std::string fontPath, fontErr, fontState = "none";
-    if (cfg_ok && cfg.text.has_font_file) {
-        if (vgemu::game_config_resolve_font(cfg, _root, fontPath, &fontErr)) {
-            fontState = "handed-off";
-        } else {
-            fontState = "ignored: " + (fontErr.empty() ? std::string("resolve failed") : fontErr);
-            fontPath.clear();
-        }
-    }
-    vgemu::set_ios_font_file_path(fontPath);
+    // R9-IOS-BRIDGE：字体交接改为实际调用 GlyphRaster 的 ios_font_load_for_game(_root)。
+    // 该入口按 core game_config 规则解析（json 显式 > 进程 env VGEMU_FONT_FILE（单游戏/全局外置辅助）> 无），
+    // 成功 → set_ios_font_file_path(resolved) 并记 `ios.font.game resolved=1`；未配置/非法 → 清除外置字体
+    // （跨游戏不串字体）并记 `ios.font.game resolved=0 note=..`。全程只读，不写游戏目录。
+    const bool fontOk = vgemu::ios_font_load_for_game(_root);
+    const std::string fontPath = vgemu::ios_font_file_path();
     const bool fontLoaded = vgemu::ios_font_file_loaded();
-    // 解析成功但 CoreText 注册失败（魔数/大小/无 face 等）时以 GlyphRaster 的 loaded 结果为准，日志见 [ios.font]。
-    if (!fontPath.empty() && !fontLoaded) fontState = "handoff-failed";
+    std::string fontErr, fontState = "none";
+    if (fontLoaded) {
+        // 解析并成功注册到 CoreText：外置字体生效（无明确游戏字体路径首选，其余作缺字回退）。
+        fontState = "handed-off";
+    } else if (!fontPath.empty()) {
+        // 解析成功但注册失败（魔数/大小/无 face 等）：以 GlyphRaster 的 loaded 结果为准，日志见 [ios.font]。
+        fontState = "handoff-failed";
+    } else if (cfg_ok && cfg.text.has_font_file) {
+        // json 显式指定但解析失败：补一条原因，便于诊断（不改变已清除的状态）。
+        std::string ignoredPath;
+        vgemu::game_config_resolve_font(cfg, _root, ignoredPath, &fontErr);
+        fontState = "ignored: " + (fontErr.empty() ? std::string("resolve failed") : fontErr);
+    }
     _configSummary = VGConfigSummaryMake(_root, cfg, cfg_ok, cfgEnv, fontPath, fontState, fontLoaded);
     NSDictionary<NSString *, id> *summaryLog = @{
         @"encoding": cfg.text.has_encoding ? VGStringFromUTF8(cfg.text.encoding_name) : @"auto",
@@ -279,6 +431,7 @@ extern "C" void VGApplyFontSettings(void) {
         @"fontSource": VGStringFromUTF8(cfg.text.font_source),
         @"fontPath": fontPath.empty() ? @"none" : VGStringFromUTF8(fontPath),
         @"fontState": VGStringFromUTF8(fontState),
+        @"fontResolved": @(fontOk),
         @"fontLoaded": @(fontLoaded),
         @"fontName": VGStringFromUTF8(vgemu::ios_font_file_name()),
         @"envEncoding": cfgEnv.text_encoding.empty() ? @"none" : VGStringFromUTF8(cfgEnv.text_encoding),
@@ -293,7 +446,8 @@ extern "C" void VGApplyFontSettings(void) {
         return NO;
     }
     try {
-        GameSource src = make_dir_source(_root);
+        // R9：有 overlay 时 start 的 GameSource 同样 overlay 优先、未命中回退游戏目录（只读）。
+        GameSource src = VGMakeSessionSource(_root, _overlayAware, _overlayStats);
         std::string err;
         if (!_holder->start(src, &err)) {
             _lastError = VGStringFromUTF8(err);
@@ -312,6 +466,7 @@ extern "C" void VGApplyFontSettings(void) {
         if (_sys4) _sys4->set_auto_click(false);
         if (_yuris) _yuris->set_auto_click(false);
         if (_renpy) _renpy->set_auto_click(false);
+        if (_qlie) _qlie->set_auto_click(false);
         if (_artemis) {
             _artemis->set_auto_click(false);
             _artemis->set_wait_skippable(true);  // 交互式触屏：点击可跳过计时等待（与桌面默认一致）
@@ -363,13 +518,73 @@ extern "C" void VGApplyFontSettings(void) {
            (_siglus && _siglus->exited()) || (_sys35 && _sys35->exited()) || (_sys4 && _sys4->exited()) ||
            (_krkrz && _krkrz->exited()) || (_artemis && _artemis->exited()) ||
            (_bgi && _bgi->exited()) || (_pac && _pac->exited()) || (_advhd && _advhd->exited()) ||
-           (_yuris && _yuris->exited()) || (_renpy && _renpy->exited()) || (_haison && _haison->exited());
+           (_yuris && _yuris->exited()) || (_renpy && _renpy->exited()) || (_haison && _haison->exited()) ||
+           (_blackcyc && _blackcyc->exited());
 }
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
 - (NSUInteger)audioSamples { return (NSUInteger)_audio.pcm.size(); }
 - (NSString *)lastError { return _lastError ?: @""; }
 - (NSString *)configSummary { return _configSummary ?: @""; }
+
+// ---- R9-IOS-BRIDGE：外部数据层只读状态 ----
+- (NSInteger)overlayLayerCount { return _overlayLayerCount; }
+- (NSString *)overlaySummary { return _overlaySummary ?: @""; }
+- (NSUInteger)overlayHits { return (NSUInteger)(_overlayStats ? _overlayStats->hits.load() : 0); }
+
+// ---- R9-IOS-BRIDGE：过场视频 URL 转发（队列，读后清空）----
+- (void)requestVideoPlaybackAtPath:(NSString *)path loop:(BOOL)loop muted:(BOOL)muted {
+    if (!path || path.length == 0) return;
+    VGVideoRequest req;
+    req.path = std::string(path.UTF8String ?: "");
+    if (req.path.empty()) return;
+    req.loop = loop != NO;
+    req.muted = muted != NO;
+    _videoQueue.push_back(req);
+    ++_videoRequestCount;
+    NSLog(@"[vgemu.video] enqueue path=%@ loop=%d muted=%d queued=%zu", path, req.loop ? 1 : 0, req.muted ? 1 : 0,
+          _videoQueue.size());
+}
+
+- (nullable NSString *)pendingVideoURL {
+    if (_videoQueue.empty()) return nil;
+    VGVideoRequest req = _videoQueue.front();
+    _videoQueue.pop_front();
+    _activeVideoPath = req.path;
+    _pendingVideoLoop = req.loop;
+    _pendingVideoMuted = req.muted;
+    NSString *url = VGStringFromUTF8(req.path);
+    NSLog(@"[vgemu.video] dequeue path=%@ loop=%d muted=%d remaining=%zu", url, req.loop ? 1 : 0, req.muted ? 1 : 0,
+          _videoQueue.size());
+    return url;
+}
+- (BOOL)pendingVideoLoop { return _pendingVideoLoop; }
+- (BOOL)pendingVideoMuted { return _pendingVideoMuted; }
+- (NSUInteger)videoRequestCount { return (NSUInteger)_videoRequestCount; }
+- (NSUInteger)videoFinishedCount { return (NSUInteger)_videoFinishedCount; }
+
+- (void)videoPlaybackDidFinish {
+    NSString *was = _activeVideoPath.empty() ? @"none" : VGStringFromUTF8(_activeVideoPath);
+    _activeVideoPath.clear();
+    ++_videoFinishedCount;
+    NSLog(@"[vgemu.video] finish path=%@ finished=%llu remaining=%zu", was, (unsigned long long)_videoFinishedCount,
+          _videoQueue.size());
+}
+
+- (nullable NSString *)resolveFileAtRelativePath:(NSString *)relativePath {
+    if (!relativePath || relativePath.length == 0) return nil;
+    // 1) 外部数据层（OverlayAssist，只读）优先：经 VGOverlayLookup 解析。
+    NSString *rootNS = VGStringFromUTF8(_root);
+    NSString *ov = [VGOverlayLookup resolvePathForGameRoot:rootNS relativePath:relativePath];
+    if (ov.length > 0) return ov;
+    // 2) 回退游戏目录内普通文件（拒绝绝对路径 / ".."）。
+    std::string rel(relativePath.UTF8String ?: "");
+    if (rel.empty() || rel[0] == '/' || rel.find("..") != std::string::npos) return nil;
+    std::string full = _root + "/" + rel;
+    struct stat st;
+    if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return VGStringFromUTF8(full);
+    return nil;
+}
 
 - (void)setPointerX:(int)x y:(int)y {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->set_pointer(x, y);
@@ -389,6 +604,8 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_yuris) _yuris->set_pointer(x, y);
     else if (_renpy) _renpy->set_pointer(x, y);
     else if (_haison) _haison->set_pointer(x, y);
+    else if (_qlie) _qlie->set_pointer(x, y);
+    else if (_blackcyc) _blackcyc->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
@@ -408,6 +625,8 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_yuris) _yuris->input(action, down);
     else if (_renpy) _renpy->input(action, down);
     else if (_haison) _haison->input(action, down);
+    else if (_qlie) _qlie->input(action, down);
+    else if (_blackcyc) _blackcyc->input(action, down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);
@@ -430,7 +649,7 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_artemis) {
         (void)key;
     }
-    else if (_bgi || _pac || _advhd || _yuris || _renpy || _haison) {
+    else if (_bgi || _pac || _advhd || _yuris || _renpy || _haison || _qlie || _blackcyc) {
         (void)key;
     }
 }
@@ -468,9 +687,29 @@ extern "C" NSDictionary<NSString *, id> *VGInspectGameConfig(NSString *gameRoot)
         @"fontError": VGStringFromUTF8(fontErr),
         @"envEncoding": VGStringFromUTF8(env.text_encoding),
         @"envFontFile": VGStringFromUTF8(env.font_file),
-        @"engineCoverage": @"16/17 core 引擎 start() 已接 game_config（generic 未接）；CoreBridge 负责校验/诊断与字体文件交接",
+        @"overlayLayers": @(VGOverlayHasLayer(gameRoot) ? (NSInteger)[VGOverlayLookup layerCountForGameRoot:(gameRoot ?: @"")] : 0),
+        @"overlaySummary": VGOverlayHasLayer(gameRoot) ? ([VGOverlayLookup overlaySummaryForGameRoot:(gameRoot ?: @"")] ?: @"") : @"未安装外部数据层（游戏按原目录运行）",
+        @"engineCoverage": @"CoreBridge 负责校验/诊断与字体交接（ios_font_load_for_game）；各引擎 start() 内的 game_config 消费以 core 源码为准（R8 16/17，R9 generic 已由 existing-dev 接入）",
         @"notes": notes,
     };
+}
+
+extern "C" NSDictionary<NSString *, id> *VGInspectOverlay(NSString *gameRoot) {
+    NSString *root = gameRoot ?: @"";
+    BOOL has = VGOverlayHasLayer(root);
+    NSInteger layers = has ? (NSInteger)[VGOverlayLookup layerCountForGameRoot:root] : 0;
+    NSString *summary = has ? ([VGOverlayLookup overlaySummaryForGameRoot:root] ?: @"") : @"未安装外部数据层（游戏按原目录运行）";
+    return @{
+        @"root": root,
+        @"hasOverlay": @(has),
+        @"layerCount": @(layers),
+        @"summary": summary,
+    };
+}
+
+extern "C" NSString * _Nullable VGResolveOverlayPath(NSString *gameRoot, NSString *relativePath) {
+    if (!gameRoot || gameRoot.length == 0 || !relativePath || relativePath.length == 0) return nil;
+    return [VGOverlayLookup resolvePathForGameRoot:gameRoot relativePath:relativePath];
 }
 
 extern "C" NSString * _Nullable VGDecodeGameText(NSString *gameRoot, NSData *data,

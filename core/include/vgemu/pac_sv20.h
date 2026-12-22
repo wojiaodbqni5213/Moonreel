@@ -14,6 +14,7 @@
 namespace vgemu {
 
 struct VgemuConfig;
+struct AudioChunk;
 
 // Decrypt the "$..._LIST__" tables (File.dat/Text.dat/Mem.dat/Point.dat/graphic.dat).
 // Mirrors the game's routine at mekurabe.exe 0x458440: per little-endian dword rotate the
@@ -64,6 +65,19 @@ struct Sv20Stats {
     int saves_written = 0;
     int saves_read = 0;
     bool interactive = false;
+    // R9-03 audio: Ogg Vorbis PCM mixing into AudioChunk.
+    int bgm_decoded = 0;         // distinct BGM streams successfully decoded to PCM
+    int voice_decoded = 0;       // distinct voice streams successfully decoded to PCM
+    int se_decoded = 0;          // distinct SE streams successfully decoded to PCM
+    int bgm_decode_failed = 0;
+    int voice_decode_failed = 0;
+    int se_decode_failed = 0;
+    int bgm_pcm_frames = 0;      // length (frames) of the last decoded BGM clip
+    int voice_pcm_frames = 0;    // length (frames) of the last decoded voice clip
+    int audio_sample_rate = 0;   // output rate of mix_audio (44100)
+    uint64_t audio_mixed_frames = 0;  // total stereo frames produced by mix_audio
+    int audio_peak = 0;          // peak |sample| observed while mixing
+    uint64_t audio_clipped = 0;  // samples that exceeded int16 range and were clamped
 };
 
 class Sv20Vm {
@@ -105,6 +119,9 @@ public:
     std::vector<std::string> audio_events;
 
     void set_config(const VgemuConfig* cfg);   // external encoding/font (game_config); optional
+    // R9-03: mix active BGM/SE/voice Ogg Vorbis streams into an interleaved stereo 44.1 kHz
+    // AudioChunk covering elapsed_ms of playback. Leaves the chunk empty when nothing plays.
+    void mix_audio(AudioChunk& audio, uint32_t elapsed_ms);
     bool config_encoding_used() const;
     std::string text(uint32_t id) const;
     bool text_is_gbk(uint32_t id) const;

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "vgemu/cs2_format.h"
+#include "vgemu/audio.h"
 #include "vgemu/engine.h"
 #include "vgemu/soft_surface.h"
 #include "vgemu/game_config.h"
@@ -39,6 +40,14 @@ struct Cs2Stats {
     int frames = 0;
     int width = 1024, height = 576;
     std::string title, first_scene;
+    // 音频（R9）：CatSystem2 的 bgm / se / pcm(voice) 命令从 .int 归档读 OGG/WAV 解码进 AudioChunk
+    int audio_bgm_plays = 0;   // 成功开始的 BGM 次数
+    int audio_se_plays = 0;    // 成功开始的 SE 次数
+    int audio_pcm_plays = 0;   // 成功开始的语音（pcm）次数
+    int audio_failed = 0;      // 找不到/解码失败次数
+    long long audio_samples = 0;  // 输出总采样数（交错 int16 个数）
+    int audio_peak = 0;        // 输出峰值绝对值
+    int audio_clipped = 0;     // 限幅样本数
 };
 
 class Cs2Engine : public IEngine {
@@ -107,6 +116,9 @@ private:
     void enter_scene(const std::string& name, bool push);
     void run_until_block();
     void execute_command(const std::string& line);
+    void handle_audio_command(const std::vector<std::string>& w, const std::string& verb);
+    bool load_audio_asset(const std::string& name, OggPcm& out);
+    void pump_audio(AudioChunk& audio);
     void advance_animations();
     void handle_confirm();
     std::shared_ptr<Cs2ImageData> get_image(const std::string& name);
@@ -161,6 +173,22 @@ private:
     std::map<uint64_t, SoftGlyph> glyph_cache_;
     SoftSurface surface_;
     VgemuConfig game_cfg_;  // R7-09: vgemu_config.json + 外置 env（编码/字体辅助）
+
+    // 音频（R9）：BGM 双通道循环、SE 多通道一次性、PCM 语音一次性
+    struct AudioTrack {
+        OggPcm pcm;
+        size_t pos = 0;          // 当前采样帧
+        bool active = false;
+        bool loop = false;
+        double gain = 1.0;       // 当前增益
+        double gain_to = 1.0;    // 淡入淡出目标
+        double gain_from = 1.0;
+        int fade_total = 0, fade_t = 0;
+        bool stop_after_fade = false;
+    };
+    std::map<int, AudioTrack> bgm_tracks_;
+    std::map<int, AudioTrack> se_tracks_;
+    AudioTrack voice_track_;
 };
 
 }  // namespace vgemu

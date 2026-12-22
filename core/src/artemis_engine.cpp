@@ -1492,7 +1492,10 @@ bool ArtemisEngine::append_script(const std::string& name, std::string* err) {
             text.swap(dec); stats_.encoding = text_encoding_name(used);
             log_line(std::string("[vgemu_config] ast decoded as ") + text_encoding_name(used) + ": " + name);
         } else {
+            // 显式编码严格失败：不回退到 UTF-8 原文/其他编码，直接报错中止该脚本（及其所在启动链）。
             log_line("[vgemu_config] ast decode failed (" + derr + "): " + name);
+            if (err) *err = "vgemu_config: ast decode failed (" + derr + "): " + name;
+            return false;
         }
     }
     LuaVal top;

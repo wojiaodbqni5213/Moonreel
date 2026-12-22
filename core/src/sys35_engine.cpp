@@ -2035,7 +2035,9 @@ std::string Sys35Engine::Impl::to_utf8_text(const std::string& raw) const {
             const_cast<Impl*>(this)->cfg_text_decodes++;
             return out;
         }
+        // 显式编码严格失败：不回退 UTF-8/CP932/GBK 启发式或原文，返回空串（该条不显示），计数诊断。
         const_cast<Impl*>(this)->cfg_text_fallbacks++;
+        return std::string();
     }
     if (is_valid_utf8(raw)) return raw;
     std::string u = cp932_to_utf8(raw, &ok);

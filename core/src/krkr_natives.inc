@@ -400,7 +400,10 @@ void KrkrHost::register_graphics_natives() {
         set_prop(tv.o.get(), "width", I(0));
         set_prop(tv.o.get(), "height", I(0));
         set_prop(tv.o.get(), "opacity", I(255));
-        set_prop(tv.o.get(), "visible", I(1));
+        // krkr2 tTJSNI_BaseLayer 构造默认 Visible=false：脚本必须显式 .visible=true 才显示/可被命中。
+        // （甘神様の恋祭在 system_Initialize 把 IMG_SAVEDATA_* 模板层挂在 primaryLayer 下且从不设 visible，
+        //   默认可见会让它们盖在标题上并拦截按钮点击。）
+        set_prop(tv.o.get(), "visible", I(0));
         set_prop(tv.o.get(), "type", S("ltOpaque"));
         set_prop(tv.o.get(), "children", Value::object(h->vm_.make_array()));
         set_prop(tv.o.get(), "parent", Value::void_());
@@ -440,6 +443,7 @@ void KrkrHost::register_graphics_natives() {
             // parent=null：新建一个图层管理器并以此层为主图层（KiriKiri: AttachPrimary）。
             // 窗口自身的 primaryLayer 若尚未设置则指向它；之后创建的 null-parent 层作为额外根层参与渲染。
             layer->is_primary = true;
+            set_prop(tv.o.get(), "visible", I(1));
             set_prop(tv.o.get(), "isPrimary", I(1));
             set_prop(tv.o.get(), "hitThreshold", I(0));
             h->root_layers_.push_back(layer);
@@ -581,6 +585,20 @@ void KrkrHost::register_graphics_natives() {
     vm_.define_native_method(layer_cls, "loadProvinceImage", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
         return Value::void_();
     });
+    // clear(color=0xAARRGGBB)：用指定颜色整体替换图层主图像（默认 0x00000000 = 清为全透明）。
+    // KAG EX 系作品在重绘标签/文字前调用（如 甘神様の恋祭 SystemWindow.Tag.setTagName 的 `.clear(0x00000000)` + drawText）。
+    vm_.define_native_method(layer_cls, "clear", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
+        int face = (int)prop_num(tv.o, "face", 0);
+        if (face == 2 || face == 3) return Value::void_();
+        auto l = layer_of(v, tv);
+        auto bmp = ensure_layer_bmp(v, tv, l);
+        if (!bmp || bmp->w <= 0 || bmp->h <= 0) return Value::void_();
+        const uint32_t color = a.empty() || a[0].isVoid() ? 0u : (uint32_t)arg_i(a, 0);
+        fill_rect_replace(*bmp, 0, 0, bmp->w, bmp->h, color);
+        if (std::getenv("VG_TRACE_LAYER"))
+            std::fprintf(stderr, "[clear] id=%d %dx%d color=%08x\n", l ? l->id : -1, bmp->w, bmp->h, color);
+        return Value::void_();
+    });
     vm_.define_native_method(layer_cls, "fillRect", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
         // dfMask(2) / dfProvince(3)：只作用于遮罩/领域图，不影响主图像
         int face = (int)prop_num(tv.o, "face", 0);
@@ -644,7 +662,10 @@ void KrkrHost::register_graphics_natives() {
         int shofsy = a.size() > 10 ? (int)arg_i(a, 10, 0) : 0;
         KrkrFontSpec fs = layer_font_spec(v, tv);
         auto* h = host_of(v);
-        if (std::getenv("VG_TRACE_TEXT"))
+        const char* text_trace_from = std::getenv("VG_TRACE_TEXT_FROM");
+        const bool trace_text = std::getenv("VG_TRACE_TEXT") != nullptr &&
+                                (!text_trace_from || (uint64_t)std::strtoull(text_trace_from, nullptr, 10) <= h->frame_no_);
+        if (trace_text)
             std::fprintf(stderr, "[drawText] layer=%d face='%s' h=%d bold=%d x=%d y=%d color=%06x op=%d shl=%d shw=%d text='%s' bmp=%dx%d\n",
                          (int)v.get_property(tv, "host_id").asInt(), fs.face.c_str(), fs.height, (int)fs.bold, x, y,
                          color, opacity, shlevel, shwidth, text.c_str(), bmp->w, bmp->h);
@@ -740,9 +761,13 @@ void KrkrHost::register_graphics_natives() {
     vm_.define_native_method(layer_cls, "bringToFront", [](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "bringToBack", [](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "beginTransition", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
-        // beginTransition(method, withchildren, src, elm)：不渲染过渡动画，立即完成转场：
+        // beginTransition(method, withchildren, src, elm)：异步转场（对应 krkr2 tTJSNI_BaseLayer::StartTransition）。
+        // 立即返回；经过 options.time（毫秒，缺省 0）后在 tick 中由 process_transitions() 完成：
         // 1) 有 src 时执行原生 Exchange（交换两图层在树中的位置、可见性与坐标，withchildren 时连同子层归属一起交换）
-        // 2) 回调 onTransitionCompleted（KAG 在其内部交换 fore/back 字典与名字）
+        // 2) 回调 onTransitionCompleted(dest, src)（KAG/Sprite 在其内部复位 _isTransition、触发 transition_end 等）。
+        // time<=0 时立即完成（等价于旧同步行为）。
+        // 注意：Sprite.beginTransition 在 super.beginTransition(...) 返回后才置 _isTransition = true，
+        // 因此 time>0 时不能在此处同步回调 onTransitionCompleted，否则 _isTransition 永远为 true。
         Value src = a.size() > 2 ? a[2] : Value::void_();
         if (std::getenv("VG_TRACE_KAG_TAGS"))
             std::fprintf(stderr, "[layer] beginTransition args=%zu srcObj=%d\n", a.size(), (int)(src.isObj()));
@@ -754,28 +779,50 @@ void KrkrHost::register_graphics_natives() {
             auto it = host_of(v)->layers_.find(sid);
             if (it != host_of(v)->layers_.end()) src_layer = it->second;
         }
-        if (self && src_layer && self != src_layer) {
-            host_of(v)->exchange_layers(self, src_layer, with_children);
+        double time_ms = 0;
+        if (a.size() > 3 && a[3].isObj()) {
+            Value t = v.get_property(a[3], "time");
+            if (!t.isVoid()) time_ms = t.asReal();
         }
-        Value m = v.get_property(tv, "onTransitionCompleted");
-        if (m.isObj() && (m.o->func || m.o->native)) {
-            try {
-                Value r = v.call_method(tv, "onTransitionCompleted", {tv, src});
-                if (std::getenv("VG_TRACE_RENDER"))
-                    std::fprintf(stderr, "[layer] onTransitionCompleted done r=%d win=%d\n", (int)r.isObj(),
-                                 (int)v.get_property(tv, "window").isObj());
-            } catch (tjs2::ThrowSignal& ts) {
-                std::fprintf(stderr, "[layer] onTransitionCompleted THREW: %s\n", ts.v.asString().c_str());
-                throw;
+        auto* h = host_of(v);
+        KrkrHost::PendingTransition pt;
+        pt.with_children = with_children;
+        pt.method = a.empty() ? std::string() : a[0].asString();
+        pt.self_layer = self;
+        pt.src_layer = src_layer;
+        pt.self_obj = tv;
+        pt.src_obj = src;
+        if (self && src_layer && self != src_layer && time_ms > 0.0) {
+            if (time_ms > 600000.0) time_ms = 600000.0;
+            pt.end_ms = h->now_ms_ + (uint64_t)time_ms;
+            // 同一层已有未完成转场：先立即完成旧转场（krkr2 脚本通常先 stopTransition；此处兜底）。
+            std::vector<KrkrHost::PendingTransition> superseded, keep;
+            for (auto& p : h->pending_transitions_) {
+                if (p.self_obj.isObj() && tv.isObj() && p.self_obj.o == tv.o) superseded.push_back(std::move(p));
+                else keep.push_back(std::move(p));
             }
-        } else if (std::getenv("VG_TRACE_RENDER")) {
-            std::fprintf(stderr, "[layer] no onTransitionCompleted method\n");
+            h->pending_transitions_ = std::move(keep);
+            for (auto& p : superseded) h->complete_transition(std::move(p));
+            h->pending_transitions_.push_back(std::move(pt));
+            if (std::getenv("VG_TRACE_KAG_TAGS"))
+                std::fprintf(stderr, "[layer] beginTransition scheduled method='%s' time=%.0fms\n",
+                             a.empty() ? "" : a[0].asString().c_str(), time_ms);
+            return Value::void_();
         }
+        h->complete_transition(std::move(pt));
         return Value::void_();
     });
     vm_.define_native_method(layer_cls, "stopTransition", [](Vm& v, const Value& tv, std::vector<Value>&) {
-        Value m = v.get_property(tv, "onTransitionCompleted");
-        // 停止转场：若处于转场中直接视为完成（避免 KAG transCount 卡住）
+        // 停止转场：立即完成该层正在进行的转场（Exchange + onTransitionCompleted），
+        // 避免 KAG/Sprite 的 _isTransition 永久为真。
+        auto* h = host_of(v);
+        std::vector<KrkrHost::PendingTransition> hit, keep;
+        for (auto& p : h->pending_transitions_) {
+            if (p.self_obj.isObj() && tv.isObj() && p.self_obj.o == tv.o) hit.push_back(std::move(p));
+            else keep.push_back(std::move(p));
+        }
+        h->pending_transitions_ = std::move(keep);
+        for (auto& p : hit) h->complete_transition(std::move(p));
         return Value::void_();
     });
     // assignImages(src)：复制另一图层的图像与图像尺寸/位置（KiriKiri 原生 AssignImages；不复制 visible/opacity/left/top）
@@ -1271,22 +1318,56 @@ void KrkrHost::register_graphics_natives() {
         wave->fading = false;
         wave->cursor = 0;
         if (!same) {
+            const auto dec_t0 = std::chrono::steady_clock::now();
             wave->pcm = OggPcm{};
             std::vector<uint8_t> data;
-            if (h->read_storage(storage, data)) {
+            const bool got = h->read_storage(storage, data);
+            std::string trace;
+            if (got && !data.empty()) {
                 if (data.size() >= 4 && !std::memcmp(data.data(), "OggS", 4)) {
                     OggPcm decoded;
-                    if (decode_ogg(data.data(), data.size(), decoded) && decoded.sample_rate > 0 &&
-                        decoded.channels >= 1 && decoded.channels <= 2)
-                        wave->pcm = std::move(decoded);
+                    const bool is_opus = ogg_first_packet_is_opus(data);
+                    const char* codec = is_opus ? "opus" : "vorbis";
+                    bool ok = false;
+                    if (is_opus) {
+                        ok = decode_ogg_opus(data.data(), data.size(), decoded) && decoded.sample_rate > 0 &&
+                             decoded.channels >= 1 && decoded.channels <= 2;
+                    } else {
+                        ok = decode_ogg(data.data(), data.size(), decoded) && decoded.sample_rate > 0 &&
+                             decoded.channels >= 1 && decoded.channels <= 2;
+                        // 首包非标准（如带额外头）时仍尝试 Opus 拆包
+                        if (!ok && decode_ogg_opus(data.data(), data.size(), decoded) && decoded.sample_rate > 0 &&
+                            decoded.channels >= 1 && decoded.channels <= 2) { ok = true; codec = "opus"; }
+                    }
+                    if (ok) wave->pcm = std::move(decoded);
+                    trace = std::string(" ogg=") + codec + " ogg_ok=" + std::to_string(wave->pcm.frames() != 0) +
+                            " sr=" + std::to_string(wave->pcm.sample_rate) + " ch=" + std::to_string(wave->pcm.channels);
+                    if (!wave->pcm.frames()) {
+                        char hx[3 * 40 + 1];
+                        int n = (int)std::min<size_t>(data.size(), 40);
+                        for (int k = 0; k < n; ++k) std::snprintf(hx + k * 3, 4, "%02x ", data[k]);
+                        hx[n * 3] = 0;
+                        trace += std::string(" ogg_fail_head=") + hx;
+                    }
+                } else if (decode_wave_pcm(data, wave->pcm)) {
+                    trace = " wav_ok=1";
                 } else {
-                    decode_wave_pcm(data, wave->pcm);
+                    char hx[64];
+                    int n = (int)std::min<size_t>(data.size(), 12);
+                    for (int k = 0; k < n; ++k) std::snprintf(hx + k * 3, 4, "%02x ", data[k]);
+                    hx[n * 3] = 0;
+                    trace = std::string(" unsupported_head=") + hx;
                 }
+            }
+            if (std::getenv("VG_TRACE_AUDIO")) {
+                const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dec_t0).count();
+                char msbuf[48];
+                std::snprintf(msbuf, sizeof msbuf, " decode_ms=%.1f", dec_ms);
+                h->log_line("[wave] open " + storage + " read=" + std::to_string(got) + " bytes=" +
+                            std::to_string(data.size()) + trace + " source_frames=" + std::to_string(wave->pcm.frames()) + msbuf);
             }
         }
         set_prop(tv.o.get(), "_wave_storage", S(storage));
-        if (std::getenv("VG_TRACE_AUDIO"))
-            h->log_line("[wave] open " + storage + " source_frames=" + std::to_string(wave->pcm.frames()));
         // Missing/unsupported sound must not stall KAG's wait-for-sound tags.
         h->wave_status(tv.o, wave->pcm.frames() ? "stop" : "unload");
         return Value::void_();
@@ -1595,6 +1676,7 @@ bool KrkrHost::run_startup(std::string* err) {
 }
 
 void KrkrHost::tick(uint64_t now_ms) {
+    const auto perf_t0 = std::chrono::steady_clock::now();
     now_ms_ = now_ms;
     ++frame_no_;
     auto trace_on = [this]() {
@@ -1724,6 +1806,7 @@ void KrkrHost::tick(uint64_t now_ms) {
             Value act = vm_.get_property(tv, "action");
             if (trace_on())
                 std::fprintf(stderr, "[async] fire act=%d at %llu\n", (int)(act.isObj() && act.o->func), (unsigned long long)now_ms);
+            const auto cb_t0 = std::chrono::steady_clock::now();
             try {
                 // TJS2 子类（如 OnceTimer extends Timer）覆写 onTimer()：Timer 到时调用派生方法，
                 // 由派生方法自行 cancel/转发（否则 OnceTimer 永不复位 enabled，会按 interval 反复触发）。
@@ -1735,7 +1818,7 @@ void KrkrHost::tick(uint64_t now_ms) {
                 } else {
                     fired = invoke_deferred_action(tv);
                 }
-                if (!fired) continue;
+                (void)fired;
             } catch (tjs2::ThrowSignal& ts) {
                 std::string msg = ts.v.asString();
                 if (ts.v.isObj()) {
@@ -1743,6 +1826,17 @@ void KrkrHost::tick(uint64_t now_ms) {
                     if (!m.isVoid()) msg = m.asString();
                 }
                 log_line("Timer callback exception: " + msg);
+            }
+            if (std::getenv("VG_TRACE_SLOW")) {
+                const long long cb_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - cb_t0)
+                                            .count();
+                if (cb_ms >= 15) {
+                    std::string name = act.t == tjs2::VT::String ? act.asString()
+                                        : (act.isObj() && act.o->func ? act.o->func->name : std::string("?"));
+                    log_line("[perf.slow] timer id=" + std::to_string(id) + " interval=" + std::to_string((long long)interval) +
+                             " ms=" + std::to_string(cb_ms) + " action=" + name + " frame=" + std::to_string((unsigned long long)frame_no_));
+                }
             }
         }
     }
@@ -1752,6 +1846,7 @@ void KrkrHost::tick(uint64_t now_ms) {
     for (const auto& fn : handlers) {
         if (exited_) break;
         if (fn.isObj() && fn.o->func) {
+            const auto ch_t0 = std::chrono::steady_clock::now();
             try {
                 vm_.call(fn.o->func, Value::object(vm_.global), {Value::real((double)now_ms)});
             } catch (tjs2::ThrowSignal& ts) {
@@ -1765,8 +1860,18 @@ void KrkrHost::tick(uint64_t now_ms) {
                            " | " + vm_.stack_trace();
                 log_line("continuous handler exception: " + msg);
             }
+            if (std::getenv("VG_TRACE_SLOW")) {
+                const long long ch_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - ch_t0)
+                                            .count();
+                if (ch_ms >= 15)
+                    log_line("[perf.slow] continuous ms=" + std::to_string(ch_ms) + " fn=" + fn.o->func->name +
+                             " frame=" + std::to_string((unsigned long long)frame_no_));
+            }
         }
     }
+    // 异步图层转场（Layer.beginTransition）：到 time 时完成 Exchange 并回调 onTransitionCompleted
+    process_transitions();
     // 定时器 / AsyncTrigger
     for (auto& pc : pending_calls_) {
         if (pc.at_ms <= now_ms) {
@@ -1782,7 +1887,30 @@ void KrkrHost::tick(uint64_t now_ms) {
     pending_calls_.erase(std::remove_if(pending_calls_.begin(), pending_calls_.end(),
                                         [now_ms](const PendingCall& p) { return p.at_ms <= now_ms; }),
                          pending_calls_.end());
+    {
+        const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - perf_t0)
+                                .count();
+        perf_tick_ns_ += ns;
+        if (ns > perf_max_tick_ns_) perf_max_tick_ns_ = ns;
+    }
 }
+
+namespace {
+inline uint32_t krkr_swap_rb(uint32_t s) {
+    return ((s & 0x000000FFu) << 16) | (s & 0x0000FF00u) | ((s & 0x00FF0000u) >> 16);
+}
+// dst 为 RGBA 逐字节指针；s 为 BGRA 源像素；sa∈(0,255)。与原逐通道实现同样的整数运算。
+inline void krkr_blend_pixel(uint8_t* dst, uint32_t s, int sa) {
+    const uint32_t inv = 255u - (uint32_t)sa;
+    const uint32_t sr = (s >> 16) & 0xFFu, sg = (s >> 8) & 0xFFu, sb = s & 0xFFu;
+    const uint32_t r = (sr * (uint32_t)sa + (uint32_t)dst[0] * inv) / 255u;
+    const uint32_t g = (sg * (uint32_t)sa + (uint32_t)dst[1] * inv) / 255u;
+    const uint32_t b = (sb * (uint32_t)sa + (uint32_t)dst[2] * inv) / 255u;
+    const uint32_t v = r | (g << 8) | (b << 16) | 0xFF000000u;
+    std::memcpy(dst, &v, 4);
+}
+}  // namespace
 
 void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& frame, int off_x, int off_y,
                             int parent_opacity) {
@@ -1828,29 +1956,68 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
         int x0 = std::max(0, il), x1 = std::min(lw, il + src.w);
         int y0 = std::max(0, it), y1 = std::min(lh, it + src.h);
         if (x0 < x1 && y0 < y1) {
-            for (int y = y0; y < y1; ++y) {
-                int sy = y - it;
-                int ty = ly + y;
-                if (ty < 0 || ty >= frame.height) continue;
-                const uint8_t* srow = &src.bgra[(size_t)sy * src.w * 4];
-                for (int x = x0; x < x1; ++x) {
-                    int tx = lx + x;
-                    if (tx < 0 || tx >= frame.width) continue;
-                    const uint8_t* sp = srow + (size_t)(x - il) * 4;
-                    int sa = sp[3] * opacity / 255;
-                    if (sa <= 0) continue;
-                    uint8_t* dp = &frame.rgba[((size_t)ty * frame.width + tx) * 4];
-                    if (sa >= 255) {
-                        dp[0] = sp[2];
-                        dp[1] = sp[1];
-                        dp[2] = sp[0];
-                        dp[3] = 255;
+            // 目标列裁剪：tx = lx + x 必须落在 [0, frame.width) 内
+            const int cx0 = std::max(x0, -lx);
+            const int cx1 = std::min(x1, frame.width - lx);
+            if (cx0 < cx1) {
+                const int n = cx1 - cx0;
+                // 每像素 32 位读改写（源 BGRA → 目标 RGBA，Alpha 混合算术与原逐字节实现一致）
+                uint8_t amap[256];
+                for (int a = 0; a < 256; ++a) amap[a] = (uint8_t)(a * opacity / 255);
+                const bool full_opacity = (opacity == 255);
+                for (int y = y0; y < y1; ++y) {
+                    const int sy = y - it;
+                    const int ty = ly + y;
+                    if (ty < 0 || ty >= frame.height) continue;
+                    const uint8_t* srow = src.bgra.data() + ((size_t)sy * src.w + (size_t)(cx0 - il)) * 4;
+                    uint8_t* drow = frame.rgba.data() + ((size_t)ty * frame.width + (size_t)(lx + cx0)) * 4;
+                    if (full_opacity) {
+                        int k = 0;
+                        // 快路径：连续 8 像素全部不透明 → 仅做 R/B 交换后 32 位直写
+                        for (; k + 8 <= n; k += 8) {
+                            uint32_t s[8];
+                            for (int j = 0; j < 8; ++j) std::memcpy(&s[j], srow + (size_t)(k + j) * 4, 4);
+                            if (((s[0] & s[1] & s[2] & s[3] & s[4] & s[5] & s[6] & s[7]) >> 24) == 0xFFu) {
+                                for (int j = 0; j < 8; ++j) {
+                                    const uint32_t v = krkr_swap_rb(s[j]) | 0xFF000000u;
+                                    std::memcpy(drow + (size_t)(k + j) * 4, &v, 4);
+                                }
+                                continue;
+                            }
+                            for (int j = 0; j < 8; ++j) {
+                                const uint32_t a = s[j] >> 24;
+                                if (a == 255u) {
+                                    const uint32_t v = krkr_swap_rb(s[j]) | 0xFF000000u;
+                                    std::memcpy(drow + (size_t)(k + j) * 4, &v, 4);
+                                } else if (a != 0u) {
+                                    krkr_blend_pixel(drow + (size_t)(k + j) * 4, s[j], (int)a);
+                                }
+                            }
+                        }
+                        for (; k < n; ++k) {
+                            uint32_t s;
+                            std::memcpy(&s, srow + (size_t)k * 4, 4);
+                            const uint32_t a = s >> 24;
+                            if (a == 255u) {
+                                const uint32_t v = krkr_swap_rb(s) | 0xFF000000u;
+                                std::memcpy(drow + (size_t)k * 4, &v, 4);
+                            } else if (a != 0u) {
+                                krkr_blend_pixel(drow + (size_t)k * 4, s, (int)a);
+                            }
+                        }
                     } else {
-                        int inv = 255 - sa;
-                        dp[0] = (uint8_t)((sp[2] * sa + dp[0] * inv) / 255);
-                        dp[1] = (uint8_t)((sp[1] * sa + dp[1] * inv) / 255);
-                        dp[2] = (uint8_t)((sp[0] * sa + dp[2] * inv) / 255);
-                        dp[3] = 255;
+                        for (int k = 0; k < n; ++k) {
+                            uint32_t s;
+                            std::memcpy(&s, srow + (size_t)k * 4, 4);
+                            const int sa = amap[s >> 24];
+                            if (sa <= 0) continue;
+                            if (sa >= 255) {
+                                const uint32_t v = krkr_swap_rb(s) | 0xFF000000u;
+                                std::memcpy(drow + (size_t)k * 4, &v, 4);
+                            } else {
+                                krkr_blend_pixel(drow + (size_t)k * 4, s, sa);
+                            }
+                        }
                     }
                 }
             }
@@ -1869,10 +2036,41 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
 }
 
 void KrkrHost::render(Frame& frame) {
+    const auto perf_t0 = std::chrono::steady_clock::now();
+    if (const char* dl = std::getenv("VG_DUMP_LAYERS")) {
+        if ((uint64_t)std::strtoull(dl, nullptr, 10) == frame_no_) {
+            std::function<void(const std::shared_ptr<KrkrLayer>&, int)> dump = [&](const std::shared_ptr<KrkrLayer>& l, int depth) {
+                if (!l || !l->tjs) return;
+                std::string cls = l->tjs->cls_name, nm = prop_str(l->tjs, "name", "");
+                std::fprintf(stderr,
+                             "[layers] d=%d id=%d parent=%d cls=%s name='%s' vis=%.0f op=%.0f abs=%.0f l=%.0f t=%.0f w=%.0f h=%.0f "
+                             "iw=%.0f ih=%.0f il=%.0f it=%.0f hitType=%.0f hitThr=%.0f type=%.0f bmp=%dx%d kids=%zu\n",
+                             depth, l->id, l->parent ? l->parent->id : -1, cls.c_str(), nm.c_str(),
+                             prop_num(l->tjs, "visible", 1), prop_num(l->tjs, "opacity", 255), prop_num(l->tjs, "absolute", 0),
+                             prop_num(l->tjs, "left", 0), prop_num(l->tjs, "top", 0), prop_num(l->tjs, "width", 0),
+                             prop_num(l->tjs, "height", 0), prop_num(l->tjs, "imageWidth", 0), prop_num(l->tjs, "imageHeight", 0),
+                             prop_num(l->tjs, "imageLeft", 0), prop_num(l->tjs, "imageTop", 0), prop_num(l->tjs, "hitType", 0),
+                             prop_num(l->tjs, "hitThreshold", 0), prop_num(l->tjs, "type", 0),
+                             l->bmp ? l->bmp->w : 0, l->bmp ? l->bmp->h : 0, l->children.size());
+                for (auto& c : ordered_children(l)) dump(c, depth + 1);
+            };
+            auto roots = root_layers_;
+            for (auto& l : roots)
+                if (!root_layers_.empty() && l && !l->parent) dump(l, 0);
+            if (root_layers_.empty() && primary_layer_) dump(primary_layer_, 0);
+        }
+    }
     frame.width = win_w_;
     frame.height = win_h_;
-    frame.rgba.assign((size_t)win_w_ * win_h_ * 4, 0);
-    for (size_t i = 3; i < frame.rgba.size(); i += 4) frame.rgba[i] = 255;
+    {
+        // 黑底不透明：RGBA 字节序下每像素为 0xFF000000；复用已有缓冲区时只做一次 32 位填充。
+        const size_t bytes = (size_t)win_w_ * win_h_ * 4;
+        if (frame.rgba.size() != bytes) frame.rgba.resize(bytes);
+        const size_t npx = bytes / 4;
+        uint32_t* p = reinterpret_cast<uint32_t*>(frame.rgba.data());
+        for (size_t i = 0; i < npx; ++i) p[i] = 0xFF000000u;
+    }
+    const auto perf_t_clear = std::chrono::steady_clock::now();
     // KiriKiri 在绘制每个图层前触发 TJS 覆写的 onPaint（如 AffineLayer/Sprite 把 _image 拷贝到自身并更新位置/尺寸）。
     {
         std::function<void(const std::shared_ptr<KrkrLayer>&)> paint = [&](const std::shared_ptr<KrkrLayer>& l) {
@@ -1917,6 +2115,7 @@ void KrkrHost::render(Frame& frame) {
             paint(primary_layer_);
         }
     }
+    const auto perf_t_paint = std::chrono::steady_clock::now();
     if (!root_layers_.empty()) {
         auto roots = root_layers_;
         // 只渲染没有父图层的根层（已被 add 到其它层的根层由其父层递归绘制，避免重复混合）
@@ -1924,6 +2123,38 @@ void KrkrHost::render(Frame& frame) {
             if (!l->parent) render_layer(l, frame, 0, 0, 255);
     } else if (primary_layer_) {
         render_layer(primary_layer_, frame, 0, 0, 255);
+    }
+    {
+        using namespace std::chrono;
+        const auto perf_t_end = steady_clock::now();
+        const uint64_t paint_ns = (uint64_t)duration_cast<nanoseconds>(perf_t_paint - perf_t_clear).count();
+        const uint64_t blit_ns = (uint64_t)duration_cast<nanoseconds>(perf_t_end - perf_t_paint).count();
+        const uint64_t clear_ns = (uint64_t)duration_cast<nanoseconds>(perf_t_clear - perf_t0).count();
+        perf_paint_ns_ += paint_ns;
+        perf_blit_ns_ += blit_ns;
+        perf_clear_ns_ += clear_ns;
+        if (paint_ns > perf_max_paint_ns_) perf_max_paint_ns_ = paint_ns;
+        if (blit_ns > perf_max_blit_ns_) perf_max_blit_ns_ = blit_ns;
+        ++perf_frames_;
+        if (perf_frames_ >= 120) {
+            const double n = (double)perf_frames_;
+            const double tick_ms = perf_tick_ns_ / 1e6 / n, tick_max = perf_max_tick_ns_ / 1e6;
+            const double mix_ms = perf_mix_ns_ / 1e6 / n;
+            const double clear_ms = perf_clear_ns_ / 1e6 / n;
+            const double paint_ms = perf_paint_ns_ / 1e6 / n, paint_max = perf_max_paint_ns_ / 1e6;
+            const double blit_ms = perf_blit_ns_ / 1e6 / n, blit_max = perf_max_blit_ns_ / 1e6;
+            const double frame_ms = tick_ms + mix_ms + clear_ms + paint_ms + blit_ms;
+            char line[384];
+            std::snprintf(line, sizeof line,
+                          "perf.frame n=%u size=%dx%d tick_ms=%.2f(max %.2f) mix_ms=%.2f clear_ms=%.2f "
+                          "paint_ms=%.2f(max %.2f) blit_ms=%.2f(max %.2f) frame_ms=%.2f",
+                          perf_frames_, win_w_, win_h_, tick_ms, tick_max, mix_ms, clear_ms, paint_ms, paint_max,
+                          blit_ms, blit_max, frame_ms);
+            log_line(line);
+            perf_tick_ns_ = perf_mix_ns_ = perf_clear_ns_ = perf_paint_ns_ = perf_blit_ns_ = 0;
+            perf_max_tick_ns_ = perf_max_paint_ns_ = perf_max_blit_ns_ = 0;
+            perf_frames_ = 0;
+        }
     }
 }
 

@@ -67,9 +67,9 @@ vgemu::BgiStats* g_bgi_stats_for_decode = nullptr;  // live counters for harness
 std::string decode_bgi_text_impl(const uint8_t* p, size_t n, const std::string& layer) {
     if (!p || !n) return {};
     // External explicit encoding wins over the built-in per-string detector.
-    // Strict: an explicit encoding that fails to decode does not silently
-    // switch to another encoding; the diagnostic is recorded and the game's
-    // built-in detector remains the fallback so data is never lost.
+    // Strict (round 9): an explicit encoding that fails to decode does not silently
+    // switch to another encoding; the diagnostic is counted and the string is dropped
+    // (empty) rather than decoded with a different code page.
     if (g_bgi_cfg.text.has_encoding) {
         std::string out, derr; vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
         if (vgemu::game_config_decode_text(g_bgi_cfg, p, n, out, &used, &derr)) {
@@ -79,6 +79,10 @@ std::string decode_bgi_text_impl(const uint8_t* p, size_t n, const std::string& 
         }
         g_bgi_decode_fallback_count++;
         if (g_bgi_stats_for_decode) g_bgi_stats_for_decode->cfg_decode_fallback = g_bgi_decode_fallback_count;
+        // Round 9 strict: an explicit user encoding that fails must NOT silently fall back to the
+        // built-in CP932/GBK detector (that hid misconfiguration). Return empty for this string
+        // and keep the counter as a loud diagnostic instead.
+        return {};
     }
     // Explicit UTF-8, UTF-16LE/BE BOMs and zero-extended UTF-16 are selected
     // by the shared per-string detector. BOM-less plain-CJK UTF-16 is inherently
@@ -1239,6 +1243,68 @@ struct BpVm {
     std::function<bool(const std::string&, std::vector<uint8_t>&)> read_res;
     std::function<bool(const std::string&, uint64_t&)> stat_res;
 
+    // ---- round 9: cooperative threads, waits and simulated engine tick ----
+    // CThread model (facts from ethornell-rs native_contract_reference.rs,
+    // MPL-2.0 read-only documentation): every BP program thread owns its own
+    // pc/base/operand stack/call stack and a message FIFO (CThread+0x5C/60).
+    // 80:5F ends the current cooperative pass; 80:5C/80:5A suspend the thread
+    // until the engine tick reaches a deadline. Extra threads are created by
+    // 80:44 LoadProgramThread. The main thread is tctx[0] (CThread id 1).
+    struct ThreadCtx {
+        size_t pc = 0;
+        int32_t base = kFrameInit;
+        std::vector<int32_t> st;
+        std::vector<size_t> callstack;
+        bool done = false;
+        bool waiting = false;
+        int wake_tick = 0;
+        int wait_input = 0, wait_scope = 0;
+        int timer_deadline = 0;        // CThread+0x84 (80:58 / 80:59 / 80:5A)
+        std::vector<int32_t> inbox;    // message FIFO (80:48 / 80:4A / 80:4C)
+        int id = 1;
+        std::string name;
+        bool started = false;
+        int passes = 0, waits = 0, yields = 0, steps = 0, callbacks = 0;
+        int state = 0;                 // 0 ready, 1 waiting
+        bool clean = false, yielded_flag = false;
+    };
+    std::vector<ThreadCtx> tctx;
+    int cur = 0;                       // current thread index into tctx
+    int tick = 0;                      // simulated engine clock (ms)
+    int instr_clock = 0, instr_per_ms = 4000;  // instructions per simulated millisecond
+    int slice_quota = 20000, preemptions = 0;  // per-thread time slice (instructions per pass)
+    uint32_t input_bits = 0;           // host-injected input event bits (headless: 0)
+    int tick_step = 16;                // ms added by an idle cooperative pass
+    int sim_passes = 0, sim_idle_passes = 0, sim_waits = 0, sim_resumes = 0, sim_yields = 0, sim_switches = 0;
+    int msg_enq = 0, msg_deq = 0;      // message FIFO traffic counters (80:48/49/4A/4B/4C)
+    int stop_reason = 0;               // 0 none, 1 clean ret, 2 time wait, 3 yield, 4 unsupported, 5 budget, 6 end, 7 thread exit
+    bool exclusive_thread = false;
+    int switch_request = 0;            // 80:5E target thread id (0 = none)
+    std::vector<std::string> thread_events;  // bounded evidence log
+
+    ThreadCtx grab_ctx() const {
+        ThreadCtx t;
+        t.pc = pc; t.base = base; t.st = st; t.callstack = callstack;
+        return t;
+    }
+    void put_ctx(const ThreadCtx& t) {
+        pc = t.pc; base = t.base; st = t.st; callstack = t.callstack;
+    }
+    void init_tctx() {
+        if (!tctx.empty()) return;
+        tctx.push_back(grab_ctx());
+        tctx[0].id = 1; tctx[0].name = "main"; tctx[0].started = true;
+        cur = 0;
+    }
+    void save_cur() { if (!tctx.empty() && cur >= 0 && cur < (int)tctx.size()) { ThreadCtx& t = tctx[(size_t)cur]; t.pc = pc; t.base = base; t.st = st; t.callstack = callstack; } }
+    void load_cur(int i) { cur = i; put_ctx(tctx[(size_t)i]); }
+    void ev(const std::string& s) { if (thread_events.size() < 2000) thread_events.push_back(s); }
+    int find_thread(int32_t id) const {
+        if (id == 0) id = 1;  // handle 0 addresses the script (main) thread
+        for (size_t i = 0; i < tctx.size(); ++i) if (tctx[i].id == id) return (int)i;
+        return -1;
+    }
+
     // Observations recorded for evidence output.
     struct ModuleRec { std::string archive, file; int stack_depth = 0; bool called = false; int handle = 0; size_t start = 0, end = 0; };
     std::map<int, size_t> mediation;            // FF F0 script_load slots -> code offset
@@ -1279,6 +1345,12 @@ struct BpVm {
     std::vector<std::string> title_texts;      // 80:66 SetWindowTitle
     std::map<int, std::vector<std::string>> namespaces;
     int reads_ok = 0, reads_miss = 0, writes_bytes = 0, copies_bytes = 0, format_calls = 0;
+    // Round 9: graph primitive observations (90:xx). The bitmap surface is
+    // still an adapter; these counters/logs record what title._bp asks the
+    // real engine's bitmap subsystem to load / create / blit.
+    int g_load_bitmap = 0, g_create_bitmap = 0, g_blit = 0, g_region = 0, g_clone = 0, g_release = 0;
+    std::vector<std::string> bitmap_loads;   // "load bmp=0x.. archive=[..] resource=[..]"
+    std::vector<std::string> bitmap_specs;   // "create bmp=0x.. w=.. h=.. fmt=.." / "clone ..." / "region ..."
 
     struct StepRec { uint32_t at; uint8_t op; uint8_t sub; };
     std::vector<StepRec> recent;  // ring of last executed instructions (debug/evidence)
@@ -1472,6 +1544,9 @@ struct BpVm {
             // FileVersion 1.678): Amachoco-family contracts (argc, outputs),
             // read as a behaviour fact from ethornell-rs native_abi.rs.
             switch (skey) {
+                case 0x8053: argc = 0; outputs = 0; known = true; break;  // ArmNextBinaryAsync
+                case 0x8059: argc = 1; outputs = 1; known = true; break;  // SetAndQueryThreadTimer
+                case 0x805D: argc = 1; outputs = 0; known = true; break;  // SetExclusiveThread
                 case 0x8100: argc = 1; outputs = 1; known = true; break;  // native string encoding: 1=UTF-8, 0=CP932 -> valid
                 case 0x8121: argc = 2; outputs = 0; known = true; break;  // CP932 -> UTF-8 convert (dst, src)
                 case 0x81D8: argc = 2; outputs = 1; known = true; break;  // register sentence table (pointer, length) -> ok
@@ -1493,7 +1568,7 @@ struct BpVm {
         switch (skey) {
             case 0x8001: out[0] = 0x1234; break;
             case 0x8002: { const uint32_t m = (uint32_t)a[0]; out[0] = (int32_t)(m ? (0x1234u % m) : 0); break; }  // RandMax
-            case 0x8004: out[0] = (int32_t)(0x1000 + (uint32_t)executed * 16); break;                               // GetEngineTick
+            case 0x8004: out[0] = (int32_t)(0x1000u + (uint32_t)tick); break;                                        // GetEngineTick (32-bit ms clock)
             case 0x800F: out[0] = 1; break;     // QueryWindowActive
             case 0x8017: out[0] = 1; break;     // QueryConfiguredInputGate
             case 0x801A: out[0] = 0; break;     // QueryInputEventBits (no input)
@@ -1562,16 +1637,125 @@ struct BpVm {
                 threads.push_back({tarch, tfile, tslots, tcode, tdata, 0x2000 + threads_started, false});
                 out[0] = 0x2000 + threads_started;
                 symbols.push_back("LoadProgramThread " + tarch + ":" + tfile + " slots=" + std::to_string(tslots) + " code_bytes=" + std::to_string(tcode) + " data_bytes=" + std::to_string(tdata));
+                // Round 9: create the executable thread context. Its module is
+                // loaded into the unified code area; the thread enters at the
+                // module's first instruction on its first scheduled pass.
+                init_tctx();
+                {
+                    ThreadCtx nt;
+                    nt.id = 0x2000 + threads_started;
+                    nt.name = tarch + ":" + tfile;
+                    nt.pc = append_bp_module(tarch, tfile);
+                    nt.base = kFrameInit;
+                    nt.started = false;
+                    nt.state = 0;
+                    ev("thread_create id=0x" + std::to_string((unsigned)nt.id) + " " + nt.name + " entry=" + std::to_string((unsigned)nt.pc));
+                    tctx.push_back(nt);
+                }
                 break;
             }
-            case 0x8047: out[0] = 1; break;     // ThreadExists
-            case 0x8048: break;                 // EnqueueMessage
-            case 0x804C: out[0] = 0; break;     // InvokeThreadCallback
-            case 0x805C:                        // WaitTimingOrInput(duration_ms, input_enabled, scope): cooperative wait
-                outn = 0; yielded = true; halted = true; ++yields_seen;
+            case 0x8046: out[0] = (cur >= 0 && cur < (int)tctx.size()) ? tctx[(size_t)cur].id : 1; break;  // CurrentThreadId
+            case 0x8047: out[0] = ((argc > 0 && a[0] != 0) && find_thread(a[0]) >= 0) ? 1 : 0; break;  // ThreadExists (0 is never present)
+            case 0x8048: {                      // EnqueueMessage(thread_or_program, message) -> appends to CThread+0x5C FIFO
+                const int ti = (argc > 1 && a[1] != 0) ? find_thread(a[1]) : -1;
+                if (ti >= 0 && argc > 0) { tctx[(size_t)ti].inbox.push_back(a[0]); ++msg_enq; }
+                { char b[128]; std::snprintf(b, sizeof b, "enq from=t%d to=%d id0x%x msg=0x%x", (int)tctx[(size_t)cur].id, ti, (unsigned)(argc > 1 ? a[1] : 0), (unsigned)(argc > 0 ? a[0] : 0)); ev(b); }
+                outn = 0;
                 break;
-            case 0x805F:                        // Yield: end the current cooperative pass
-                outn = 0; yielded = true; halted = true; ++yields_seen;
+            }
+            case 0x8049: {                      // DequeueMessage(output_ptr) -> available
+                const uint32_t outp = argc > 0 ? (uint32_t)a[0] : 0;
+                ThreadCtx& self = tctx[(size_t)cur];
+                if (!self.inbox.empty()) {
+                    const int32_t v = self.inbox.front(); self.inbox.erase(self.inbox.begin());
+                    if (outp) wr_int(outp, 2, v);
+                    out[0] = 1; ++msg_deq;
+                    if (self.inbox.size() < 16) { char b[96]; std::snprintf(b, sizeof b, "deq t%d msg=0x%x left=%d pc=%u", (int)self.id, (unsigned)v, (int)self.inbox.size(), (unsigned)pc); ev(b); }
+                } else out[0] = 0;
+                break;
+            }
+            case 0x804A: {                      // EnqueueMessageArray(handle, count, array_ptr)
+                const uint32_t ptr = argc > 0 ? (uint32_t)a[0] : 0;
+                const int cnt = argc > 1 ? a[1] : 0;
+                const int ti = argc > 2 ? find_thread(a[2]) : -1;
+                if (ti >= 0) for (int i = 0; i < cnt && i < 64; ++i) { tctx[(size_t)ti].inbox.push_back(rd_int(ptr + 4u * (uint32_t)i, 2)); ++msg_enq; }
+                outn = 0;
+                break;
+            }
+            case 0x804B: {                      // DequeueMessageArray(max_count, array_ptr) -> written
+                const uint32_t ptr = argc > 0 ? (uint32_t)a[0] : 0;
+                int cnt = argc > 1 ? a[1] : 0; if (cnt > 64) cnt = 64;
+                ThreadCtx& self = tctx[(size_t)cur];
+                int w = 0;
+                while (w < cnt && !self.inbox.empty()) { const int32_t v = self.inbox.front(); self.inbox.erase(self.inbox.begin()); if (ptr) wr_int(ptr + 4u * (uint32_t)w, 2, v); ++w; ++msg_deq; }
+                out[0] = w;
+                break;
+            }
+            case 0x804C: {                      // InvokeThreadCallback(thread, a, b, c): queue on the target's procedure
+                const int ti = (argc > 3 && a[3] != 0) ? find_thread(a[3]) : -1;
+                if (ti >= 0) {
+                    if (argc > 2) { tctx[(size_t)ti].inbox.push_back(a[2]); ++msg_enq; }
+                    if (argc > 1) { tctx[(size_t)ti].inbox.push_back(a[1]); ++msg_enq; }
+                    if (argc > 0) { tctx[(size_t)ti].inbox.push_back(a[0]); ++msg_enq; }
+                    tctx[(size_t)ti].callbacks++;
+                    { char b[160]; std::snprintf(b, sizeof b, "callback from=t%d to=t%d handle=0x%x a=0x%x b=0x%x c=0x%x", (int)tctx[(size_t)cur].id, (int)tctx[(size_t)ti].id, (unsigned)a[3], (unsigned)(argc > 2 ? a[2] : 0), (unsigned)(argc > 1 ? a[1] : 0), (unsigned)(argc > 0 ? a[0] : 0)); ev(b); }
+                    out[0] = 1;
+                } else out[0] = 0;
+                break;
+            }
+            case 0x8050: outn = 0; break;       // SetSystemWaitState (dword_507688)
+            case 0x8052: outn = 0; break;       // SetMainLoopWaitOverride
+            case 0x8053: outn = 0; break;       // ArmNextBinaryAsync
+            case 0x8058:                        // SetThreadTimer(duration): CThread+0x84 = now + duration
+                if (argc > 0) tctx[(size_t)cur].timer_deadline = tick + a[0];
+                outn = 0; break;
+            case 0x8059: {                      // SetAndQueryThreadTimer(duration): deadline += duration; push remaining != 0
+                ThreadCtx& self = tctx[(size_t)cur];
+                if (argc > 0) self.timer_deadline += a[0];
+                out[0] = (self.timer_deadline - tick) > 0 ? 1 : 0;
+                break;
+            }
+            case 0x805A: {                      // WaitTiming(): remaining = thread.deadline - now; wait if positive; push remaining != 0
+                ThreadCtx& self = tctx[(size_t)cur];
+                const int rem = self.timer_deadline - tick;
+                out[0] = rem > 0 ? 1 : 0;
+                outn = 1;
+                if (rem > 0) { self.waiting = true; self.wake_tick = tick + rem; self.wait_input = 0; self.waits++; sim_waits++; ++yields_seen; yielded = true; halted = true; stop_reason = 2; ev("wait_timing rem=" + std::to_string(rem)); }
+                break;
+            }
+            case 0x805C: {                      // WaitTimingOrInput: pops scope, input flag, duration; CProcWaitTimingEx
+                const int32_t scope = argc > 0 ? a[0] : 0;
+                const int32_t input_en = argc > 1 ? a[1] : 0;
+                const int32_t duration = argc > 2 ? a[2] : 0;
+                ThreadCtx& self = tctx[(size_t)cur];
+                outn = 0;
+                if (duration > 0 || input_en != 0) {
+                    self.waiting = true;
+                    self.wake_tick = tick + (duration > 0 ? duration : 0);
+                    self.wait_input = input_en != 0 ? 1 : 0;
+                    self.wait_scope = scope;
+                    self.waits++;
+                    sim_waits++;
+                    yielded = true; halted = true; ++yields_seen; stop_reason = 2;
+                    char b[96]; std::snprintf(b, sizeof b, "wait_timing_or_input dur=%d input=%d scope=0x%x", duration, input_en, (unsigned)scope);
+                    ev(std::string("t") + std::to_string(self.id) + " " + b);
+                }
+                break;
+            }
+            case 0x805D: exclusive_thread = argc > 0 && a[0] != 0; outn = 0; break;  // SetExclusiveThread
+            case 0x805E: {                      // SwitchThread(thread_id): run that thread next in the same pass
+                const int32_t id = argc > 0 ? a[0] : 0;
+                const int ti = find_thread(id);
+                if (ti >= 0 && id != 1) { switch_request = id; sim_switches++; }
+                outn = 0;
+                halt_pass(3);
+                break;
+            }
+            case 0x805F:                        // Yield: end the current cooperative pass, resume at next instruction
+                outn = 0; yielded = true; ++yields_seen; sim_yields++;
+                if (cur >= 0 && cur < (int)tctx.size()) tctx[(size_t)cur].yields++;
+                stop_reason = 3;
+                halt_pass(3);
                 break;
             case 0x8066: title_texts.push_back(s0); break;  // SetWindowTitle
             case 0x80DA: {                      // ReplaceStringNamespace(table_id, count, source)
@@ -1630,6 +1814,35 @@ struct BpVm {
                 break;
             }
             case 0x81DA: out[0] = 0; break;     // LookupSentence(dst, group, key): miss -> script uses fallback text
+            case 0x9010: {                      // GraphLoadBitmap(bitmap, archive, resource): synchronous load model
+                ++g_load_bitmap;
+                const int32_t bmp = argc > 2 ? a[2] : 0;
+                if (bitmap_loads.size() < 64) {
+                    char b[320]; std::snprintf(b, sizeof b, "load bmp=0x%x archive=[%s] resource=[%s]", (unsigned)bmp, s1.c_str(), s0.c_str());
+                    bitmap_loads.push_back(b);
+                }
+                break;
+            }
+            case 0x9011: {                      // GraphCreateBitmap(bitmap, width, height, format)
+                ++g_create_bitmap;
+                const int32_t bmp = argc > 3 ? a[3] : 0, w = argc > 2 ? a[2] : 0, h = argc > 1 ? a[1] : 0, fmt = argc > 0 ? a[0] : 0;
+                if (bitmap_specs.size() < 64) {
+                    char b[128]; std::snprintf(b, sizeof b, "create bmp=0x%x w=%d h=%d fmt=%d", (unsigned)bmp, w, h, fmt);
+                    bitmap_specs.push_back(b);
+                }
+                break;
+            }
+            case 0x9012: ++g_release; break;    // GraphReleaseBitmap
+            case 0x9018: ++g_blit; break;       // GraphBlitBitmap (6 operands)
+            case 0x901F: {                      // GraphCreateBitmapRegion(dst, src, x, y, w, h)
+                ++g_region;
+                if (bitmap_specs.size() < 64) {
+                    char b[160]; std::snprintf(b, sizeof b, "region dst=0x%x src=0x%x x=%d y=%d w=%d h=%d", (unsigned)(argc > 5 ? a[5] : 0), (unsigned)(argc > 4 ? a[4] : 0), argc > 3 ? a[3] : 0, argc > 2 ? a[2] : 0, argc > 1 ? a[1] : 0, argc > 0 ? a[0] : 0);
+                    bitmap_specs.push_back(b);
+                }
+                break;
+            }
+            case 0x911F: ++g_clone; break;      // GraphCloneBitmap
             case 0x903D: out[0] = 0; break;     // HitTestObjectAtPointer: miss
             case 0x9050: out[0] = (int32_t)(0x3000 + handle_next++); break;  // CreateSpriteObject -> sprite id
             case 0x9080: out[0] = (int32_t)(0x4000 + handle_next++); break;  // CreateWindowObject -> window handle
@@ -1652,7 +1865,7 @@ struct BpVm {
                 // Default status for unmodelled bool/handle-returning selectors:
                 // specific overrides above already set explicit zeroes.
                 switch (skey) {
-                    case 0x8002: case 0x801A: case 0x8030: case 0x8033: case 0x8034: case 0x8035: case 0x804C: case 0x80DA: case 0x80E3: case 0x80FD:
+                    case 0x8002: case 0x801A: case 0x8030: case 0x8033: case 0x8034: case 0x8035: case 0x8047: case 0x8049: case 0x804B: case 0x804C: case 0x8059: case 0x805A: case 0x80DA: case 0x80E3: case 0x80FD:
                     case 0x8100: case 0x81D8: case 0x81DA: case 0x903D: case 0x90BC: case 0x90BF: case 0xB08C:
                         break;
                     default: v = 1; break;
@@ -1674,8 +1887,11 @@ struct BpVm {
         const int op = code[at];
         const size_t next = pc + (size_t)size;
         ++executed;
+        // Round 9: instruction-driven sub-millisecond clock so busy-wait loops
+        // (GetEngineTick polling) observe time passing inside one pass.
+        if (instr_per_ms > 0 && ++instr_clock >= instr_per_ms) { instr_clock = 0; ++tick; }
         note_step(at, op, kind, sub);
-        if (trace_limit > 0) { char b[64]; std::snprintf(b, sizeof b, "%05x op=%02x ", (unsigned)at, (unsigned)op); trace += b; }
+        if (trace_limit > 0 && (int)trace.size() < trace_limit) { char b[64]; std::snprintf(b, sizeof b, "%05x op=%02x ", (unsigned)at, (unsigned)op); trace += b; }
         if (kind == 1) { const int64_t tgt = do_native(op, sub); if (tgt >= 0) { pc = (size_t)tgt; return true; } pc = next; return true; }
         auto jump = [&](int64_t target) {
             if (target < (int64_t)at) ++loops_detected;
@@ -1871,7 +2087,7 @@ struct BpVm {
                 pc = (size_t)t; return true;
             }
             case 0x17:
-                if (callstack.empty()) { halted = true; clean_ret = true; return false; }
+                if (callstack.empty()) { halted = true; clean_ret = true; stop_reason = 1; return false; }
                 ++code_rets;
                 pc = callstack.back(); callstack.pop_back(); return true;
             case 0x18: {  // load_typed_ptr(packed32): raw address | width in top 2 bits
@@ -1976,9 +2192,96 @@ struct BpVm {
         }
     }
 
+    void halt_pass(int why) { halted = true; stop_reason = why; }
+    // Round 9: cooperative scheduler. Each pass visits the threads in order;
+    // a thread runs until it yields (80:5F), waits for time/input (80:5C/5A),
+    // returns from its entry (clean ret), or the budget runs out. When every
+    // live thread is time-waiting the simulated engine clock jumps to the
+    // earliest deadline.
     bool run(int budget) {
-        while (!halted && executed < budget) { if (!step()) break; }
-        if (!halted && executed >= budget) stopped_budget = true;
+        init_tctx();
+        if (cur == 0) save_cur();
+        const int n0 = (int)tctx.size();
+        int start_hint = 0;
+        int stuck_guard = 0;
+        while (executed < budget) {
+            bool any = false;
+            const int n = (int)tctx.size();
+            for (int k = 0; k < n && executed < budget; ++k) {
+                const int i = (start_hint + k) % n;
+                if (i >= (int)tctx.size()) continue;
+                if (tctx[(size_t)i].done) continue;
+                if (tctx[(size_t)i].waiting) {
+                    const int wk = tctx[(size_t)i].wake_tick;
+                    const int wi = tctx[(size_t)i].wait_input;
+                    const bool hit = (wi != 0) && (input_bits & ((uint32_t)tctx[(size_t)i].wait_scope | 0x80000181u)) != 0;
+                    if (!hit && tick < wk) continue;
+                    if (tick < wk) tick = wk;  // input woke the wait before its deadline
+                    tctx[(size_t)i].waiting = false;
+                    ++sim_resumes;
+                    ev("t" + std::to_string(tctx[(size_t)i].id) + " resume tick=" + std::to_string(tick) + (hit ? " input=1" : " deadline=1"));
+                }
+                any = true;
+                load_cur(i);
+                if (!tctx[(size_t)i].started) {
+                    tctx[(size_t)i].started = true;
+                    ev("t" + std::to_string(tctx[(size_t)i].id) + " start pc=" + std::to_string((unsigned)tctx[(size_t)i].pc));
+                    for (auto& tr : threads) if (tr.id == tctx[(size_t)i].id) tr.started = true;
+                }
+                halted = false; clean_ret = false; yielded = false; stop_reason = 0;
+                // Round 9: time-slice the thread so a polling loop cannot starve
+                // the clock and the other cooperative threads of a pass.
+                const int slice_end = executed + slice_quota;
+                while (!halted && executed < budget && executed < slice_end) { if (!step()) break; }
+                if (!halted && executed >= budget) { stopped_budget = true; stop_reason = 5; }
+                else if (!halted && executed >= slice_end) { stop_reason = 8; ++preemptions; }
+                save_cur();
+                ++tctx[(size_t)i].passes;
+                tctx[(size_t)i].clean = clean_ret;
+                tctx[(size_t)i].yielded_flag = yielded;
+                if (stopped_unsupported) break;
+                if (executed >= budget) break;
+                if (stop_reason == 1 || tctx[(size_t)i].pc >= len) {
+                    if (!tctx[(size_t)i].done) { tctx[(size_t)i].done = true; ev("t" + std::to_string(tctx[(size_t)i].id) + " done pc=" + std::to_string((unsigned)tctx[(size_t)i].pc)); }
+                }
+                if (switch_request) {
+                    const int si = find_thread(switch_request);
+                    if (si >= 0) start_hint = si;
+                    switch_request = 0;
+                }
+            }
+            ++sim_passes;
+            if (stopped_unsupported || executed >= budget) break;
+            if (!any) {
+                // No thread was runnable in this pass: all live threads wait.
+                int minwake = -1;
+                bool live = false;
+                for (const auto& t : tctx) {
+                    if (t.done) continue;
+                    live = true;
+                    if (t.waiting && (minwake < 0 || t.wake_tick < minwake)) minwake = t.wake_tick;
+                }
+                if (!live || minwake < 0) break;
+                if (++stuck_guard > 200000) break;
+                ++sim_idle_passes;
+                tick = minwake > tick ? minwake : tick + tick_step;
+            } else {
+                stuck_guard = 0;
+                // Each cooperative pass is one engine frame: the engine clock
+                // advances by the frame step even while threads poll (Yield).
+                tick += tick_step;
+            }
+        }
+        // Restore the main thread registers so callers (and the synthetic
+        // self-test) observe the main program's final operand stack.
+        (void)n0;
+        if (!tctx.empty()) {
+            cur = 0;
+            put_ctx(tctx[0]);
+            halted = tctx[0].done;
+            clean_ret = tctx[0].clean;
+            yielded = tctx[0].yielded_flag;
+        }
         return halted;
     }
 };
@@ -3623,16 +3926,35 @@ BgiBpResult BgiEngine::bp_inspect(const std::string& script, int budget, bool ex
         r.namespaces_registered = (int)vm.namespace_tables.size();
         r.messages_seen = (int)vm.scrip_messages.size();
         r.native_utf8_mode = vm.native_utf8_mode;
+        r.sim_passes = vm.sim_passes; r.sim_resumes = vm.sim_resumes; r.sim_switches = vm.sim_switches;
+        r.sim_preemptions = vm.preemptions; r.sim_tick = vm.tick;
+        r.msg_enqueued = vm.msg_enq; r.msg_dequeued = vm.msg_deq;
+        for (const auto& t : vm.tctx) { if (t.started && t.passes > 0) ++r.threads_active; if (t.done) ++r.threads_done; }
         {
             std::string obs;
             for (const auto& m : vm.modules) obs += "module " + m.archive + ":" + m.file + " code_start=" + std::to_string((unsigned)m.start) + " bytes=" + std::to_string((unsigned)(m.end - m.start)) + (m.called ? " called=1" : " called=0") + "\n";
             for (const auto& t : vm.threads) obs += "thread id=0x" + std::to_string((unsigned)t.id) + " " + t.archive + ":" + t.file + " started=" + (t.started ? "1" : "0") + "\n";
+            for (const auto& t : vm.tctx) {
+                char b[256]; std::snprintf(b, sizeof b, "tctx id=0x%x name=%s pc=%u passes=%d waits=%d yields=%d callbacks=%d inbox=%d done=%d waiting=%d clean=%d yielded=%d", (unsigned)t.id, t.name.c_str(), (unsigned)t.pc, t.passes, t.waits, t.yields, t.callbacks, (int)t.inbox.size(), t.done ? 1 : 0, t.waiting ? 1 : 0, t.clean ? 1 : 0, t.yielded_flag ? 1 : 0);
+                obs += b; obs += "\n";
+            }
+            {
+                char b[220]; std::snprintf(b, sizeof b, "scheduler passes=%d idle=%d waits=%d resumes=%d yields=%d switches=%d preemptions=%d tick=%d msg_enq=%d msg_deq=%d events=%d", vm.sim_passes, vm.sim_idle_passes, vm.sim_waits, vm.sim_resumes, vm.sim_yields, vm.sim_switches, vm.preemptions, vm.tick, vm.msg_enq, vm.msg_deq, (int)vm.thread_events.size());
+                obs += b; obs += "\n";
+                for (const auto& e : vm.thread_events) obs += "event " + e + "\n";
+            }
             for (const auto& m : vm.mediation_loaded) obs += "mediation " + m + "\n";
             for (const auto& c : vm.module_calls) obs += "script_call " + c + "\n";
             for (const auto& s : vm.symbols) obs += s + "\n";
             for (const auto& s : vm.sentence_tables) obs += "sentence_table " + s + "\n";
             for (const auto& s : vm.namespace_tables) obs += "namespace " + s + "\n";
             for (const auto& s : vm.title_texts) obs += "title " + s + "\n";
+            {
+                char g[220]; std::snprintf(g, sizeof g, "graph load_bitmap=%d create_bitmap=%d blit=%d region=%d clone=%d release=%d", vm.g_load_bitmap, vm.g_create_bitmap, vm.g_blit, vm.g_region, vm.g_clone, vm.g_release);
+                obs += g; obs += "\n";
+                for (const auto& s : vm.bitmap_loads) obs += "bitmap_" + s + "\n";
+                for (const auto& s : vm.bitmap_specs) obs += "bitmap_" + s + "\n";
+            }
             for (const auto& s : vm.scrip_messages) obs += "msg " + s + "\n";
             r.observations = obs;
         }
@@ -3764,6 +4086,40 @@ int BgiEngine::bp_self_test(std::string* report, int* checks_out) {
     // 21. sys2 81:00 contract (1 pop / 1 output) is recognised for the 1.678 generation
     { BpAsm a; a.push_dword(1).op(0x81).b(0x00).op(0x17);
       BpVm vm; run(a, vm); check("bp: 81:00 (native string encoding) returns 1", vm.halted && vm.st.size() == 1 && vm.st[0] == 1 && vm.selector_known == vm.natives); }
+    // ---- round 9: cooperative scheduler / waits / threads / messages ----
+    // 22. 80:5F Yield ends the current pass and resumes at the next instruction.
+    { BpAsm a; a.push_dword(5).op(0x80).b(0x5F).push_dword(7).op(0x17);
+      BpVm vm; run(a, vm);
+      check("bp: 80:5f Yield ends pass and resumes; stack=[5,7]", vm.halted && vm.clean_ret && vm.st.size() == 2 && vm.st[0] == 5 && vm.st[1] == 7 && vm.yields_seen == 1 && vm.sim_yields == 1 && vm.sim_passes >= 2); }
+    // 23. 80:5C WaitTimingOrInput(duration, input_enabled, scope) suspends until the deadline.
+    { BpAsm a; a.push_dword(50).push_dword(0).push_dword(0).op(0x80).b(0x5C).push_dword(9).op(0x17);
+      BpVm vm; run(a, vm);
+      check("bp: 80:5c wait(50ms) resumes on deadline; stack=[9]", vm.halted && vm.clean_ret && vm.st.size() == 1 && vm.st[0] == 9 && vm.sim_resumes == 1 && vm.sim_waits == 1 && vm.tick >= 50); }
+    // 24. 80:58 SetThreadTimer + 80:5A WaitTiming: first call waits and returns 1, second returns 0.
+    { BpAsm a; a.push_dword(30).op(0x80).b(0x58).op(0x80).b(0x5A).op(0x80).b(0x5A).op(0x17);
+      BpVm vm; run(a, vm);
+      check("bp: 80:58/80:5a timer wait returns [1,0]", vm.halted && vm.clean_ret && vm.st.size() == 2 && vm.st[0] == 1 && vm.st[1] == 0 && vm.sim_resumes == 1 && vm.tick >= 30); }
+    // 25. 80:46/80:47 thread identity queries on the main thread (id 1).
+    { BpAsm a; a.op(0x80).b(0x46).push_dword(1).op(0x80).b(0x47).op(0x17);
+      BpVm vm; run(a, vm);
+      check("bp: 80:46 main id=1, 80:47 ThreadExists(1)=1", vm.halted && vm.st.size() == 2 && vm.st[0] == 1 && vm.st[1] == 1); }
+    // 26. 80:48 EnqueueMessage + 80:49 DequeueMessage round trip through the caller's FIFO.
+    { BpAsm a; a.push_dword(1).push_dword(0x12345678).op(0x80).b(0x48);   // (thread, message)
+      a.push_dword(0x6000).op(0x80).b(0x49);                         // dequeue -> [0x6000]
+      a.op(0x18).d(0x80006000).op(0x17);
+      BpVm vm; run(a, vm);
+      check("bp: 80:48/80:49 message FIFO delivers 0x12345678", vm.halted && vm.st.size() == 2 && vm.st[0] == 1 && vm.st[1] == 0x12345678 && vm.msg_enq == 1 && vm.msg_deq == 1); }
+    // 27. Two cooperative threads: main and a LoadProgramThread-style context alternate on Yield.
+    { BpAsm a; a.push_dword(1).op(0x80).b(0x5F).push_dword(2).op(0x17);
+      const size_t sub = a.here();
+      a.push_dword(3).op(0x80).b(0x5F).push_dword(4).op(0x17);
+      BpVm vm; vm.code = a.c.data(); vm.len = a.c.size(); vm.init_tctx();
+      BpVm::ThreadCtx t; t.id = 0x2001; t.name = "synthetic"; t.pc = sub; t.base = BpVm::kFrameInit;
+      vm.tctx.push_back(t);
+      vm.run(1000);
+      check("bp: two cooperative threads both finish (main [1,2], sub [3,4])",
+            vm.halted && vm.tctx.size() == 2 && vm.tctx[0].done && vm.tctx[1].done && vm.st.size() == 2 && vm.st[0] == 1 && vm.st[1] == 2 &&
+            vm.tctx[1].st.size() == 2 && vm.tctx[1].st[0] == 3 && vm.tctx[1].st[1] == 4 && vm.sim_passes >= 2); }
     if (report) *report = rep;
     if (checks_out) *checks_out = checks;
     return failed;

@@ -219,6 +219,100 @@ int self_test() {
         ++checks;
         if (!ok) { ++failed; std::printf("FAIL %s\n", name); } else std::printf("PASS %s\n", name);
     };
+    // R9: synthetic YSTB profiles (247/290 interleaved, 474/481/500/555 split) + expression tokens.
+    {
+        auto put16 = [](std::vector<uint8_t>& v, uint16_t x) { v.push_back((uint8_t)x); v.push_back((uint8_t)(x >> 8)); };
+        auto put32 = [](std::vector<uint8_t>& v, uint32_t x) { for (int i = 0; i < 4; ++i) v.push_back((uint8_t)(x >> (8 * i))); };
+        // YSCM: WORD(0), LET(1), IF(2), GOSUB(3), RETURNCODE(4), END(5)
+        std::vector<uint8_t> yscm = {'Y', 'S', 'C', 'M'};
+        put32(yscm, 555); put32(yscm, 6); put32(yscm, 0);
+        struct Cmd { const char* name; std::vector<const char*> args; };
+        std::vector<Cmd> cmds = {{"WORD", {"#"}}, {"LET", {"#"}}, {"IF", {"cond", "#"}},
+                                 {"GOSUB", {"#", "PSTR", "PINT", "PSTR2"}}, {"RETURNCODE", {"#"}}, {"END", {}}};
+        for (const auto& c : cmds) {
+            yscm.insert(yscm.end(), c.name, c.name + std::strlen(c.name));
+            yscm.push_back(0);
+            yscm.push_back((uint8_t)c.args.size());
+            for (const char* a : c.args) {
+                yscm.insert(yscm.end(), a, a + std::strlen(a));
+                yscm.push_back(0); yscm.push_back(0); yscm.push_back(0);
+            }
+        }
+        const std::vector<uint8_t> expr = {0x42, 0x01, 0x00, 0x05};  // B token: int 5
+        const std::string text = "hello";
+        auto xor4 = [](std::vector<uint8_t>& s, uint32_t key) {
+            for (size_t i = 0; i < s.size(); ++i) s[i] ^= (uint8_t)((key >> (8 * (i & 3))) & 0xff);
+        };
+        auto build_split = [&](uint32_t ver, uint32_t key) {
+            std::vector<uint8_t> res(text.begin(), text.end());
+            uint32_t expr_off = (uint32_t)res.size();
+            res.insert(res.end(), expr.begin(), expr.end());
+            std::vector<uint8_t> cmd, arg, lno;
+            auto instr = [&](uint8_t op, uint8_t argc, uint32_t line) {
+                cmd.push_back(op); cmd.push_back(argc); cmd.push_back(0); cmd.push_back(0); put32(lno, line);
+            };
+            auto desc = [&](uint16_t id, uint8_t type, uint32_t size, uint32_t off) {
+                put16(arg, id); arg.push_back(type); arg.push_back(0); put32(arg, size); put32(arg, off);
+            };
+            instr(0, 1, 10); desc(0, 0, (uint32_t)text.size(), 0);          // WORD type0 text
+            instr(1, 1, 11); desc(0, 3, (uint32_t)expr.size(), expr_off);   // LET expression
+            instr(4, 1, 12); desc(0, 0, 0, 0);                              // RETURNCODE
+            instr(5, 0, 13);                                                // END
+            xor4(cmd, key); xor4(arg, key); xor4(res, key); xor4(lno, key);
+            std::vector<uint8_t> d = {'Y', 'S', 'T', 'B'};
+            put32(d, ver); put32(d, 4); put32(d, (uint32_t)cmd.size()); put32(d, (uint32_t)arg.size());
+            put32(d, (uint32_t)res.size()); put32(d, (uint32_t)lno.size()); put32(d, 0);
+            d.insert(d.end(), cmd.begin(), cmd.end()); d.insert(d.end(), arg.begin(), arg.end());
+            d.insert(d.end(), res.begin(), res.end()); d.insert(d.end(), lno.begin(), lno.end());
+            return d;
+        };
+        auto build_inter = [&](uint32_t ver, uint32_t key) {
+            std::vector<uint8_t> res(text.begin(), text.end());
+            uint32_t expr_off = (uint32_t)res.size();
+            res.insert(res.end(), expr.begin(), expr.end());
+            std::vector<uint8_t> cmd;
+            // WORD
+            cmd.push_back(0); cmd.push_back(1); put32(cmd, 10);
+            put16(cmd, 0); cmd.push_back(0); cmd.push_back(0); put32(cmd, (uint32_t)text.size()); put32(cmd, 0);
+            // LET
+            cmd.push_back(1); cmd.push_back(1); put32(cmd, 11);
+            put16(cmd, 0); cmd.push_back(3); cmd.push_back(0); put32(cmd, (uint32_t)expr.size()); put32(cmd, expr_off);
+            // RETURNCODE (special descriptor: id/type/assign [+ u32 word from 290])
+            cmd.push_back(4); cmd.push_back(1); put32(cmd, 12);
+            put16(cmd, 0); cmd.push_back(0); cmd.push_back(0);
+            if (ver >= 290) put32(cmd, 0);
+            // END
+            cmd.push_back(5); cmd.push_back(0); put32(cmd, 13);
+            xor4(cmd, key); xor4(res, key);
+            std::vector<uint8_t> d = {'Y', 'S', 'T', 'B'};
+            put32(d, ver); put32(d, (uint32_t)cmd.size()); put32(d, (uint32_t)res.size());
+            put32(d, 32 + (uint32_t)cmd.size()); put32(d, 0); put32(d, 0); put32(d, 0);
+            d.insert(d.end(), cmd.begin(), cmd.end()); d.insert(d.end(), res.begin(), res.end());
+            return d;
+        };
+        struct Case { uint32_t ver; uint32_t key; int layout; };
+        const Case cases[] = {{247, 0xa1b2c3d4u, 2}, {290, 0x0badf00du, 2}, {474, 0x30731b78u, 1},
+                              {481, 0xdde82464u, 1}, {500, 0x5a5a1234u, 1}, {555, 0xb1008f0bu, 1}};
+        for (const auto& c : cases) {
+            std::vector<uint8_t> y = c.layout == 2 ? build_inter(c.ver, c.key) : build_split(c.ver, c.key);
+            YurisYstbInfo yi;
+            std::string tag = "ystb_" + std::to_string(c.ver) + "_";
+            bool ok = yuris_ystb_inspect(y.data(), y.size(), yscm.data(), yscm.size(), yi);
+            check(ok && yi.parsed, (tag + "parsed").c_str());
+            check(yi.layout == c.layout, (tag + "layout").c_str());
+            check(yi.version == c.ver && yi.key == c.key && yi.key_ok, (tag + "key").c_str());
+            check(yi.instructions == 4 && yi.words == 1 && yi.first_word == "hello", (tag + "instrs_word").c_str());
+            check(yi.expr_ok == 1 && yi.expr_bad == 0, (tag + "expr_tokens").c_str());
+            check(yuris_ystb_layout(y.data(), y.size()) == c.layout, (tag + "layout_probe").c_str());
+        }
+        // Corrupt key on split 555 must fail validation.
+        {
+            std::vector<uint8_t> y = build_split(555, 0x11111111u);
+            std::vector<uint8_t> z = y; z[32 + 4 + 1] ^= 0xFF;  // corrupt an argument count byte
+            YurisYstbInfo yi;
+            check(!yuris_ystb_inspect(z.data(), z.size(), yscm.data(), yscm.size(), yi), "ystb_555_bad_key_rejected");
+        }
+    }
     // Synthetic YSMV: 2 frames, 64x32, fps 30, no alpha plane.
     {
         std::vector<uint8_t> b(32, 0);
@@ -256,6 +350,11 @@ void print_stats(const YurisStats& s) {
     std::printf("STAT ybn files=%d ver=%d instrs=%d words=%d key_ok=%d key_none=%d failed=%d yscm=%d ystl=%d yslb=%d yser=%d\n",
                 s.ybn_files, s.ybn_version, s.ybn_instructions, s.ybn_words, s.ybn_key_ok, s.ybn_key_none,
                 s.ybn_parse_failed, s.yscm_commands, s.ystl_scripts, s.yslb_labels, s.yser_messages);
+    std::printf("STAT ybn2 split=%d interleaved=%d expr_ok=%d expr_bad=%d macros=%d bg_events=%d ev_events=%d bgm_events=%d se_events=%d voice_events=%d\n",
+                s.ybn_split, s.ybn_interleaved, s.ybn_expr_ok, s.ybn_expr_bad, s.ybn_macros, s.ybn_bg_events,
+                s.ybn_ev_events, s.ybn_bgm_events, s.ybn_se_events, s.ybn_voice_events);
+    std::printf("STAT ymv overlay=%s frames_decoded=%d\n", s.ymv_overlay.empty() ? "-" : s.ymv_overlay.c_str(),
+                s.ymv_frames_decoded);
     std::printf("STAT scenario files=%d dialogues=%d track_source=%s track_end=%s\n", s.scenario_files, s.scenario_dialogues,
                 s.track_source.c_str(), s.track_end.c_str());
     std::printf("STAT encoding=%s cfg=%d cfg_enc=%d cfg_font=%d enc_cfg=%d enc_cp932=%d enc_gbk=%d enc_utf8=%d enc_utf16=%d enc_other=%d enc_fail=%d cfg_decode_fail=%d\n",
@@ -280,7 +379,7 @@ void print_dialogue(const YurisDialogue& d, int idx, int total) {
 }  // namespace
 
 static int run_cli(int argc, char** argv) {
-    std::string root, texts_file, ymv_dump, ymv_info_name;
+    std::string root, texts_file, ymv_dump, ymv_info_name, ymv_play_name, ymv_compose;
     int frames = 120, texts_n = 8;
     bool auto_click = false, story = false, log_on = false, save_test = false, ymv_scan = false, probe_only = false, frames_explicit = false;
     std::vector<std::pair<int, std::string>> shots;
@@ -301,6 +400,8 @@ static int run_cli(int argc, char** argv) {
         else if (a == "--shot") { int fr; std::string p; if (parse_shot(next(), fr, p)) shots.emplace_back(fr, p); }
         else if (a == "--ymv-dump") ymv_dump = next();
         else if (a == "--ymv-info") ymv_info_name = next();
+        else if (a == "--ymv-play") ymv_play_name = next();
+        else if (a == "--ymv-compose") ymv_compose = next();
         else if (!a.empty() && a[0] != '-') root = a;
     }
     if (root.empty()) { std::fprintf(stderr, "usage: harness_yuris --root DIR [--frames N] [--auto] [--story] ...\n"); return 2; }
@@ -348,6 +449,32 @@ static int run_cli(int argc, char** argv) {
         std::printf("YMV_DUMP %s frame=%d color_bytes=%zu alpha_bytes=%zu magic=%02x%02x%02x%02x\n", name.c_str(), index,
                     color.size(), alpha.size(), color[0], color[1], color[2], color[3]);
     }
+    if (!ymv_compose.empty()) {
+        // --ymv-compose NAME:INDEX:OUT : decode one YSMV frame to BGRA (color + alpha mask) and write PNG.
+        size_t a = ymv_compose.find(':'), b = ymv_compose.find(':', a == std::string::npos ? 0 : a + 1);
+        if (a == std::string::npos || b == std::string::npos) { std::fprintf(stderr, "bad --ymv-compose\n"); return 2; }
+        std::string name = ymv_compose.substr(0, a), outpath = ymv_compose.substr(b + 1);
+        int index = std::atoi(ymv_compose.substr(a + 1, b - a - 1).c_str());
+        std::vector<uint8_t> raw;
+        if (!read_file_utf8(root + "/pac/" + name, raw)) { std::fprintf(stderr, "cannot read %s\n", name.c_str()); return 1; }
+        Image im;
+        std::string derr;
+        if (!yuris_ymv_decode_frame(raw.data(), raw.size(), index, im, &derr)) {
+            std::printf("YMV_COMPOSE_FAIL %s frame=%d err=%s\n", name.c_str(), index, derr.c_str());
+            return 1;
+        }
+        Frame fr;
+        fr.width = im.width; fr.height = im.height;
+        fr.rgba.resize((size_t)im.width * im.height * 4);
+        for (size_t i = 0; i < (size_t)im.width * im.height; ++i) {
+            fr.rgba[i * 4 + 0] = im.bgra[i * 4 + 2];
+            fr.rgba[i * 4 + 1] = im.bgra[i * 4 + 1];
+            fr.rgba[i * 4 + 2] = im.bgra[i * 4 + 0];
+            fr.rgba[i * 4 + 3] = im.bgra[i * 4 + 3];
+        }
+        bool wok = write_png(outpath, fr);
+        std::printf("YMV_COMPOSE %s frame=%d %dx%d ok=%d path=%s\n", name.c_str(), index, im.width, im.height, (int)wok, outpath.c_str());
+    }
     if (!ymv_info_name.empty()) {
         YurisYmvInfo yi;
         if (eng.ymv_probe(ymv_info_name, yi))
@@ -363,6 +490,11 @@ static int run_cli(int argc, char** argv) {
         return 1;
     }
     std::printf("START_OK\n");
+    if (!ymv_play_name.empty()) {
+        std::string yerr;
+        bool yok = eng.ymv_play(ymv_play_name, -1, -1, &yerr);
+        std::printf("YMV_PLAY %s ok=%d %s\n", ymv_play_name.c_str(), (int)yok, yok ? "" : yerr.c_str());
+    }
     prepare_font(eng.resolved_font_path());
     eng.set_glyph_raster(make_glyph_raster());
     eng.set_auto_click(auto_click);

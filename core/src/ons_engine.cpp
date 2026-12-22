@@ -646,7 +646,10 @@ bool OnsEngine::load_script(std::string* err) {
                 decoded.push_back('\n');
                 continue;
             }
-            log_ += "[vgemu_config] script decode failed (" + derr + "); fallback to auto\n";
+            // 显式编码严格失败：不回退到 UTF-8/GBK/CP932 自动启发，直接报错失败。
+            log_ += "[vgemu_config] script decode failed (" + derr + "); strict, no fallback\n";
+            if (err) *err = "vgemu_config: script decode failed (" + derr + ")";
+            return false;
         }
         if (force_utf8 || part_bom || is_valid_utf8(raw)) {
             add_enc("utf-8");

@@ -1596,9 +1596,12 @@ struct SiglusEngine::Impl {
         // 外置编码（vgemu_config.json / VGEMU_TEXT_ENCODING）：仅当游戏内 Gameexe 不是可解 UTF-16LE 容器（8-bit 文本源）时启用；
         // 游戏内 UTF-16LE 永远优先，explicit 编码严格解码失败不回退。
         if (!have_cfg && game_cfg.text.has_encoding) {
+            std::string strict_err;
+            bool tried = false;
             for (const char* nm : {"Gameexe.chs", "Gameexe.dat"}) {
                 Bytes raw;
                 if (!source.read_file(nm, raw) || raw.empty()) continue;
+                tried = true;
                 std::string out, derr;
                 vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;
                 if (vgemu::game_config_decode_text(game_cfg, raw.data(), raw.size(), out, &used, &derr)) {
@@ -1606,7 +1609,13 @@ struct SiglusEngine::Impl {
                     note("[vgemu_config] external encoding %s decoded %s (%zu bytes)", vgemu::text_encoding_name(used), nm, raw.size());
                     break;
                 }
+                strict_err = std::string(nm) + ": " + derr;
                 note("[vgemu_config] external encoding failed for %s: %s", nm, derr.c_str());
+            }
+            // 显式编码严格失败：不悄悄退回默认配置/自动检测，直接报错停止启动。
+            if (tried && !have_cfg) {
+                error = "vgemu_config: external encoding " + game_cfg.text.encoding_name + " failed (" + strict_err + ")";
+                return false;
             }
         }
         cfg = parse_config(config_text);

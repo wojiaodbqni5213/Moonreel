@@ -7,10 +7,10 @@ import Metal
 import MetalKit
 import QuartzCore
 
-/// 与 MSL `struct VGFilterUniforms` 逐字段对应的常量缓冲（全 float，48 字节，无隐式填充）
+/// 与 MSL `struct VGFilterUniforms` 逐字段对应的常量缓冲（全 float：2×float2 + 11×float，stride 80 字节，无隐式填充）
 private struct VGFilterUniforms {
-    var srcSize: SIMD2<Float> = SIMD2<Float>(0, 0)   // 游戏帧像素尺寸
-    var dstSize: SIMD2<Float> = SIMD2<Float>(0, 0)   // 输出像素尺寸（主 pass=viewport；FSR=中间纹理）
+    var srcSize: SIMD2<Float> = SIMD2<Float>(0, 0)   // 游戏帧像素尺寸（xBRZ 预通道为预纹理尺寸）
+    var dstSize: SIMD2<Float> = SIMD2<Float>(0, 0)   // 输出像素尺寸（主 pass=viewport；FSR/Anime4K=中间纹理）
     var filter: Float = 0                            // 0 nearest, 1 bilinear, 2 bicubic, 3 lanczos3, 4 sharp-bilinear
     var sharpen: Float = 0                           // 0...1 源域 4 邻域非锐化掩蔽（仅主 pass）
     var rcasScale: Float = 1                         // exp2(-sharpnessStops)
@@ -19,6 +19,9 @@ private struct VGFilterUniforms {
     var gamma: Float = 1                             // 输出 gamma，1 = 关闭
     var dither: Float = 0                            // 0 / 1
     var rcasDenoise: Float = 1                       // 0 / 1
+    var deband: Float = 0                            // R9：0...1 去色带强度（0 = 关闭）
+    var anime: Float = 0.5                           // R9：0...1 Anime4K 风格梯度推采样强度
+    var xbrzMode: Float = 0                          // R9：0 = 2x 首次，1 = 4x 第二次迭代（权重略减）
 }
 
 final class MetalRenderer: NSObject, MTKViewDelegate {
@@ -27,6 +30,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private var pipeline: MTLRenderPipelineState?        // 主 pass：缩放滤镜 + 锐化 + 后处理 → drawable
     private var pipelineEasu: MTLRenderPipelineState?    // FSR1 pass A：EASU 放大 → 中间纹理
     private var pipelineRcas: MTLRenderPipelineState?    // FSR1 pass B：RCAS 锐化 + 后处理 → drawable
+    private var pipelineXbrz: MTLRenderPipelineState?    // R9：xBRZ 风格 2x 预通道（源纹理 → 2x/4x 中间纹理）
+    private var pipelineAnimePush: MTLRenderPipelineState? // R9：Anime4K 风格梯度推采样（源纹理 → viewport 大小中间纹理）
     private var linearSampler: MTLSamplerState?
     private var nearestSampler: MTLSamplerState?
     private var useSuperResolution = false
@@ -44,6 +49,13 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private var interTexture: MTLTexture?
     private var interW = 0
     private var interH = 0
+    // R9：xBRZ 预纹理（A = 2x，B = 4x 第二次迭代结果；rgba8Unorm，GPU 私有）
+    private var xbrzTexA: MTLTexture?
+    private var xbrzTexB: MTLTexture?
+    private var xbrzAW = 0
+    private var xbrzAH = 0
+    private var xbrzBW = 0
+    private var xbrzBH = 0
     private var settingsObservers: [NSObjectProtocol] = []
     weak var session: VGGameSession?
 
@@ -103,6 +115,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         float gamma;
         float dither;
         float rcasDenoise;
+        float deband;
+        float anime;
+        float xbrzMode;
     };
 
     vertex VGOut vg_vertex(uint vid [[vertex_id]]) {
@@ -136,6 +151,18 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         float px = 3.1415926535897932 * x;
         float px3 = px / 3.0;
         return (sin(px) / px) * (sin(px3) / px3);
+    }
+
+    // R9：Deband 去色带（自写）：与 4 邻域均值差很小的细阶梯视为量化色带，向邻域均值混合；
+    // 差更大的像素视为真实边缘 / 文字，基本保留（amount 0...1，最大混合 75%）。
+    static float3 vg_deband(float3 rgb, texture2d<float> tex, int2 ip, int2 mx, float amount) {
+        float3 nb = vg_fetch(tex, ip + int2(1, 0), mx).rgb + vg_fetch(tex, ip + int2(-1, 0), mx).rgb
+                  + vg_fetch(tex, ip + int2(0, 1), mx).rgb + vg_fetch(tex, ip + int2(0, -1), mx).rgb;
+        nb *= 0.25;
+        float3 d = rgb - nb;
+        float m = max(abs(d.r), max(abs(d.g), abs(d.b)));
+        float w = amount * (1.0 - smoothstep(0.0, 0.055, m));
+        return mix(rgb, nb, w * 0.75);
     }
 
     // 后处理：扫描线 → 暗角 → gamma → 有序抖动（pixPos = 目标 framebuffer 像素坐标）
@@ -273,6 +300,12 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             rgb = clamp(rgb + (u.sharpen * 1.5) * (rgb - blur), 0.0, 1.0);
         }
 
+        // R9：Deband 去色带（源域 4 邻域，默认关闭）
+        if (u.deband > 0.0005) {
+            int2 dip = int2(floor(in.uv * srcSize));
+            rgb = vg_deband(rgb, tex, dip, mx, u.deband);
+        }
+
         rgb = vg_post(rgb, in.uv, in.pos.xy, u);
         return float4(rgb, 1.0);
     }
@@ -312,6 +345,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         float gamma;
         float dither;
         float rcasDenoise;
+        float deband;
+        float anime;
+        float xbrzMode;
     };
 
     constant float VG_RCAS_LIMIT = 0.25 - (1.0 / 16.0);
@@ -328,6 +364,17 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     static float4 vg_fetch(texture2d<float> tex, int2 ip, int2 mx) {
         int2 q = min(max(ip, int2(0, 0)), mx);
         return tex.read(uint2(q));
+    }
+
+    // R9：Deband 去色带（与主 pass 同一公式；此处作用于中间纹理 / 源纹理的 4 邻域）
+    static float3 vg_deband(float3 rgb, texture2d<float> tex, int2 ip, int2 mx, float amount) {
+        float3 nb = vg_fetch(tex, ip + int2(1, 0), mx).rgb + vg_fetch(tex, ip + int2(-1, 0), mx).rgb
+                  + vg_fetch(tex, ip + int2(0, 1), mx).rgb + vg_fetch(tex, ip + int2(0, -1), mx).rgb;
+        nb *= 0.25;
+        float3 d = rgb - nb;
+        float m = max(abs(d.r), max(abs(d.g), abs(d.b)));
+        float w = amount * (1.0 - smoothstep(0.0, 0.055, m));
+        return mix(rgb, nb, w * 0.75);
     }
 
     static float3 vg_post(float3 rgb, float2 uv, float2 pixPos, constant VGFilterUniforms &u) {
@@ -552,6 +599,11 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         float3 rgb = (lobe * b + lobe * d + lobe * h + lobe * f + e) * rcpL;
         rgb = clamp(rgb, 0.0, 1.0);
 
+        // R9：Deband 去色带（在 RCAS 后处理前，对中间纹理 4 邻域做阶梯平滑）
+        if (u.deband > 0.0005) {
+            rgb = vg_deband(rgb, tex, ip, mx, u.deband);
+        }
+
         // 后处理（同主 pass；FSR1 不再叠加源域锐化）
         rgb = vg_post(rgb, in.uv, in.pos.xy, u);
         return float4(rgb, 1.0);
@@ -625,6 +677,44 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             VGLog.write("metal: fsr1 pipeline error \(error), fallback bicubic")
             NSLog("Moonreel: Metal fsr1 pipeline error: \(error)")
         }
+
+        // 3) R9 扩展库（xBRZ 风格 2x 核 / Anime4K 风格梯度推采样）：任一失败仅禁用对应滤镜并回落主 pass
+        pipelineXbrz = nil
+        pipelineAnimePush = nil
+        if let xlib = compileLibrary(source: MetalExtraShaders.xbrzSource, tag: "xbrz"),
+           let xv = xlib.makeFunction(name: "vg_vertex"),
+           let xf = xlib.makeFunction(name: "vg_xbrz2x") {
+            do {
+                let dX = MTLRenderPipelineDescriptor()
+                dX.vertexFunction = xv
+                dX.fragmentFunction = xf
+                dX.colorAttachments[0].pixelFormat = .rgba8Unorm   // 2x / 4x 中间纹理
+                pipelineXbrz = try device.makeRenderPipelineState(descriptor: dX)
+                VGLog.write("metal: xbrz pipeline ready")
+            } catch {
+                pipelineXbrz = nil
+                VGLog.write("metal: xbrz pipeline error \(error), fallback main pass")
+            }
+        } else {
+            VGLog.write("metal: xbrz unavailable, fallback main pass")
+        }
+        if let alib = compileLibrary(source: MetalExtraShaders.animeSource, tag: "anime4k"),
+           let av = alib.makeFunction(name: "vg_vertex"),
+           let af = alib.makeFunction(name: "vg_anime_push") {
+            do {
+                let dA = MTLRenderPipelineDescriptor()
+                dA.vertexFunction = av
+                dA.fragmentFunction = af
+                dA.colorAttachments[0].pixelFormat = .rgba8Unorm   // 与 FSR1 共用 EASU 中间纹理
+                pipelineAnimePush = try device.makeRenderPipelineState(descriptor: dA)
+                VGLog.write("metal: anime4k pipeline ready")
+            } catch {
+                pipelineAnimePush = nil
+                VGLog.write("metal: anime4k pipeline error \(error), fallback main pass")
+            }
+        } else {
+            VGLog.write("metal: anime4k unavailable, fallback main pass")
+        }
     }
 
     private func compileLibrary(source: String, tag: String) -> MTLLibrary? {
@@ -645,6 +735,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     func reloadFilterSettings() {
         useSuperResolution = VGSettings.superResolution
         filterSettings = VGFilterSettings.load()
+        // R9（F-05）：帧差检测模式运行时可切换；模式变化时 setter 自动丢弃基线（下一帧整帧重建）
+        let wantedDiffMode = VGRenderMetricsSettings.frameDiffMode
+        if frameDiff.mode != wantedDiffMode { frameDiff.mode = wantedDiffMode }
         let line = filterSettings.summary(superResolution: useSuperResolution)
         if line != lastLoggedFilterLine {
             lastLoggedFilterLine = line
@@ -740,6 +833,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         u.gamma = Float(filterSettings.gamma)
         u.dither = filterSettings.dither ? 1 : 0
         u.rcasDenoise = 1
+        u.deband = Float(filterSettings.deband / 100.0)
+        u.anime = Float(filterSettings.animeStrength / 100.0)
+        u.xbrzMode = 0
         return u
     }
 
@@ -752,7 +848,94 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         case .lanczos3: return 3
         case .sharpBilinear: return 4
         case .fsr1: return 2   // FSR 不可用时回落 bicubic
+        case .xbrz: return 2   // xBRZ 管线不可用时回落 bicubic
+        case .anime4k: return 2 // Anime4K 管线不可用时回落 bicubic
         }
+    }
+
+    // MARK: - R9：xBRZ 预纹理与预通道
+
+    /// xBRZ 预纹理像素预算（约 64MB rgba8）：超过则不做对应倍率，避免 4K 源 4x 爆内存
+    private static let xbrzMaxPixels = 4096 * 4096
+
+    private func ensureXbrzTexture(slot: Int, width: Int, height: Int) -> MTLTexture? {
+        if slot == 0 {
+            if let t = xbrzTexA, xbrzAW == width, xbrzAH == height { return t }
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .private
+            xbrzTexA = device.makeTexture(descriptor: desc)
+            xbrzAW = width
+            xbrzAH = height
+            if xbrzTexA == nil { VGLog.write("metal: xbrz texture A alloc failed \(width)x\(height)") }
+            return xbrzTexA
+        }
+        if let t = xbrzTexB, xbrzBW == width, xbrzBH == height { return t }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .private
+        xbrzTexB = device.makeTexture(descriptor: desc)
+        xbrzBW = width
+        xbrzBH = height
+        if xbrzTexB == nil { VGLog.write("metal: xbrz texture B alloc failed \(width)x\(height)") }
+        return xbrzTexB
+    }
+
+    /// xBRZ 风格路径：源纹理 →（2x）→ [可选再 2x → 4x] → 主 pass 采样预纹理并做后处理 → drawable。
+    /// 返回 false 表示未编码（像素预算不足 / 纹理或编码器失败），由调用方回落主 pass。
+    private func drawXbrzPath(cmd: MTLCommandBuffer, rpd: MTLRenderPassDescriptor, tex: MTLTexture,
+                              w: Int, h: Int, rect: CGRect, pipeline pX: MTLRenderPipelineState) -> Bool {
+        let twoW = w * 2
+        let twoH = h * 2
+        guard twoW * twoH <= MetalRenderer.xbrzMaxPixels else {
+            VGLog.write("metal.filter: xbrz skipped (budget) src=\(w)x\(h)")
+            return false
+        }
+        guard let a = ensureXbrzTexture(slot: 0, width: twoW, height: twoH),
+              encodeXbrzPass(cmd: cmd, pipeline: pX, src: tex, srcW: w, srcH: h, dst: a, dstW: twoW, dstH: twoH, mode: 0) else {
+            return false
+        }
+        var outTex = a
+        var outW = twoW
+        var outH = twoH
+        let level = filterSettings.xbrzLevel == 4 ? 4 : 2
+        if level == 4 {
+            let fourW = w * 4
+            let fourH = h * 4
+            if fourW * fourH <= MetalRenderer.xbrzMaxPixels,
+               let b = ensureXbrzTexture(slot: 1, width: fourW, height: fourH),
+               encodeXbrzPass(cmd: cmd, pipeline: pX, src: a, srcW: twoW, srcH: twoH, dst: b, dstW: fourW, dstH: fourH, mode: 1) {
+                outTex = b
+                outW = fourW
+                outH = fourH
+            } else {
+                VGLog.write("metal.filter: xbrz 4x skipped (budget) src=\(w)x\(h) -> 2x")
+            }
+        }
+        // 目标视口 ≥ 预纹理宽 → 最近邻保持平滑后的硬像素；缩小显示 → 双线性防混叠
+        let code: Float = Double(rect.width) >= Double(outW) - 0.5 ? 0 : 1
+        drawMainPass(cmd: cmd, rpd: rpd, tex: outTex, srcW: outW, srcH: outH, rect: rect, filterCode: code)
+        return true
+    }
+
+    private func encodeXbrzPass(cmd: MTLCommandBuffer, pipeline: MTLRenderPipelineState, src: MTLTexture,
+                                srcW: Int, srcH: Int, dst: MTLTexture, dstW: Int, dstH: Int, mode: Float) -> Bool {
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = dst
+        rp.colorAttachments[0].loadAction = .dontCare
+        rp.colorAttachments[0].storeAction = .store
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rp) else { return false }
+        enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(dstW), height: Double(dstH), znear: 0, zfar: 1))
+        enc.setRenderPipelineState(pipeline)
+        enc.setFragmentTexture(src, index: 0)
+        var u = VGFilterUniforms()
+        u.srcSize = SIMD2<Float>(Float(srcW), Float(srcH))
+        u.dstSize = SIMD2<Float>(Float(dstW), Float(dstH))
+        u.xbrzMode = mode
+        enc.setFragmentBytes(&u, length: MemoryLayout<VGFilterUniforms>.stride, index: 0)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        enc.endEncoding()
+        return true
     }
 
     func draw(in view: MTKView) {
@@ -790,18 +973,38 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         } else {
             metrics.noteFrameChanged(now: now, changedRows: diff.changedRows, totalRows: diff.totalRows)
             let upT0 = CACurrentMediaTime()
-            if let d = diff.damage, !d.isEmpty, diff.mode == .exactRows {
-                // 精确 damage：只上传变化矩形（源行距仍为 w*4 字节）
-                let src = pixels.advanced(by: d.y * w * 4 + d.x * 4)
-                tex.replace(region: MTLRegionMake2D(d.x, d.y, d.width, d.height), mipmapLevel: 0,
-                            withBytes: src, bytesPerRow: w * 4)
-                metrics.recordUpload(bytes: d.width * d.height * 4,
-                                     durationMs: (CACurrentMediaTime() - upT0) * 1000.0, partial: true, now: now)
-            } else {
-                tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: pixels, bytesPerRow: w * 4)
-                metrics.recordUpload(bytes: w * h * 4,
-                                     durationMs: (CACurrentMediaTime() - upT0) * 1000.0, partial: false, now: now)
+            let fullBytes = w * h * 4
+            let rowBytes = w * 4
+            var uploadedBytes = fullBytes
+            var partial = false
+            if diff.mode == .exactRows {
+                // R9（F-05）：优先按连续变化行带（最多 8 带）逐带局部 replace；带总字节 > 整帧 90% 时直接整帧
+                let bands = diff.damageBands
+                var bandBytes = 0
+                for b in bands { bandBytes += b.width * b.height * 4 }
+                if !bands.isEmpty && bandBytes * 10 <= fullBytes * 9 {
+                    for b in bands {
+                        let src = pixels.advanced(by: b.y * rowBytes + b.x * 4)
+                        tex.replace(region: MTLRegionMake2D(b.x, b.y, b.width, b.height), mipmapLevel: 0,
+                                    withBytes: src, bytesPerRow: rowBytes)
+                    }
+                    uploadedBytes = bandBytes
+                    partial = true
+                } else if let d = diff.damage, !d.isEmpty, d.width * d.height * 4 * 10 <= fullBytes * 9 {
+                    // 精确 damage 单矩形：只上传变化矩形（源行距仍为 w*4 字节）
+                    let src = pixels.advanced(by: d.y * rowBytes + d.x * 4)
+                    tex.replace(region: MTLRegionMake2D(d.x, d.y, d.width, d.height), mipmapLevel: 0,
+                                withBytes: src, bytesPerRow: rowBytes)
+                    uploadedBytes = d.width * d.height * 4
+                    partial = true
+                }
             }
+            if !partial {
+                tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: pixels, bytesPerRow: rowBytes)
+                uploadedBytes = fullBytes
+            }
+            metrics.recordUpload(bytes: uploadedBytes,
+                                 durationMs: (CACurrentMediaTime() - upT0) * 1000.0, partial: partial, now: now)
             lastSerial = session.frameSerial
         }
         let presentT0 = CACurrentMediaTime()
@@ -813,38 +1016,61 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         let rect = MetalRenderer.viewportRect(in: view.drawableSize, frameAspect: Double(w) / Double(h), mode: displayMode, scale: displayScale, frameWidth: CGFloat(w))
         let resolved = filterSettings.resolvedFilter(superResolution: useSuperResolution)
 
-        // FSR1 需要 EASU 中间纹理；任一管线/纹理不可用则自动回落主 pass（bicubic）
-        var fsrReady = false
-        if resolved == .fsr1, pipelineEasu != nil, pipelineRcas != nil, linearSampler != nil,
-           rect.width >= 1, rect.height >= 1 {
-            let iw = max(1, Int(rect.width.rounded()))
-            let ih = max(1, Int(rect.height.rounded()))
-            fsrReady = ensureIntermediate(width: iw, height: ih) != nil
+        // R9：xBRZ 风格像素平滑（2x/4x 预通道 → 主 pass 采样预纹理并做后处理）
+        var handled = false
+        if resolved == .xbrz, let pX = pipelineXbrz, rect.width >= 1, rect.height >= 1 {
+            handled = drawXbrzPath(cmd: cmd, rpd: rpd, tex: tex, w: w, h: h, rect: rect, pipeline: pX)
         }
-        if fsrReady, let inter = interTexture, let pEasu = pipelineEasu, let pRcas = pipelineRcas {
+
+        // FSR1（EASU）与 Anime4K 风格（梯度推采样）共用中间纹理 + RCAS pass B；
+        // 任一管线/纹理不可用则自动回落主 pass（bicubic）
+        var multiReady = false
+        var multiPassA: MTLRenderPipelineState?
+        if !handled, (resolved == .fsr1 || resolved == .anime4k), pipelineRcas != nil, linearSampler != nil,
+           rect.width >= 1, rect.height >= 1 {
+            if resolved == .anime4k, let pPush = pipelineAnimePush {
+                let iw = max(1, Int(rect.width.rounded()))
+                let ih = max(1, Int(rect.height.rounded()))
+                multiReady = ensureIntermediate(width: iw, height: ih) != nil
+                multiPassA = pPush
+            } else if resolved == .fsr1, let pEasu = pipelineEasu {
+                let iw = max(1, Int(rect.width.rounded()))
+                let ih = max(1, Int(rect.height.rounded()))
+                multiReady = ensureIntermediate(width: iw, height: ih) != nil
+                multiPassA = pEasu
+            }
+        }
+        if !handled, multiReady, let inter = interTexture, let pA = multiPassA, let pRcas = pipelineRcas {
             let iw = interW
             let ih = interH
-            // Pass A：EASU 放大 源纹理 → 中间纹理（尺寸 iw×ih）
+            // Pass A：EASU（FSR1）或 梯度推采样（Anime4K 风格）放大 源纹理 → 中间纹理（尺寸 iw×ih）
             let rpA = MTLRenderPassDescriptor()
             rpA.colorAttachments[0].texture = inter
             rpA.colorAttachments[0].loadAction = .dontCare
             rpA.colorAttachments[0].storeAction = .store
+            var encodedA = false
             if let encA = cmd.makeRenderCommandEncoder(descriptor: rpA) {
                 encA.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(iw), height: Double(ih), znear: 0, zfar: 1))
-                encA.setRenderPipelineState(pEasu)
+                encA.setRenderPipelineState(pA)
                 encA.setFragmentTexture(tex, index: 0)
                 var uA = VGFilterUniforms()
                 uA.srcSize = SIMD2<Float>(Float(w), Float(h))
                 uA.dstSize = SIMD2<Float>(Float(iw), Float(ih))
-                uA.gamma = 1
-                uA.rcasScale = 1
-                uA.rcasDenoise = 1
+                if resolved == .anime4k {
+                    encA.setFragmentSamplerState(linearSampler, index: 0)
+                    uA.anime = Float(filterSettings.animeStrength / 100.0)
+                } else {
+                    uA.gamma = 1
+                    uA.rcasScale = 1
+                    uA.rcasDenoise = 1
+                }
                 encA.setFragmentBytes(&uA, length: MemoryLayout<VGFilterUniforms>.stride, index: 0)
                 encA.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 encA.endEncoding()
+                encodedA = true
             }
-            // Pass B：RCAS 锐化 + 后处理 → drawable（viewport = letterbox 矩形）
-            if let encB = cmd.makeRenderCommandEncoder(descriptor: rpd) {
+            // Pass B：RCAS 锐化（+ Deband + 后处理）→ drawable（viewport = letterbox 矩形）
+            if encodedA, let encB = cmd.makeRenderCommandEncoder(descriptor: rpd) {
                 encB.setViewport(MTLViewport(originX: Double(rect.minX), originY: Double(rect.minY),
                                              width: Double(rect.width), height: Double(rect.height),
                                              znear: 0, zfar: 1))
@@ -854,9 +1080,12 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encB.setFragmentBytes(&uB, length: MemoryLayout<VGFilterUniforms>.stride, index: 0)
                 encB.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 encB.endEncoding()
+                handled = true
             }
-        } else {
-            drawMainPass(cmd: cmd, rpd: rpd, tex: tex, w: w, h: h, rect: rect, resolved: resolved)
+        }
+        if !handled {
+            drawMainPass(cmd: cmd, rpd: rpd, tex: tex, srcW: w, srcH: h, rect: rect,
+                         filterCode: MetalRenderer.mainFilterCode(resolved))
         }
         cmd.present(drawable)
         cmd.addCompletedHandler { cb in
@@ -867,9 +1096,10 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         metrics.recordPresent(now: presentT0, durationMs: (CACurrentMediaTime() - presentT0) * 1000.0)
     }
 
-    /// 主 pass：缩放滤镜 + 锐化 + 后处理 → drawable（viewport = letterbox 矩形）
+    /// 主 pass：缩放滤镜 + 锐化 + Deband + 后处理 → drawable（viewport = letterbox 矩形）
+    /// srcW/srcH 为被采样纹理的像素尺寸（通常 = 游戏帧；xBRZ 路径下 = 2x/4x 预纹理）。
     private func drawMainPass(cmd: MTLCommandBuffer, rpd: MTLRenderPassDescriptor, tex: MTLTexture,
-                              w: Int, h: Int, rect: CGRect, resolved: VGScaleFilter) {
+                              srcW: Int, srcH: Int, rect: CGRect, filterCode: Float) {
         guard let pipeline, let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
         if rect.width > 0 && rect.height > 0 {
             enc.setViewport(MTLViewport(originX: Double(rect.minX), originY: Double(rect.minY),
@@ -879,8 +1109,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentTexture(tex, index: 0)
         enc.setFragmentSamplerState(linearSampler, index: 0)
-        var u = makeUniforms(srcW: w, srcH: h, dstW: Float(max(rect.width, 1)), dstH: Float(max(rect.height, 1)),
-                             filterCode: MetalRenderer.mainFilterCode(resolved))
+        var u = makeUniforms(srcW: srcW, srcH: srcH, dstW: Float(max(rect.width, 1)), dstH: Float(max(rect.height, 1)),
+                             filterCode: filterCode)
         enc.setFragmentBytes(&u, length: MemoryLayout<VGFilterUniforms>.stride, index: 0)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         enc.endEncoding()

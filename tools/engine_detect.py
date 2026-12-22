@@ -1,0 +1,1452 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""engine_detect.py -- Moonreel/VGEmu round9 E-09/F-11 engine-family detection hints.
+
+READ-ONLY GUARANTEE
+  * Opens scanned files with mode "rb" only; never writes/executes/modifies anything
+    under the scanned roots (no exe/DLL launched, no archive extracted).
+  * Reads directory listings, capped headers/tails (small), capped exe string samples.
+  * Outputs only to explicit --out / --logs paths (G:/VGEmuTmp/detect9/).
+
+IMPORTANT
+  Detection != playable. This module NEVER registers an engine with Moonreel/VGEmu.
+  It only answers "which engine family does this directory look like", with confidence
+  and evidence. Families known to be implemented by Moonreel are marked
+  implemented_in_vgemu=true purely as metadata; unimplemented families are hints only.
+
+Rule facts sources (facts only, no code copied):
+  * Project Shinkirou/ShinkiEMU (Apache-2.0): build/engine-families.toml (84 family IDs),
+    docs/*/core-abi.md and rc probe detection facts (header magics, directory layouts).
+  * GARbro ArcFormats (MIT, (c) morkt): header signatures used as format facts.
+  * Moonreel/VGEmu round7/round8 evidence: compat7/fingerprints.md + compat7/compat_scan.json.
+  * Public format knowledge for extra families not in ShinkiEMU's 84 (Diesel, NitroSharp,
+    Escu:de/ACPX, SystemC, AliceSoft System1-3, UK2, Ruffle, TanukiSoft, Moonstone,
+    Silky's PLUS, Haison, System35).
+  * ShinkiEMU main repo is Apache-2.0; we re-implemented rules independently in Python
+    from the documented facts (no Rust source copied). GPL/AGPL projects were read as
+    docs/facts only.
+
+Schema: vgemu.engine_detect/1  (stdlib only; Python >= 3.8)
+Usage:
+  py tools/engine_detect.py --list-families
+  py tools/engine_detect.py --selftest
+  py tools/engine_detect.py --scan D:/ --out G:/VGEmuTmp/detect9/scan_D.json
+"""
+import argparse
+import collections
+import datetime
+import json
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+
+TOOL_VERSION = "1.0.0"
+SCHEMA = "vgemu.engine_detect/1"
+DEFAULT_MAX_DEPTH = 4
+MAX_DIRS_PER_TOP = 600
+MAX_ENTRIES_PER_DIR = 20000
+EXE_SNIFF_BYTES = 512 * 1024
+SKIP_DIR_NAMES = {
+    "$recycle.bin", "system volume information", "config.msi", "__macosx",
+    ".git", ".svn", "node_modules", "windows", "program files", "program files (x86)",
+    "programdata", "recovery", "perflogs", "msocache", "intel", "amd", "nvidia",
+}
+SKIP_TOP_FILES = {"pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.log.tmp",
+                  "dumpstack.log", "uuid.dat"}
+
+# Weight semantics: high=3, medium=2, low=1. A family matches when score >= 2.
+W_HIGH, W_MED, W_LOW = 3, 2, 1
+WEIGHT = {"high": W_HIGH, "medium": W_MED, "low": W_LOW}
+
+
+def _u16(b, o):
+    return struct.unpack_from("<H", b, o)[0] if len(b) >= o + 2 else 0
+
+
+def _u32(b, o):
+    return struct.unpack_from("<I", b, o)[0] if len(b) >= o + 4 else 0
+
+
+def _be32(b, o):
+    return struct.unpack_from(">I", b, o)[0] if len(b) >= o + 4 else 0
+
+
+def _cstr(b, o, maxlen=64):
+    end = b.find(b"\0", o)
+    if end < 0 or end - o > maxlen:
+        return None
+    return b[o:end]
+
+
+# --- custom structural checks (return evidence str or None) -----------------
+# Each fn(dir_path, lnames, ld = lower-name->actual, files) -> evidence|None
+# Files are direct regular file entries: list of (actual_name, size).
+def custom_fvp_hcb(d, lnames, ld, files, caches):
+    cands = [f for f in files if os.path.splitext(f[0])[1].lower() in (".hcb", ".bch")]
+    for name, size in cands[:16]:
+        if size < 15 or size > 64 * 1024 * 1024:
+            continue
+        head = caches.head(os.path.join(d, name), 8)
+        if len(head) < 8:
+            continue
+        desc = _u32(head, 0)
+        if not (5 <= desc < size):
+            continue
+        blk = caches.range(os.path.join(d, name), desc, 4096)
+        if len(blk) < 15:
+            continue
+        inner = _u32(blk, 0)
+        if not (4 <= inner < desc) or blk[8] > 15:
+            continue
+        title = blk[10]
+        if title == 0 or 11 + title + 2 > len(blk) or blk[10 + title] != 0:
+            continue
+        if title > 64 or any(c < 0x20 or c > 0x7E for c in blk[11:10 + title]):
+            continue
+        cur = 11 + title
+        count = _u16(blk, cur)
+        cur += 2
+        if not (0 < count <= 200):
+            continue
+        ok = True
+        for _ in range(count):
+            if cur + 2 > len(blk):
+                ok = False
+                break
+            ln = blk[cur + 1]
+            cur += 2
+            if ln <= 1 or cur + ln > len(blk):
+                ok = False
+                break
+            nm = blk[cur:cur + ln]
+            if nm[-1] != 0 or any(not (48 <= c <= 57 or 65 <= c <= 90 or 97 <= c <= 122 or c == 95) for c in nm[:-1]):
+                ok = False
+                break
+            cur += ln
+        if ok and cur + 2 <= len(blk):
+            return "FVP hcb descriptor ok: %s (desc=%d, names=%d)" % (name, desc, count)
+    return None
+
+
+def custom_adv32_mes(d, lnames, ld, files, caches):
+    p = os.path.join(d, "AdvData", "MES", "start.mes")
+    if not os.path.isfile(p):
+        for alt in ("advdata/mes/start.mes",):
+            q = os.path.join(d, alt)
+            if os.path.isfile(q):
+                p = q
+                break
+        else:
+            return None
+    size = os.path.getsize(p)
+    if not (14 <= size <= 1024 * 1024):
+        return None
+    head = caches.range(p, 0, 8)
+    if len(head) < 8:
+        return None
+    count = _u32(head, 0)
+    first = _u32(head, 4) & 0x7FFFFFFF
+    code_at = 4 + count * 6
+    if count == 0 or first != 3 or code_at + 4 > size:
+        return None
+    marker = caches.range(p, code_at, 3)
+    if len(marker) < 3 or marker[2] != 0:
+        return None
+    ver = _u16(marker, 0)
+    if ver not in (0x9E97, 0x9F9A, 0xA6B9, 0xAAB6, 0xABB6):
+        return None
+    code_size = size - code_at
+    offsets = caches.range(p, 8, min(4 * count, 4096))
+    if len(offsets) < 4 * count and 4 * count <= 4096:
+        return None
+    for i in range(0, min(len(offsets) - 3, 4 * count), 4):
+        off = _u32(offsets, i) & 0x7FFFFFFF
+        if not (3 <= off < code_size):
+            return None
+    return "adv32 MES start.mes ok: entries=%d version=0x%04x" % (count, ver)
+
+
+CUSTOM_CHECKS = {
+    "fvp_hcb": custom_fvp_hcb,
+    "adv32_mes": custom_adv32_mes,
+}
+# --- capped read-only file cache --------------------------------------------
+class ReadCaches:
+    def __init__(self, max_file_bytes=4 * 1024 * 1024):
+        self.heads = {}
+        self.tails = {}
+        self.ranges = {}
+        self.exe = {}
+        self.bytes_read = 0
+        self.exe_bytes_read = 0
+        self.max_file_bytes = max_file_bytes
+        self.exe_hits = 0
+
+    def _read(self, path, offset, n):
+        try:
+            with open(path, "rb") as f:
+                f.seek(offset)
+                return f.read(n)
+        except OSError:
+            return b""
+
+    def head(self, path, n=4096):
+        if path not in self.heads:
+            b = self._read(path, 0, n)
+            self.heads[path] = b
+            self.bytes_read += len(b)
+        return self.heads[path]
+
+    def tail(self, path, n=4096):
+        if path not in self.tails:
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = 0
+            off = max(0, size - n)
+            b = self._read(path, off, n)
+            self.tails[path] = (off, b)
+            self.bytes_read += len(b)
+        return self.tails[path]
+
+    def range(self, path, offset, n):
+        key = (path, offset, n)
+        if key not in self.ranges:
+            b = self._read(path, offset, n)
+            self.ranges[key] = b
+            self.bytes_read += len(b)
+        return self.ranges[key]
+
+    def exe_sample(self, path):
+        if path not in self.exe:
+            size = os.path.getsize(path)
+            n = min(size, EXE_SNIFF_BYTES)
+            b = self._read(path, 0, n)
+            self.exe[path] = b
+            self.exe_bytes_read += len(b)
+        return self.exe[path]
+
+    def exe_contains(self, dirs_files, patterns, only_exe=True):
+        """dirs_files: list of (actual_name, size) direct files."""
+        hits = []
+        pats = patterns if isinstance(patterns, (list, tuple)) else [patterns]
+        for name, size in dirs_files:
+            low = name.lower()
+            if only_exe and not low.endswith(".exe"):
+                continue
+            if low in ("unitycrashhandler32.exe", "unitycrashhandler64.exe", "unins000.exe",
+                       "uninstall.exe", "uninst.exe", "setup.exe", "dxsetup.exe",
+                       "vc_redist.x86.exe", "vc_redist.x64.exe", "vcredist_x86.exe", "vcredist_x64.exe"):
+                continue
+            if low.startswith(("vc_redist", "vcredist", "dxwebsetup", "oalinst")):
+                continue
+            if size < 8 or size > 512 * 1024 * 1024:
+                continue
+            p = self._cur_dir + os.sep + name if self._cur_dir else name
+            b = self.exe_sample(p)
+            for pat in pats:
+                if pat in b:
+                    hits.append((name, pat))
+                    break
+            if len(hits) >= 4:
+                break
+        return hits
+
+    _cur_dir = ""
+
+
+class DirListing:
+    __slots__ = ("path", "files", "dirs", "lnames", "ldirs", "ld", "exts", "file_sizes")
+
+    def __init__(self, path):
+        self.path = path
+        self.files = []      # (actual_name, size)
+        self.dirs = []       # actual names
+        self.lnames = set()  # lower file names
+        self.ldirs = set()   # lower dir names
+        self.ld = {}         # lower name -> actual name (files+dirs)
+        self.exts = collections.Counter()
+        self.file_sizes = {}
+        try:
+            with os.scandir(path) as it:
+                for i, e in enumerate(it):
+                    if i >= MAX_ENTRIES_PER_DIR:
+                        break
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            self.dirs.append(e.name)
+                            self.ldirs.add(e.name.lower())
+                            self.ld[e.name.lower()] = e.name
+                        elif e.is_file(follow_symlinks=False):
+                            try:
+                                sz = e.stat(follow_symlinks=False).st_size
+                            except OSError:
+                                sz = 0
+                            self.files.append((e.name, sz))
+                            self.lnames.add(e.name.lower())
+                            self.ld[e.name.lower()] = e.name
+                            ext = os.path.splitext(e.name)[1].lower()
+                            if ext:
+                                self.exts[ext] += 1
+                            self.file_sizes[e.name.lower()] = sz
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        self.files.sort()
+        self.dirs.sort()
+
+    def has_file(self, name):
+        n = name.lower()
+        if "/" in n or "\\" in n:
+            rel = n.replace("\\", "/")
+            p = os.path.join(self.path, *rel.split("/"))
+            return os.path.isfile(p)
+        return n in self.lnames
+
+    def has_dir(self, name):
+        return name.lower() in self.ldirs
+
+    def has_any(self, name):
+        n = name.lower()
+        if "/" in n or "\\" in n:
+            rel = n.replace("\\", "/")
+            return os.path.exists(os.path.join(self.path, *rel.split("/")))
+        return n in self.ld or n in self.ldirs
+
+    def match_files(self, flt, limit=32):
+        names = [x.lower() for x in (flt.get("names") or [])]
+        exts = [x.lower() for x in (flt.get("exts") or [])]
+        out = []
+        if names:
+            for n in names:
+                if n in self.lnames:
+                    out.append(self.ld.get(n, n))
+        for n, sz in self.files:
+            low = n.lower()
+            if exts and os.path.splitext(low)[1] in exts and n not in out:
+                out.append(n)
+            if len(out) >= limit:
+                break
+        return out[:limit]
+# --- marker builders ---------------------------------------------------------
+def m_file(name, w="medium", why=""):
+    return {"type": "file", "name": name, "w": w, "why": why or ("file " + name)}
+
+
+def m_path(rel, w="medium", why=""):
+    return {"type": "path", "rel": rel, "w": w, "why": why or ("path " + rel)}
+
+
+def m_dir(name, w="medium", why=""):
+    return {"type": "dir", "name": name, "w": w, "why": why or ("dir " + name)}
+
+
+def m_pair(files, w="medium", why="", absent=None):
+    return {"type": "pair", "files": list(files), "w": w, "why": why or ("files " + ", ".join(files)),
+            "absent": list(absent or [])}
+
+
+def m_ext(exts, w="low", min_count=1, why=""):
+    return {"type": "ext", "exts": list(exts), "w": w, "min": min_count,
+            "why": why or ("extension " + "/".join(exts))}
+
+
+def m_magic(exts=None, names=None, offset=0, magic=b"", w="high", why=""):
+    return {"type": "magic", "filter": {"exts": list(exts or []), "names": list(names or [])},
+            "offset": offset, "bytes": magic, "w": w,
+            "why": why or ("magic @0x%x %r" % (offset, magic[:16]))}
+
+
+def m_tail(exts=None, names=None, from_end=-28, magic=b"", w="high", why=""):
+    return {"type": "magic_tail", "filter": {"exts": list(exts or []), "names": list(names or [])},
+            "from_end": from_end, "bytes": magic, "w": w,
+            "why": why or ("tail magic %r @end%+d" % (magic, from_end))}
+
+
+def m_content(name, contains, w="medium", why="", limit=65536):
+    return {"type": "content", "name": name, "contains": contains, "w": w,
+            "why": why or ("%s contains %r" % (name, contains[:32])), "limit": limit}
+
+
+def m_exe(patterns, w="medium", why="", scope="root"):
+    return {"type": "exe_contains", "patterns": list(patterns), "w": w,
+            "why": why or ("exe strings " + ",".join(p.decode("latin1", "replace") for p in patterns)),
+            "scope": scope}
+
+
+def m_custom(fn, w="high", why=""):
+    return {"type": "custom", "fn": fn, "w": w, "why": why or ("custom " + fn)}
+
+
+# --- marker evaluation -------------------------------------------------------
+def _any_bytes(x):
+    if isinstance(x, (list, tuple)):
+        return list(x)
+    return [x]
+
+
+def _as_bytes(x):
+    return x.encode("latin1") if isinstance(x, str) else x
+
+
+def eval_marker(d, L, m, caches):
+    """Return detail str if marker matches else None."""
+    t = m["type"]
+    if t == "file":
+        if L.has_file(m["name"]):
+            return m["why"]
+    elif t == "path":
+        if L.has_file(m["rel"]):
+            return m["why"]
+    elif t == "dir":
+        if L.has_dir(m["name"]):
+            return m["why"]
+    elif t == "pair":
+        if all(L.has_file(f) for f in m["files"]) and not any(L.has_any(f) for f in m.get("absent", [])):
+            return m["why"]
+    elif t == "ext":
+        n = 0
+        for e in m["exts"]:
+            n += L.exts.get(e.lower(), 0)
+        if n >= m.get("min", 1):
+            return "%s x%d" % (m["why"], n)
+    elif t == "magic":
+        for name in L.match_files(m["filter"]):
+            p = os.path.join(d, name)
+            b = caches.head(p, max(4096, m["offset"] + 64))
+            for pat in _any_bytes(m["bytes"]):
+                pat = _as_bytes(pat)
+                if len(b) >= m["offset"] + len(pat) and b[m["offset"]:m["offset"] + len(pat)] == pat:
+                    return "%s (%s)" % (m["why"], name)
+    elif t == "magic_tail":
+        for name in L.match_files(m["filter"], limit=16):
+            p = os.path.join(d, name)
+            for pat in _any_bytes(m["bytes"]):
+                pat = _as_bytes(pat)
+                if m["from_end"] < 0:
+                    off, tail = caches.tail(p, max(4096, -m["from_end"] + 64))
+                    size = L.file_sizes.get(name.lower())
+                    if size is None:
+                        try:
+                            size = os.path.getsize(p)
+                        except OSError:
+                            continue
+                    pos = size + m["from_end"]
+                    if pos >= off:
+                        rel = pos - off
+                        if tail[rel:rel + len(pat)] == pat:
+                            return "%s (%s)" % (m["why"], name)
+    elif t == "content":
+        nm = m["name"]
+        p = os.path.join(d, nm)
+        if os.path.isfile(p):
+            b = caches.range(p, 0, m.get("limit", 65536))
+            for pat in _any_bytes(m["contains"]):
+                pat = _as_bytes(pat)
+                if pat in b:
+                    return "%s (%s)" % (m["why"], nm)
+    elif t == "exe_contains":
+        hits = caches.exe_contains(L.files, m["patterns"])
+        if hits:
+            n, pat = hits[0]
+            return "%s (%s: %s)" % (m["why"], n, pat.decode("latin1", "replace")[:24])
+    elif t == "custom":
+        fn = CUSTOM_CHECKS.get(m["fn"])
+        if fn:
+            ev = fn(d, L.lnames, L.ld, L.files, caches)
+            if ev:
+                return ev
+    return None
+
+
+def evaluate_dir(d, families, caches):
+    L = DirListing(d)
+    caches._cur_dir = d
+    hits = []
+    for fam in families:
+        ev = []
+        score = 0
+        has_high = False
+        has_sig = False
+        for m in fam["markers"]:
+            det = eval_marker(d, L, m, caches)
+            if det:
+                w = WEIGHT[m["w"]]
+                score += w
+                if w >= W_MED:
+                    has_sig = True
+                if w == W_HIGH:
+                    has_high = True
+                ev.append("[%s] %s" % (m["w"], det))
+        if score >= W_MED and has_sig:
+            conf = "high" if (has_high and score >= W_HIGH) else "medium"
+            hits.append({"id": fam["id"], "name": fam["name"], "confidence": conf,
+                         "score": score, "evidence": ev})
+    hits.sort(key=lambda h: (-h["score"], h["id"]))
+    return hits, L
+# --- family table helpers ----------------------------------------------------
+FAMILIES = []
+
+
+def fam(fid, name, markers, aliases=(), implemented=False, vgemu_engine=None,
+        source="ShinkiEMU 84-family metadata + GARbro header facts", note=""):
+    return {"id": fid, "name": name, "aliases": list(aliases),
+            "implemented_in_vgemu": bool(implemented), "vgemu_engine": vgemu_engine,
+            "source": source, "note": note, "markers": markers}
+
+
+def add(*fs):
+    FAMILIES.extend(fs)
+
+
+# ============================================================================
+# A. Families with a Moonreel/VGEmu native engine (detection metadata only; the
+#    hint library does NOT register or call any engine).
+# ============================================================================
+add(
+    fam("krkr", "KiriKiri (krkr/krkrz)", [
+        m_magic(exts=[".xp3"], offset=0, magic=b"XP3\r\n \n\x1a\x8b\x67\x01", w="high"),
+        m_ext([".xp3"], "low"),
+        m_file("startup.tjs", "low"),
+        m_exe([b"TVP(KIRIKIRI)", b"Kirikiri", b"KirikiriZ"], "low"),
+    ], aliases=["krkrz", "kirikiri", "tVP"], implemented=True, vgemu_engine="krkr, krkrz",
+       note="XP3 magic per ShinkiEMU formats.rs; TJS exe strings public."),
+    fam("siglus", "SiglusEngine", [
+        m_content("Scene.pck", b"pack_scn", "high"),
+        m_content("data/Scene.pck", b"pack_scn", "high"),
+        m_file("SiglusEngine.exe", "medium"),
+        m_ext([".g00"], "medium"),
+        m_exe([b"SiglusEngine", b"Siglus"], "medium"),
+        m_ext([".ovk"], "low"),
+        m_ext([".nwa"], "low"),
+    ], aliases=["siglusengine"], implemented=True, vgemu_engine="siglus"),
+    fam("system4", "AliceSoft System4.X", [
+        m_magic(exts=[".ain"], offset=0, magic=b"VERS", w="high"),
+        m_magic(exts=[".ain"], offset=0, magic=b"AI2\0", w="high"),
+        m_ext([".ain"], "medium"),
+        m_magic(exts=[".afa"], offset=0, magic=b"AFAH", w="medium"),
+        m_file("System40.exe", "medium"),
+        m_dir("System40", "low"),
+        m_exe([b"System40", b"AliceSoft"], "low"),
+    ], aliases=["sys4", "AliceSoft System4.X"], implemented=True, vgemu_engine="sys4",
+       note=".ain VERS/AI2 + AFAH per GARbro AliceSoft + ShinkiEMU projects.rs."),
+    fam("system35", "AliceSoft System35 (sys35)", [
+        m_exe([b"System35", b"System39", b"SYS35", b"System 3.5"], "medium"),
+        m_file("System39.exe", "medium"),
+        m_file("System35.exe", "medium"),
+        m_pair(["AISYS.EXE", "AISYS.COM"], "low"),
+        m_ext([".ald"], "low"),
+        m_ext([".asd"], "low"),
+        m_ext([".alk"], "low"),
+    ], aliases=["sys35"], implemented=True, vgemu_engine="sys35",
+       note="AliceSoft 3.5 exe names / .ald/.asd layout (round7/8 evidence)."),
+    fam("artemis", "Artemis Engine", [
+        m_magic(exts=[".pfs"], offset=0, magic=[b"pf6", b"pf8", b"pf2"], w="high"),
+        m_ext([".pfs"], "medium"),
+        m_content("system.ini", b"[system]", "low"),
+        m_exe([b"Artemis", b"artemis"], "low"),
+    ], aliases=["artemis engine"], implemented=True, vgemu_engine="artemis",
+       note="PFS pf2/pf6/pf8 header per ShinkiEMU formats.rs pfs()."),
+    fam("catsystem2", "CatSystem2", [
+        m_content("config/startup.xml", b"<start>", "medium"),
+        m_content("gamedata/config/startup.xml", b"<start>", "medium"),
+        m_magic(exts=[".int"], offset=0, magic=b"KIF\0", w="high"),
+        m_ext([".int"], "low"),
+        m_exe([b"CatSystem", b"CatSystem2"], "low"),
+    ], aliases=["cs2", "catsystem"], implemented=True, vgemu_engine="cs2",
+       note=".int KIF\\0 + config/startup.xml per ShinkiEMU projects.rs."),
+    fam("ethornell", "BGI/Ethornell", [
+        m_magic(exts=[".arc"], offset=0, magic=[b"PackFile    ", b"PackFile", b"BURIKO ARC20"], w="high"),
+        m_ext(["._bp"], "medium"),
+        m_ext(["._bsi"], "low"),
+        m_exe([b"BGI", b"Ethornell", b"buriko"], "low"),
+    ], aliases=["bgi", "ethornell"], implemented=True, vgemu_engine="bgi"),
+    fam("willplus", "ADV Player HD (WillPlus/AdvHD)", [
+        m_file("AdvHD.exe", "medium"),
+        m_file("Script.arc", "medium"),
+        m_exe([b"AdvHD", b"ADV Player HD", b"ADV\x83v\x83\x8c\x83C\x83\x84HD"], "medium"),
+        m_magic(exts=[".arc"], offset=0, magic=b"ws2\0", w="medium"),
+        m_ext([".arc"], "low"),
+    ], aliases=["advhd", "AdvHD", "ADV Player HD"], implemented=True, vgemu_engine="advhd"),
+    fam("softpal", "Softpal ADV System", [
+        m_magic(exts=[".src"], offset=0, magic=b"Sv20", w="high"),
+        m_exe([b"SoftPAL", b"Softpal", b"SOFTPAL"], "medium"),
+        m_pair(["data.pac", "csv.pac"], "medium"),
+        m_pair(["data.pac", "archive.dat"], "low"),
+        m_ext([".pac"], "low"),
+    ], aliases=["pac", "softpal"], implemented=True, vgemu_engine="pac",
+       note="Sv20 magic / data.pac+csv.pac per ShinkiEMU softpal.rs + GARbro."),
+    fam("cmvs", "CMVS / CVNS", [
+        m_magic(exts=[".cpz"], offset=0, magic=[b"CPZ3", b"CPZ5", b"CPZ6", b"CPZ7"], w="high"),
+        m_magic(exts=[".ps2a"], offset=0, magic=b"PS2A", w="high"),
+        m_file("cmvs32.exe", "medium"),
+        m_file("cmvs64.exe", "medium"),
+        m_ext([".cpz"], "low"),
+        m_exe([b"cmvs32", b"cmvs64"], "low"),
+    ], aliases=[], implemented=True, vgemu_engine="cmvs",
+       note="CPZx/PS2A per ShinkiEMU formats.rs cpz()/PS2A."),
+    fam("onscripter", "NScripter / ONScripter", [
+        m_file("nscript.dat", "medium"),
+        m_file("nscr_sec.dat", "medium"),
+        m_file("arc.nsa", "medium"),
+        m_file("arc.sar", "medium"),
+        m_pair(["0.txt", "arc.nsa"], "medium"),
+        m_content("0.txt", b"*start", "low"),
+        m_ext([".nsa"], "low"),
+        m_exe([b"ONScripter", b"onscripter", b"NScripter"], "low"),
+    ], aliases=["ons", "NScripter"], implemented=True, vgemu_engine="ons"),
+    fam("tyranoscript", "TyranoScript", [
+        m_path("data/scenario/first.ks", "medium"),
+        m_path("www/data/scenario/first.ks", "medium"),
+        m_path("resources/app/data/scenario/first.ks", "medium"),
+        m_dir("tyrano", "medium"),
+        m_file("first.ks", "low"),
+        m_exe([b"TyranoScript", b"TyranoBuilder"], "low"),
+    ], aliases=["tyrano"], implemented=True, vgemu_engine="tyrano"),
+    fam("yu-ris", "YU-RIS", [
+        m_magic(exts=[".ypf"], offset=0, magic=b"YPF\0", w="high"),
+        m_magic(exts=[".ybn"], offset=0, magic=b"YSTB", w="high"),
+        m_ext([".ypf"], "medium"),
+        m_ext([".ymv"], "medium"),
+        m_ext([".ybn"], "low"),
+        m_exe([b"YuRis", b"yu-ris", b"YURIS"], "low"),
+    ], aliases=["yuris", "yu-ris"], implemented=True, vgemu_engine="yuris",
+       note="YPF\\0/YSTB per ShinkiEMU public_formats.rs + round7/8 evidence."),
+    fam("renpy", "Ren'Py", [
+        m_magic(exts=[".rpa"], offset=0, magic=[b"RPA-3.0 ", b"RPA-2.0 "], w="high"),
+        m_magic(exts=[".rpyc"], offset=0, magic=b"RENPY RPC2", w="high"),
+        m_dir("renpy", "medium"),
+        m_ext([".rpyc"], "low"),
+        m_ext([".rpy"], "low"),
+        m_ext([".rpa"], "low"),
+        m_exe([b"renpy", b"Ren'Py"], "low"),
+    ], aliases=["renpy"], implemented=True, vgemu_engine="renpy"),
+    fam("haison", "Haison (ESC-ARC2/EVB)", [
+        m_pair(["bg.bin", "data.bin", "ev.bin", "gfx.bin", "script.bin"], "high",
+               why="Haison bin layout bg/data/ev/gfx/script.bin"),
+        m_pair(["snd.bin", "voc.bin", "st.bin"], "medium"),
+        m_magic(exts=[".bin"], offset=0, magic=b"ESC-ARC2", w="medium"),
+        m_exe([b"haison"], "low"),
+    ], aliases=["haison"], implemented=True, vgemu_engine="haison",
+       source="Moonreel R7-12/R8 haison evidence (not in ShinkiEMU 84 list)",
+       note="ESC-ARC2 + *.bin layout; distinguished from Escu:de/ACPX."),
+)
+# ============================================================================
+# B. Online-covered / VGEmu-unimplemented families (detection hints only).
+# ============================================================================
+add(
+    fam("fvp", "FVP / RFVP (Favorite)", [
+        m_custom("fvp_hcb", "high", why="FVP/RFVP .hcb/.bch descriptor valid"),
+        m_ext([".hcb", ".bch"], "medium"),
+        m_pair(["graph.bin", "voice.bin"], "medium", why="FVP graph.bin + voice.bin"),
+        m_exe([b"FVP", b"Favorite View Point"], "low"),
+    ], aliases=["rfvp", "Favorite"], source="ShinkiEMU rfvp core docs + GARbro Favorite/ArcFVP.cs facts"),
+    fam("mages", "MAGES. Engine (impacto)", [
+        m_magic(exts=[".cpk"], offset=0, magic=b"CPK ", w="high"),
+        m_magic(names=["script.mpk", "system.mpk"], offset=0, magic=b"MPK\0", w="high"),
+        m_file("SYSTEM.CPK", "medium"),
+        m_file("SCRIPT.CPK", "medium"),
+        m_file("SCRIPT.cls", "low"),
+        m_pair(["Game.exe", "USRDIR/script.mpk"], "medium"),
+        m_path("USRDIR/script.mpk", "low"),
+        m_ext([".cpk"], "low"),
+        m_exe([b"MAGES", b"MAGES."], "low"),
+    ], aliases=["impacto", "MAGES."], source="ShinkiEMU impacto core docs + formats.rs mages/cpk/mpk"),
+    fam("n2system", "N2System / Nitroplus NPA", [
+        m_magic(names=["nss.npa"], offset=0, magic=b"NPA\x01", w="high"),
+        m_magic(names=["system.npa"], offset=0, magic=b"NPA\x01", w="high"),
+        m_pair(["nss.npa", "system.npa"], "high", why="N2System nss.npa + system.npa"),
+        m_exe([b"N2System", b"n2system"], "medium"),
+        m_magic(exts=[".npa"], offset=0, magic=b"NPA\x01", w="low"),
+    ], aliases=["n2", "N2"], source="ShinkiEMU crysirror/archives.rs + GARbro ArcNPA.cs (NPA\\x01)"),
+    fam("nitrosharp", "NitroSharp (NPA/NPS/NPK)", [
+        m_magic(exts=[".npk"], offset=0, magic=b"NPK2", w="high"),
+        m_magic(exts=[".npa"], offset=0, magic=b"NPA\x01", w="low"),
+        m_ext([".npk"], "low"),
+        m_ext([".nps"], "low"),
+        m_ext([".pak"], "low"),
+        m_ext([".npa"], "low"),
+        m_exe([b"NitroSharp", b"nitrosharp"], "medium"),
+    ], aliases=["nitrosharp"], source="ShinkiEMU metadata + GARbro ArcNPK.cs (NPK2) / ArcNPA.cs facts",
+       note="NPA archive is shared by Nitroplus engines; confidence medium unless NitroSharp exe string."),
+    fam("nitroplus-diesel", "Nitroplus Diesel", [
+        m_magic(exts=[".pak"], offset=0, magic=[b"\x02\x00\x00\x00", b"\x03\x00\x00\x00"], w="medium",
+                why="Nitro+ PAK v2/v3 header (Diesel era)"),
+        m_ext([".npa"], "low"),
+        m_ext([".pak"], "low"),
+        m_file("diesel.exe", "low"),
+        m_exe([b"Diesel", b"diesel"], "low"),
+        m_exe([b"Nitroplus", b"Nitro+"], "low"),
+    ], aliases=["diesel", "nitroplus"], source="GARbro NitroPlus/ArcNitro.cs (PAK int32 version 2/3) + public Nitroplus facts",
+       note="NPA also used by N2System/NitroSharp; Diesel = .pak v2/3 + NPA."),
+    fam("system-nnn", "System-NNN / Emberfall (Black Cyc)", [
+        m_path("spt/sys.spt", "medium"),
+        m_path("init/game.xtx", "medium"),
+        m_path("init2/game.fxf", "medium"),
+        m_pair(["init/game.xtx", "init2/game.fxf"], "medium"),
+        m_ext([".xtx"], "low"),
+        m_ext([".fxf"], "low"),
+        m_pair(["spt/charaname.xtx", "spt/command.xtx"], "medium"),
+        m_ext([".gpk"], "low"),
+        m_ext([".vpk"], "low"),
+    ], aliases=["blackcyc", "emberfall", "systemnnn", "System-NNN"],
+       source="ShinkiEMU crysirror/projects.rs (spt/sys.spt) + compat7/fingerprints.md N-11"),
+    fam("entisgls", "EntisGLS / Cotopha", [
+        m_magic(exts=[".csx", ".noa", ".eri"], offset=0, magic=b"Enti", w="high"),
+        m_magic(exts=[".csx"], offset=0, magic=b"Entis\x1a\0\0", w="high"),
+        m_ext([".noa"], "medium"),
+        m_ext([".csx"], "medium"),
+        m_ext([".eri"], "low"),
+        m_exe([b"Entis", b"Cotopha", b"ERISA"], "low"),
+    ], aliases=["cotopha", "entis"], source="ShinkiEMU public_formats.rs (Entis CSX) + GARbro Entis/ArcNOA.cs"),
+    fam("escude-acpx", "Escu:de / ACPX", [
+        m_custom("escude_arc", "high", why="Escu:de ESC-ARC archive (non-Haison layout)"),
+        m_magic(exts=[".bin"], offset=0, magic=b"ACPXPK01", w="high"),
+        m_magic(exts=[".bin"], offset=0, magic=b"ACP_PK.1", w="high"),
+        m_exe([b"ACPX", b"Escu:de", b"ESCUDE", b"ESCu:de"], "medium"),
+        m_ext([".lua"], "low"),
+    ], aliases=["escude", "acpx", "esu:de"], source="GARbro Escude/ArcBIN.cs (ESC-ARC) + Favorite/ArcFVP.cs (ACPXPK01/ACP_PK.1)",
+       note="Distinguished from Haison by bin layout / ACPX signatures."),
+    fam("systemc", "SystemC (CandySoft/Interheart ACT/SPT)", [
+        m_magic(exts=[".fpk"], offset=0, magic=b"FPK 2.00", w="high"),
+        m_magic(exts=[".fpk"], offset=0, magic=b"FPK ", w="medium"),
+        m_exe([b"SystemC", b"systemC"], "medium"),
+        m_ext([".spt"], "low"),
+        m_ext([".act"], "low"),
+        m_ext([".fpk"], "low"),
+    ], aliases=["systemc", "interheart"], source="GARbro Interheart/ArcFPK2.cs + public SystemC (CandySoft) ACT/SPT facts"),
+    fam("system3", "AliceSoft System1-3 (System3)", [
+        m_file("AISYS.EXE", "medium"),
+        m_file("AISYS.COM", "medium"),
+        m_exe([b"System3.exe", b"System3.0", b"System 3", b"AISYS"], "low"),
+    ], aliases=["system1", "system2", "alicesoft-system3"], source="public AliceSoft System1-3 facts (exe AISYS/System3) + GARbro AliceSoft",
+       note="Legacy AliceSoft engines; low public format coverage."),
+    fam("nexas", "NeXAS", [
+        m_magic(exts=[".pac"], offset=0, magic=b"PAC\0", w="high"),
+        m_ext([".pac"], "low"),
+        m_ext([".tpf"], "low"),
+        m_exe([b"NeXAS", b"NEXAS", b"NeXAS.exe"], "medium"),
+    ], aliases=["nexas"], source="ShinkiEMU public_formats.rs nexas.pac + GARbro Nexas/ArcPAC.cs"),
+    fam("musica", "Musica / minori (PAZ/SC)", [
+        m_pair(["key.toml", "scr.paz"], "medium", why="Musica key.toml + scr.paz layout"),
+        m_file("sys.paz", "medium"),
+        m_file("scr.paz", "low"),
+        m_ext([".paz"], "low"),
+        m_ext([".sc"], "low"),
+        m_exe([b"Musica", b"minori"], "low"),
+    ], aliases=["minori"], source="ShinkiEMU musica.rs (key.toml/scr.paz/sys.paz) + GARbro Musica/ArcPAZ.cs"),
+    fam("adv32", "ADV32 (CIRCUS AdvData/MES)", [
+        m_custom("adv32_mes", "high", why="CIRCUS ADV32 AdvData/MES/start.mes"),
+        m_dir("AdvData", "medium"),
+        m_ext([".mes"], "low"),
+        m_exe([b"ADV32", b"Adv32"], "low"),
+    ], aliases=["circus-adv32"], source="ShinkiEMU adv32.rs + shinki.emu.adv32 core docs"),
+    fam("lucifen", "Lucifen (SCRIPT.LPK/LPK1/gameinit.sob)", [
+        m_magic(names=["SCRIPT.LPK"], offset=0, magic=b"LPK1", w="high"),
+        m_magic(exts=[".lpk"], offset=0, magic=b"LPK1", w="high"),
+        m_file("SCRIPT.LPK", "medium"),
+        m_file("gameinit.sob", "medium"),
+        m_ext([".lpk"], "medium"),
+        m_ext([".sob"], "low"),
+        m_exe([b"Lucifen", b"lucifen"], "low"),
+    ], aliases=["lucifen"], source="ShinkiEMU formats.rs (LPK1 SCRIPT.LPK) + shinki.emu.lucifen docs"),
+    fam("reallive", "RealLive (Key/Visual Arts)", [
+        m_pair(["Gameexe.ini", "SEEN.TXT"], "high", why="RealLive Gameexe.ini + SEEN.TXT"),
+        m_file("SEEN.TXT", "medium"),
+        m_file("Gameexe.ini", "low"),
+        m_ext([".g00"], "low"),
+        m_ext([".nwa"], "low"),
+        m_ext([".koe"], "low"),
+        m_exe([b"RealLive", b"reallive"], "medium"),
+    ], aliases=["reallive"], source="ShinkiEMU crysirror/projects.rs visualart (gameexe.ini+seen.txt) + GARbro RealLive facts"),
+    fam("avg32", "AVG32", [
+        m_magic(exts=[".pdt"], offset=0, magic=[b"PDT10", b"PDT11"], w="high"),
+        m_exe([b"AVG32", b"avg32"], "medium"),
+        m_file("avg32.exe", "medium"),
+        m_content("Gameexe.ini", b"#", "low"),
+        m_dir("pdt", "low"),
+        m_ext([".pdt"], "low"),
+    ], aliases=["avg32"], source="ShinkiEMU crysirror/projects.rs visualart avg32.pdt + GARbro RealLive/ImagePDT"),
+    fam("uk2", "UK2 (legacy engine, weak facts)", [
+        m_file("UK2.EXE", "medium"),
+        m_exe([b"UK2", b"uk2"], "low"),
+    ], aliases=["uk2"], source="public facts insufficient (online list mentions AVG32/UK2; no local reference) - weak rule marked low",
+       note="Placeholder rule; needs sample verification."),
+)
+add(
+    fam("shiina-rio", "Shiina Rio (WARC 1.0-1.7)", [
+        m_magic(exts=[".war"], offset=0, magic=b"WARC 1.", w="high"),
+        m_magic(exts=[".war"], offset=4, magic=b" 1.", w="medium"),
+        m_file("RIO.INI", "medium"),
+        m_ext([".war"], "low"),
+        m_exe([b"ShiinaRio", b"shiina", b"Shiina Rio"], "low"),
+    ], aliases=["shiina-rio", "shiina"], source="ShinkiEMU public_formats.rs (WARC 1.x) + GARbro ShiinaRio/ArcWARC.cs + RIO.INI public fact"),
+    fam("majiro", "Majiro", [
+        m_magic(exts=[".arc"], offset=0, magic=b"MajiroArcV", w="high"),
+        m_ext([".mjo"], "medium"),
+        m_ext([".arc"], "low"),
+        m_exe([b"Majiro", b"MAJIRO"], "medium"),
+    ], aliases=["majiro"], source="ShinkiEMU formats.rs (MajiroArcV) + GARbro Majiro/ArcMajiro.cs"),
+    fam("malie", "Malie (LIB/LIBP)", [
+        m_magic(exts=[".lib"], offset=0, magic=b"LIB\0", w="high"),
+        m_pair(["malie.ini", "malie.exe"], "medium"),
+        m_file("malie.ini", "medium"),
+        m_ext([".lib"], "low"),
+        m_ext([".libp"], "low"),
+        m_exe([b"Malie", b"malie"], "low"),
+    ], aliases=["malie"], source="ShinkiEMU crysirror/projects.rs malie.ini/malie.exe + GARbro Malie/ArcLIB.cs (LIB)"),
+    fam("sugarpot", "SugarPot (AOS2)", [
+        m_pair(["scr.aos", "grp.aos"], "medium", why="SugarPot scr.aos + grp.aos AOS2 layout"),
+        m_ext([".aos"], "low"),
+        m_exe([b"SugarPot", b"sugarpot"], "low"),
+    ], aliases=["sugarpot"], source="ShinkiEMU crysirror/archives.rs sugarpot_bank (scr.aos/grp.aos)"),
+    fam("rscript", "codeX RScript", [
+        m_magic(exts=[".xfl"], offset=0, magic=b"LB\x01\0", w="high"),
+        m_ext([".xfl"], "medium"),
+        m_exe([b"RSCRIPT", b"APINI"], "medium"),
+    ], aliases=["rscript", "codex"], source="ShinkiEMU crysirror/archives.rs rscript (LB\\x01\\0 xfl + RSCRIPT/APINI strings)"),
+    fam("n-system", "NSystem (FJSYS)", [
+        m_magic(names=["msd", "mgd"], offset=0, magic=b"FJSYS\0\0\0", w="high"),
+        m_magic(exts=[".npa", ".dat", ".bin"], offset=0, magic=b"FJSYS\0\0\0", w="high"),
+        m_pair(["msd", "mgd"], "medium"),
+        m_exe([b"NSystem", b"n-system"], "low"),
+    ], aliases=["n-system", "nsystem"], source="ShinkiEMU crysirror/archives.rs fjsys (FJSYS header, msd/mgd) + GARbro NSystem/ArcFJSYS"),
+    fam("exhibit", "ExHibit (RLD)", [
+        m_magic(exts=[".rld"], offset=0, magic=b"\0DLR", w="high"),
+        m_content("exhibit.ini", b"[release]", "medium"),
+        m_file("exhibit.ini", "medium"),
+        m_exe([b"ExHibit", b"exhibit"], "low"),
+    ], aliases=["exhibit"], source="ShinkiEMU crysirror/projects.rs exhibit (exhibit.ini + rld/*.rld \\0DLR)"),
+    fam("amanatsu", "AmanatsuLocation", [
+        m_path("AmanatsuLocation_Data/globalgamemanagers", "medium"),
+        m_pair(["GameAssembly.dll", "AmanatsuLocation_Data/globalgamemanagers"], "high"),
+        m_dir("lib", "low"),
+        m_exe([b"AmanatsuLocation"], "medium"),
+    ], aliases=["amanatsu", "amanatsulocation"], source="ShinkiEMU crysirror/players.rs unity_profile (AmanatsuLocation_Data)"),
+    fam("cocos2d-x", "Cocos2d-x", [
+        m_pair(["project.json", "main.js"], "medium"),
+        m_content("main.js", b"cc.game", "low"),
+        m_pair(["config.json", "src/main.lua"], "medium"),
+        m_path("Resources/main.lua", "low"),
+        m_exe([b"cocos2d", b"Cocos2d"], "low"),
+    ], aliases=["cocos2d-x", "cocos"], source="ShinkiEMU crysirror/players.rs cocos2d (project.json/main.js/config.json/lua markers)"),
+    fam("flash", "Flash (SWF)", [
+        m_magic(exts=[".swf"], offset=0, magic=[b"FWS", b"CWS", b"ZWS"], w="high"),
+        m_ext([".swf"], "medium"),
+        m_content("index.html", b".swf", "low"),
+    ], aliases=["flash", "macromedia"], source="ShinkiEMU crysirror/players.rs flash (FWS/CWS/ZWS top-level swf)"),
+    fam("ruffle", "Ruffle (Flash web player)", [
+        m_file("ruffle.js", "medium"),
+        m_file("ruffle.wasm", "medium"),
+        m_content("index.html", b"ruffle", "medium"),
+        m_dir("ruffle", "low"),
+        m_ext([".swf"], "low"),
+    ], aliases=["ruffle"], source="public Ruffle web self-hosted layout (ruffle.js/ruffle.wasm + index.html)"),
+    fam("cm3d2", "CM3D2 (Unity WARC)", [
+        m_pair(["CM3D2x64_Data/mainData", "GameData/script.arc"], "high"),
+        m_magic(names=["script.arc"], offset=0, magic=b"warc\xff\xaa\x45\xf1", w="medium"),
+        m_dir("CM3D2x64_Data", "low"),
+    ], aliases=["cm3d2"], source="ShinkiEMU crysirror/players.rs unity_profile (CM3D2x64_Data + GameData/script.arc WARC)"),
+    fam("com3d2", "COM3D2 (Unity WARC)", [
+        m_content("COM3D2x64_Data/app.info", b"KISS", "medium"),
+        m_pair(["COM3D2x64_Data/app.info", "GameData/script.arc"], "medium"),
+        m_path("COM3D2x64_Data/globalgamemanagers", "low"),
+        m_magic(names=["script.arc"], offset=0, magic=b"warc\xff\xaa\x45\xf1", w="medium"),
+        m_dir("COM3D2x64_Data", "low"),
+    ], aliases=["com3d2"], source="ShinkiEMU crysirror/players.rs unity_profile (KISS/COM3D2_Data + WARC/BZh)"),
+    fam("naughty-dog", "Naughty Dog (Uncharted 2)", [
+        m_path("PS3_GAME/USRDIR/build/main/pak22.psarc", "high"),
+        m_path("PS3_GAME/USRDIR/build/main/pak22.txt", "low"),
+        m_dir("PS3_GAME", "low"),
+        m_exe([b"Naughty Dog", b"Uncharted"], "low"),
+    ], aliases=["naughty-dog", "uncharted2"], source="ShinkiEMU crysirror/players.rs (PS3_GAME pak22.psarc PSAR + pak22.txt)"),
+    fam("qlie", "QLIE (Warmth/Ko-Ta)", [
+        m_tail(exts=[".pack", ".pac"], from_end=-28, magic=[b"FilePackVer1.0\0\0", b"FilePackVer2.0\0\0",
+                                                             b"FilePackVer3.0\0\0", b"FilePackVer3.1\0\0"], w="high",
+               why="QLIE FilePackVer tail (last 28 bytes)"),
+        m_path("DLL/key.fkey", "medium"),
+        m_ext([".pack"], "medium"),
+        m_exe([b"QLIE", b"IMOSURUME", b"ImoScript", b"ImoScripter", b"FilePackVer"], "medium"),
+        m_file("\u30a8\u30f3\u30b8\u30f3\u8a2d\u5b9a.exe", "low"),
+    ], aliases=["qlie", "warmth"], source="ShinkiEMU builtin.rs (FilePackVer footer) + compat7 N-05/N-10 evidence"),
+    fam("leaf", "Leaf / AQUAPLUS", [
+        m_magic(exts=[".pak"], offset=0, magic=[b"KCAP", b"LAC\0"], w="high"),
+        m_magic(exts=[".pck", ".sdat"], offset=0, magic=b"Filename\0", w="high"),
+        m_magic(exts=[".tex", ".chs"], offset=0, magic=b"Texture \0", w="medium"),
+        m_magic(exts=[".pak", ".bin"], offset=0, magic=b"Filename\0", w="high"),
+        m_ext([".pck"], "low"),
+        m_ext([".chs"], "low"),
+        m_exe([b"WHITE ALBUM", b"Leaf"], "low"),
+    ], aliases=["leaf", "aquaplus"], source="ShinkiEMU formats.rs/leaf.rs (KCAP/LAC) + compat7 N-06 (Filename/Texture)"),
+    fam("tanuki", "TanukiSoft (TArc)", [
+        m_magic(exts=[".tac"], offset=0, magic=[b"TArc1.10\0\0\0\0", b"TArc1.00\0\0\0\0"], w="high"),
+        m_magic(exts=[".tac"], offset=0, magic=b"TArc", w="medium"),
+        m_magic(names=["gsave.dat"], offset=0, magic=b"TNK\0", w="medium"),
+        m_ext([".tac"], "low"),
+        m_exe([b"TanukiSoft", b"Tanuki Soft"], "medium"),
+        m_file("EnvSetting.exe", "low"),
+    ], aliases=["tanuki", "tanukisoft"], source="GARbro TanukiSoft/ArcTAC.cs (TArc) + compat7 N-07"),
+    fam("moonstone", "Moonstone mts (DATA$TOP)", [
+        m_magic(exts=[".pak"], offset=0, magic=b"DATA$TOP", w="high"),
+        m_exe([b"Moonstone", b"\x83\x80\x81\x5b\x83\x93\x83\x58\x83\x67\x81\x5b\x83\x93"], "medium"),
+        m_ext([".pak"], "low"),
+    ], aliases=["moonstone", "mts"], source="compat7 N-08 fingerprint (DATA$TOP header, CompanyName Moonstone)",
+       note="Extra family not in ShinkiEMU 84 list."),
+    fam("silkyplus", "Silky's PLUS (.arc/FileInfo.xml)", [
+        m_content("FileInfo.xml", b"ScriptArchive", "medium"),
+        m_file("FileInfo.xml", "medium"),
+        m_exe([b"Silky's PLUS", b"Silky's Plus", b"SilkyPlus"], "medium"),
+        m_ext([".arc"], "low"),
+    ], aliases=["silkyplus", "silkys-plus"], source="compat7 N-09 fingerprint (FileInfo.xml + Silky's PLUS exe)",
+       note="Extra family; distinct from old Silky Engine (IFLS)."),
+)
+# ============================================================================
+# C. Remaining ShinkiEMU 84/86-family probe facts (archive magics etc.).
+#    Facts from ShinkiEMU public_formats.rs / formats.rs / crysirror/*.rs;
+#    re-implemented as simple independent Python markers (no Rust code copied).
+# ============================================================================
+add(
+    fam("a98sys", "A98SYS", [
+        m_magic(exts=[".pak"], offset=0, magic=b"ADPACK32", w="high"),
+    ], source="ShinkiEMU public_formats.rs (ADPA+CK32 .pak)"),
+    fam("adv-engine", "ADVEngine", [
+        m_magic(exts=[".arc"], offset=0, magic=b"arc\0", w="medium"),
+        m_exe([b"ADVEngine", b"adv-engine"], "low"),
+    ], source="ShinkiEMU public_formats.rs (arc\\0 header)"),
+    fam("advscripter", "ADVScripter", [
+        m_magic(exts=[".md", ".dat", ".bin"], offset=0, magic=b"MD002", w="high"),
+        m_exe([b"ADVScripter", b"AdvScripter"], "low"),
+    ], source="ShinkiEMU public_formats.rs (MD002 + 00V)")
+    ,
+    fam("ai6win", "AI6WIN", [
+        m_exe([b"AI6WIN", b"Ai6win"], "medium"),
+        m_ext([".arc"], "low"),
+        m_file("ai6win.exe", "low"),
+    ], source="ShinkiEMU public_formats.rs ai6win() (magic-less .arc stride 0x110; simplified)"),
+    fam("arcgameengine", "ARCGameEngine", [
+        m_magic(exts=[".bin"], offset=0, magic=b"SYS4", w="high"),
+    ], source="ShinkiEMU public_formats.rs (SYS4 .bin)"),
+    fam("az-system", "AZ System", [
+        m_magic(exts=[".arc", ".dat", ".bin"], offset=0, magic=b"ARC\x1a", w="high"),
+    ], source="ShinkiEMU public_formats.rs (ARC\\x1a)"),
+    fam("crysirror", "CrySirror (declared-only)", [], source="ShinkiEMU metadata (multi-engine core; no directory marker)",
+       note="declared-only family; never inferred from files."),
+    fam("cvns", "CVNS (CMVS/VN engine)", [
+        m_magic(exts=[".pss"], offset=0, magic=b"PSS0", w="high"),
+        m_content("cvns.cfg", b"SCRIPT_INIT_PATH", "medium"),
+        m_file("cvns.cfg", "medium"),
+        m_ext([".pss"], "low"),
+    ], implemented=True, vgemu_engine="cmvs", source="ShinkiEMU crysirror/projects.rs cvns (cvns.cfg + start.pss PSS0)"),
+    fam("dai-system", "DAI System", [
+        m_magic(exts=[".pac"], offset=0, magic=b"DAI_SYSTEM_01000", w="high"),
+    ], source="ShinkiEMU public_formats.rs (DAI_ SYSTEM_01000)"),
+    fam("ddsystem", "DDSystem", [
+        m_magic(exts=[".ddp", ".bin", ".dat"], offset=0, magic=[b"DDP2", b"DDP3"], w="high"),
+    ], source="ShinkiEMU public_formats.rs (DDP2/DDP3)"),
+    fam("debonosufactory", "DebonosuFactory", [
+        m_exe([b"Debonosu", b"debonosu"], "medium"),
+        m_magic(exts=[".pak"], offset=0, magic=b"PAK\0", w="low"),
+    ], source="ShinkiEMU public_formats.rs (PAK\\0 structure; simplified)"),
+    fam("densdk", "DenSDK", [
+        m_magic(exts=[".daf"], offset=0, magic=[b"DAF1", b"DAF2"], w="high"),
+    ], source="ShinkiEMU public_formats.rs (DAF1/DAF2)"),
+    fam("ellefin", "Ellefin", [
+        m_magic(exts=[".epk"], offset=0, magic=[b"EPK\x1a", b"EPK\x1e"], w="high"),
+    ], source="ShinkiEMU public_formats.rs (EPK\\x1a/\\x1e .epk)"),
+    fam("emon-engine", "Emon Engine", [
+        m_magic(exts=[".eme"], offset=0, magic=b"RREDATA ", w="high"),
+    ], source="ShinkiEMU public_formats.rs (RREDATA .eme)"),
+    fam("family-adv-system", "Family Adv System", [
+        m_magic(exts=[".csaf", ".dat", ".bin"], offset=0, magic=b"CSAF", w="high"),
+    ], source="ShinkiEMU public_formats.rs (CSAF)"),
+    fam("g2", "G2", [
+        m_magic(exts=[".gcex"], offset=0, magic=b"GCEX", w="high"),
+    ], source="ShinkiEMU public_formats.rs (GCEX+GCE3)"),
+    fam("glnk-engine", "GLNK Engine", [
+        m_magic(exts=[".pak", ".dat", ".bin", ".arc"], offset=0, magic=b"GLNK", w="high"),
+    ], source="ShinkiEMU public_formats.rs (GLNK)"),
+    fam("gpk2", "GPK2", [
+        m_magic(exts=[".gpk", ".dat", ".bin"], offset=0, magic=b"GPK2", w="high"),
+    ], source="ShinkiEMU public_formats.rs (GPK2)"),
+    fam("interheart-fpk", "Interheart FPK", [
+        m_magic(exts=[".fpk"], offset=0, magic=b"FPK 2.00", w="high"),
+        m_magic(exts=[".fpk"], offset=0, magic=b"FPK ", w="medium"),
+        m_ext([".fpk"], "low"),
+    ], source="ShinkiEMU public_formats.rs (FPK 2.00) + GARbro Interheart/ArcFPK2.cs",
+       note="Closely related to SystemC (CandySoft/Interheart)."),
+    fam("ipac", "IPAC", [
+        m_magic(exts=[".ipac", ".pac", ".bin", ".dat"], offset=0, magic=b"IPAC", w="high"),
+    ], source="ShinkiEMU public_formats.rs (IPAC)"),
+    fam("ism", "ISM", [
+        m_magic(exts=[".isa", ".ism", ".dat"], offset=0, magic=b"ISM ARCHIVED", w="high"),
+    ], source="ShinkiEMU public_formats.rs (ISM ARCHIVED)"),
+    fam("kaguya", "KaGuYa", [
+        m_magic(exts=[".lin2"], offset=0, magic=b"LIN2", w="high"),
+        m_content("script.dat", b"[SCR-MESSAGE]ver4.0", "medium"),
+        m_ext([".lin2"], "low"),
+    ], source="ShinkiEMU public_formats.rs (LIN2 + [SCR-MESSAGE]ver4.0 .dat)"),
+    fam("kid-engine", "KID Engine", [
+        m_magic(exts=[".lnk"], offset=0, magic=b"LNK\0", w="high"),
+    ], source="ShinkiEMU public_formats.rs (LNK\\0)"),
+    fam("lc-script-engine", "LC-Script Engine", [
+        m_exe([b"LC-Script", b"lcse", b"LCScript"], "medium"),
+        m_ext([".lst"], "low"),
+    ], source="ShinkiEMU crysirror/pairs.rs (lst+archive 76-byte records; simplified)"),
+    fam("livemaker", "LiveMaker", [
+        m_magic(exts=[".dat", ".ext"], offset=0, magic=b"vff\0", w="high"),
+        m_ext([".ls"], "low"),
+        m_exe([b"LiveMaker", b"livemaker"], "medium"),
+    ], source="ShinkiEMU public_formats.rs (vff\\0 .dat/.ext) + public LiveMaker .ls scripts"),
+)
+add(
+    fam("luca-system", "LucaSystem", [
+        m_pair(["files/SCRIPT.PAK", "files/PARAM.PAK"], "medium", why="LucaSystem files/SCRIPT.PAK + PARAM.PAK"),
+        m_path("files/SCRIPT.PAK", "low"),
+        m_path("files/PARAM.PAK", "low"),
+        m_exe([b"LucaSystem", b"Luca"], "low"),
+    ], source="ShinkiEMU crysirror/projects.rs luca_pak (files/SCRIPT.PAK + PARAM.PAK)"),
+    fam("mai-engine", "Mai Engine", [
+        m_magic(exts=[".arc", ".dat", ".bin"], offset=0, magic=b"MAI\n", w="high"),
+    ], source="ShinkiEMU public_formats.rs (MAI\\n)"),
+    fam("nekopack", "NEKOPACK", [
+        m_magic(exts=[".pack", ".dat", ".bin", ".arc", ".npk"], offset=0, magic=b"NEKOPACK", w="high"),
+        m_exe([b"NEKOPACK", b"Nekopack"], "low"),
+    ], source="ShinkiEMU public_formats.rs (NEKOPACK; NEKOPACK4 -> nekosdk)"),
+    fam("nekosdk", "NekoSDK", [
+        m_magic(exts=[".pack", ".dat", ".bin", ".arc", ".npk"], offset=0, magic=b"NEKOPACK4", w="high"),
+        m_ext([".npk"], "low"),
+    ], source="ShinkiEMU public_formats.rs (NEKOPACK4)"),
+    fam("pajamas-adv", "Pajamas Adventure System", [
+        m_magic(exts=[".dat", ".bin"], offset=0, magic=b"GAMEDAT PAC", w="high"),
+    ], source="ShinkiEMU public_formats.rs (GAME+DAT PAC)"),
+    fam("pc98", "NEC PC-98 (disk image)", [
+        m_ext([".d88", ".hdi", ".nhd", ".fdi", ".hdm"], "medium"),
+    ], source="ShinkiEMU formats.rs pc98-disk (d88/hdi/nhd/fdi/hdm)",
+       note="Disk-image family, not a game engine."),
+    fam("primel", "Primel", [
+        m_magic(exts=[".dat", ".pack", ".pcf", ".bin"], offset=0, magic=b"PackCode", w="high"),
+    ], source="ShinkiEMU public_formats.rs (PackCode)"),
+    fam("psp", "Sony PlayStation Portable (UMD/PBP)", [
+        m_magic(exts=[".pbp"], offset=0, magic=b"\0PBP", w="high"),
+        m_magic(exts=[".prx", ".elf"], offset=0, magic=b"\x7fELF\x01\x01\x01", w="low"),
+        m_ext([".pbp"], "medium"),
+    ], source="ShinkiEMU formats.rs psp-umd (PBP/PRX/ISO descriptor)",
+       note="Platform/package family, not a game engine."),
+    fam("rahu-engine", "RahuEngine", [
+        m_exe([b"RahuEngine", b"Rahu", b"Fuyin"], "medium"),
+        m_ext([".pac"], "low"),
+    ], source="ShinkiEMU public_formats.rs rahu (PAC zlib-name index; simplified, weak)"),
+    fam("riddle-soft", "Riddle Soft", [
+        m_magic(exts=[".pac"], offset=0, magic=b"PAC1", w="high"),
+    ], source="ShinkiEMU public_formats.rs (PAC1)"),
+    fam("sh-system", "SH System", [
+        m_magic(exts=[".hxp"], offset=0, magic=[b"Him4", b"Him5", b"SHS6", b"SHS7"], w="high"),
+    ], source="ShinkiEMU public_formats.rs (Him4/Him5/SHS6/SHS7 .hxp)"),
+    fam("silky-engine", "Silky Engine (old Silky's IFLS)", [
+        m_magic(exts=[".ifl", ".dat", ".bin", ".arc"], offset=0, magic=b"IFLS", w="high"),
+        m_ext([".ifl"], "low"),
+        m_exe([b"Silky's", b"Silky"], "low"),
+    ], source="ShinkiEMU public_formats.rs (IFLS) + GARbro Silky/ArcIFL.cs"),
+    fam("slg-system", "SLG System", [
+        m_magic(exts=[".szs"], offset=0, magic=b"SZS1", w="high"),
+    ], source="ShinkiEMU public_formats.rs (SZS1)"),
+    fam("systemaoi", "SystemAoi", [
+        m_magic(exts=[".vfs"], offset=0, magic=[b"VF\x01\x01", b"VF\0\x01", b"VF\0\x02"], w="high"),
+        m_ext([".vfs"], "low"),
+    ], source="ShinkiEMU public_formats.rs (VF\\x01\\x01 / VF\\0\\x01/02 .vfs)"),
+    fam("tmr-hiro-adv", "Tmr-Hiro ADV System", [
+        m_exe([b"Tmr-Hiro", b"tmr-hiro", b"TMR-Hiro"], "medium"),
+        m_ext([".pac"], "low"),
+    ], source="ShinkiEMU public_formats.rs tmr_hiro (PAC name table; simplified, weak)"),
+    fam("topcat-engine", "TopCat Engine", [
+        m_magic(exts=[".tcd", ".dat", ".bin", ".arc", ".pak"], offset=0, magic=[b"TCD1", b"TCD2", b"TCD3"], w="high"),
+    ], source="ShinkiEMU public_formats.rs (TCD1/TCD2/TCD3)"),
+    fam("unity", "Unity", [
+        m_file("UnityPlayer.dll", "high"),
+        m_file("GameAssembly.dll", "high"),
+        m_exe([b"UnityPlayer", b"UnityEngine", b"Unity Technologies"], "medium"),
+        m_dir("MonoBleedingEdge", "medium"),
+        m_ext([".unity3d", ".assets", ".bundle"], "low"),
+        m_file("globalgamemanagers", "low"),
+    ], source="ShinkiEMU crysirror/players.rs unity_profile + compat7 N-02 evidence"),
+    fam("vnsystem", "VNSystem", [
+        m_magic(exts=[".vfs"], offset=0, magic=b"VFS File", w="high"),
+    ], source="ShinkiEMU public_formats.rs (VFS File)"),
+    fam("wild-bug", "Wild Bug", [
+        m_magic(exts=[".wbp", ".dat", ".bin", ".arc"], offset=0, magic=b"ARCFORM", w="high"),
+    ], source="ShinkiEMU public_formats.rs (ARCFORM WBUG)"),
+    fam("xuse-engine", "Xuse Engine", [
+        m_magic(exts=[".arc", ".xarc"], offset=0, magic=[b"MIKO", b"XARC", b"KOTO"], w="high"),
+    ], source="ShinkiEMU public_formats.rs (MIKO/XARC/KOTO + DFNM)"),
+    fam("yox-adv", "Yox ADV+++", [
+        m_magic(exts=[".yox", ".dat", ".bin", ".arc"], offset=0, magic=b"YOX\0", w="high"),
+    ], source="ShinkiEMU public_formats.rs (YOX\\0)"),
+    fam("yuka-system", "Yuka System", [
+        m_magic(exts=[".ykc"], offset=0, magic=b"YKC0", w="high"),
+    ], source="ShinkiEMU public_formats.rs (YKC0 .ykc)"),
+)
+def custom_escude_arc(d, lnames, ld, files, caches):
+    # Haison games use ESC-ARC2 bins plus bg/data/ev/gfx/script.bin layout.
+    if all(x in lnames for x in ("bg.bin", "data.bin", "ev.bin", "gfx.bin", "script.bin")):
+        return None
+    cands = [f for f in files if os.path.splitext(f[0])[1].lower() == ".bin"]
+    for name, size in cands[:32]:
+        if size < 8:
+            continue
+        b = caches.head(os.path.join(d, name), 16)
+        if b[:7] == b"ESC-ARC" and len(b) >= 8 and b[7] in (ord("1"), ord("2")):
+            return "Escu:de ESC-ARC archive: %s (version %c, size=%d)" % (name, chr(b[7]), size)
+    return None
+
+
+CUSTOM_CHECKS["escude_arc"] = custom_escude_arc
+# --- directory scanning ------------------------------------------------------
+def _skip_dir_name(name):
+    n = name.lower()
+    return n in SKIP_DIR_NAMES or n in ("$recycle.bin", "system volume information")
+
+
+def _conf_rank(c):
+    return {"high": 3, "medium": 2, "low": 1}.get(c, 0)
+
+
+def scan_root(root_arg, families, max_depth=DEFAULT_MAX_DEPTH, progress=True):
+    root_actual = root_arg
+    disp_root = root_arg.replace("\\", "/")
+    if not disp_root.endswith("/"):
+        disp_root += "/"
+    caches = ReadCaches()
+    top_dirs = []
+    try:
+        entries = sorted(os.listdir(root_actual))
+    except OSError as ex:
+        return {"schema": SCHEMA, "tool": "tools/engine_detect.py", "version": TOOL_VERSION,
+                "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "readonly": True, "root": disp_root, "errors": ["listdir: %s" % ex]}
+    for name in entries:
+        p = os.path.join(root_actual, name)
+        if os.path.isdir(p) and not _skip_dir_name(name):
+            top_dirs.append(name)
+    all_dir_hits = []
+    top_results = []
+    top_hit_count = 0
+    total_dirs = 0
+    total_files = 0
+    total_dirs_entries = 0
+    for top in top_dirs:
+        top_actual = os.path.join(root_actual, top)
+        top_disp = disp_root + top
+        queue = [(top_actual, top_disp, 0)]
+        visited = 0
+        top_fams = {}
+        while queue and visited < MAX_DIRS_PER_TOP:
+            dpath, ddisp, depth = queue.pop(0)
+            visited += 1
+            hits, L = evaluate_dir(dpath, families, caches)
+            total_files += len(L.files)
+            total_dirs_entries += len(L.dirs)
+            if hits:
+                all_dir_hits.append({"path": ddisp, "families": hits})
+                for h in hits:
+                    cur = top_fams.get(h["id"])
+                    if cur is None:
+                        top_fams[h["id"]] = {"id": h["id"], "name": h["name"], "confidence": h["confidence"],
+                                             "score": h["score"], "dirs": [ddisp], "evidence": h["evidence"][:6]}
+                    else:
+                        cur["dirs"].append(ddisp)
+                        if (_conf_rank(h["confidence"]) > _conf_rank(cur["confidence"])
+                                or (h["confidence"] == cur["confidence"] and h["score"] > cur["score"])):
+                            cur["confidence"] = h["confidence"]
+                            cur["score"] = h["score"]
+                            cur["evidence"] = h["evidence"][:6]
+            if depth < max_depth:
+                for sub in sorted(L.dirs):
+                    if _skip_dir_name(sub):
+                        continue
+                    queue.append((os.path.join(dpath, sub), ddisp + "/" + sub, depth + 1))
+                if len(L.dirs) > 64:
+                    queue = queue[:len(queue)]  # listing already capped
+            if progress and depth == 0 and hits:
+                pass
+        total_dirs += visited
+        fam_list = sorted(top_fams.values(), key=lambda x: (-_conf_rank(x["confidence"]), -x["score"], x["id"]))
+        top_results.append({"name": top, "path": top_disp, "dirs_scanned": visited, "families": fam_list})
+        if fam_list:
+            top_hit_count += 1
+        if progress:
+            print("SCAN top=%s dirs=%d hits=%s" % (disp_root + top, visited,
+                  ",".join("%s:%s" % (x["id"], x["confidence"]) for x in fam_list) or "-"))
+    # family aggregation over top-level directories
+    fam_top = {}
+    fam_conf = {}
+    for tr in top_results:
+        for f in tr["families"]:
+            fid = f["id"]
+            fam_top.setdefault(fid, []).append(tr["name"])
+            if _conf_rank(f["confidence"]) > _conf_rank(fam_conf.get(fid, "low")):
+                fam_conf[fid] = f["confidence"]
+    by_id = {f["id"]: f for f in families}
+    family_hits = []
+    for fid, tops in fam_top.items():
+        f = by_id.get(fid, {"id": fid, "name": fid, "implemented_in_vgemu": False, "vgemu_engine": None})
+        ndirs = sum(1 for dh in all_dir_hits if any(x["id"] == fid for x in dh["families"]))
+        family_hits.append({"id": fid, "name": f["name"], "aliases": f.get("aliases", []),
+                            "implemented_in_vgemu": f.get("implemented_in_vgemu", False),
+                            "vgemu_engine": f.get("vgemu_engine"), "top_dirs": len(tops),
+                            "top_dir_names": sorted(tops), "dirs": ndirs, "max_confidence": fam_conf[fid]})
+    family_hits.sort(key=lambda x: (-x["top_dirs"], -_conf_rank(x["max_confidence"]), x["id"]))
+    # per-top missing summary
+    vgemu_missing = []
+    for tr in top_results:
+        miss = [{"id": f["id"], "name": f["name"], "confidence": f["confidence"],
+                 "vgemu_engine": None, "evidence": f["evidence"][:3]}
+                for f in tr["families"] if not by_id.get(f["id"], {}).get("implemented_in_vgemu")]
+        if miss:
+            vgemu_missing.append({"top": tr["name"], "path": tr["path"], "families": miss})
+    unmatched_tops = [tr["name"] for tr in top_results if not tr["families"]]
+    family_index = [{"id": f["id"], "name": f["name"], "aliases": f["aliases"],
+                     "implemented_in_vgemu": f["implemented_in_vgemu"],
+                     "vgemu_engine": f["vgemu_engine"], "markers": len(f["markers"]),
+                     "source": f["source"], "note": f.get("note", "")} for f in families]
+    result = {
+        "schema": SCHEMA, "tool": "tools/engine_detect.py", "version": TOOL_VERSION,
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "readonly": True, "not_playable_claim": True, "root": disp_root,
+        "max_depth": max_depth, "max_dirs_per_top": MAX_DIRS_PER_TOP,
+        "family_count": len(families),
+        "rule_count": sum(len(f["markers"]) for f in families),
+        "totals": {"top_dirs_scanned": len(top_dirs), "top_dirs_with_hits": top_hit_count,
+                   "dirs_scanned": total_dirs, "direct_files_seen": total_files,
+                   "direct_dirs_seen": total_dirs_entries,
+                   "dirs_with_hits": len(all_dir_hits),
+                   "families_hit": len(family_hits),
+                   "implemented_families_hit": sum(1 for x in family_hits if x["implemented_in_vgemu"]),
+                   "unimplemented_families_hit": sum(1 for x in family_hits if not x["implemented_in_vgemu"]),
+                   "header_bytes_read": caches.bytes_read, "exe_sniff_bytes_read": caches.exe_bytes_read},
+        "family_hits": family_hits,
+        "vgemu_missing_hits": vgemu_missing,
+        "unmatched_top_dirs": unmatched_tops,
+        "top_dirs": top_results,
+        "dir_hits": all_dir_hits,
+        "family_index": family_index,
+        "errors": [],
+    }
+    return result
+# --- text summary ------------------------------------------------------------
+def format_summary(res):
+    out = []
+    out.append("engine_detect %s  root=%s  %s" % (TOOL_VERSION, res.get("root"), res.get("generated_at")))
+    out.append("families=%d rules(markers)=%d  (detection hints only; NOT a playable-engine claim)"
+               % (res.get("family_count", 0), res.get("rule_count", 0)))
+    t = res.get("totals", {})
+    out.append("totals: " + " ".join("%s=%s" % (k, t[k]) for k in sorted(t)))
+    out.append("")
+    out.append("%-22s %-34s %-6s %-9s %-4s %-4s %s" % ("family_id", "name", "impl", "max_conf", "top", "dirs", "vgemu_engine"))
+    for fh in res.get("family_hits", []):
+        out.append("%-22s %-34s %-6s %-9s %-4d %-4d %s" % (
+            fh["id"], fh["name"][:34], "Y" if fh["implemented_in_vgemu"] else "N",
+            fh["max_confidence"], fh["top_dirs"], fh["dirs"], fh.get("vgemu_engine") or "-"))
+    out.append("")
+    out.append("-- unimplemented-family hits by top-level dir (hints only) --")
+    for item in res.get("vgemu_missing_hits", []):
+        out.append("%s: %s" % (item["top"], ", ".join("%s(%s)" % (f["id"], f["confidence"]) for f in item["families"])))
+    out.append("")
+    out.append("unmatched top-level dirs: %s" % (", ".join(res.get("unmatched_top_dirs", [])) or "(none)"))
+    return "\n".join(out) + "\n"
+
+
+def family_listing():
+    lines = []
+    for f in FAMILIES:
+        lines.append("%-22s %-36s markers=%-3d impl=%-1s aliases=%s" % (
+            f["id"], f["name"][:36], len(f["markers"]), "Y" if f["implemented_in_vgemu"] else "N",
+            ",".join(f["aliases"])))
+    lines.append("TOTAL families=%d markers=%d" % (len(FAMILIES), sum(len(f["markers"]) for f in FAMILIES)))
+    return "\n".join(lines) + "\n"
+# --- selftest: synthesize fixtures for every rule ---------------------------
+def _touch(root, rel):
+    p = os.path.join(root, *rel.replace("\\", "/").split("/"))
+    os.makedirs(os.path.dirname(p), exist_ok=True) if os.path.dirname(p) else None
+    if not os.path.exists(p):
+        with open(p, "wb"):
+            pass
+    return p
+
+
+def _write(root, rel, data, append=False):
+    p = os.path.join(root, *rel.replace("\\", "/").split("/"))
+    if os.path.dirname(p):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "ab" if append else "wb") as f:
+        f.write(data)
+    return p
+
+
+def _pick_name(flt, fid, idx):
+    names = flt.get("names") or []
+    exts = flt.get("exts") or []
+    if names:
+        return names[0]
+    ext = exts[0] if exts else ".bin"
+    return "fixture_%s_%d%s" % (fid.replace("-", "_"), idx, ext)
+
+
+def _synth_custom(root, fn):
+    if fn == "fvp_hcb":
+        desc = 5
+        block = bytearray(21)
+        block[0:4] = struct.pack("<I", 4)
+        block[8] = 0
+        block[10] = 3
+        block[11:14] = b"abc"
+        block[14] = 0
+        block[15:17] = struct.pack("<H", 1)
+        block[17] = 0
+        block[18] = 2
+        block[19] = ord("a")
+        block[20] = 0
+        data = struct.pack("<I", desc) + b"\0" + bytes(block)
+        _write(root, "fixture_fvp.hcb", data)
+    elif fn == "adv32_mes":
+        data = struct.pack("<II", 1, 3) + b"\0\0" + struct.pack("<H", 0x9E97) + b"\0" + b"\0"
+        _write(root, "AdvData/MES/start.mes", data)
+    elif fn == "escude_arc":
+        _write(root, "fixture_escude_0.bin", b"ESC-ARC1" + b"\0" * 32)
+
+
+def synth_marker(root, m, fid, idx):
+    t = m["type"]
+    if t == "file":
+        _touch(root, m["name"])
+    elif t == "path":
+        _touch(root, m["rel"])
+    elif t == "dir":
+        os.makedirs(os.path.join(root, m["name"]), exist_ok=True)
+    elif t == "pair":
+        for f in m["files"]:
+            _touch(root, f)
+    elif t == "ext":
+        for i in range(m.get("min", 1)):
+            _write(root, "fixture_%s_%d_%d%s" % (fid.replace("-", "_"), idx, i, m["exts"][0]), b"\0")
+    elif t == "magic":
+        name = _pick_name(m["filter"], fid, idx)
+        pat = _as_bytes(m["bytes"][0] if isinstance(m["bytes"], (list, tuple)) else m["bytes"])
+        off = m["offset"]
+        data = bytearray(max(off + len(pat), 64))
+        data[off:off + len(pat)] = pat
+        _write(root, name, bytes(data))
+    elif t == "magic_tail":
+        name = _pick_name(m["filter"], fid, idx)
+        pat = _as_bytes(m["bytes"][0] if isinstance(m["bytes"], (list, tuple)) else m["bytes"])
+        size = 256
+        data = bytearray(size)
+        pos = size + m["from_end"]
+        data[pos:pos + len(pat)] = pat
+        _write(root, name, bytes(data))
+    elif t == "content":
+        pat = m["contains"][0] if isinstance(m["contains"], (list, tuple)) else m["contains"]
+        _write(root, m["name"], _as_bytes(pat), append=True)
+    elif t == "exe_contains":
+        pat = _as_bytes(m["patterns"][0])
+        _write(root, "fixture_%s_%d.exe" % (fid.replace("-", "_"), idx), b"MZ\0\0" + pat + b"\0" * 16)
+    elif t == "custom":
+        _synth_custom(root, m["fn"])
+
+
+def run_selftest(verbose=True):
+    tested = 0
+    passed = 0
+    failed = []
+    markerless = []
+    total_markers = 0
+    for f in FAMILIES:
+        total_markers += len(f["markers"])
+        if not f["markers"]:
+            markerless.append(f["id"])
+            continue
+        tested += 1
+        tmp = tempfile.mkdtemp(prefix="vgdet_")
+        try:
+            for idx, m in enumerate(f["markers"]):
+                synth_marker(tmp, m, f["id"], idx)
+            hits, _ = evaluate_dir(tmp, FAMILIES, ReadCaches())
+            hit = next((h for h in hits if h["id"] == f["id"]), None)
+            if hit:
+                passed += 1
+                if verbose:
+                    print("SELFTEST OK   %-20s conf=%-6s score=%-2d ev=%d" % (
+                        f["id"], hit["confidence"], hit["score"], len(hit["evidence"])))
+            else:
+                got = ",".join(h["id"] for h in hits)
+                failed.append((f["id"], "fixture did not match (other hits: %s)" % (got or "-")))
+                if verbose:
+                    print("SELFTEST FAIL %-20s" % f["id"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    neg_tmp = tempfile.mkdtemp(prefix="vgdet_neg_")
+    try:
+        neg_hits, _ = evaluate_dir(neg_tmp, FAMILIES, ReadCaches())
+        neg_ok = len(neg_hits) == 0
+    finally:
+        shutil.rmtree(neg_tmp, ignore_errors=True)
+    if not neg_ok:
+        failed.append(("__negative_empty_dir__", "empty dir produced hits: " + ",".join(h["id"] for h in neg_hits)))
+    print("SELFTEST families_total=%d tested=%d passed=%d failed=%d markerless=%d markers=%d negative_empty_ok=%s"
+          % (len(FAMILIES), tested, passed, len(failed), len(markerless), total_markers, neg_ok))
+    for fid, why in failed:
+        print("SELFTEST DETAIL %s: %s" % (fid, why))
+    print("SELFTEST_RC=%d" % (0 if not failed else 1))
+    return 0 if not failed else 1
+# --- CLI ---------------------------------------------------------------------
+def _label_for_root(root):
+    s = root.replace("\\", "/").rstrip("/")
+    s = os.path.basename(s) if s else "root"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", s) or "root"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="VGEmu/Moonreel engine-family detection hints (read-only)")
+    ap.add_argument("--list-families", action="store_true", help="print all family rules and exit")
+    ap.add_argument("--selftest", action="store_true", help="synthetic fixture test for every rule")
+    ap.add_argument("--scan", nargs="+", metavar="ROOT", help="scan top-level directories of a drive/root")
+    ap.add_argument("--out", metavar="FILE_OR_DIR", help="output JSON path (single root) or directory")
+    ap.add_argument("--max-depth", type=int, default=DEFAULT_MAX_DEPTH)
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args(argv)
+    if args.list_families:
+        sys.stdout.write(family_listing())
+        return 0
+    if args.selftest:
+        return run_selftest(verbose=not args.quiet)
+    if not args.scan:
+        ap.print_help()
+        return 2
+    rc = 0
+    for root in args.scan:
+        res = scan_root(root, FAMILIES, max_depth=args.max_depth, progress=not args.quiet)
+        text = format_summary(res)
+        sys.stdout.write(text)
+        if args.out:
+            outp = args.out
+            if len(args.scan) > 1 or os.path.isdir(outp):
+                os.makedirs(outp, exist_ok=True)
+                outp = os.path.join(outp, "scan_%s.json" % _label_for_root(root))
+            else:
+                od = os.path.dirname(os.path.abspath(outp))
+                if od:
+                    os.makedirs(od, exist_ok=True)
+            with open(outp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(res, f, ensure_ascii=False, indent=1)
+                f.write("\n")
+            print("WROTE %s (%d bytes)" % (outp, os.path.getsize(outp)))
+        if res.get("errors"):
+            rc = 1
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

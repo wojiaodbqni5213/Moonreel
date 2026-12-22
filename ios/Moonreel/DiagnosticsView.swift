@@ -230,6 +230,11 @@ private enum VGDiagnosticsProbe {
         if abs(filter.gamma - 1.0) > 0.0005 { postParts.append("Gamma " + String(format: "%.2f", filter.gamma)) }
         if filter.dither { postParts.append("抖动 开") }
         lines.append("后处理：" + (postParts.isEmpty ? "全部关闭" : postParts.joined(separator: " · ")))
+        // R9（F-04 / VideoOutput）：去色带 / xBRZ 倍率 / Anime4K 强度 / 原生视频硬解优先
+        lines.append("去色带（Deband）：" + (filter.deband > 0.001 ? String(format: "%.0f%%", filter.deband) : "关闭")
+            + " · xBRZ 倍率：" + String(filter.xbrzLevel) + "x"
+            + " · Anime4K 强度：" + String(format: "%.0f%%", filter.animeStrength))
+        lines.append("原生视频硬解优先：" + (VGVideoSettings.prefersNativePlayback ? "开" : "关"))
         let preset = VGSettings.fontPreset
         var fontText = preset.title
         if preset == .chinese { fontText += "（" + VGSettings.chineseFont + "）" }
@@ -243,6 +248,8 @@ private enum VGDiagnosticsProbe {
         }
         lines.append("新游戏默认启动：" + (VGSettings.defaultUseCn ? "汉化优先" : "原版（日文）"))
         lines.append("输入辅助：拖动按住左键 " + (VGSettings.dragHoldsLeft ? "开" : "关") + " · 长按触觉反馈 " + (VGSettings.hapticFeedback ? "开" : "关"))
+        // R9：过场视频支持矩阵（静态探测能力，不执行解码）
+        lines.append(contentsOf: VGVideoSupport.supportMatrixText().components(separatedBy: "\n"))
         return lines
     }
 
@@ -256,7 +263,8 @@ private enum VGDiagnosticsProbe {
             VGSettingsKey.dragHoldsLeft, VGSettingsKey.hapticFeedback,
             VGSettingsKey.defaultEncoding, VGSettingsKey.defaultFontFile,
             VGSettingsKey.scaleFilter, VGSettingsKey.fsrSharpness, VGSettingsKey.sharpen,
-            VGSettingsKey.scanline, VGSettingsKey.vignette, VGSettingsKey.gamma, VGSettingsKey.dither
+            VGSettingsKey.scanline, VGSettingsKey.vignette, VGSettingsKey.gamma, VGSettingsKey.dither,
+            VGSettingsKey.deband, VGSettingsKey.xbrzLevel, VGSettingsKey.animeStrength, VGSettingsKey.videoNativePlayback
         ]
         let prefixes = ["vgemu.setting.", "vgemu.render.", "vgemu.metal.", "vgemu.audio.", "vgemu.video.", "vgemu.media.", "vgemu.filter."]
         let dict = UserDefaults.standard.dictionaryRepresentation()

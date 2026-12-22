@@ -41,7 +41,7 @@ namespace vgemu {
 struct AdvhdArcEntry {
     std::string name;      // UTF-8 member name (decoded from UTF-16LE)
     uint32_t size = 0;
-    uint32_t offset = 0;   // absolute offset in the archive file
+    uint64_t offset = 0;   // absolute offset in the archive file (64-bit: >4GiB archives safe)
 };
 
 struct AdvhdArcInfo {
@@ -66,13 +66,17 @@ std::string advhd_cp932_to_utf8(const std::string& bytes);
 std::string advhd_utf16le_to_utf8(const uint8_t* data, size_t size);
 
 // ---------------------------------------------------------------------------
-// WS2 script decoding (operand layouts V3)
+// WS2 script decoding (operand layouts V1 / V2 / V3)
+//   V3 = 2019+ AdvHD (Nightmare x Sisters 1.9); V2/V1 = older builds
+//   (ARIA 2014 etc.). Layout facts from the MIT-licensed VNTranslationTools
+//   (AdvHdDisassemblerV1/V2/V3.cs, Copyright (c) 2021 arcusmaximus).
 // ---------------------------------------------------------------------------
 struct AdvhdOperand {
     enum Kind { Byte, Short, Int, Float, Addr, Str, Array } kind = Byte;
     int64_t i = 0;
     float f = 0.0f;
     std::string s;                    // raw CP932 bytes for Str
+    uint32_t off = 0;                 // Str: start offset of the NUL-terminated bytes in the decoded stream
     std::vector<AdvhdOperand> arr;    // for Array
     double num() const { return kind == Float ? (double)f : (double)i; }
 };
@@ -103,13 +107,23 @@ struct AdvhdProgram {
     bool has_lng = false;             // zh-CN .lng companion loaded and length-matched
     uint8_t lng_key = 0;              // XOR key detected for the companion .lng
     std::vector<std::string> lng_texts;  // decoded UTF-8 texts, slot order (0x14 / 0x0F entries)
+    int ws2_version = 3;              // 1 / 2 / 3 operand-layout family that decoded this script
+    // External legacy text patch (txt/ + idx/ folders, hook.dll era): text
+    // operand offset in this script -> UTF-8 replacement (message / name / choice).
+    std::unordered_map<uint32_t, std::string> text_override;
+    std::string legacy_logical;       // logical script name (e.g. "AL_02") when legacy patch matched
     bool ok = false;
     std::string error;
 };
 
+// Decodes with one explicit layout family (1..3). The 3-arg wrapper auto-detects
+// (V3 first, then V2/V1) for compatibility with existing callers.
+bool advhd_ws2_decode_versioned(const uint8_t* raw, size_t size, AdvhdProgram& out, int version,
+                                std::string* err = nullptr);
 bool advhd_ws2_decode(const uint8_t* raw, size_t size, AdvhdProgram& out, std::string* err = nullptr);
 const AdvhdInstruction* advhd_program_at(const AdvhdProgram& program, uint32_t pc);
 const char* advhd_opcode_layout(uint8_t opcode);  // V3 operand template or nullptr
+const char* advhd_opcode_layout_version(int version, uint8_t opcode);  // 1..3
 
 // ---------------------------------------------------------------------------
 // PNAP layered image container (SysGraphic.arc / Chip4.arc system graphics)
@@ -243,6 +257,15 @@ struct AdvhdStats {
     int native_saves_parsed = 0;
     int native_blocks = 0;
     int gallery_cgs = 0;
+    // Legacy external text patch (txt/ + idx/, hook.dll era; e.g. ARIA changxiang)
+    int legacy_txt_files = 0;
+    int legacy_idx_files = 0;
+    int legacy_pairs = 0;
+    int legacy_matched = 0;
+    int legacy_lines = 0;
+    int legacy_applied_messages = 0;
+    int legacy_applied_names = 0;
+    int legacy_applied_choices = 0;
     int width = 1280;
     int height = 720;
 };
@@ -290,6 +313,8 @@ public:
     bool message_open() const { return msg_.open; }
     bool waiting_click() const { return wait_.kind == WaitKind::Text || wait_.kind == WaitKind::Attention; }
     bool language_patch_active() const { return lang_patch_; }
+    bool legacy_patch_active() const { return legacy_.active; }
+    const std::string& legacy_report() const { return legacy_report_; }
     int title_selection() const { return title_sel_; }
 
     // Debug / test entry points.
@@ -393,6 +418,9 @@ private:
     bool scan_directory_layers(std::string* err);
     bool load_name_table();
     void scan_language_pack();
+    void scan_legacy_patch();
+    bool attach_legacy_texts(const std::string& file_key, AdvhdProgram& prog);
+    void draw_legacy_title(SoftSurface& surface);
     std::shared_ptr<AdvhdProgram> program_for(const std::string& scene);
     std::shared_ptr<Image> load_image(const std::string& resource, std::string* resolved = nullptr);
     std::shared_ptr<PnaDecoded> load_pna(const std::string& resource);
@@ -571,6 +599,20 @@ private:
     };
     VgemuConfig game_cfg_;
     std::string external_font_path_;
+    // Legacy txt/ + idx/ text patch (hook.dll-era fan translation; read-only overlay).
+    struct LegacyEntry {
+        std::string logical;               // e.g. "AL_02"
+        std::vector<uint32_t> offsets;     // text operand offsets (ws2 decoded stream)
+        std::vector<std::string> lines;    // UTF-8 replacement lines (same order)
+    };
+    struct LegacyPatch {
+        bool active = false;
+        std::vector<LegacyEntry> entries;
+        std::unordered_map<std::string, std::string> logical_to_file;  // "AL_02" -> "AL_01"
+        std::unordered_map<std::string, size_t> file_to_entry;         // "AL_01" -> entry index
+    };
+    LegacyPatch legacy_;
+    std::string legacy_report_;
     std::string save_dir_, native_save_dir_, save_status_;
     bool save_dir_explicit_ = false, native_save_dir_explicit_ = false;
     Settings settings_;

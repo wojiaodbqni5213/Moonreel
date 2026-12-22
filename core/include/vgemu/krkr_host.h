@@ -167,6 +167,11 @@ private:
     tjs2::Vm vm_;
     bool started_ = false;
     bool exited_ = false;
+    // perf.frame（round9 性能埋点）：tick（脚本/事件）/ mix_audio / render 内 onPaint / render 内图层合成，
+    // 单位 ns，每 120 帧汇总一行写入引擎日志（Diagnostics 可见）。
+    uint64_t perf_tick_ns_ = 0, perf_mix_ns_ = 0, perf_clear_ns_ = 0, perf_paint_ns_ = 0, perf_blit_ns_ = 0;
+    uint64_t perf_max_tick_ns_ = 0, perf_max_paint_ns_ = 0, perf_max_blit_ns_ = 0;
+    unsigned perf_frames_ = 0;
     std::string err_;
     std::vector<std::string> logs_;
     uint64_t now_ms_ = 0;
@@ -221,6 +226,22 @@ private:
     std::map<const tjs2::Object*, WaveBuffer> wave_buffers_;
     unsigned audio_remainder_ = 0;
     void wave_status(const std::shared_ptr<tjs2::Object>& owner, const char* status);
+
+public:
+    // Layer.beginTransition 异步转场（krkr2 tTJSNI_BaseLayer::StartTransition 语义）：
+    // 立即返回，经过 options.time（毫秒）后在 tick 中执行 Exchange + onTransitionCompleted(dest, src)。
+    struct PendingTransition {
+        uint64_t end_ms = 0;
+        bool with_children = true;
+        std::string method;
+        std::weak_ptr<KrkrLayer> self_layer, src_layer;
+        tjs2::Value self_obj, src_obj;
+    };
+    std::vector<PendingTransition> pending_transitions_;
+    void process_transitions();
+    void complete_transition(PendingTransition pt);
+
+private:
 
 public:
     // TJS2 预处理器（@set/@if/@endif）宏变量，跨脚本保持（Status.tjs 的 @set 供后续脚本使用）。

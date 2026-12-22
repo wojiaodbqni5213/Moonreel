@@ -2,12 +2,22 @@
 //   - Ogg 容器：手工解页（OggS / lacing / 续包重组），抽取 Theora 逻辑流（BOS "\x80theora"）
 //   - 解码：libtheora 1.1.1 解码器子集（third_party/theora，无 asm 纯 C）
 //   - 输出：Y'CbCr 4:2:0/4:2:2/4:4:4 → BGRA（BT.601 limited range）
+//
+//   R9 流式改造：open_file() 不再把整文件读入内存（旧实现整读一遍再拷贝解析出全部包），
+//   改为按页增量读取：只保留当前页/当前包；frame_count 用轻量页头扫描得到（只读页头+lacing）。
+//   open(bytes) 保留内存模式（归档内 .ogv，拷贝一份字节）。
 #include "vgemu/ogv_video.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <map>
+#include <deque>
+
+#include "vgemu/io64.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 extern "C" {
 #include <ogg/ogg.h>
@@ -35,72 +45,16 @@ int64_t rd64(const uint8_t* p) {
     return (int64_t)v;
 }
 
-// 解析 Ogg 页流，返回指定 serial 的完整包（按页顺序）
-bool parse_ogg(const std::vector<uint8_t>& d, uint32_t want_serial, bool have_serial,
-               std::vector<OgvPacket>& out, uint32_t* serial_out, std::string* err) {
-    size_t pos = 0;
-    std::map<uint32_t, std::vector<uint8_t>> partial;
-    uint32_t serial = have_serial ? want_serial : 0;
-    bool has_theora = have_serial;
-    int pages = 0;
-    while (pos + 27 <= d.size()) {
-        if (std::memcmp(d.data() + pos, "OggS", 4) != 0) {
-            // 找下一个 OggS
-            const uint8_t* q = (const uint8_t*)std::memchr(d.data() + pos + 1, 'O', d.size() - pos - 1);
-            if (!q) break;
-            pos = (size_t)(q - d.data());
-            continue;
-        }
-        uint8_t hdr_type = d[pos + 5];
-        int64_t gran = rd64(d.data() + pos + 6);
-        uint32_t s = rd32(d.data() + pos + 14);
-        uint8_t nseg = d[pos + 26];
-        if (pos + 27 + (size_t)nseg > d.size()) break;
-        const uint8_t* lace = d.data() + pos + 27;
-        size_t payload_pos = pos + 27 + nseg;
-        size_t total = 0;
-        for (int i = 0; i < nseg; ++i) total += lace[i];
-        if (payload_pos + total > d.size()) break;
-        if (!has_theora) {
-            // 检查本页首个包是否 Theora BOS
-            if (hdr_type & 0x02) {
-                size_t first_len = nseg > 0 ? lace[0] : 0;
-                if (first_len >= 7 && total >= 7 &&
-                    d[payload_pos] == 0x80 && std::memcmp(d.data() + payload_pos + 1, "theora", 6) == 0) {
-                    has_theora = true;
-                    serial = s;
-                    *serial_out = s;
-                }
-            }
-        }
-        if (has_theora && s == serial) {
-            std::vector<uint8_t>& cur = partial[s];
-            if (!(hdr_type & 0x01)) cur.clear();  // 非续页：丢弃未完成包
-            size_t off = 0;
-            for (int i = 0; i < nseg; ++i) {
-                size_t seg = lace[i];
-                cur.insert(cur.end(), d.data() + payload_pos + off, d.data() + payload_pos + off + seg);
-                off += seg;
-                if (seg < 255) {
-                    OgvPacket pkt;
-                    pkt.data.swap(cur);
-                    pkt.bos = (pages == 0) || false;
-                    pkt.eos = (hdr_type & 0x04) != 0 && i == nseg - 1;
-                    pkt.granule = (i == nseg - 1) ? gran : -1;
-                    out.push_back(std::move(pkt));
-                    cur.clear();
-                }
-            }
-        }
-        pos = payload_pos + total;
-        ++pages;
-    }
-    if (!has_theora) {
-        if (err) *err = "ogg: no theora stream";
-        return false;
-    }
-    return !out.empty();
-}
+// 一页的元信息（lacing 表 + 正文位置/长度）。正文不在这里读，由调用方决定读或跳过。
+struct PageInfo {
+    uint8_t hdr_type = 0;
+    int64_t granule = -1;
+    uint32_t serial = 0;
+    int nseg = 0;
+    uint8_t lace[255] = {0};
+    uint64_t body_off = 0;
+    uint32_t body_len = 0;
+};
 
 // Y'CbCr (BT.601 limited range) → BGRA
 void yuv_to_bgra(const th_ycbcr_buffer ycbcr, th_pixel_fmt fmt,
@@ -146,59 +100,258 @@ struct OgvVideoFile::Impl {
     th_comment comment;
     th_setup_info* setup = nullptr;
     th_dec_ctx* dec = nullptr;
-    std::vector<OgvPacket> packets;  // 数据包（不含 3 个头部包）
-    bool header_done = false;
+
+    std::vector<uint8_t> mem;   // 内存模式：完整字节（open(bytes) 的拷贝）
+    FILE* fp = nullptr;         // 文件模式：磁盘句柄（open_file 流式）
+    uint64_t file_size = 0;
+    uint64_t bytes_read = 0;    // 实际读取字节数（含页头/正文）
+
+    // 页/包增量读取状态
+    uint64_t pos = 0;                 // 下一个待读页的偏移（或内存下标）
+    bool have_theora = false;
+    uint32_t serial = 0;
+    std::vector<uint8_t> cur;         // 跨页未完成包
+    std::deque<OgvPacket> ready;      // 已解析出的完整包（供取用）
+    bool src_eof = false;
+    int page_idx = 0;
+    int64_t packet_counter = 0;       // 已产出的 theora 包总数（含 3 个头部包）
+    int header_packets = 0;           // 已喂给 th_decode_headerin 的包数
+
+    Impl() {
+        th_info_init(&info);
+        th_comment_init(&comment);
+    }
+    ~Impl() {
+        if (dec) th_decode_free(dec);
+        if (setup) th_setup_free(setup);
+        th_comment_clear(&comment);
+        th_info_clear(&info);
+        if (fp) std::fclose(fp);
+    }
+
+    // 从 [off, off+n) 读 n 字节到 dst（内存或文件），累计 bytes_read
+    bool read_at(uint64_t off, uint8_t* dst, size_t n) {
+        if (n == 0) return true;
+        if (off > file_size || (uint64_t)n > file_size - off) return false;
+        if (fp) {
+            if (fseek64(fp, (int64_t)off, SEEK_SET) != 0) return false;
+            size_t got = std::fread(dst, 1, n, fp);
+            bytes_read += got;
+            return got == n;
+        }
+        std::memcpy(dst, mem.data() + (size_t)off, n);
+        bytes_read += n;
+        return true;
+    }
+
+    // 读取 offset sp 处的页头+lacing 表；成功返回 true 并填 pi，*next_sp = 页尾偏移。
+    // 页同步失败时在文件中寻找下一个 "OggS"（与旧实现相同的容错）。
+    bool read_page_info(uint64_t sp, PageInfo& pi, uint64_t* next_sp) {
+        for (int guard = 0; guard < 4096; ++guard) {
+            if (sp + 27 > file_size) return false;
+            uint8_t hdr[27];
+            if (!read_at(sp, hdr, 27)) return false;
+            if (std::memcmp(hdr, "OggS", 4) != 0) {
+                uint8_t chunk[16384 + 3];
+                uint64_t p = sp + 1;
+                bool found = false;
+                while (p + 4 <= file_size) {
+                    size_t want = (size_t)std::min<uint64_t>(sizeof(chunk), file_size - p);
+                    if (!read_at(p, chunk, want)) return false;
+                    for (size_t i = 0; i + 4 <= want; ++i) {
+                        if (chunk[i] == 'O' && chunk[i + 1] == 'g' && chunk[i + 2] == 'g' && chunk[i + 3] == 'S') {
+                            sp = p + i;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                    if (want < 4) break;
+                    p += want - 3;
+                }
+                if (!found) return false;
+                continue;
+            }
+            pi.hdr_type = hdr[5];
+            pi.granule = rd64(hdr + 6);
+            pi.serial = rd32(hdr + 14);
+            pi.nseg = hdr[26];
+            if (sp + 27 + (uint64_t)pi.nseg > file_size) return false;
+            if (!read_at(sp + 27, pi.lace, (size_t)pi.nseg)) return false;
+            uint32_t total = 0;
+            for (int i = 0; i < pi.nseg; ++i) total += pi.lace[i];
+            pi.body_off = sp + 27 + (uint64_t)pi.nseg;
+            pi.body_len = total;
+            if (pi.body_off + total > file_size) return false;
+            if (next_sp) *next_sp = pi.body_off + total;
+            return true;
+        }
+        return false;
+    }
+
+    // 解析下一页并把完整包放入 ready；到达文件尾返回 false
+    bool pull_page() {
+        PageInfo pi;
+        uint64_t next = pos;
+        if (!read_page_info(pos, pi, &next)) {
+            src_eof = true;
+            return false;
+        }
+        if (!have_theora) {
+            // 检查本页首个包是否 Theora BOS
+            if ((pi.hdr_type & 0x02) && pi.nseg > 0 && pi.lace[0] >= 7 && pi.body_len >= 7) {
+                uint8_t id[7];
+                if (read_at(pi.body_off, id, 7) && id[0] == 0x80 && std::memcmp(id + 1, "theora", 6) == 0) {
+                    have_theora = true;
+                    serial = pi.serial;
+                }
+            }
+        }
+        if (have_theora && pi.serial == serial) {
+            std::vector<uint8_t> body(pi.body_len);
+            if (pi.body_len && !read_at(pi.body_off, body.data(), body.size())) {
+                src_eof = true;
+                return false;
+            }
+            if (!(pi.hdr_type & 0x01)) cur.clear();  // 非续页：丢弃未完成包
+            size_t off = 0;
+            for (int i = 0; i < pi.nseg; ++i) {
+                size_t seg = pi.lace[i];
+                cur.insert(cur.end(), body.data() + off, body.data() + off + seg);
+                off += seg;
+                if (seg < 255) {
+                    OgvPacket pkt;
+                    pkt.data.swap(cur);
+                    pkt.bos = (page_idx == 0);
+                    pkt.eos = (pi.hdr_type & 0x04) != 0 && i == pi.nseg - 1;
+                    pkt.granule = (i == pi.nseg - 1) ? pi.granule : -1;
+                    ready.push_back(std::move(pkt));
+                    cur.clear();
+                }
+            }
+        }
+        pos = next;
+        ++page_idx;
+        return true;
+    }
+
+    // 取下一个 theora 完整包（含最初 3 个头部包）
+    bool next_packet(OgvPacket& out) {
+        while (ready.empty()) {
+            if (src_eof || !pull_page()) return false;
+        }
+        out = std::move(ready.front());
+        ready.pop_front();
+        return true;
+    }
+
+    // 轻量扫描：只读页头+lacing（不读正文），统计 theora 流的完整包数。不改变当前读取状态。
+    int scan_count_packets() {
+        uint64_t save_read = bytes_read;
+        bool found = false;
+        uint32_t ser = 0;
+        uint64_t sp = 0;
+        int count = 0;
+        while (true) {
+            PageInfo pi;
+            uint64_t next = sp;
+            if (!read_page_info(sp, pi, &next)) break;
+            if (!found) {
+                if ((pi.hdr_type & 0x02) && pi.nseg > 0 && pi.lace[0] >= 7 && pi.body_len >= 7) {
+                    uint8_t id[7];
+                    if (read_at(pi.body_off, id, 7) && id[0] == 0x80 && std::memcmp(id + 1, "theora", 6) == 0) {
+                        found = true;
+                        ser = pi.serial;
+                    }
+                }
+            }
+            if (found && pi.serial == ser) {
+                for (int i = 0; i < pi.nseg; ++i)
+                    if (pi.lace[i] < 255) ++count;
+            }
+            sp = next;
+        }
+        bytes_read = save_read;  // 扫描读量不计入统计（仅页头，可忽略）
+        return count;
+    }
+
+    // 从头解析 Ogg 头部包：找到 theora 流并喂满 3 个头部包（直到 th_decode_headerin 返回 0）
+    bool read_headers(std::string* err) {
+        int ret = 1;
+        while (ret != 0) {
+            OgvPacket pk;
+            if (!next_packet(pk)) {
+                if (err) *err = have_theora ? "theora: missing headers" : "ogg: no theora stream";
+                return false;
+            }
+            ogg_packet op;
+            std::memset(&op, 0, sizeof(op));
+            op.packet = pk.data.data();
+            op.bytes = (long)pk.data.size();
+            op.b_o_s = (header_packets == 0) ? 1 : 0;
+            op.e_o_s = pk.eos ? 1 : 0;
+            op.granulepos = pk.granule;
+            op.packetno = (ogg_int64_t)header_packets;
+            ++header_packets;
+            ++packet_counter;
+            ret = th_decode_headerin(&info, &comment, &setup, &op);
+            if (ret < 0) {
+                if (err) *err = "theora: bad header";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 重置流状态并重新读取 3 个头部包、分配解码器（open 与 rewind 共用）
+    bool start(std::string* err) {
+        if (dec) { th_decode_free(dec); dec = nullptr; }
+        if (setup) { th_setup_free(setup); setup = nullptr; }
+        th_info_clear(&info);
+        th_comment_clear(&comment);
+        th_info_init(&info);
+        th_comment_init(&comment);
+        pos = 0;
+        have_theora = false;
+        serial = 0;
+        cur.clear();
+        ready.clear();
+        src_eof = false;
+        page_idx = 0;
+        header_packets = 0;
+        packet_counter = 0;
+        if (!read_headers(err)) return false;
+        if (!setup || info.frame_width == 0 || info.frame_height == 0) {
+            if (err) *err = "theora: missing headers";
+            return false;
+        }
+        dec = th_decode_alloc(&info, setup);
+        if (!dec) {
+            if (err) *err = "theora: decode alloc failed";
+            return false;
+        }
+        return true;
+    }
 };
 
 OgvVideoFile::OgvVideoFile() = default;
-OgvVideoFile::~OgvVideoFile() {
-    if (impl_) {
-        if (impl_->dec) th_decode_free(impl_->dec);
-        if (impl_->setup) th_setup_free(impl_->setup);
-        th_comment_clear(&impl_->comment);
-        th_info_clear(&impl_->info);
-    }
-}
+OgvVideoFile::~OgvVideoFile() = default;
 
 bool OgvVideoFile::open(const std::vector<uint8_t>& data, std::string* err) {
     impl_.reset();
     frame_bgra_.clear();
     decoded_ = 0;
     next_packet_ = 0;
-    std::vector<OgvPacket> all;
-    uint32_t serial = 0;
-    if (!parse_ogg(data, 0, false, all, &serial, err)) return false;
+    if (data.empty()) {
+        if (err) *err = "ogg: empty";
+        return false;
+    }
     std::unique_ptr<Impl> im(new Impl());
-    th_info_init(&im->info);
-    th_comment_init(&im->comment);
-    int ret = 1;
-    size_t i = 0;
-    for (; i < all.size() && ret != 0; ++i) {
-        ogg_packet op;
-        std::memset(&op, 0, sizeof(op));
-        op.packet = all[i].data.data();
-        op.bytes = (long)all[i].data.size();
-        op.b_o_s = (i == 0) ? 1 : 0;
-        op.e_o_s = all[i].eos ? 1 : 0;
-        op.granulepos = all[i].granule;
-        op.packetno = (ogg_int64_t)i;
-        ret = th_decode_headerin(&im->info, &im->comment, &im->setup, &op);
-        if (ret < 0) {
-            if (err) *err = "theora: bad header";
-            return false;
-        }
-    }
-    if (!im->setup || im->info.frame_width == 0 || im->info.frame_height == 0) {
-        if (err) *err = "theora: missing headers";
-        return false;
-    }
-    im->dec = th_decode_alloc(&im->info, im->setup);
-    if (!im->dec) {
-        if (err) *err = "theora: decode alloc failed";
-        return false;
-    }
-    im->header_done = true;
-    for (; i < all.size(); ++i) im->packets.push_back(std::move(all[i]));
+    im->mem = data;
+    im->file_size = data.size();
+    if (!im->start(err)) return false;
+    int total_packets = im->scan_count_packets();
+    im->bytes_read = data.size();  // 内存模式已持有整套字节
     width_ = (int)im->info.pic_width > 0 ? (int)im->info.pic_width : (int)im->info.frame_width;
     height_ = (int)im->info.pic_height > 0 ? (int)im->info.pic_height : (int)im->info.frame_height;
     pic_x_ = (int)im->info.pic_x;
@@ -206,57 +359,92 @@ bool OgvVideoFile::open(const std::vector<uint8_t>& data, std::string* err) {
     fps_ = (im->info.fps_numerator > 0 && im->info.fps_denominator > 0)
                ? (double)im->info.fps_numerator / (double)im->info.fps_denominator
                : 25.0;
-    frame_count_ = (int)im->packets.size();
+    frame_count_ = total_packets > im->header_packets ? total_packets - im->header_packets : 0;  // 头部阶段实际消费 4 包（与旧实现一致的口径）
     impl_ = std::move(im);
     return true;
 }
 
 bool OgvVideoFile::open_file(const std::string& path, std::string* err) {
-    FILE* f = std::fopen(path.c_str(), "rb");
+    impl_.reset();
+    frame_bgra_.clear();
+    decoded_ = 0;
+    next_packet_ = 0;
+    FILE* f = nullptr;
+#ifdef _WIN32
+    {
+        int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        if (n > 0) {
+            std::wstring w((size_t)n, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &w[0], n);
+            f = _wfopen(w.c_str(), L"rb");
+        }
+    }
+#endif
+    if (!f) f = std::fopen(path.c_str(), "rb");
     if (!f) {
         if (err) *err = "cannot open " + path;
         return false;
     }
-    std::fseek(f, 0, SEEK_END);
-    long sz = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    if (sz <= 0) { std::fclose(f); if (err) *err = "empty file"; return false; }
-    std::vector<uint8_t> d((size_t)sz);
-    size_t got = std::fread(d.data(), 1, d.size(), f);
-    std::fclose(f);
-    if (got != d.size()) { if (err) *err = "read failed"; return false; }
-    return open(d, err);
+    // 64 位：fseeko/ftello（POSIX）或 _fseeki64/_ftelli64（Windows）
+    if (fseek64(f, 0, SEEK_END) != 0) { std::fclose(f); if (err) *err = "seek failed"; return false; }
+    int64_t sz64 = ftell64(f);
+    if (fseek64(f, 0, SEEK_SET) != 0) { std::fclose(f); if (err) *err = "seek failed"; return false; }
+    if (sz64 <= 0) {
+        std::fclose(f);
+        if (err) *err = "empty file";
+        return false;
+    }
+    std::unique_ptr<Impl> im(new Impl());
+    im->fp = f;
+    im->file_size = (uint64_t)sz64;
+    if (!im->start(err)) return false;
+    int total_packets = im->scan_count_packets();
+    width_ = (int)im->info.pic_width > 0 ? (int)im->info.pic_width : (int)im->info.frame_width;
+    height_ = (int)im->info.pic_height > 0 ? (int)im->info.pic_height : (int)im->info.frame_height;
+    pic_x_ = (int)im->info.pic_x;
+    pic_y_ = (int)im->info.pic_y;
+    fps_ = (im->info.fps_numerator > 0 && im->info.fps_denominator > 0)
+               ? (double)im->info.fps_numerator / (double)im->info.fps_denominator
+               : 25.0;
+    frame_count_ = total_packets > im->header_packets ? total_packets - im->header_packets : 0;  // 头部阶段实际消费 4 包（与旧实现一致的口径）
+    impl_ = std::move(im);
+    return true;
 }
+
+bool OgvVideoFile::streaming() const { return impl_ && impl_->fp != nullptr; }
+uint64_t OgvVideoFile::file_bytes() const { return impl_ ? impl_->file_size : 0; }
+uint64_t OgvVideoFile::bytes_read() const { return impl_ ? impl_->bytes_read : 0; }
 
 int OgvVideoFile::width() const { return width_; }
 int OgvVideoFile::height() const { return height_; }
 double OgvVideoFile::fps() const { return fps_; }
 
 bool OgvVideoFile::finished() const {
-    return impl_ && next_packet_ >= (int)impl_->packets.size();
+    return impl_ && impl_->src_eof && impl_->ready.empty();
 }
 
 void OgvVideoFile::rewind() {
     if (!impl_ || !impl_->dec) return;
-    // 重新分配解码器并从头喂包
-    th_decode_free(impl_->dec);
-    impl_->dec = th_decode_alloc(&impl_->info, impl_->setup);
+    // 重新分配解码器并从头喂 3 个头部包（流式：重新读页，不保留全量包）
+    impl_->start(nullptr);
     next_packet_ = 0;
     decoded_ = 0;
 }
 
 bool OgvVideoFile::decode_next() {
     if (!impl_ || !impl_->dec) return false;
-    while (next_packet_ < (int)impl_->packets.size()) {
-        const OgvPacket& pk = impl_->packets[next_packet_++];
+    while (true) {
+        OgvPacket pk;
+        if (!impl_->next_packet(pk)) return false;
+        ++next_packet_;
         ogg_packet op;
         std::memset(&op, 0, sizeof(op));
-        op.packet = const_cast<unsigned char*>(pk.data.data());
+        op.packet = pk.data.data();
         op.bytes = (long)pk.data.size();
         op.b_o_s = 0;
         op.e_o_s = pk.eos ? 1 : 0;
         op.granulepos = pk.granule;
-        op.packetno = (ogg_int64_t)(next_packet_ + 3);
+        op.packetno = (ogg_int64_t)(impl_->packet_counter++);
         ogg_int64_t gp = -1;
         int r = th_decode_packetin(impl_->dec, &op, &gp);
         if (r < 0) continue;  // TH_EAGAIN 或坏包：继续下一包
@@ -269,7 +457,6 @@ bool OgvVideoFile::decode_next() {
             return true;
         }
     }
-    return false;
 }
 
 }  // namespace vgemu

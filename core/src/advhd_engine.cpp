@@ -16,6 +16,7 @@
 
 #include "vgemu/fsutil.h"
 #include "vgemu/game_config.h"
+#include "vgemu/io64.h"
 #include "vgemu/png.h"
 
 namespace vgemu {
@@ -170,7 +171,7 @@ bool advhd_arc_parse(const uint8_t* data, size_t size, uint64_t file_size, Advhd
         uint64_t phys = base + of;
         if (phys + sz > file_size) return fail("advhd arc: entry outside file");
         e.size = sz;
-        e.offset = (uint32_t)phys;
+        e.offset = phys;  // 64-bit (base + 32-bit relative offset); >4GiB archives safe
         out.entries.push_back(std::move(e));
     }
     {
@@ -178,7 +179,7 @@ bool advhd_arc_parse(const uint8_t* data, size_t size, uint64_t file_size, Advhd
         if (!read_name(e.name)) return fail("advhd arc: unterminated final entry name");
         if (pos != (size_t)base) return fail("advhd arc: final record does not end at the data base");
         e.size = first_size;
-        e.offset = (uint32_t)base;
+        e.offset = base;
         if (base + first_size > file_size) return fail("advhd arc: final entry outside file");
         out.entries.push_back(std::move(e));
     }
@@ -244,10 +245,44 @@ const OpLayout kWs2V3[] = {
    {0xFF, ""},
 };
 
+// Older operand-layout families (V1/V2): same source/license facts as V3 above.
+const OpLayout kWs2V1[] = {
+    {0x00, ""}, {0x01, "bhfaa"}, {0x02, "a"}, {0x04, "s"}, {0x05, ""}, {0x06, "a"}, {0x07, "s"}, {0x08, "b"}, {0x09, "bhf"}, {0x0A, "hf"},
+    {0x0B, "hb"}, {0x0C, "hbh*"}, {0x0D, "hhf"}, {0x0E, "hhb"}, {0x0F, "b"}, {0x11, "sf"}, {0x12, "sbs"}, {0x13, ""}, {0x14, "iss"}, {0x15, "s"},
+    {0x16, "b"}, {0x17, ""}, {0x18, "bs"}, {0x19, ""}, {0x1A, "s"}, {0x1B, "b"}, {0x1C, "ssh"}, {0x1D, "h"}, {0x1E, "ssffhhb"}, {0x1F, "sf"},
+    {0x20, "sfh"}, {0x21, "shhh"}, {0x22, "sb"}, {0x28, "ssffhhbhhb"}, {0x29, "sf"}, {0x2A, "sfh"}, {0x2B, "s"}, {0x2C, "s"}, {0x2D, "sb"},
+    {0x2E, ""}, {0x2F, "shf"}, {0x32, "s"}, {0x33, "ssbb"}, {0x34, "ssbb"}, {0x35, "ssbbb"}, {0x36, "sfffffffbb"}, {0x37, "s"}, {0x38, "sb"},
+    {0x39, "sbbh*"}, {0x3A, "sbb"}, {0x3B, "sshhhffffffff"}, {0x3C, "s"}, {0x3D, "h"}, {0x3E, ""}, {0x3F, "s*"}, {0x40, "ssb"}, {0x41, "sb"},
+    {0x42, "sh"}, {0x43, "s"}, {0x44, "ssb"}, {0x45, "shffff"}, {0x46, "shbffff"}, {0x47, "sshbbfffffhf"}, {0x48, "sshbbs"}, {0x49, "sss"},
+    {0x4A, "ss"}, {0x4B, "shhffff"}, {0x4C, "shhbffff"}, {0x4D, "sshhbbfffffhf"}, {0x4E, "sshhbbs"}, {0x4F, "sshs"}, {0x50, "ssh"}, {0x51, "sshfb"},
+    {0x52, "ssfhfbs"}, {0x53, "ss"}, {0x54, "sss"}, {0x55, "ss"}, {0x56, "sbhfffffffffffbffffbhshssf"}, {0x57, "sh"}, {0x58, "ss"}, {0x59, "ssh"},
+    {0x5A, "sh*"}, {0x5B, "shb"}, {0x5C, "s"}, {0x5D, "ssb"}, {0x5E, "sff"}, {0x64, "b"}, {0x65, "hbffbs"}, {0x66, "s"}, {0x67, "bbhfffffb"},
+    {0x68, "b"}, {0x6E, "ss"}, {0x6F, "s"}, {0x70, "sh"}, {0x71, ""}, {0x72, "shhs"}, {0x73, "ssh"}, {0xFA, ""}, {0xFB, "b"}, {0xFC, "h"}, {0xFD, ""},
+    {0xFE, "s"}, {0xFF, ""},
+};
+const OpLayout kWs2V2[] = {
+    {0x00, ""}, {0x01, "bhfaa"}, {0x02, "a"}, {0x04, "s"}, {0x05, ""}, {0x06, "a"}, {0x07, "s"}, {0x08, "b"}, {0x09, "bhf"}, {0x0A, "hf"},
+    {0x0B, "hb"}, {0x0C, "hbh*"}, {0x0D, "hhf"}, {0x0E, "hhb"}, {0x0F, "b"}, {0x11, "sf"}, {0x12, "sbs"}, {0x13, ""}, {0x14, "iss"}, {0x15, "s"},
+    {0x16, "b"}, {0x17, ""}, {0x18, "bs"}, {0x19, ""}, {0x1A, "s"}, {0x1B, "b"}, {0x1C, "sshb"}, {0x1D, "h"}, {0x1E, "ssffhhb"}, {0x1F, "sf"},
+    {0x20, "sfh"}, {0x21, "shhh"}, {0x22, "sb"}, {0x28, "ssffhhbhhb"}, {0x29, "sf"}, {0x2A, "sfh"}, {0x2B, "s"}, {0x2C, "s"}, {0x2D, "sb"},
+    {0x2E, ""}, {0x2F, "shf"}, {0x32, "s"}, {0x33, "ssbb"}, {0x34, "ssbb"}, {0x35, "ssbbb"}, {0x36, "sfffffffbb"}, {0x37, "s"}, {0x38, "sb"},
+    {0x39, "sbbh*"}, {0x3A, "sbb"}, {0x3B, "sshhhffffffff"}, {0x3C, "s"}, {0x3D, "h"}, {0x3E, ""}, {0x3F, "s*"}, {0x40, "ssb"}, {0x41, "sb"},
+    {0x42, "sh"}, {0x43, "s"}, {0x44, "ssb"}, {0x45, "shffff"}, {0x46, "shbffff"}, {0x47, "sshbbfffffhf"}, {0x48, "sshbbs"}, {0x49, "sss"},
+    {0x4A, "ss"}, {0x4B, "shhffff"}, {0x4C, "shhbffff"}, {0x4D, "sshhbbfffffhf"}, {0x4E, "sshhbbs"}, {0x4F, "sshs"}, {0x50, "ssh"}, {0x51, "sshfb"},
+    {0x52, "ssfhfbs"}, {0x53, "ss"}, {0x54, "sss"}, {0x55, "ss"}, {0x56, "sbhfffffffffffbffffbhshssf"}, {0x57, "sh"}, {0x58, "ss"}, {0x59, "ssh"},
+    {0x5A, "sh*"}, {0x5B, "shb"}, {0x5C, "s"}, {0x5D, "ssb"}, {0x5E, "sff"}, {0x5F, "s"}, {0x60, "hhhh"}, {0x61, "bffff"}, {0x62, "s"}, {0x63, "sb"},
+    {0x64, "b"}, {0x65, "hbffbs"}, {0x66, "s"}, {0x67, "bbhfffffb"}, {0x68, "b"}, {0x69, "sbbfffffhf"}, {0x6A, "shbbs"}, {0x6E, "ss"}, {0x6F, "s"},
+    {0x70, "sh"}, {0x71, ""}, {0x72, "shhs"}, {0x73, "ssh"}, {0x74, "ss"}, {0x75, "ss"}, {0x78, "ssbb"}, {0x79, "ssf"}, {0x7A, "ssfbbs"},
+    {0x7B, "ss"}, {0x7C, "ssf"}, {0x7D, "sf"}, {0x7E, "s"}, {0xC8, ""}, {0xC9, "sshhh"}, {0xCA, "ss"}, {0xCB, "sbb"}, {0xCC, ""}, {0xCD, "sssssfb"},
+    {0xCE, "b"}, {0xCF, "ssf"}, {0xD0, "sh"}, {0xD1, "sh"}, {0xD2, "s"}, {0xD3, "s"}, {0xD4, "shh"}, {0xF8, ""}, {0xF9, "bs"}, {0xFA, ""},
+    {0xFB, "b"}, {0xFC, "h"}, {0xFD, ""}, {0xFE, "s"}, {0xFF, ""},
+};
+
 struct Ws2Decoder {
     const uint8_t* d = nullptr;
     size_t n = 0, at = 0;
     AdvhdProgram* prog = nullptr;
+    int version = 3;
     std::string error;
     std::vector<AdvhdOperand> str_pool_owner;  // unused; strings live in operands
 
@@ -280,6 +315,7 @@ struct Ws2Decoder {
                 }
                 if (at >= n) { error = "unterminated WS2 string"; return false; }
                 out.kind = AdvhdOperand::Str;
+                out.off = (uint32_t)start;
                 out.s.assign((const char*)d + start, at - start);
                 ++at;
                 return true;
@@ -318,7 +354,7 @@ struct Ws2Decoder {
         if (at >= n) { error = "WS2 instruction past end"; return false; }
         out.pc = (uint32_t)at;
         out.opcode = d[at++];
-        const char* tpl = advhd_opcode_layout(out.opcode);
+        const char* tpl = advhd_opcode_layout_version(version, out.opcode);
         if (!tpl) {
             char buf[96];
             std::snprintf(buf, sizeof(buf), "unknown WS2 opcode 0x%02x at pc=0x%x", out.opcode, (unsigned)out.pc);
@@ -343,19 +379,26 @@ struct Ws2Decoder {
 };
 }  // namespace
 
-const char* advhd_opcode_layout(uint8_t opcode) {
-    const size_t count = sizeof(kWs2V3) / sizeof(kWs2V3[0]);
+const char* advhd_opcode_layout_version(int version, uint8_t opcode) {
+    const OpLayout* tab = kWs2V3;
+    size_t count = sizeof(kWs2V3) / sizeof(kWs2V3[0]);
+    if (version == 2) { tab = kWs2V2; count = sizeof(kWs2V2) / sizeof(kWs2V2[0]); }
+    else if (version == 1) { tab = kWs2V1; count = sizeof(kWs2V1) / sizeof(kWs2V1[0]); }
     size_t lo = 0, hi = count;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
-        if (kWs2V3[mid].op == opcode) return kWs2V3[mid].tpl;
-        if (kWs2V3[mid].op < opcode) lo = mid + 1; else hi = mid;
+        if (tab[mid].op == opcode) return tab[mid].tpl;
+        if (tab[mid].op < opcode) lo = mid + 1; else hi = mid;
     }
     return nullptr;
 }
 
-bool advhd_ws2_decode(const uint8_t* raw, size_t size, AdvhdProgram& out, std::string* err) {
+const char* advhd_opcode_layout(uint8_t opcode) { return advhd_opcode_layout_version(3, opcode); }
+
+bool advhd_ws2_decode_versioned(const uint8_t* raw, size_t size, AdvhdProgram& out, int version,
+                                std::string* err) {
     out = AdvhdProgram{};
+    out.ws2_version = version;
     if (!raw || size < 17) {
         out.error = "WS2 script too small";
         if (err) *err = out.error;
@@ -369,7 +412,7 @@ bool advhd_ws2_decode(const uint8_t* raw, size_t size, AdvhdProgram& out, std::s
     out.raw_tail_messages = rd32(raw + n - 8);
     out.raw_tail_choices = rd32(raw + n - 4);
     Ws2Decoder dec;
-    dec.d = d; dec.n = n; dec.prog = &out;
+    dec.d = d; dec.n = n; dec.prog = &out; dec.version = version;
     size_t limit = n - 8;
     // The opcode 0x0F choice bodies make the byte boundary slightly fuzzy for
     // a naive "until limit" loop only when a continuation straddles it; the
@@ -402,6 +445,18 @@ bool advhd_ws2_decode(const uint8_t* raw, size_t size, AdvhdProgram& out, std::s
     out.ok = true;
     if (err) err->clear();
     return true;
+}
+
+bool advhd_ws2_decode(const uint8_t* raw, size_t size, AdvhdProgram& out, std::string* err) {
+    // Auto-detect the layout family: modern builds decode as V3; older AdvHD
+    // releases (ARIA 2014 etc.) use V2/V1. First family that lands exactly on
+    // the trailer boundary wins.
+    std::string last_err;
+    for (int v : {3, 2, 1}) {
+        if (advhd_ws2_decode_versioned(raw, size, out, v, &last_err)) return true;
+    }
+    if (err) *err = last_err;
+    return false;
 }
 
 const AdvhdInstruction* advhd_program_at(const AdvhdProgram& program, uint32_t pc) {
@@ -787,11 +842,12 @@ bool ends_with_ci(const std::string& s, const std::string& suffix) {
 bool read_arc_from_disk(const std::string& full_path, AdvhdArcInfo& info, uint64_t& file_size, std::string* err) {
     std::FILE* f = open_file_utf8(full_path, "rb");
     if (!f) { if (err) *err = "cannot open " + full_path; return false; }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); if (err) *err = "seek failed"; return false; }
-    long sz = ftell(f);
+    // 64 位：_fseeki64/_ftelli64（POSIX fseeko/ftello）；voice.arc 2.29GB 等 >2GiB 归档依赖此处
+    if (fseek64(f, 0, SEEK_END) != 0) { fclose(f); if (err) *err = "seek failed"; return false; }
+    int64_t sz = ftell64(f);
     if (sz < 16) { fclose(f); if (err) *err = "too small"; return false; }
     file_size = (uint64_t)sz;
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); if (err) *err = "seek failed"; return false; }
+    if (fseek64(f, 0, SEEK_SET) != 0) { fclose(f); if (err) *err = "seek failed"; return false; }
     uint8_t head[16];
     if (fread(head, 1, 16, f) != 16) { fclose(f); if (err) *err = "header read failed"; return false; }
     uint32_t index_size = rd32(head + 4);
@@ -815,7 +871,17 @@ AdvhdEngine::~AdvhdEngine() = default;
 int AdvhdEngine::probe(const GameSource& src) const {
     if (!src.file_size) return 0;
     uint64_t sz = 0;
-    const bool has_exe = src.file_size("AdvHD.exe", sz) || src.file_size("AdvHD.exe.org", sz);
+    bool has_exe = src.file_size("AdvHD.exe", sz) || src.file_size("AdvHD.exe.org", sz);
+    // Retitled Chinese repacks rename the executable (e.g. ARIA/有少女唱响的爱之恋曲.exe):
+    // accept any root-level *.exe next to the AdvHD archives.
+    if (!has_exe && !src.root.empty()) {
+        std::vector<DirEntry> entries;
+        if (list_dir_utf8(src.root, entries)) {
+            for (const auto& de : entries) {
+                if (!de.is_dir && ends_with_ci(de.name, ".exe")) { has_exe = true; break; }
+            }
+        }
+    }
     int arcs = 0;
     for (const char* name : {"Script.arc", "Rio.arc", "Rio1.arc", "Graphic.arc", "SysGraphic.arc"}) {
         if (src.file_size(name, sz)) ++arcs;
@@ -873,6 +939,34 @@ void AdvhdEngine::debug_dump_overlay_audit(const std::string& dir) const {
     write_file_utf8(dir + "/overlay_audit.json", json.data(), json.size());
 }
 
+// Legacy txt/ + idx/ external text patch (hook.dll era; e.g. ARIA changxiang).
+// Read-only scan; full hook-compatible overlay application is NOT wired yet.
+void AdvhdEngine::scan_legacy_patch() {
+    legacy_ = LegacyPatch{};
+    legacy_report_.clear();
+    if (src_.root.empty()) return;
+    int txt = 0, idx = 0;
+    auto count_ext = [](const std::string& dir, const char* ext) {
+        std::vector<DirEntry> ents;
+        if (!list_dir_utf8(dir, ents)) return 0;
+        int n = 0;
+        for (const auto& e : ents) {
+            if (e.is_dir || e.name.size() <= 4) continue;
+            std::string tail = e.name.substr(e.name.size() - 4);
+            for (char& c : tail) c = (char)std::tolower((unsigned char)c);
+            if (tail == ext) ++n;
+        }
+        return n;
+    };
+    txt = count_ext(src_.root + "/txt", ".txt");
+    idx = count_ext(src_.root + "/idx", ".idx");
+    stats_.legacy_txt_files = txt;
+    stats_.legacy_idx_files = idx;
+    if (txt > 0 || idx > 0)
+        log_line("[advhd] legacy txt/idx files found: txt=" + std::to_string(txt) + " idx=" + std::to_string(idx) +
+                 " (external text overlay not applied in this build)");
+}
+
 bool AdvhdEngine::start(const GameSource& src, std::string* err) {
     src_ = src;
     err_.clear();
@@ -880,6 +974,8 @@ bool AdvhdEngine::start(const GameSource& src, std::string* err) {
     stats_ = AdvhdStats{};
     g_cfg_encoding_used = 0;
     g_cfg_decode_failed = 0;
+    legacy_ = LegacyPatch{};
+    legacy_report_.clear();
     // External per-game settings: vgemu_config.json > VGEMU_TEXT_ENCODING /
     // VGEMU_FONT_FILE env > auto. Invalid config stops native start with the
     // diagnostic (matches the game_config consumer contract).
@@ -906,6 +1002,7 @@ bool AdvhdEngine::start(const GameSource& src, std::string* err) {
     preload_flag_order();
     load_name_table();
     scan_language_pack();
+    scan_legacy_patch();
     // Save / native preview directories and external font fallback.
     save_dir_ = resolve_save_dir();
     native_save_dir_ = resolve_native_save_dir();
@@ -1043,7 +1140,7 @@ bool AdvhdEngine::scan_directory_layers(std::string* err) {
                 if (e.size == 0) return true;
                 std::FILE* f = open_file_utf8(owner->full_path, "rb");
                 if (!f) return false;
-                if (fseek(f, (long)e.offset, SEEK_SET) != 0) { fclose(f); return false; }
+                if (fseek64(f, (int64_t)e.offset, SEEK_SET) != 0) { fclose(f); return false; }
                 size_t got = fread(out.data(), 1, e.size, f);
                 fclose(f);
                 if (got != e.size) { out.clear(); return false; }

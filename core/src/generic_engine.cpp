@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/game_config.h"
 #include "vgemu/image_io.h"
 #include "vgemu/mp4_video.h"
 #include "vgemu/ogv_video.h"
@@ -315,7 +316,7 @@ int GenericEngine::probe(const GameSource& src) const {
     return std::min(score, 20);
 }
 
-bool GenericEngine::decode_text(const std::vector<uint8_t>& raw, std::string& out, std::string* enc, bool* tie) {
+bool GenericEngine::decode_text(const std::vector<uint8_t>& raw, std::string& out, std::string* enc, bool* tie) const {
     out.clear();
     auto set_enc = [&](const char* e) {
         if (enc) *enc = e;
@@ -323,6 +324,28 @@ bool GenericEngine::decode_text(const std::vector<uint8_t>& raw, std::string& ou
     if (raw.empty()) {
         set_enc("empty");
         return true;
+    }
+    // per-game 外置显式编码（vgemu_config.json text.encoding > VGEMU_TEXT_ENCODING）：严格解码，
+    // 失败即返回 false 并报错，不回退到 BOM/UTF-16 探测/GBK/SJIS 启发式或替换符。
+    if (game_cfg_.text.has_encoding) {
+        std::string dec, derr;
+        TextEncoding used = TextEncoding::Unknown;
+        if (game_config_decode_text(game_cfg_, raw.data(), raw.size(), dec, &used, &derr)) {
+            if (dec.size() >= 3 && (uint8_t)dec[0] == 0xEF && (uint8_t)dec[1] == 0xBB && (uint8_t)dec[2] == 0xBF)
+                dec.erase(0, 3);
+            out.swap(dec);
+            switch (used) {
+                case TextEncoding::Utf8: set_enc("utf8"); break;
+                case TextEncoding::Utf16LE: set_enc("utf16le"); break;
+                case TextEncoding::Utf16BE: set_enc("utf16be"); break;
+                case TextEncoding::Gbk: case TextEncoding::Gb18030: set_enc("gbk"); break;
+                case TextEncoding::Cp932: set_enc("sjis"); break;
+                default: set_enc("utf8"); break;
+            }
+            return true;
+        }
+        set_enc("strict-fail");
+        return false;
     }
     const uint8_t* p = raw.data();
     size_t n = raw.size();
@@ -441,7 +464,13 @@ void GenericEngine::build_text_scenes(const std::string& rel) {
     if (raw.size() > 512 * 1024) raw.resize(512 * 1024);
     std::string text, enc;
     bool tie = false;
-    decode_text(raw, text, &enc, &tie);
+    if (!decode_text(raw, text, &enc, &tie)) {
+        ++cfg_text_strict_fail_;
+        stats_.last_encoding = enc;
+        log_line("text decode failed (strict " + (game_cfg_.text.has_encoding ? game_cfg_.text.encoding_name : std::string("auto")) +
+                 ", no fallback): " + rel);
+        return;
+    }
     if (enc == "gbk") ++stats_.enc_gbk;
     else if (enc == "sjis") ++stats_.enc_sjis;
     else if (enc == "utf16le" || enc == "utf16be") ++stats_.enc_utf16;
@@ -503,6 +532,25 @@ bool GenericEngine::start(const GameSource& src, std::string* err) {
         return false;
     }
     title_ = base_name(src_.root);
+    // per-game 外置辅助配置（vgemu_config.json > VGEMU_TEXT_ENCODING / VGEMU_FONT_FILE > 自动检测）：
+    // 只读、不写游戏目录；编码严格失败不回退（见 decode_text）。
+    game_cfg_ = VgemuConfig{};
+    cfg_text_strict_fail_ = 0;
+    if (!load_vgemu_config(src.root, game_cfg_)) {
+        err_ = "vgemu_config: " + game_cfg_.error;
+        if (err) *err = err_;
+        return false;
+    }
+    for (const auto& n : game_cfg_.notes) log_line("[vgemu_config] " + n);
+    if (game_cfg_.text.has_font_file) {
+        std::string fp, fe;
+        if (game_config_resolve_font(game_cfg_, src.root, fp, &fe))
+            log_line("[vgemu_config] font_file=" + fp + " (字形族覆盖由平台字形光栅/宿主消费)");
+        else
+            log_line("[vgemu_config] font ignored: " + fe);
+    }
+    if (game_cfg_.text.has_encoding)
+        log_line("[vgemu_config] encoding=" + game_cfg_.text.encoding_name + " source=" + game_cfg_.text.encoding_source + " (strict)");
     Scan sc;
     scan_dir(src_.root, "", 0, sc, false);
     std::sort(sc.images.begin(), sc.images.end());
@@ -608,7 +656,13 @@ bool GenericEngine::start(const GameSource& src, std::string* err) {
     }
     status_ = "generic scenes=" + std::to_string(scenes_.size()) + " images=" + std::to_string(img_scenes) +
               " videos=" + std::to_string(vid_scenes) + " text_pages=" + std::to_string(stats_.text_pages) +
-              " texts=" + std::to_string(sc.texts.size()) + " root=" + src_.root;
+              " texts=" + std::to_string(sc.texts.size()) +
+              " cfg=" + (game_cfg_.present || game_cfg_.text.has_encoding || game_cfg_.text.has_font_file
+                             ? (game_cfg_.text.has_encoding ? game_cfg_.text.encoding_name : std::string("auto")) +
+                                   "/" + game_cfg_.text.encoding_source
+                             : std::string("none")) +
+              (cfg_text_strict_fail_ ? " strict_fail=" + std::to_string(cfg_text_strict_fail_) : std::string()) +
+              " root=" + src_.root;
     return true;
 }
 

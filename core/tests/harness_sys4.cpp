@@ -255,10 +255,12 @@ static int cmd_disasm(const std::string& dir, const std::string& sub, int max_fu
         return 1;
     }
     int shown = 0;
+    bool by_index = sub.size() > 1 && sub[0] == '#';
+    long want = by_index ? std::atol(sub.c_str() + 1) : -1;
     for (size_t fi = 0; fi < a.funcs.size() && shown < max_funcs; fi++) {
         const Function& f = a.funcs[fi];
         if (f.is_label) continue;
-        if (f.name.find(sub) == std::string::npos) continue;
+        if (by_index ? (long)fi != want : f.name.find(sub) == std::string::npos) continue;
         shown++;
         std::printf("=== func #%zu %s addr=%u args=%d vars=%d ret.type=%d\n", fi, f.name.c_str(), f.address, f.nr_args, f.nr_vars, f.ret.data);
         for (int v = 0; v < (int)f.vars.size(); v++) {

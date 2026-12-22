@@ -35,6 +35,11 @@ struct SettingsView: View {
     @AppStorage(VGSettingsKey.vignette) private var vignette: Double = 0
     @AppStorage(VGSettingsKey.gamma) private var gamma: Double = 1.0
     @AppStorage(VGSettingsKey.dither) private var dither: Bool = false
+    // R9 显示层扩展（F-04 / VideoOutput）：Deband 去色带、xBRZ 倍率、Anime4K 强度、原生视频硬解优先
+    @AppStorage(VGSettingsKey.deband) private var deband: Double = 0
+    @AppStorage(VGSettingsKey.xbrzLevel) private var xbrzLevel: Int = 2
+    @AppStorage(VGSettingsKey.animeStrength) private var animeStrength: Double = 50
+    @AppStorage(VGSettingsKey.videoNativePlayback) private var videoNativePlayback: Bool = true
 
     @State private var showGlobalFontImporter = false
     @State private var globalFontError: String?
@@ -78,7 +83,9 @@ struct SettingsView: View {
                 textAssistSection
                 launchSection
                 inputSection
+                compatRuntimeSection
                 diagnosticsSection
+                toolsSection
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -120,7 +127,7 @@ struct SettingsView: View {
             VGSettings.notifyChange()
         }
         .onChange(of: scaleFilter) { value in
-            if value < VGScaleFilter.auto.rawValue || value > VGScaleFilter.fsr1.rawValue {
+            if value < VGScaleFilter.auto.rawValue || value > VGScaleFilter.anime4k.rawValue {
                 scaleFilter = VGScaleFilter.auto.rawValue
             }
             VGSettings.notifyChange()
@@ -151,6 +158,21 @@ struct SettingsView: View {
             VGSettings.notifyChange()
         }
         .onChange(of: dither) { _ in VGSettings.notifyChange() }
+        .onChange(of: deband) { value in
+            let fixed = min(100, max(0, value))
+            if fixed != value { deband = fixed }
+            VGSettings.notifyChange()
+        }
+        .onChange(of: xbrzLevel) { value in
+            if value != 2 && value != 4 { xbrzLevel = 2 }
+            VGSettings.notifyChange()
+        }
+        .onChange(of: animeStrength) { value in
+            let fixed = min(100, max(0, value))
+            if fixed != value { animeStrength = fixed }
+            VGSettings.notifyChange()
+        }
+        .onChange(of: videoNativePlayback) { _ in VGSettings.notifyChange() }
         .fileImporter(isPresented: $showGlobalFontImporter, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             handleGlobalFontImport(result)
         }
@@ -204,6 +226,11 @@ struct SettingsView: View {
             }
             .pickerStyle(.segmented)
             Text(quality.detail).font(.footnote).foregroundStyle(.secondary)
+
+            Toggle("原生视频硬解优先", isOn: $videoNativePlayback)
+                .accessibilityLabel("原生视频硬解优先")
+            Text("开启时 MP4/MOV（H.264/HEVC）由系统 AVPlayer 硬解直出；关闭时改走 core 软解逐帧注入。Ogg Theora / OMV 始终走 core 软解。只切换解码路线，不改变游戏内是否播放过场视频。")
+                .font(.footnote).foregroundStyle(.secondary)
 
             Divider()
 
@@ -259,6 +286,31 @@ struct SettingsView: View {
             .accessibilityLabel("有序抖动去色带")
         Text("4×4 Bayer 有序抖动，减轻天空与渐变 CG 的色带；默认关闭。")
             .font(.footnote).foregroundStyle(.secondary)
+
+        Divider()
+
+        sliderRow(title: "去色带（Deband）", value: $deband, range: 0...100, step: 1,
+                  valueText: String(Int(deband.rounded())) + "%", accessibility: "去色带强度")
+        Text("0 关闭；只把与邻域差很小的量化阶梯向邻域均值混合，保留文字硬边与真实轮廓。所有滤镜与 FSR/Anime4K 路径均生效。")
+            .font(.footnote).foregroundStyle(.secondary)
+
+        if selectedFilter == .xbrz {
+            Picker("xBRZ 平滑倍率", selection: $xbrzLevel) {
+                Text("2x").tag(2)
+                Text("4x（两次 2x 迭代）").tag(4)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("xBRZ 平滑倍率")
+            Text("xBRZ 风格：按对角边角混合平滑像素画/低清立绘的锯齿；4x 对 2x 结果再迭代一次（大尺寸源会自动回落 2x 省显存）。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+
+        if selectedFilter == .anime4k {
+            sliderRow(title: "Anime4K 边缘强度", value: $animeStrength, range: 0...100, step: 5,
+                      valueText: String(Int(animeStrength.rounded())) + "%", accessibility: "Anime4K 边缘强度")
+            Text("50 为默认；0 近似普通双线性，越高沿亮度梯度推采样越强（再经 RCAS 锐化）。非完整 CNN 版，适合动画风立绘与文字。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
     }
 
     private func sliderRow(title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double,
@@ -510,6 +562,68 @@ struct SettingsView: View {
             Text("输入")
         } footer: {
             Text("点按、长按、拖动、滑动和双指手势仍由游戏画面处理。默认拖动只移动指针，不抢占游戏内点击。")
+        }
+    }
+
+    // R9 兼容运行时（J-01）：JIT 状态探测 + 启用指引 + 样本列表；原生引擎优先，兼容运行时备用
+    private var compatRuntimeSection: some View {
+        Section {
+            NavigationLink {
+                CompatRuntimeView()
+            } label: {
+                Label("兼容运行时（JIT 状态与指引）", systemImage: "cpu")
+            }
+            .accessibilityLabel("打开兼容运行时状态与指引")
+            Text("原生引擎优先，兼容运行时备用。查看本机 JIT 状态探测、各路线启用指引与样本兼容列表；启用开关默认关闭，只保存偏好，不启动 JIT。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            Text("兼容运行时")
+        } footer: {
+            Text("Moonreel 的日常游戏由原生引擎完成，不需要 JIT；兼容运行时目前仍为原型与评估阶段，尚未接入启动流程。")
+        }
+    }
+
+    // R9 工具箱（F-03/F-06/F-08/F-09/F-15）：存档管理 / 手柄与快捷存读档 / 截图管理 / 问题报告 / VNDB 元数据
+    private var toolsSection: some View {
+        Section {
+            NavigationLink {
+                SaveManagerHomeView()
+            } label: {
+                Label("存档管理（备份 / 存档集 / 导出导入）", systemImage: "archivebox")
+            }
+            .accessibilityLabel("打开存档管理")
+
+            NavigationLink {
+                GamepadSettingsView()
+            } label: {
+                Label("手柄与快捷存读档", systemImage: "gamecontroller")
+            }
+            .accessibilityLabel("打开手柄与快捷存读档设置")
+
+            NavigationLink {
+                ScreenshotGalleryView()
+            } label: {
+                Label("截图管理", systemImage: "photo.stack")
+            }
+            .accessibilityLabel("打开截图管理")
+
+            NavigationLink {
+                ReportIssueView()
+            } label: {
+                Label("问题报告（诊断打包）", systemImage: "exclamationmark.bubble")
+            }
+            .accessibilityLabel("打开问题报告")
+
+            NavigationLink {
+                MetadataGameListView()
+            } label: {
+                Label("VNDB 元数据（按游戏）", systemImage: "book.closed")
+            }
+            .accessibilityLabel("打开 VNDB 元数据")
+        } header: {
+            Text("工具箱")
+        } footer: {
+            Text("全部为本机外置辅助工具：备份与报告只写 Moonreel 自己的 Documents 目录，游戏内与游戏自带设置始终优先；VNDB 联网查询只在你手动点按搜索时发送搜索词。")
         }
     }
 

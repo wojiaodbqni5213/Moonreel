@@ -37,6 +37,8 @@ struct LibraryItem: Identifiable, Hashable {
         case "yuris": return "Yu-Ris"
         case "renpy": return "Ren'Py"
         case "haison": return "Haison"
+        case "qlie": return "QLIE"
+        case "blackcyc": return "Black Cyc"
         case "": return "未识别引擎"
         default: return engine.uppercased()
         }
@@ -61,6 +63,8 @@ struct LibraryItem: Identifiable, Hashable {
         case "yuris": return Color(red: 0.58, green: 0.40, blue: 0.82)
         case "renpy": return Color(red: 0.20, green: 0.68, blue: 0.50)
         case "haison": return Color(red: 0.62, green: 0.36, blue: 0.46)
+        case "qlie": return Color(red: 0.42, green: 0.58, blue: 0.78)
+        case "blackcyc": return Color(red: 0.42, green: 0.22, blue: 0.24)
         default: return Color(red: 0.55, green: 0.55, blue: 0.60)
         }
     }
@@ -68,7 +72,7 @@ struct LibraryItem: Identifiable, Hashable {
     /// 已内置的引擎标识（与 core EngineRegistry 的 id 对应；新增引擎时在此登记中文品牌名与配色）
     static let supportedEngineIDs: [String] = [
         "cmvs", "krkr", "ons", "tyrano", "generic", "siglus", "cs2", "krkrz", "sys4",
-        "sys35", "artemis", "bgi", "pac", "advhd", "yuris", "renpy", "haison"
+        "sys35", "artemis", "bgi", "pac", "advhd", "yuris", "renpy", "haison", "qlie", "blackcyc"
     ]
 
     /// 引擎 id → 显示名称（诊断页 / 统计页 / 空库提示共用）

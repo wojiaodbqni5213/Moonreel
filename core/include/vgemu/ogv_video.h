@@ -16,8 +16,12 @@ public:
 
     // 打开内存中的完整 .ogv 数据（OggS 页流）
     bool open(const std::vector<uint8_t>& data, std::string* err);
-    // 读取磁盘文件并打开（测试用）
+    // 流式打开磁盘文件：按页增量读取，只保留当前页/当前包；不整读（支持 >2GiB 64 位偏移）
     bool open_file(const std::string& path, std::string* err);
+    // 流式统计：open_file 时为 true；file_bytes = 文件总字节数；bytes_read = 实际读取字节数
+    bool streaming() const;
+    uint64_t file_bytes() const;
+    uint64_t bytes_read() const;
 
     bool valid() const { return impl_ != nullptr; }
     int width() const;

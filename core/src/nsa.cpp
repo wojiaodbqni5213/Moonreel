@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/io64.h"
 
 namespace vgemu {
 namespace {
@@ -196,46 +197,82 @@ bool NsaArchive::open(const std::string& path, std::string* err) {
         close();
         return false;
     };
-    std::vector<uint8_t> data;
-    if (!read_file_utf8(path, data)) return fail("nsa: cannot read " + path);
-    if (data.size() < 6) return fail("nsa: file too small");
-    auto be16 = [&](size_t o) -> uint32_t { return ((uint32_t)data[o] << 8) | data[o + 1]; };
-    auto be32 = [&](size_t o) -> uint32_t {
-        return ((uint32_t)data[o] << 24) | ((uint32_t)data[o + 1] << 16) | ((uint32_t)data[o + 2] << 8) | data[o + 3];
+    // 64 位：先取文件大小，只读取索引区（不整读归档本体），大文件 >2GiB 可正常打开/按偏移读取。
+    std::FILE* fp = open_file_utf8(path, "rb");
+    if (!fp) return fail("nsa: cannot read " + path);
+    if (fseek64(fp, 0, SEEK_END) != 0) { fclose(fp); return fail("nsa: seek failed"); }
+    int64_t fsz = ftell64(fp);
+    if (fsz < 6) { fclose(fp); return fail("nsa: file too small"); }
+    const uint64_t file_size = (uint64_t)fsz;
+    if (fseek64(fp, 0, SEEK_SET) != 0) { fclose(fp); return fail("nsa: seek failed"); }
+    uint8_t hdr[6];
+    if (fread(hdr, 1, 6, fp) != 6) { fclose(fp); return fail("nsa: file too small"); }
+    auto be32b = [](const uint8_t* p) -> uint32_t {
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
     };
-    uint32_t count = be16(0);
-    uint32_t base_offset = be32(2);
-    if (base_offset > data.size()) return fail("nsa: bad base offset");
-    size_t pos = 6;
-    std::vector<NsaEntry> entries;
-    entries.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        size_t start = pos;
-        while (pos < data.size() && data[pos] != 0) ++pos;
-        if (pos >= data.size()) return fail("nsa: truncated index (name)");
-        std::string name((const char*)data.data() + start, pos - start);
-        ++pos;  // NUL
-        if (pos + 13 > data.size()) return fail("nsa: truncated index (entry)");
-        NsaEntry e;
-        e.name = name;
-        e.compression = data[pos++];
-        uint32_t off = be32(pos);
-        pos += 4;
-        e.length = be32(pos);
-        pos += 4;
-        e.original_length = be32(pos);
-        pos += 4;
-        e.offset = (uint64_t)off + base_offset;
-        // type==0 时按扩展名补判 NBZ / SPB（与引擎 getRegisteredCompressionType 一致）
-        if (e.compression == 0) {
-            std::string ext = lower_ext(e.name);
-            if (ext == "nbz") e.compression = 4;
-            else if (ext == "spb") e.compression = 1;
+    uint32_t count = ((uint32_t)hdr[0] << 8) | hdr[1];
+    uint32_t base_offset = be32b(hdr + 2);
+    if (base_offset > file_size) { fclose(fp); return fail("nsa: bad base offset"); }
+    const uint64_t kMaxIndex = 256ull << 20;  // 索引读取上限 256MiB（u16 条目数的索引实际远小于此）
+    auto read_index = [&](uint64_t extent, std::vector<uint8_t>& data) -> bool {
+        if (extent > file_size) extent = file_size;
+        if (extent > kMaxIndex) extent = kMaxIndex;
+        if (extent < 6) return false;
+        data.resize((size_t)extent);
+        if (fseek64(fp, 0, SEEK_SET) != 0) return false;
+        return fread(data.data(), 1, data.size(), fp) == data.size();
+    };
+    auto parse_index = [&](const std::vector<uint8_t>& data, std::vector<NsaEntry>& entries, std::string& why) -> bool {
+        auto be32 = [&](size_t o) -> uint32_t {
+            return ((uint32_t)data[o] << 24) | ((uint32_t)data[o + 1] << 16) | ((uint32_t)data[o + 2] << 8) | data[o + 3];
+        };
+        size_t pos = 6;
+        entries.clear();
+        entries.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            size_t start = pos;
+            while (pos < data.size() && data[pos] != 0) ++pos;
+            if (pos >= data.size()) { why = "nsa: truncated index (name)"; return false; }
+            std::string name((const char*)data.data() + start, pos - start);
+            ++pos;  // NUL
+            if (pos + 13 > data.size()) { why = "nsa: truncated index (entry)"; return false; }
+            NsaEntry e;
+            e.name = name;
+            e.compression = data[pos++];
+            uint32_t off = be32(pos);
+            pos += 4;
+            e.length = be32(pos);
+            pos += 4;
+            e.original_length = be32(pos);
+            pos += 4;
+            e.offset = (uint64_t)off + base_offset;
+            // type==0 时按扩展名补判 NBZ / SPB（与引擎 getRegisteredCompressionType 一致）
+            if (e.compression == 0) {
+                std::string ext = lower_ext(e.name);
+                if (ext == "nbz") e.compression = 4;
+                else if (ext == "spb") e.compression = 1;
+            }
+            if (e.offset > file_size) { why = "nsa: entry out of range: " + name; return false; }
+            if (e.offset + e.length > file_size) {
+                uint64_t rem = file_size - e.offset;
+                if (rem < (uint64_t)e.length) e.length = (uint32_t)rem;
+            }
+            entries.push_back(std::move(e));
         }
-        if (e.offset > data.size()) return fail("nsa: entry out of range: " + name);
-        if (e.offset + e.length > data.size()) e.length = (uint32_t)(data.size() - e.offset);
-        entries.push_back(std::move(e));
+        return true;
+    };
+    std::vector<uint8_t> data;
+    std::vector<NsaEntry> entries;
+    std::string why;
+    // 常规情况索引区止于 base_offset；个别包索引略超出时再放宽到 min(file_size, 256MiB) 重试一次
+    bool ok = base_offset >= 6 && read_index(base_offset, data) && parse_index(data, entries, why);
+    if (!ok && base_offset < file_size && base_offset < kMaxIndex) {
+        why.clear();
+        uint64_t wider = std::min<uint64_t>(file_size, kMaxIndex);
+        if (read_index(wider, data) && parse_index(data, entries, why)) ok = true;
     }
+    fclose(fp);
+    if (!ok) return fail(why.empty() ? "nsa: cannot read index" : why);
     path_ = path;
     base_offset_ = base_offset;
     entries_ = std::move(entries);
@@ -265,7 +302,11 @@ bool NsaArchive::read(size_t index, std::vector<uint8_t>& out, std::string* err)
             if (err) *err = "nsa: cannot open " + path_;
             return false;
         }
-        std::fseek(fp, (long)e.offset, SEEK_SET);
+        if (fseek64(fp, (int64_t)e.offset, SEEK_SET) != 0) {
+            std::fclose(fp);
+            if (err) *err = "nsa: seek failed for " + e.name;
+            return false;
+        }
         size_t got = std::fread(raw.data(), 1, e.length, fp);
         std::fclose(fp);
         if (got != e.length) {

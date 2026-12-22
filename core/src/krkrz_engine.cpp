@@ -28,6 +28,16 @@
 #include "vgemu/krkrz_names.h"
 #include "vgemu/soft_surface.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #ifndef MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #endif
@@ -61,6 +71,7 @@ void descramble_bitswap(std::vector<uint8_t>& data) {
 
 // game_config 外置编码（由 KrkrzEngine::start 设置；nullptr = 自动）
 const VgemuConfig* g_krkrz_text_cfg = nullptr;
+std::string g_krkrz_last_decode_err;  // 最近一次 ks 显式编码严格失败诊断（供 read_ks 记录）
 
 // FE FE .. FF FE 头的打乱 UTF-16LE → UTF-8；普通 UTF-8/BOM 原样
 bool decode_scrambled_text(const std::vector<uint8_t>& raw, std::string& out) {
@@ -107,12 +118,139 @@ bool decode_scrambled_text(const std::vector<uint8_t>& raw, std::string& out) {
             out = std::move(out2);
             return true;
         }
+        // 显式编码严格失败：不把原文当 UTF-8 静默使用，记录诊断并让调用方失败。
+        g_krkrz_last_decode_err = derr;
+        return false;
     }
     // 简单校验：含 0x00 视为非文本
     if (s.find('\0') != std::string::npos) return false;
     out = std::move(s);
     return true;
 }
+
+#ifdef _WIN32
+std::wstring k_utf8_to_wide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+std::string k_wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+// sfnt 'name' 表取字体家族名（nameID 16 优先于 1；Windows Unicode English 优先）。
+bool k_sfnt_family(const std::vector<uint8_t>& f, std::wstring& out) {
+    if (f.size() < 12) return false;
+    auto be16 = [&](size_t o) -> uint32_t { return ((uint32_t)f[o] << 8) | f[o + 1]; };
+    auto be32 = [&](size_t o) -> uint32_t { return ((uint32_t)f[o] << 24) | ((uint32_t)f[o + 1] << 16) | ((uint32_t)f[o + 2] << 8) | f[o + 3]; };
+    size_t base = 0;
+    if (std::memcmp(f.data(), "ttcf", 4) == 0) {
+        if (f.size() < 16) return false;
+        base = be32(12);
+        if (base + 12 > f.size()) return false;
+    }
+    const uint32_t tag = be32(base);
+    if (!(tag == 0x00010000u || tag == 0x4F54544Fu || tag == 0x74727565u)) return false;
+    const uint32_t num_tables = be16(base + 4);
+    if (num_tables == 0 || num_tables > 512) return false;
+    size_t name_off = 0, name_len = 0;
+    for (uint32_t i = 0; i < num_tables; ++i) {
+        const size_t rec = base + 12 + (size_t)i * 16;
+        if (rec + 16 > f.size()) return false;
+        if (be32(rec) == 0x6E616D65u) { name_off = be32(rec + 8); name_len = be32(rec + 12); break; }
+    }
+    if (!name_off && !name_len) return false;
+    if (name_off + 6 > f.size() || name_len > f.size() - name_off) return false;
+    const uint32_t count = be16(name_off + 2), str_base = (uint32_t)name_off + be16(name_off + 4);
+    std::wstring best16, best1; int best_rank = -1;
+    for (uint32_t i = 0; i < count && i < 512; ++i) {
+        const size_t r = name_off + 6 + (size_t)i * 12;
+        if (r + 12 > f.size()) break;
+        const uint32_t pid = be16(r), lang = be16(r + 4), nid = be16(r + 6), len = be16(r + 8), off = be16(r + 10);
+        if (nid != 1 && nid != 16) continue;
+        const size_t a = (size_t)str_base + off;
+        if (a + len > f.size() || len == 0 || len > 255) continue;
+        std::wstring name;
+        if (pid == 0 || pid == 3) {
+            for (size_t k = 0; k + 1 < len; k += 2) name.push_back((wchar_t)(((uint16_t)f[a + k] << 8) | f[a + k + 1]));
+        } else if (pid == 1) {
+            for (size_t k = 0; k < len; ++k) name.push_back((wchar_t)f[a + k]);
+        }
+        if (name.empty()) continue;
+        const int rank = pid == 3 ? (lang == 0x409 ? 30 : 20) : 10;
+        const int bump = nid == 1 ? 5 : 0;
+        if (rank + bump > best_rank) {
+            if (nid == 16) best16 = name; else best1 = name;
+            best_rank = rank + bump;
+        }
+    }
+    out = !best16.empty() ? best16 : best1;
+    return !out.empty();
+}
+// 外置字体专用 GDI 光栅（face 来自 game_config font_file；仅在显式配置时替换宿主注入的光栅）。
+KrkrzEngine::GlyphRaster make_external_gdi_raster(std::wstring face) {
+    return [face](uint32_t codepoint, int size, KrkrzEngine::Glyph& out) -> bool {
+        HDC hdc = GetDC(nullptr);
+        if (!hdc) return false;
+        LOGFONTW lf{};
+        lf.lfHeight = -size;
+        lf.lfWeight = FW_NORMAL;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        lf.lfQuality = ANTIALIASED_QUALITY;
+        wcsncpy(lf.lfFaceName, face.c_str(), 31);
+        lf.lfFaceName[31] = 0;
+        HFONT font = CreateFontIndirectW(&lf);
+        if (!font) { ReleaseDC(nullptr, hdc); return false; }
+        HFONT old = (HFONT)SelectObject(hdc, font);
+        wchar_t wc[2] = {0, 0};
+        if (codepoint < 0x10000) {
+            wc[0] = (wchar_t)codepoint;
+        } else {
+            uint32_t cp = codepoint - 0x10000;
+            wc[0] = (wchar_t)(0xD800 + (cp >> 10));
+            wc[1] = (wchar_t)(0xDC00 + (cp & 0x3FF));
+        }
+        ABC abc{};
+        if (!GetCharABCWidthsW(hdc, wc[0], wc[0], &abc)) {
+            TEXTMETRICW tm{};
+            GetTextMetricsW(hdc, &tm);
+            abc.abcA = 0; abc.abcB = tm.tmAveCharWidth; abc.abcC = 0;
+        }
+        int advance = abc.abcA + abc.abcB + abc.abcC;
+        GLYPHMETRICS gm{};
+        MAT2 mat = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+        DWORD need = GetGlyphOutlineW(hdc, wc[0], GGO_GRAY8_BITMAP, &gm, 0, nullptr, &mat);
+        bool ok = false;
+        if (need > 0 && need < (1u << 24)) {
+            std::vector<uint8_t> buf(need);
+            if (GetGlyphOutlineW(hdc, wc[0], GGO_GRAY8_BITMAP, &gm, need, buf.data(), &mat) != GDI_ERROR) {
+                int bw = (int)((gm.gmBlackBoxX + 3) & ~3u);
+                out.width = (int)gm.gmBlackBoxX;
+                out.height = (int)gm.gmBlackBoxY;
+                out.advance = advance;
+                out.alpha.assign((size_t)out.width * out.height, 0);
+                for (int y = 0; y < out.height; ++y)
+                    for (int x = 0; x < out.width; ++x) {
+                        uint8_t v = buf[(size_t)y * bw + x];
+                        out.alpha[(size_t)y * out.width + x] = (uint8_t)(v >= 64 ? 255 : v * 255 / 64);
+                    }
+                ok = true;
+            }
+        }
+        SelectObject(hdc, old);
+        DeleteObject(font);
+        ReleaseDC(nullptr, hdc);
+        return ok;
+    };
+}
+#endif  // _WIN32
 
 // BLAKE2s-256（用 miniz？没有 —— 名称表已在生成期做好 hash，引擎内只需要对「场景引用名 → 包内名」
 // 做小写匹配，不再计算 BLAKE2s；hash 匹配由生成器离线完成，运行时用 kKrkrzNames 顺带查即可。）
@@ -194,7 +332,14 @@ bool KrkrzEngine::read_ks(const std::string& name, std::string& out) {
     }
     std::vector<uint8_t> raw;
     if (!read_file(name, raw)) return false;
-    if (!decode_scrambled_text(raw, out)) return false;
+    g_krkrz_last_decode_err.clear();
+    if (!decode_scrambled_text(raw, out)) {
+        if (!g_krkrz_last_decode_err.empty()) {
+            push_log("[vgemu_config] ks decode failed (" + g_krkrz_last_decode_err + "): " + name);
+            g_krkrz_last_decode_err.clear();
+        }
+        return false;
+    }
     ks_cache_[key] = out;
     return true;
 }
@@ -267,6 +412,33 @@ bool KrkrzEngine::start(const GameSource& src, std::string* err) {
     }
     g_krkrz_text_cfg = &game_cfg_;
     for (const auto& n : game_cfg_.notes) push_log("[vgemu_config] " + n);
+    // 外置字体（game_config font_file）：解析校验 → Windows 私有注册 + 专用 GDI 光栅（仅在显式配置时生效）。
+    if (game_cfg_.text.has_font_file) {
+        std::string fpath, ferr;
+        if (game_config_resolve_font(game_cfg_, src.root, fpath, &ferr)) {
+            bool applied = false;
+#ifdef _WIN32
+            std::vector<uint8_t> fbytes;
+            std::wstring fam;
+            if (read_file_utf8(fpath, fbytes) && k_sfnt_family(fbytes, fam) && !fam.empty()) {
+                std::wstring wpath = k_utf8_to_wide(fpath);
+                int added = wpath.empty() ? 0 : (int)AddFontResourceExW(wpath.c_str(), FR_PRIVATE, nullptr);
+                if (added > 0) {
+                    glyph_raster_ = make_external_gdi_raster(fam);
+                    push_log("[vgemu_config] font applied: " + fpath + " family=[" + k_wide_to_utf8(fam) +
+                             "] AddFontResourceEx=" + std::to_string(added));
+                    applied = true;
+                }
+            }
+            if (!applied) push_log("[vgemu_config] font resolved but not applied (GDI register failed): " + fpath);
+#else
+            (void)applied;
+            push_log("[vgemu_config] font_file=" + fpath + " (resolved; platform glyph raster consumes)");
+#endif
+        } else {
+            push_log("[vgemu_config] font ignored: " + ferr);
+        }
+    }
 
     // ---- 挂载 xp3 包 ----
     static const char* kCandidates[] = {

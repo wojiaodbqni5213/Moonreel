@@ -49,6 +49,11 @@ enum VGSettingsKey {
     static let vignette = "vgemu.setting.vignette"                     // 0...100（%），默认 0 关
     static let gamma = "vgemu.setting.gamma"                           // 0.5...2.5，默认 1.0 关
     static let dither = "vgemu.setting.dither"                         // 默认 false（4×4 Bayer 有序抖动）
+    // R9 显示层扩展（ios-metal9-dev F-04 / VideoOutput；MetalRenderer / VGFilterSettings 直接读取，此处仅登记供 UI @AppStorage）
+    static let deband = "vgemu.setting.deband"                         // 0...100（%），默认 0 关
+    static let xbrzLevel = "vgemu.setting.xbrzLevel"                   // 2 或 4，默认 2
+    static let animeStrength = "vgemu.setting.animeStrength"           // 0...100（%），默认 50
+    static let videoNativePlayback = "vgemu.setting.videoNativePlayback" // 默认 true：MP4 优先 AVPlayer 原生硬解
 }
 
 /// 外置文字速度（仅用于外置自动推进辅助的点击节奏）
@@ -119,7 +124,8 @@ enum VGRenderQuality: Int, CaseIterable, Identifiable {
     }
 }
 
-/// 外置显示层缩放滤镜（R8 约定：键 vgemu.setting.scaleFilter，Int 0...6；由 MetalRenderer 直接读取）
+/// 外置显示层缩放滤镜（R8 约定：键 vgemu.setting.scaleFilter，Int 0...8；由 MetalRenderer 直接读取）
+/// R9 追加 7 xBRZ 风格像素平滑、8 Anime4K 风格边缘增强（均为自写 MSL 实现，未拷贝 GPL 代码）。
 enum VGScaleFilter: Int, CaseIterable, Identifiable {
     case auto = 0
     case nearest = 1
@@ -128,6 +134,8 @@ enum VGScaleFilter: Int, CaseIterable, Identifiable {
     case lanczos3 = 4
     case sharpBilinear = 5
     case fsr1 = 6
+    case xbrz = 7
+    case anime4k = 8
 
     var id: Int { rawValue }
 
@@ -140,6 +148,8 @@ enum VGScaleFilter: Int, CaseIterable, Identifiable {
         case .lanczos3: return "Lanczos3（高锐度 CG）"
         case .sharpBilinear: return "锐利双线性（低开销锐化）"
         case .fsr1: return "FSR1 超分（EASU+RCAS）"
+        case .xbrz: return "xBRZ 风格像素平滑"
+        case .anime4k: return "Anime4K 风格边缘增强"
         }
     }
 
@@ -152,6 +162,8 @@ enum VGScaleFilter: Int, CaseIterable, Identifiable {
         case .lanczos3: return "Lanczos3 插值，锐度最高，适合高分辨率 CG；低分辨率文字可能出现轻微振铃。"
         case .sharpBilinear: return "双线性后轻度锐化，低开销，适合希望在 A 系列芯片上省电时使用。"
         case .fsr1: return "FSR1 风格超分（EASU 边缘自适应放大 + RCAS 锐化），细节与边缘更清晰；开销高于双线性。"
+        case .xbrz: return "简化 xBRZ 风格：按对角边角混合做 2x（或 4x 两次迭代）像素平滑，减少像素画/低清立绘的锯齿；自写实现，不拷贝 GPL 的 xBRZ 源码。"
+        case .anime4k: return "简化 Anime4K 风格：先按亮度梯度推采样放大，再用 RCAS 做边缘对比增强，适合动画风立绘与文字；非完整 CNN 版，自写实现。"
         }
     }
 
