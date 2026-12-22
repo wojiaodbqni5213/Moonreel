@@ -399,9 +399,14 @@ void KrkrHost::complete_transition(PendingTransition pt) {
     auto self = pt.self_layer.lock();
     auto src = pt.src_layer.lock();
     const bool have_layers = self && src && self != src && self->tjs;
+    if (std::getenv("VG_TRACE_KAG_TAGS"))
+        std::fprintf(stderr, "[layer] transition complete self=%d src=%d have_layers=%d with_children=%d method=%s\n",
+                     self ? self->id : -1, src ? src->id : -1, (int)have_layers, (int)pt.with_children, pt.method.c_str());
     if (have_layers) exchange_layers(self, src, pt.with_children);
     if (pt.self_obj.isObj() && self && self->tjs) {
         Value m = vm_.get_property(pt.self_obj, "onTransitionCompleted");
+        if (std::getenv("VG_TRACE_KAG_TAGS"))
+            std::fprintf(stderr, "[layer] onTransitionCompleted callable=%d\n", (int)(m.isObj() && (m.o->func || m.o->native)));
         if (m.isObj() && (m.o->func || m.o->native)) {
             try {
                 vm_.call_method(pt.self_obj, "onTransitionCompleted", {pt.self_obj, pt.src_obj});
@@ -1137,6 +1142,13 @@ bool KrkrHost::read_pack_entry(Mount& m, size_t idx, std::vector<uint8_t>& out) 
 bool KrkrHost::init(const std::string& root, const std::vector<std::pair<std::string, Xp3Archive*>>& packs,
                     std::string* err) {
     root_ = root;
+    // 脚本对 layer.visible 的显式赋值跟踪（命中测试按 krkr2 默认 Visible=false 语义跳过从未赋值的图层）
+    vm_.prop_write_hook = [this](tjs2::Object* o, const std::string& name) {
+        if (name != "visible" || !o) return;
+        auto it = layer_by_obj_.find(o);
+        if (it != layer_by_obj_.end())
+            if (auto l = it->second.lock()) l->explicit_visible = true;
+    };
     mounts_.clear();
     for (size_t i = 0; i < packs.size(); ++i)
         mounts_.push_back(Mount{packs[i].first, packs[i].second, KrkrPackCipher{}, i});

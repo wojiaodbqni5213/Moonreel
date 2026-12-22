@@ -53,6 +53,7 @@ struct KrkrLayer {
     std::vector<std::shared_ptr<KrkrLayer>> children;
     std::shared_ptr<tjs2::Object> tjs;  // 对应 TJS 对象（用于事件回调）
     bool is_primary = false;
+    bool explicit_visible = false;  // 脚本是否显式给 visible 赋过值（krkr2 默认 Visible=false；投命中判定用）
     int z = 0;
 };
 
@@ -180,6 +181,7 @@ private:
     // 宿主对象表
     int next_id_ = 1;
     std::map<intptr_t, std::shared_ptr<KrkrLayer>> layers_;
+    std::unordered_map<const tjs2::Object*, std::weak_ptr<KrkrLayer>> layer_by_obj_;  // tjs 对象 → 图层（visible 赋值跟踪）
     std::map<intptr_t, std::shared_ptr<KrkrBitmap>> bitmaps_;
     std::shared_ptr<KrkrLayer> primary_layer_;
     std::vector<std::shared_ptr<KrkrLayer>> root_layers_;  // 各 LayerManager 的主图层（Window 根层 + null-parent 层）   // 主窗口主图层

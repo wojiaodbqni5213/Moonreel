@@ -191,6 +191,8 @@ public:
     std::string stack_trace() const;  // 当前 TJS2 调用栈（调试用）
     int call_depth = 0;
     void* userdata = nullptr;  // 宿主指针（KrkrHost）
+    // 成员写入观察钩子（KrkrHost 用于跟踪脚本对 layer.visible 的显式赋值；只在 set_member 入口调用一次）
+    std::function<void(Object*, const std::string&)> prop_write_hook;
 
     // 供宿主/内建模块访问内部工具
     Value get_property(const Value& obj, const std::string& name);

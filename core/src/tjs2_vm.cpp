@@ -851,6 +851,7 @@ Value Vm::get_member_index(const Value& base, const Value& idx) {
 void Vm::set_member(const Value& base, const std::string& name, Value v) {
     if (base.t != VT::Object || !base.o) return;
     auto& o = base.o;
+    if (prop_write_hook) prop_write_hook(o.get(), name);
     if (const char* ts = std::getenv("VG_TRACE_ASSIGN"))
         if (name == ts)
             std::fprintf(stderr, "[set_member] %s type=%d cls=%s tag=%s isclass=%d\n", name.c_str(), (int)v.t,

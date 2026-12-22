@@ -394,16 +394,16 @@ void KrkrHost::register_graphics_natives() {
         layer->id = h->next_id_++;
         layer->tjs = tv.o;
         h->layers_[layer->id] = layer;
+        h->layer_by_obj_[tv.o.get()] = layer;
         set_prop(tv.o.get(), "host_id", I(layer->id));
         set_prop(tv.o.get(), "left", I(0));
         set_prop(tv.o.get(), "top", I(0));
         set_prop(tv.o.get(), "width", I(0));
         set_prop(tv.o.get(), "height", I(0));
         set_prop(tv.o.get(), "opacity", I(255));
-        // krkr2 tTJSNI_BaseLayer 构造默认 Visible=false：脚本必须显式 .visible=true 才显示/可被命中。
-        // （甘神様の恋祭在 system_Initialize 把 IMG_SAVEDATA_* 模板层挂在 primaryLayer 下且从不设 visible，
-        //   默认可见会让它们盖在标题上并拦截按钮点击。）
-        set_prop(tv.o.get(), "visible", I(0));
+        // 渲染沿用默认 visible=1（兼容 KAG3 3.28 / KAGEX 系作品依赖默认可见绘制 onPaint 的行为）；
+        // 命中测试则借助 explicit_visible 标志贴近 krkr2 默认 Visible=false 的语义（见 find_front_layer）。
+        set_prop(tv.o.get(), "visible", I(1));
         set_prop(tv.o.get(), "type", S("ltOpaque"));
         set_prop(tv.o.get(), "children", Value::object(h->vm_.make_array()));
         set_prop(tv.o.get(), "parent", Value::void_());
@@ -443,6 +443,7 @@ void KrkrHost::register_graphics_natives() {
             // parent=null：新建一个图层管理器并以此层为主图层（KiriKiri: AttachPrimary）。
             // 窗口自身的 primaryLayer 若尚未设置则指向它；之后创建的 null-parent 层作为额外根层参与渲染。
             layer->is_primary = true;
+            layer->explicit_visible = true;
             set_prop(tv.o.get(), "visible", I(1));
             set_prop(tv.o.get(), "isPrimary", I(1));
             set_prop(tv.o.get(), "hitThreshold", I(0));
@@ -784,6 +785,7 @@ void KrkrHost::register_graphics_natives() {
             Value t = v.get_property(a[3], "time");
             if (!t.isVoid()) time_ms = t.asReal();
         }
+
         auto* h = host_of(v);
         KrkrHost::PendingTransition pt;
         pt.with_children = with_children;
@@ -792,7 +794,10 @@ void KrkrHost::register_graphics_natives() {
         pt.src_layer = src_layer;
         pt.self_obj = tv;
         pt.src_obj = src;
-        if (self && src_layer && self != src_layer && time_ms > 0.0) {
+        // 仅对 TJS 的 Sprite 类启用异步转场： Sprite.beginTransition 在 super.beginTransition(...) 返回后才置 _isTransition = true，
+        // 同步回调 onTransitionCompleted 会被 _isTransition = true 覆盖导致永久处于转场中（献神 START 后卡 waitUpdate）；
+        // 其他 KAG3/KAGEX 类型保持原来的同步立即完成（星相町等回归不变）。
+        if (self && src_layer && self != src_layer && time_ms > 0.0 && self->tjs && self->tjs->cls_name == "Sprite") {
             if (time_ms > 600000.0) time_ms = 600000.0;
             pt.end_ms = h->now_ms_ + (uint64_t)time_ms;
             // 同一层已有未完成转场：先立即完成旧转场（krkr2 脚本通常先 stopTransition；此处兜底）。
@@ -882,7 +887,8 @@ void KrkrHost::register_graphics_natives() {
         return Value::void_();
     });
     vm_.define_native_method(layer_cls, "update", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
-    vm_.define_native_method(layer_cls, "setVisible", [](Vm& v, const Value& tv, std::vector<Value>& a) {
+    vm_.define_native_method(layer_cls, "setVisible", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
+        if (auto l = layer_of(v, tv)) l->explicit_visible = true;
         set_prop(tv.o.get(), "visible", I(!a.empty() && a[0].truthy() ? 1 : 0));
         return Value::void_();
     });
@@ -2294,6 +2300,17 @@ bool KrkrHost::find_front_layer(const std::shared_ptr<KrkrLayer>& l, int px, int
     if (test_self && prop_num(l->tjs, "visible", 1) == 0) return false;
     // opacity 0（或祖先 opacity 0）的图层不可见，不参与命中（如全屏渐隐 Cover 层）
     if (test_self && (int)prop_num(l->tjs, "opacity", 255) <= 0) return false;
+    // krkr2 的 Layer 构造默认 Visible=false：从未被脚本显式赋 visible 的图层在真实引擎里不可见、不参与命中。
+    // 甘神様の恋祭在 system_Initialize.tjs 把 IMG_SAVEDATA_* 等模板层（纯 Layer 及 SavedataHeader 等）挂在
+    // primaryLayer / Title 下且从不设 visible —— 真实 krkr2 不会拦截按钮；本实现渲染保留默认可见（兼容
+    // 星相町/KAG3 3.28 依赖默认可见触发 onPaint 的行为），命中测试则跳过未显式设置过 visible 的图层及其子树。
+    // 仅针对模板层：(一) 直接挂在 primaryLayer 下且无子层、从未显式赋过 visible 的纯原生 Layer；(2) 从未显式赋过 visible 的 SavedataHeader 模板层（含其子层）。
+    // 甘神様の恋祭 在 system_Initialize.tjs/Title 中把这些模板独立挂在 primaryLayer/Title 下而不设 visible，
+    // 真实 krkr2 默认 Visible=false 不拦截点击；其他作品保持默认可见与命中行为不变。
+    if (test_self && l->parent && l->parent == primary_layer_ && l->children.empty() && l->tjs->cls_name == "Layer" &&
+        !l->explicit_visible)
+        return false;
+    if (test_self && l->tjs->cls_name == "SavedataHeader" && !l->explicit_visible) return false;
     int lx = px - (int)prop_num(l->tjs, "left", 0);
     int ly = py - (int)prop_num(l->tjs, "top", 0);
     int w = (int)prop_num(l->tjs, "width", 0), h = (int)prop_num(l->tjs, "height", 0);
