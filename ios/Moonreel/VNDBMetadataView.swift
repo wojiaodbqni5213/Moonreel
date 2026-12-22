@@ -98,6 +98,10 @@ enum VGMetaStore {
 }
 
 /// VNDB Kana API 极简客户端（HTTPS POST JSON；仅发送用户输入的搜索词，无需账号）
+struct VGVNDBError: Error {
+    let message: String
+}
+
 enum VGVNDBClient {
     static let endpoint = "https://api.vndb.org/kana/vn"
     static let fields = "title,alttitle,released,rating,votecount,description,image.url,developers.name,tags.name,length_minutes"
@@ -110,14 +114,14 @@ enum VGVNDBClient {
         return URL(string: "https://vndb.org/v?sq=" + encoded)
     }
 
-    static func search(query: String, completion: @escaping (Result<[VGVNDBResult], String>) -> Void) {
+    static func search(query: String, completion: @escaping (Result<[VGVNDBResult], VGVNDBError>) -> Void) {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, q.count <= 120 else {
-            completion(.failure("请输入 1~120 个字符的搜索词"))
+            completion(.failure(VGVNDBError(message: "请输入 1~120 个字符的搜索词")))
             return
         }
         guard let url = URL(string: endpoint) else {
-            completion(.failure("VNDB 接口地址无效"))
+            completion(.failure(VGVNDBError(message: "VNDB 接口地址无效")))
             return
         }
         var request = URLRequest(url: url, timeoutInterval: 15)
@@ -126,23 +130,23 @@ enum VGVNDBClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let body: [String: Any] = ["filters": ["search", "=", q], "fields": fields, "results": 8, "sort": "searchrank"]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body, options: []) else {
-            completion(.failure("无法构造查询请求"))
+            completion(.failure(VGVNDBError(message: "无法构造查询请求")))
             return
         }
         request.httpBody = bodyData
         URLSession.shared.dataTask(with: request) { data, response, error in
             if let error {
                 let text = "联网查询失败：" + error.localizedDescription + "（可检查网络，或改用「在 vndb.org 打开搜索页」）"
-                DispatchQueue.main.async { completion(.failure(text)) }
+                DispatchQueue.main.async { completion(.failure(VGVNDBError(message: text))) }
                 return
             }
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 let code = http.statusCode
-                DispatchQueue.main.async { completion(.failure("VNDB 返回状态码 " + String(code) + "；稍后再试或改用搜索页链接")) }
+                DispatchQueue.main.async { completion(.failure(VGVNDBError(message: "VNDB 返回状态码 " + String(code) + "；稍后再试或改用搜索页链接"))) }
                 return
             }
             guard let data else {
-                DispatchQueue.main.async { completion(.failure("VNDB 没有返回数据")) }
+                DispatchQueue.main.async { completion(.failure(VGVNDBError(message: "VNDB 没有返回数据"))) }
                 return
             }
             let parsed = parse(data: data)
@@ -156,13 +160,13 @@ enum VGVNDBClient {
         return ""
     }
 
-    static func parse(data: Data) -> Result<[VGVNDBResult], String> {
+    static func parse(data: Data) -> Result<[VGVNDBResult], VGVNDBError> {
         guard let obj = try? JSONSerialization.jsonObject(with: data, options: []), let dict = obj as? [String: Any] else {
-            return .failure("VNDB 返回内容不是合法 JSON")
+            return .failure(VGVNDBError(message: "VNDB 返回内容不是合法 JSON"))
         }
         if let errObj = dict["error"] as? [String: Any] {
             let msg = (errObj["msg"] as? String) ?? (errObj["message"] as? String) ?? "VNDB 接口返回错误"
-            return .failure("VNDB 接口错误：" + msg)
+            return .failure(VGVNDBError(message: "VNDB 接口错误：" + msg))
         }
         let raw = (dict["results"] as? [[String: Any]]) ?? []
         var out: [VGVNDBResult] = []
@@ -198,7 +202,7 @@ enum VGVNDBClient {
                                     description: stringValue(item["description"])))
         }
         if out.isEmpty {
-            return .failure("没有找到匹配的作品；可以换个关键词，或点「在 vndb.org 打开搜索页」用浏览器查找后，把作品编号（如 v12345）填到下方手动关联。")
+            return .failure(VGVNDBError(message: "没有找到匹配的作品；可以换个关键词，或点「在 vndb.org 打开搜索页」用浏览器查找后，把作品编号（如 v12345）填到下方手动关联。"))
         }
         return .success(out)
     }
@@ -287,7 +291,7 @@ struct VNDBMetadataView: View {
                     LabeledContent("VNDB 评分", value: String(format: "%.2f", rating) + "（" + String(record.votecount) + " 人评分）")
                 }
                 if let minutes = record.lengthMinutes {
-                    LabeledContent("平均时长", value: String(format: "%.1f", minutes / 60.0) + " 小时")
+                    LabeledContent("平均时长", value: String(format: "%.1f", Double(minutes) / 60.0) + " 小时")
                 }
                 if !record.developers.isEmpty { LabeledContent("开发商", value: record.developers.joined(separator: "、")) }
                 if !record.tags.isEmpty {
@@ -546,8 +550,8 @@ struct VNDBMetadataView: View {
             case .success(let items):
                 results = items
                 errorText = nil
-            case .failure(let text):
-                errorText = text
+            case .failure(let error):
+                errorText = error.message
             }
         }
     }
