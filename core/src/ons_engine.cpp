@@ -945,6 +945,10 @@ bool OnsEngine::start(const GameSource& src, std::string* err) {
         if (game_config_resolve_font(game_cfg_, src.root, fp, &fe)) log_ += "[vgemu_config] font_file=" + fp + " (字体族覆盖由平台字形光栅/宿主消费；游戏自带 default.ttf 仍优先)\n";
         else log_ += "[vgemu_config] font ignored: " + fe + "\n";
     }
+    store_.set_dir(save_dir_);
+    ui_mode_ = 0;
+    ui_msg_.clear();
+    ui_reload_settings();
     if (src.root.empty()) {
         err_ = "empty game root";
         if (err) *err = err_;
@@ -1423,6 +1427,22 @@ void OnsEngine::set_pointer(int x, int y) {
 
 void OnsEngine::input(int action, bool down) {
     if (!running_) return;
+    if (down && action == 1) {  // ESC/右键：系统菜单开关（UI 打开时不传给游戏）
+        if (ui_mode_ == 0) {
+            ui_open(1);
+        } else if (ui_mode_ == 1) {
+            ui_close();
+        } else {
+            ui_open(1);
+        }
+        click_right_ = false;
+        return;
+    }
+    if (down && action == 0 && ui_mode_ != 0) {  // UI 打开时左键=点菜单
+        ui_click(pointer_x_, pointer_y_);
+        click_left_ = false;
+        return;
+    }
     if (down && action == 0) click_left_ = true;
     if (down && action == 1) click_right_ = true;
 }
@@ -1484,6 +1504,9 @@ void OnsEngine::do_click(int action) {
 }
 
 void OnsEngine::tick_wait() {
+    if (ui_mode_ != 0) {  // 系统菜单/存档/设置打开期间暂停游戏推进
+        return;
+    }
     if (wait_ == Wait::Video) {
         if (video_playing_ && video_dec_) {
             video_ms_ += 16;
@@ -1518,7 +1541,7 @@ void OnsEngine::tick_wait() {
         if (click_left_ || click_right_) {
             do_click(click_left_ ? 0 : 1);
         } else if (auto_click_) {
-            if (++auto_click_timer_ >= 12) {
+            if (++auto_click_timer_ >= auto_delay_frames_) {
                 auto_click_timer_ = 0;
                 do_click(0);
             }
@@ -2145,6 +2168,7 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
         if (lname == "black") {
             bg_ = Image{};
             bg_valid_ = false;
+            bg_name_ = "black";
             return true;
         }
         if (lname == "white" || lname == "red" || lname == "blue" || lname == "green") {
@@ -2165,6 +2189,7 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
                 bg_.bgra[i + 3] = 255;
             }
             bg_valid_ = true;
+            bg_name_ = lname;
             return true;
         }
         if (name.size() >= 7 && name[0] == '#') {
@@ -2183,6 +2208,7 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
                     bg_.bgra[i + 3] = 255;
                 }
                 bg_valid_ = true;
+                bg_name_ = name;
                 return true;
             }
         }
@@ -2190,6 +2216,7 @@ bool OnsEngine::exec_command(const std::string& cmd, const std::string& args_in,
         if (load_image(name, img, true)) {
             bg_ = std::move(img);
             bg_valid_ = true;
+            bg_name_ = name;
         }
         return true;
     }
@@ -2769,7 +2796,262 @@ void OnsEngine::render(Frame& frame) {
             soft_draw_text(surface_, glyph_, c.text, tx, ty, c.w, st, 1);
         }
     }
+    if (ui_mode_ != 0) render_ui();
     surface_.to_frame(frame);
+}
+
+void OnsEngine::set_save_dir(const std::string& dir) {
+    save_dir_ = dir;
+    store_.set_dir(dir);
+}
+
+void OnsEngine::ui_open(int mode) {
+    ui_mode_ = mode;
+    log_ += "[ui] open mode=" + std::to_string(mode) + "\n";
+}
+
+void OnsEngine::ui_close() {
+    ui_mode_ = 0;
+    log_ += "[ui] close\n";
+}
+
+void OnsEngine::ui_persist() {
+    if (save_dir_.empty()) return;
+    std::string err;
+    if (!store_.settings_save("ons", settings_, &err)) log_ += "[ui] settings save failed: " + err + "\n";
+}
+
+void OnsEngine::ui_reload_settings() {
+    settings_.clear();
+    store_.settings_load("ons", settings_);
+    auto it = settings_.find("auto_delay");
+    int ad = it != settings_.end() ? std::atoi(it->second.c_str()) : 12;
+    auto_delay_frames_ = std::clamp(ad, 4, 60);
+    auto iv = settings_.find("bgm_volume");
+    int vol = iv != settings_.end() ? std::atoi(iv->second.c_str()) : 100;
+    bgm_gain_ = (float)std::clamp(vol, 0, 100) / 100.0f;
+}
+
+void OnsEngine::set_setting(const std::string& k, const std::string& v) {
+    settings_[k] = v;
+    ui_persist();
+    ui_reload_settings();
+}
+
+void OnsEngine::ui_cycle(const std::string& key) {
+    if (key == "auto_delay") {
+        int next = auto_delay_frames_ >= 30 ? 6 : (auto_delay_frames_ >= 20 ? 30 : (auto_delay_frames_ >= 12 ? 20 : 12));
+        settings_["auto_delay"] = std::to_string(next);
+    } else if (key == "bgm_volume") {
+        int cur = (int)(bgm_gain_ * 100.0f + 0.5f);
+        int next = cur > 80 ? 40 : (cur > 55 ? 100 : (cur > 20 ? 80 : 55));
+        settings_["bgm_volume"] = std::to_string(next);
+    }
+    ui_persist();
+    ui_reload_settings();
+    log_ += "[ui] setting " + key + " -> " + settings_[key] + "\n";
+}
+
+std::string OnsEngine::serialize_state() const {
+    std::string o;
+    auto u32 = [&](uint32_t v) { o.append((const char*)&v, 4); };
+    auto u64 = [&](uint64_t v) { o.append((const char*)&v, 8); };
+    auto i64 = [&](int64_t v) { o.append((const char*)&v, 8); };
+    auto str = [&](const std::string& x) { u32((uint32_t)x.size()); o.append(x); };
+    o += "ONS9";
+    u64((uint64_t)pc_);
+    u32((uint32_t)wait_);
+    str(page_text_);
+    u32(clear_on_next_text_ ? 1u : 0u);
+    i64(wait_var_);
+    u32(auto_click_ ? 1u : 0u);
+    str(bg_name_);
+    u32((uint32_t)call_stack_.size());
+    for (size_t v : call_stack_) u64((uint64_t)v);
+    u32((uint32_t)vars_.size());
+    for (const auto& kv : vars_) { u32((uint32_t)(int32_t)kv.first); i64(kv.second); }
+    u32((uint32_t)str_vars_.size());
+    for (const auto& kv : str_vars_) { u32((uint32_t)(int32_t)kv.first); str(kv.second); }
+    u32((uint32_t)for_stack_.size());
+    for (const auto& f : for_stack_) { u32((uint32_t)(int32_t)f.var); i64(f.end); u64((uint64_t)f.body_pc); }
+    return o;
+}
+
+bool OnsEngine::restore_state(const std::string& blob, std::string* err) {
+    size_t pos = 0;
+    auto need = [&](size_t n) { if (pos + n > blob.size()) { if (err) *err = "state truncated"; return false; } return true; };
+    auto u32r = [&](uint32_t& v) { if (!need(4)) return false; std::memcpy(&v, blob.data() + pos, 4); pos += 4; return true; };
+    auto u64r = [&](uint64_t& v) { if (!need(8)) return false; std::memcpy(&v, blob.data() + pos, 8); pos += 8; return true; };
+    auto i64r = [&](int64_t& v) { if (!need(8)) return false; std::memcpy(&v, blob.data() + pos, 8); pos += 8; return true; };
+    auto strr = [&](std::string& x) -> bool { uint32_t n; if (!u32r(n) || n > 16u * 1024 * 1024 || !need(n)) return false; x.assign(blob.data() + pos, n); pos += n; return true; };
+    if (blob.size() < 4 || blob.compare(0, 4, "ONS9") != 0) { if (err) *err = "bad state magic"; return false; }
+    pos = 4;
+    uint64_t pc = 0; uint32_t w = 0;
+    if (!u64r(pc) || !u32r(w)) return false;
+    std::string pt, bn;
+    if (!strr(pt)) return false;
+    uint32_t clr = 0; if (!u32r(clr)) return false;
+    int64_t wv = 0; if (!i64r(wv)) return false;
+    uint32_t ac = 0; if (!u32r(ac)) return false;
+    if (!strr(bn)) return false;
+    uint32_t ncs = 0; if (!u32r(ncs) || ncs > 100000) return false;
+    std::vector<size_t> cs(ncs);
+    for (uint32_t i = 0; i < ncs; ++i) { uint64_t v; if (!u64r(v)) return false; cs[i] = (size_t)v; }
+    uint32_t nv = 0; if (!u32r(nv) || nv > 200000) return false;
+    std::unordered_map<int, int64_t> vars;
+    for (uint32_t i = 0; i < nv; ++i) { uint32_t k; int64_t v; if (!u32r(k) || !i64r(v)) return false; vars[(int)(int32_t)k] = v; }
+    uint32_t ns = 0; if (!u32r(ns) || ns > 200000) return false;
+    std::unordered_map<int, std::string> sv;
+    for (uint32_t i = 0; i < ns; ++i) { uint32_t k; std::string v; if (!u32r(k) || !strr(v)) return false; sv[(int)(int32_t)k] = v; }
+    uint32_t nf = 0; if (!u32r(nf) || nf > 10000) return false;
+    std::vector<ForFrame> fs(nf);
+    for (uint32_t i = 0; i < nf; ++i) { uint32_t v; int64_t e; uint64_t b; if (!u32r(v) || !i64r(e) || !u64r(b)) return false; fs[i].var = (int)(int32_t)v; fs[i].end = e; fs[i].body_pc = (size_t)b; }
+    // commit
+    pc_ = pc < lines_.size() ? (size_t)pc : pc_;
+    wait_ = (w <= (uint32_t)Wait::Video) ? (Wait)w : Wait::Click;
+    page_text_ = pt;
+    clear_on_next_text_ = clr != 0;
+    wait_var_ = wv;
+    auto_click_ = ac != 0;
+    call_stack_ = std::move(cs);
+    vars_ = std::move(vars);
+    str_vars_ = std::move(sv);
+    for_stack_ = std::move(fs);
+    param_stack_.clear();
+    select_active_ = false;
+    choices_.clear();
+    click_left_ = click_right_ = false;
+    auto_click_timer_ = 0;
+    // 恢复背景
+    std::string ln = lower(bn);
+    if (bn.empty() || ln == "black") {
+        bg_ = Image{}; bg_valid_ = false; bg_name_ = bn;
+    } else if (ln == "white" || ln == "red" || ln == "blue" || ln == "green") {
+        bg_ = Image{}; bg_.width = width_; bg_.height = height_; bg_.has_alpha = false;
+        bg_.bgra.assign((size_t)width_ * (size_t)height_ * 4, 0);
+        uint8_t r = 0, g = 0, b = 0;
+        if (ln == "white") r = g = b = 255; else if (ln == "red") r = 255; else if (ln == "blue") b = 255; else if (ln == "green") g = 255;
+        for (size_t i = 0; i + 3 < bg_.bgra.size(); i += 4) { bg_.bgra[i] = b; bg_.bgra[i + 1] = g; bg_.bgra[i + 2] = r; bg_.bgra[i + 3] = 255; }
+        bg_valid_ = true; bg_name_ = bn;
+    } else if (bn.size() >= 7 && bn[0] == '#') {
+        unsigned int r = 0, g = 0, b = 0;
+        if (std::sscanf(bn.c_str() + 1, "%2x%2x%2x", &r, &g, &b) == 3) {
+            bg_ = Image{}; bg_.width = width_; bg_.height = height_; bg_.has_alpha = false;
+            bg_.bgra.assign((size_t)width_ * (size_t)height_ * 4, 0);
+            for (size_t i = 0; i + 3 < bg_.bgra.size(); i += 4) { bg_.bgra[i] = (uint8_t)b; bg_.bgra[i + 1] = (uint8_t)g; bg_.bgra[i + 2] = (uint8_t)r; bg_.bgra[i + 3] = 255; }
+            bg_valid_ = true; bg_name_ = bn;
+        }
+    } else {
+        Image img;
+        if (load_image(bn, img, true)) { bg_ = std::move(img); bg_valid_ = true; bg_name_ = bn; }
+    }
+    return true;
+}
+
+bool OnsEngine::save_slot(int slot) {
+    if (slot < 0 || slot >= 3) return false;
+    std::string meta = "pc=" + std::to_string(pc_) + " ";
+    std::string first;
+    for (char ch : page_text_) {
+        if (ch == '\n' || ch == '\r') { if (!first.empty()) break; continue; }
+        first.push_back(ch);
+        if (first.size() >= 36) break;
+    }
+    meta += first;
+    std::string err;
+    bool ok = store_.save_slot("ons", slot, meta, serialize_state(), &err);
+    ui_msg_ = ok ? ("已保存到存档 " + std::to_string(slot + 1)) : ("保存失败: " + err);
+    ui_msg_until_ms_ = clock_ms_ + 2500;
+    log_ += "[save] slot " + std::to_string(slot) + (ok ? " ok" : " FAIL: " + err) + "\n";
+    return ok;
+}
+
+bool OnsEngine::load_slot(int slot) {
+    if (slot < 0 || slot >= 3) return false;
+    std::string meta, blob, err;
+    if (!store_.load_slot("ons", slot, meta, blob, &err)) {
+        ui_msg_ = "读取存档 " + std::to_string(slot + 1) + " 失败: " + err;
+        ui_msg_until_ms_ = clock_ms_ + 2500;
+        log_ += "[load] slot " + std::to_string(slot) + " FAIL: " + err + "\n";
+        return false;
+    }
+    if (!restore_state(blob, &err)) {
+        ui_msg_ = "读档数据损坏: " + err;
+        log_ += "[load] slot " + std::to_string(slot) + " FAIL: " + err + "\n";
+        return false;
+    }
+    ui_mode_ = 0;
+    log_ += "[load] slot " + std::to_string(slot) + " ok pc=" + std::to_string(pc_) + " text=" + page_text_ + "\n";
+    return true;
+}
+
+void OnsEngine::ui_click(int x, int y) {
+    const int px = width_ / 8, py = height_ / 10, pw = width_ * 3 / 4;
+    const int bx = px + 60, bw = pw - 120, bh = std::clamp(height_ / 16, 34, 56), gap = bh / 4;
+    int y0 = py + std::clamp(height_ / 14, 44, 84);
+    auto hit = [&](int idx) { int ry = y0 + idx * (bh + gap); return x >= bx && x < bx + bw && y >= ry && y < ry + bh; };
+    if (ui_mode_ == 1) {
+        if (hit(0)) ui_open(2);
+        else if (hit(1)) ui_open(3);
+        else if (hit(2)) ui_open(4);
+        else if (hit(3)) ui_close();
+    } else if (ui_mode_ == 2 || ui_mode_ == 3) {
+        for (int sl = 0; sl < 3; ++sl) {
+            if (hit(sl)) {
+                if (ui_mode_ == 2) save_slot(sl);
+                else load_slot(sl);
+                return;
+            }
+        }
+        if (hit(3)) ui_open(1);
+    } else if (ui_mode_ == 4) {
+        if (hit(0)) ui_cycle("auto_delay");
+        else if (hit(1)) ui_cycle("bgm_volume");
+        else if (hit(2)) ui_open(1);
+    }
+}
+
+void OnsEngine::render_ui() {
+    const int px = width_ / 8, py = height_ / 10, pw = width_ * 3 / 4, ph = height_ * 4 / 5;
+    surface_.fill_rect(px - 3, py - 3, pw + 6, ph + 6, 255, 200, 140, 220);
+    surface_.fill_rect(px, py, pw, ph, 26, 24, 30, 242);
+    const int bx = px + 60, bw = pw - 120, bh = std::clamp(height_ / 16, 34, 56), gap = bh / 4;
+    int y0 = py + std::clamp(height_ / 14, 44, 84);
+    const int fsz = std::clamp(height_ / 26, 16, 30);
+    SoftTextStyle st;
+    st.size = fsz;
+    st.r = 255; st.g = 236; st.b = 210; st.a = 255;
+    st.line_height = fsz + 8;
+    st.shadow = false;
+    // 标题
+    const char* title = ui_mode_ == 1 ? "系统菜单" : (ui_mode_ == 2 ? "保存进度" : (ui_mode_ == 3 ? "读取进度" : "设置"));
+    if (glyph_) soft_draw_text(surface_, glyph_, title, px + 60, py + 22, bw, st, 1);
+    // 行
+    std::vector<std::string> rows;
+    if (ui_mode_ == 1) rows = {"保存进度", "读取进度", "设置", "返回游戏"};
+    else if (ui_mode_ == 2 || ui_mode_ == 3) {
+        for (int sl = 0; sl < 3; ++sl) {
+            std::string meta;
+            bool have = store_.slot_meta("ons", sl, meta);
+            rows.push_back("存档 " + std::to_string(sl + 1) + "  " + (have ? meta : std::string("（空）")));
+        }
+        rows.push_back("返回");
+    } else {
+        rows.push_back("文字自动速度: " + std::to_string(auto_delay_frames_) + " 帧");
+        rows.push_back("BGM 音量: " + std::to_string((int)(bgm_gain_ * 100.0f + 0.5f)) + "%");
+        rows.push_back("返回");
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        int ry = y0 + (int)i * (bh + gap);
+        surface_.fill_rect(bx, ry, bw, bh, 58, 46, 44, 235);
+        surface_.fill_rect(bx, ry, 4, bh, 255, 180, 96, 255);
+        if (glyph_) soft_draw_text(surface_, glyph_, rows[i], bx + 24, ry + (bh - fsz) / 2, bw - 40, st, 1);
+    }
+    if (!ui_msg_.empty() && clock_ms_ < ui_msg_until_ms_) {
+        SoftTextStyle ms = st;
+        ms.r = 255; ms.g = 196; ms.b = 120;
+        if (glyph_) soft_draw_text(surface_, glyph_, ui_msg_, px + 60, py + ph - fsz - 24, bw, ms, 1);
+    }
 }
 
 void OnsEngine::pump_audio(AudioChunk& audio) {
@@ -2787,6 +3069,10 @@ void OnsEngine::pump_audio(AudioChunk& audio) {
         if (bgm_.pos >= total) bgm_.pos = 0;
         int16_t l = src[bgm_.pos * (size_t)ch];
         int16_t r = ch > 1 ? src[bgm_.pos * (size_t)ch + 1] : l;
+        if (bgm_gain_ < 0.999f) {
+            l = (int16_t)((float)l * bgm_gain_);
+            r = (int16_t)((float)r * bgm_gain_);
+        }
         audio.pcm[i * 2] = l;
         audio.pcm[i * 2 + 1] = r;
         ++bgm_.pos;
@@ -2804,7 +3090,7 @@ bool OnsEngine::step(Frame& frame, AudioChunk& audio) {
     advance_clock_ms(16);
     tick_wait();
     yield_frame_ = false;
-    run_frame_until_block(4000);
+    if (ui_mode_ == 0) run_frame_until_block(4000);
     if (!running_) return false;
     render(frame);
     pump_audio(audio);

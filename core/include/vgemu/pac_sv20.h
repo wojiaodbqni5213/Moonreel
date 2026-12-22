@@ -35,6 +35,7 @@ struct Sv20Stats {
     int mem_bytes = 0;
     int graphic_entries = 0;
     int file_entries = 0;
+    int file_plain = 0;          // 1 when File.dat ships unencrypted (e.g. "_FILE_LIST__" builds)
     int point_entries = 0;
     uint64_t steps = 0;
     uint64_t invokes = 0;

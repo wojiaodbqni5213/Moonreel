@@ -131,7 +131,7 @@ vgemu::SoftGlyphRaster make_glyph_raster() {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
+int run_cli(int argc, char** argv) {
     using namespace vgemu;
     std::string root, out_dir, prefix = "shot";
     int frames = 30, click_at = -1;
@@ -212,3 +212,40 @@ int main(int argc, char** argv) {
     std::printf("FRAMES=%d DISTINCT=%d AUDIO_STEPS=%d AUDIO_PEAK=%d PHASE=%d\n", frames, distinct, audio_steps, peak, eng.phase());
     return 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** wargv) {
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; ++i) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string s((size_t)n, ' ');
+        WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
+        s.resize((size_t)n - 1);
+        args.push_back(std::move(s));
+    }
+    std::vector<char*> av;
+    for (auto& s : args) av.push_back(s.data());
+    return run_cli((int)av.size(), av.data());
+}
+#endif
+#ifndef _WIN32
+int main(int argc, char** argv) { return run_cli(argc, argv); }
+#else
+// ANSI fallback entry (used when linked without -municode; wmain is used otherwise).
+int main(int argc, char** argv) {
+    // ANSI fallback entry (linked without -municode): convert ACP args to UTF-8.
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; ++i) {
+        int wn = MultiByteToWideChar(CP_ACP, 0, argv[i], -1, nullptr, 0);
+        std::wstring w((size_t)(wn > 0 ? wn : 1), wchar_t(0));
+        if (wn > 0) MultiByteToWideChar(CP_ACP, 0, argv[i], -1, &w[0], wn);
+        int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), -1, nullptr, 0, nullptr, nullptr);
+        std::string u((size_t)(un > 0 ? un : 1), char(0));
+        if (un > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), -1, &u[0], un, nullptr, nullptr);
+        args.push_back(std::string(u.c_str()));
+    }
+    std::vector<char*> av;
+    for (auto& a : args) av.push_back(a.data());
+    return run_cli((int)av.size(), av.data());
+}
+#endif

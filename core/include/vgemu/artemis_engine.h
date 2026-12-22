@@ -18,6 +18,7 @@
 #include "vgemu/engine.h"
 #include "vgemu/pb3.h"
 #include "vgemu/mp4_video.h"
+#include "vgemu/wmv_mf.h"
 #include "vgemu/ogv_video.h"
 #include "vgemu/pfs.h"
 #include "vgemu/soft_surface.h"
@@ -367,6 +368,7 @@ private:
     int movie_ms_ = 0;
     bool movie_decoded_ = false;
     std::unique_ptr<Mp4VideoFile> movie_dec_;  // 真实解码器（movie/*.dat = MP4/H.264）
+    std::unique_ptr<WmvMfVideoFile> movie_wmv_;  // R9: ASF/WMV（PC movie/*.dat，Windows Media Foundation；非 Windows 不可用）
     Image movie_img_;                          // 当前解码帧（BGRA）
     int movie_frame_ms_ = 33;                  // 帧间隔（按视频 fps）
     // 动画过场（image/anime/*.ogv，bg 命令 movie=1, path=":ani/"，Ogg Theora）

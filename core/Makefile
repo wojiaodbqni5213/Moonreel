@@ -10,7 +10,7 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Ithird_party/libwebp/src -It
 LDFLAGS  ?= -lgdi32 -lpowrprof -municode
 
 BUILD    := build
-SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/hxv4.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp src/image_io.cpp src/soft_surface.cpp src/nsa.cpp src/ons_engine.cpp src/tyrano_engine.cpp src/pfs.cpp src/artemis_engine.cpp src/mp4_video.cpp src/ogv_video.cpp src/generic_engine.cpp src/cs2_format.cpp src/cs2_engine.cpp src/siglus_format.cpp src/siglus_engine.cpp src/sys35_ain.cpp src/sys35_ald.cpp src/sys35_cg.cpp src/sys35_engine.cpp src/sys35_vm.cpp src/sys35_vm2.cpp src/sys35_vm3.cpp src/sys4_ain.cpp src/sys4_archive.cpp src/sys4_vm.cpp src/sys4_hll.cpp src/sys4_engine.cpp src/krkrz_names.cpp src/krkrz_psb.cpp src/krkrz_engine.cpp src/overlay.cpp src/bgi_engine.cpp src/pac_engine.cpp src/evb.cpp src/game_config.cpp src/chihanapack.cpp src/advhd_engine.cpp src/sys35_fm.cpp src/yuris_engine.cpp src/renpy_engine.cpp src/haison_engine.cpp src/qlie_engine.cpp src/blackcyc_engine.cpp src/wmv_mf.cpp
+SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/hxv4.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp src/image_io.cpp src/soft_surface.cpp src/nsa.cpp src/ons_engine.cpp src/tyrano_engine.cpp src/pfs.cpp src/artemis_engine.cpp src/mp4_video.cpp src/ogv_video.cpp src/generic_engine.cpp src/cs2_format.cpp src/cs2_engine.cpp src/siglus_format.cpp src/siglus_engine.cpp src/sys35_ain.cpp src/sys35_ald.cpp src/sys35_cg.cpp src/sys35_engine.cpp src/sys35_vm.cpp src/sys35_vm2.cpp src/sys35_vm3.cpp src/sys4_ain.cpp src/sys4_archive.cpp src/sys4_vm.cpp src/sys4_hll.cpp src/sys4_engine.cpp src/krkrz_names.cpp src/krkrz_psb.cpp src/krkrz_engine.cpp src/overlay.cpp src/bgi_engine.cpp src/pac_engine.cpp src/evb.cpp src/game_config.cpp src/chihanapack.cpp src/advhd_engine.cpp src/sys35_fm.cpp src/yuris_engine.cpp src/renpy_engine.cpp src/haison_engine.cpp src/qlie_engine.cpp src/blackcyc_engine.cpp src/wmv_mf.cpp src/mpeg_video.cpp src/bmv_video.cpp src/audio_codecs.cpp src/tanuki_engine.cpp src/leaf_engine.cpp src/silkyplus_engine.cpp src/game_store.cpp
 CSRC     := third_party/stb_vorbis.c third_party/miniz.c
 HDR      := $(wildcard include/vgemu/*.h) $(wildcard third_party/ymfm/*.h)
 # 第三方解压库：7-Zip LZMA SDK（7z/xz）与 unrar 7.0.9（rar，RARDLL 接口）
@@ -34,7 +34,10 @@ YMFM_OBJ := $(addprefix $(BUILD)/ymfm/,$(YMFM_CPP:.cpp=.o))
 # libopus 1.3.1 解码子集（BSD-3-Clause，third_party/opus，定点构建；krkr Ogg Opus 语音/BGM）
 OPUS_C   := $(wildcard third_party/opus/src/*.c third_party/opus/silk/*.c third_party/opus/silk/fixed/*.c third_party/opus/celt/*.c)
 OPUS_OBJ := $(patsubst third_party/opus/%.c,$(BUILD)/opus/%.o,$(OPUS_C))
-OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRC)) $(patsubst third_party/%.c,$(BUILD)/%.o,$(CSRC)) $(LZMA_OBJ) $(UNRAR_OBJ) $(LIBWEBP_OBJ) $(H264_OBJ) $(OGG_OBJ) $(THEORA_OBJ) $(YMFM_OBJ) $(OPUS_OBJ)
+PLMPEG_OBJ := $(BUILD)/pl_mpeg/pl_mpeg.o
+LUA53_C  := $(notdir $(wildcard third_party/lua53/*.c))
+LUA53_OBJ := $(patsubst %.c,$(BUILD)/lua53/%.o,$(LUA53_C))
+OBJ      := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRC)) $(patsubst third_party/%.c,$(BUILD)/%.o,$(CSRC)) $(LZMA_OBJ) $(UNRAR_OBJ) $(LIBWEBP_OBJ) $(H264_OBJ) $(OGG_OBJ) $(THEORA_OBJ) $(YMFM_OBJ) $(OPUS_OBJ) $(PLMPEG_OBJ)
 TEST_SRC := tests/test_core.cpp
 TEST_OBJ := $(BUILD)/test_core.o
 SYNTH_TEST_SRC := tests/harness_tjs2_synth.cpp
@@ -51,11 +54,21 @@ QLIE_TEST_SRC := tests/harness_qlie.cpp
 QLIE_TEST_OBJ := $(BUILD)/harness_qlie.o
 BLACKCYC_TEST_SRC := tests/harness_blackcyc.cpp
 BLACKCYC_TEST_OBJ := $(BUILD)/harness_blackcyc.o
+MEDIA_TEST_SRC := tests/harness_media.cpp
+MEDIA_TEST_OBJ := $(BUILD)/harness_media.o
+TANUKI_TEST_SRC := tests/harness_tanuki.cpp
+TANUKI_TEST_OBJ := $(BUILD)/harness_tanuki.o
+LEAF_TEST_SRC := tests/harness_leaf.cpp
+LEAF_TEST_OBJ := $(BUILD)/harness_leaf.o
+SILKYPLUS_TEST_SRC := tests/harness_silkyplus.cpp
+SILKYPLUS_TEST_OBJ := $(BUILD)/harness_silkyplus.o
+ADVHD_LUA_TEST_SRC := tests/harness_advhd_lua.cpp
+ADVHD_LUA_TEST_OBJ := $(BUILD)/harness_advhd_lua.o
 PLAYER_SRC := tools/player_win32.cpp
 PLAYER_OBJ := $(BUILD)/player_win32.o
 PLAYER_LDFLAGS ?= -lgdi32 -lwinmm -lshell32 -lcomdlg32 -lpowrprof -municode -mwindows
 
-all: $(BUILD)/vgtest.exe $(BUILD)/vgplayer.exe $(BUILD)/harness_tjs2_synth.exe $(BUILD)/harness_yuris.exe $(BUILD)/harness_renpy.exe $(BUILD)/harness_haison.exe $(BUILD)/harness_offs64.exe $(BUILD)/harness_qlie.exe $(BUILD)/harness_blackcyc.exe
+all: $(BUILD)/vgtest.exe $(BUILD)/vgplayer.exe $(BUILD)/harness_tjs2_synth.exe $(BUILD)/harness_yuris.exe $(BUILD)/harness_renpy.exe $(BUILD)/harness_haison.exe $(BUILD)/harness_offs64.exe $(BUILD)/harness_qlie.exe $(BUILD)/harness_blackcyc.exe $(BUILD)/harness_media.exe $(BUILD)/harness_tanuki.exe $(BUILD)/harness_leaf.exe $(BUILD)/harness_silkyplus.exe $(BUILD)/harness_advhd_lua.exe
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -93,6 +106,17 @@ $(BUILD)/opus/%.o: third_party/opus/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -w -std=c99 -DHAVE_CONFIG_H -Ithird_party/opus -Ithird_party/opus/include -Ithird_party/opus/celt -Ithird_party/opus/silk -Ithird_party/opus/silk/fixed -Ithird_party/opus/src -c $< -o $@
 
+$(BUILD)/pl_mpeg/pl_mpeg.o: third_party/pl_mpeg/pl_mpeg.c third_party/pl_mpeg/pl_mpeg.h | $(BUILD)
+	@mkdir -p $(BUILD)/pl_mpeg
+	$(CC) -O2 -w -c $< -o $@
+
+$(BUILD)/lua53/%.o: third_party/lua53/%.c | $(BUILD)
+	@mkdir -p $(BUILD)/lua53
+	$(CC) -O2 -w -Ithird_party/lua53 -c $< -o $@
+
+$(BUILD)/advhd_lua.o: src/advhd_lua.cpp include/vgemu/advhd_lua.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -Ithird_party/lua53 -c $< -o $@
+
 $(BUILD)/lzma/%.o: third_party/lzma/%.c | $(BUILD)
 	@mkdir -p $(BUILD)/lzma
 	$(CC) -O2 -w -DZ7_ST -c $< -o $@
@@ -125,6 +149,21 @@ $(QLIE_TEST_OBJ): $(QLIE_TEST_SRC) $(HDR) | $(BUILD)
 $(BLACKCYC_TEST_OBJ): $(BLACKCYC_TEST_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(MEDIA_TEST_OBJ): $(MEDIA_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(TANUKI_TEST_OBJ): $(TANUKI_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(LEAF_TEST_OBJ): $(LEAF_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(SILKYPLUS_TEST_OBJ): $(SILKYPLUS_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(ADVHD_LUA_TEST_OBJ): $(ADVHD_LUA_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD)/player_win32.o: $(PLAYER_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -154,6 +193,23 @@ $(BUILD)/harness_qlie.exe: $(OBJ) $(QLIE_TEST_OBJ)
 
 $(BUILD)/harness_blackcyc.exe: $(OBJ) $(BLACKCYC_TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+$(BUILD)/harness_media.exe: $(OBJ) $(MEDIA_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD)/harness_tanuki.exe: $(OBJ) $(TANUKI_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+$(BUILD)/harness_leaf.exe: $(OBJ) $(LEAF_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+$(BUILD)/harness_silkyplus.exe: $(OBJ) $(SILKYPLUS_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+# ADVHD Lua 宿主探测：只需 advhd 相关子集 + Lua 5.3（不把 Lua 链进公共目标）
+ADVHD_LUA_DEPS := $(BUILD)/advhd_lua.o $(ADVHD_LUA_TEST_OBJ) $(BUILD)/advhd_engine.o $(BUILD)/engine.o $(BUILD)/overlay.o $(BUILD)/fsutil.o $(BUILD)/soft_surface.o $(BUILD)/png.o $(BUILD)/miniz.o $(BUILD)/audio.o $(BUILD)/stb_vorbis.o $(BUILD)/pb3.o $(BUILD)/game_config.o $(LUA53_OBJ)
+$(BUILD)/harness_advhd_lua.exe: $(ADVHD_LUA_DEPS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
 clean:
 	rm -rf $(BUILD)

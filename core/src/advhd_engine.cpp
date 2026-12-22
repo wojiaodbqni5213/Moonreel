@@ -939,32 +939,207 @@ void AdvhdEngine::debug_dump_overlay_audit(const std::string& dir) const {
     write_file_utf8(dir + "/overlay_audit.json", json.data(), json.size());
 }
 
+// ---------------------------------------------------------------------------
 // Legacy txt/ + idx/ external text patch (hook.dll era; e.g. ARIA changxiang).
-// Read-only scan; full hook-compatible overlay application is NOT wired yet.
+//   idx/<name>.idx : u32 header + u32 offset[] into the ROR2-decoded ws2
+//                    stream: start offset of every non-empty text operand, in
+//                    script order (0x14 message, 0x15 speaker name, 0x0F choice).
+//   txt/<name>.txt : one UTF-8 line per offset (UTF-8 BOM or UTF-16LE);
+//                    choice lines carry a "Sel:" marker.
+// The patch names are the original logical script names, which sit one
+// position ahead of the packed ws2 member names; the mapping is recovered by
+// exact offset-list matching at start, never hardcoded. Read-only overlay.
+// ---------------------------------------------------------------------------
+namespace {
+uint64_t legacy_offsets_hash(const std::vector<uint32_t>& v) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t x : v) { h ^= x; h *= 1099511628211ull; }
+    h ^= (uint64_t)v.size(); h *= 1099511628211ull;
+    return h;
+}
+
+void legacy_collect_texts(const AdvhdProgram& prog, std::vector<uint32_t>& offs, std::vector<char>& kinds) {
+    offs.clear();
+    kinds.clear();
+    for (const auto& ins : prog.ins) {
+        if (ins.opcode == 0x14) {
+            if (ins.ops.size() > 2 && ins.ops[2].kind == AdvhdOperand::Str && !ins.ops[2].s.empty()) {
+                offs.push_back(ins.ops[2].off);
+                kinds.push_back('m');
+            }
+        } else if (ins.opcode == 0x15) {
+            if (!ins.ops.empty() && ins.ops[0].kind == AdvhdOperand::Str && !ins.ops[0].s.empty()) {
+                offs.push_back(ins.ops[0].off);
+                kinds.push_back('n');
+            }
+        } else if (ins.opcode == 0x0F) {
+            for (const auto& c : ins.choices) {
+                if (c.ops.size() > 1 && c.ops[1].kind == AdvhdOperand::Str && !c.ops[1].s.empty()) {
+                    offs.push_back(c.ops[1].off);
+                    kinds.push_back('c');
+                }
+            }
+        }
+    }
+}
+
+bool legacy_read_lines(const std::vector<uint8_t>& bytes, std::vector<std::string>& lines, std::string& how) {
+    std::string text;
+    if (bytes.size() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
+        text.assign((const char*)bytes.data() + 3, bytes.size() - 3);
+        how = "utf8-bom";
+    } else if (bytes.size() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        text = advhd_utf16le_to_utf8(bytes.data() + 2, bytes.size() - 2);
+        how = "utf16le";
+    } else if (bytes.size() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+        std::vector<uint8_t> sw(bytes.begin() + 2, bytes.end());
+        for (size_t i = 0; i + 1 < sw.size(); i += 2) std::swap(sw[i], sw[i + 1]);
+        text = advhd_utf16le_to_utf8(sw.data(), sw.size());
+        how = "utf16be";
+    } else {
+        text.assign((const char*)bytes.data(), bytes.size());
+        how = "utf8";
+    }
+    lines.clear();
+    std::string cur;
+    for (size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (c == '\r') continue;  // CRLF / CR line endings
+        if (c == '\n') { lines.push_back(cur); cur.clear(); continue; }
+        cur.push_back(c);
+    }
+    if (!cur.empty()) lines.push_back(cur);
+    return !lines.empty();
+}
+}  // namespace
+
 void AdvhdEngine::scan_legacy_patch() {
     legacy_ = LegacyPatch{};
-    legacy_report_.clear();
+    legacy_report_ = "absent";
     if (src_.root.empty()) return;
-    int txt = 0, idx = 0;
-    auto count_ext = [](const std::string& dir, const char* ext) {
+    std::map<std::string, std::string> txt_files, idx_files;  // stem (upper) -> file name
+    auto scan = [](const std::string& dir, const char* ext, std::map<std::string, std::string>& out) {
         std::vector<DirEntry> ents;
-        if (!list_dir_utf8(dir, ents)) return 0;
-        int n = 0;
+        if (!list_dir_utf8(dir, ents)) return;
         for (const auto& e : ents) {
-            if (e.is_dir || e.name.size() <= 4) continue;
-            std::string tail = e.name.substr(e.name.size() - 4);
-            for (char& c : tail) c = (char)std::tolower((unsigned char)c);
-            if (tail == ext) ++n;
+            if (e.is_dir || !ends_with_ci(e.name, ext)) continue;
+            std::string stem = upper_ascii(e.name.substr(0, e.name.size() - std::strlen(ext)));
+            out[stem] = e.name;
         }
-        return n;
     };
-    txt = count_ext(src_.root + "/txt", ".txt");
-    idx = count_ext(src_.root + "/idx", ".idx");
-    stats_.legacy_txt_files = txt;
-    stats_.legacy_idx_files = idx;
-    if (txt > 0 || idx > 0)
-        log_line("[advhd] legacy txt/idx files found: txt=" + std::to_string(txt) + " idx=" + std::to_string(idx) +
-                 " (external text overlay not applied in this build)");
+    scan(src_.root + "/txt", ".txt", txt_files);
+    scan(src_.root + "/idx", ".idx", idx_files);
+    stats_.legacy_txt_files = (int)txt_files.size();
+    stats_.legacy_idx_files = (int)idx_files.size();
+    if (txt_files.empty() || idx_files.empty()) {
+        legacy_report_ = "txt=" + std::to_string(txt_files.size()) + " idx=" + std::to_string(idx_files.size()) + " pairs=0";
+        return;
+    }
+    int pairs = 0, lines_total = 0, bad = 0;
+    for (const auto& kv : txt_files) {
+        auto it = idx_files.find(kv.first);
+        if (it == idx_files.end()) { ++bad; continue; }
+        std::vector<uint8_t> tb, ib;
+        if (!read_file_utf8(src_.root + "/txt/" + kv.second, tb) ||
+            !read_file_utf8(src_.root + "/idx/" + it->second, ib)) {
+            ++bad;
+            continue;
+        }
+        LegacyEntry en;
+        en.logical = kv.first;
+        std::string how;
+        if (!legacy_read_lines(tb, en.lines, how)) { ++bad; continue; }
+        if (ib.size() < 8 || ((ib.size() - 4) % 4) != 0) { ++bad; continue; }
+        size_t n = (ib.size() - 4) / 4;
+        en.offsets.resize(n);
+        for (size_t i = 0; i < n; ++i) en.offsets[i] = rd32(ib.data() + 4 + i * 4);
+        if (en.offsets.size() != en.lines.size()) {
+            ++bad;
+            log_line("[legacy] " + kv.first + " line/offset count mismatch lines=" + std::to_string(en.lines.size()) +
+                     " offsets=" + std::to_string(en.offsets.size()) + " -> skipped");
+            continue;
+        }
+        ++pairs;
+        lines_total += (int)en.lines.size();
+        legacy_.entries.push_back(std::move(en));
+    }
+    stats_.legacy_pairs = pairs;
+    stats_.legacy_lines = lines_total;
+    if (legacy_.entries.empty()) {
+        legacy_report_ = "txt=" + std::to_string(txt_files.size()) + " idx=" + std::to_string(idx_files.size()) +
+                         " pairs=0 bad=" + std::to_string(bad);
+        return;
+    }
+    std::unordered_map<uint64_t, std::vector<size_t>> by_hash;
+    for (size_t i = 0; i < legacy_.entries.size(); ++i)
+        by_hash[legacy_offsets_hash(legacy_.entries[i].offsets)].push_back(i);
+    // Recover logical name -> packed ws2 member by exact text-operand offset list.
+    int matched = 0;
+    std::set<std::string> seen_files;
+    for (const auto& layer : arc_layers_) {
+        for (const auto& ae : layer->info.entries) {
+            if (!ends_with_ci(ae.name, ".ws2")) continue;
+            std::string upper = upper_ascii(ae.name.substr(0, ae.name.size() - 4));
+            if (!seen_files.insert(upper).second) continue;
+            std::vector<uint8_t> raw;
+            if (!read_resource(ae.name, raw)) continue;
+            AdvhdProgram prog;
+            std::string perr;
+            bool ok = false;
+            for (int v : {2, 1, 3}) {
+                if (advhd_ws2_decode_versioned(raw.data(), raw.size(), prog, v, &perr)) { ok = true; break; }
+            }
+            if (!ok) continue;
+            std::vector<uint32_t> offs;
+            std::vector<char> kinds;
+            legacy_collect_texts(prog, offs, kinds);
+            if (offs.empty()) continue;
+            auto hit = by_hash.find(legacy_offsets_hash(offs));
+            if (hit == by_hash.end()) continue;
+            for (size_t ei : hit->second) {
+                const LegacyEntry& en = legacy_.entries[ei];
+                if (en.offsets != offs) continue;
+                std::string logical = upper_ascii(en.logical);
+                if (legacy_.logical_to_file.count(logical)) continue;
+                legacy_.logical_to_file[logical] = upper;
+                legacy_.file_to_entry[upper] = ei;
+                ++matched;
+                log_line("[legacy] logical " + logical + " -> ws2 " + ae.name + " v" + std::to_string(prog.ws2_version) +
+                         " lines=" + std::to_string(en.lines.size()) + " layer=" + layer->rel);
+                break;
+            }
+        }
+    }
+    stats_.legacy_matched = matched;
+    legacy_.active = matched > 0;
+    legacy_report_ = "txt=" + std::to_string(txt_files.size()) + " idx=" + std::to_string(idx_files.size()) +
+                     " pairs=" + std::to_string(pairs) + " lines=" + std::to_string(lines_total) +
+                     " matched=" + std::to_string(matched) + (bad ? " skipped=" + std::to_string(bad) : "");
+    log_line("[legacy] patch " + legacy_report_ + (legacy_.active ? " -> OVERLAY ACTIVE" : " -> not matched"));
+    if (legacy_.active) patch_manifest_.push_back("legacy-text-txt-idx " + legacy_report_);
+}
+
+bool AdvhdEngine::attach_legacy_texts(const std::string& file_key, AdvhdProgram& prog) {
+    auto it = legacy_.file_to_entry.find(upper_ascii(file_key));
+    if (it == legacy_.file_to_entry.end()) return false;
+    const LegacyEntry& en = legacy_.entries[it->second];
+    std::vector<uint32_t> offs;
+    std::vector<char> kinds;
+    legacy_collect_texts(prog, offs, kinds);
+    if (offs != en.offsets) {
+        log_line("[legacy] " + en.logical + " offset list mismatch for " + file_key + " -> not applied");
+        return false;
+    }
+    prog.text_override.clear();
+    prog.text_override.reserve(offs.size());
+    for (size_t i = 0; i < offs.size(); ++i) {
+        std::string line = en.lines[i];
+        if (kinds[i] == 'c' && line.compare(0, 4, "Sel:") == 0) line = line.substr(4);
+        prog.text_override[offs[i]] = std::move(line);
+    }
+    prog.legacy_logical = en.logical;
+    log_line("[legacy] attached " + en.logical + " -> " + file_key + " lines=" + std::to_string(offs.size()));
+    return true;
 }
 
 bool AdvhdEngine::start(const GameSource& src, std::string* err) {
@@ -1326,15 +1501,33 @@ std::shared_ptr<AdvhdProgram> AdvhdEngine::program_for(const std::string& scene)
     auto it = programs_.find(key);
     if (it != programs_.end()) return it->second.program;
     auto prog = std::make_shared<AdvhdProgram>();
-    std::string path = key + ".ws2";
+    // Legacy txt/idx patch: script names in 0x04/0x07 are logical names that
+    // sit one position ahead of the packed ws2 member (resolved at start).
+    std::string file_key = key;
+    if (legacy_.active) {
+        auto lm = legacy_.logical_to_file.find(key);
+        if (lm != legacy_.logical_to_file.end()) file_key = lm->second;
+    }
+    std::string path = file_key + ".ws2";
     std::vector<uint8_t> raw;
     OverlayReadProvenance prov;
     std::string perr;
-    if (!read_resource(path, raw, &prov)) {
+    bool have = read_resource(path, raw, &prov);
+    bool decoded = false;
+    if (have) {
+        if (legacy_.active) {
+            for (int v : {2, 1, 3}) {
+                if (advhd_ws2_decode_versioned(raw.data(), raw.size(), *prog, v, &perr)) { decoded = true; break; }
+            }
+        } else {
+            decoded = advhd_ws2_decode(raw.data(), raw.size(), *prog, &perr);
+        }
+    }
+    if (!have) {
         prog->error = "resource not found: " + path;
         stats_.ws2_failed++;
         log_line("[ws2] missing " + path);
-    } else if (!advhd_ws2_decode(raw.data(), raw.size(), *prog, &perr)) {
+    } else if (!decoded) {
         stats_.ws2_failed++;
         log_line("[ws2] FAIL " + path + ": " + prog->error);
     } else {
@@ -1345,11 +1538,15 @@ std::shared_ptr<AdvhdProgram> AdvhdEngine::program_for(const std::string& scene)
                       prog->ins.size(), (unsigned)prog->trailer, prog->raw_tail_messages, prog->raw_tail_choices,
                       prog->slot_count, prov.layer.c_str());
         log_line(buf);
+        if (legacy_.active && attach_legacy_texts(file_key, *prog)) {
+            log_line("[legacy] applied to " + path + " overrides=" + std::to_string(prog->text_override.size()) +
+                     " logical=" + prog->legacy_logical);
+        }
         // zh-CN companion .lng: same member base name, replaces displayed text
         // by playback slot (0x14 lines + each 0x0F choice entry).
         std::vector<uint8_t> lraw;
         OverlayReadProvenance lprov;
-        if (read_resource(key + ".lng", lraw, &lprov)) {
+        if (!legacy_.active && read_resource(key + ".lng", lraw, &lprov)) {
             AdvhdLng lng;
             std::string lerr;
             if (!advhd_lng_parse(lraw.data(), lraw.size(), lng, &lerr)) {
@@ -1628,6 +1825,14 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
             break;
         case 0x04: {
             std::string target = upper_ascii(S(0));
+            if (legacy_.active && target == "LAYER_ORDER") {
+                // Legacy builds invoke RunFile "LAYER_ORDER" after every 0x33/0x34
+                // layer change as an engine-side layer-order refresh. The packed
+                // layer_order.ws2 in this release is the Lua-driven menu dispatcher
+                // (0x1a openTitle / var[99] switch); calling it as a subroutine
+                // would loop forever, so keep it an intrinsic no-op here.
+                break;
+            }
             if (target == "CASTOFF") {
                 // Engine-side character/costume routine. Scripts set var[140]=N
                 // right before RunFile "CASTOFF" (CastOff.ws2 enumerates 1..30).
@@ -1676,6 +1881,18 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
             break;
         case 0x07: {
             std::string target = upper_ascii(S(0));
+            if (legacy_.active && (target == "TITLE" || target == "MAINMENU")) {
+                // Legacy (hook.dll-era) builds implement the title/menu screens in
+                // Lua; jump there with our native title state machine instead.
+                phase_ = Phase::Title;
+                title_sel_ = 0;
+                wait_ = WaitState{};
+                pending_exec_.reset();
+                transition_active_ = false;
+                has_prev_ = false;
+                log_line("[flow] legacy jump " + target + " -> TITLE screen");
+                return;
+            }
             if (phase_ == Phase::MainMenu && target == "MAINMENU") {
                 if (mainmenu_runs_ >= 1) {
                     // mainmenu.ws2 played through: brand logo, warning screen, black fade.
@@ -1709,6 +1926,14 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
                     phase_ = Phase::Title;
                     title_sel_ = 0;
                     wait_ = WaitState{};
+                } else if (phase_ == Phase::MainMenu && legacy_.active) {
+                    // START.ws2 is only a boot/effect routine in legacy builds;
+                    // once it returns the native title menu takes over.
+                    phase_ = Phase::Title;
+                    title_sel_ = 0;
+                    wait_ = WaitState{};
+                    halted_ = false;
+                    log_line("[flow] legacy START complete -> TITLE");
                 }
             }
             break;
@@ -1751,18 +1976,31 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
                 ChoiceItem item;
                 item.id = c.ops.size() > 0 ? (int16_t)c.ops[0].num() : 0;
                 std::string raw_text;
-                if (program.has_lng && lng_base >= 0 &&
-                    lng_base + (int)choice_index < (int)program.lng_texts.size()) {
-                    raw_text = program.lng_texts[(size_t)(lng_base + (int)choice_index)];
-                    stats_.lng_applied_choices++;
-                } else if (c.ops.size() > 1) {
-                    raw_text = advhd_cp932_to_utf8(c.ops[1].s);
+                bool overridden = false;
+                if (c.ops.size() > 1) {
+                    auto ov = program.text_override.find(c.ops[1].off);
+                    if (ov != program.text_override.end()) {
+                        raw_text = ov->second;
+                        overridden = true;
+                        stats_.legacy_applied_choices++;
+                    }
+                }
+                if (!overridden) {
+                    if (program.has_lng && lng_base >= 0 &&
+                        lng_base + (int)choice_index < (int)program.lng_texts.size()) {
+                        raw_text = program.lng_texts[(size_t)(lng_base + (int)choice_index)];
+                        stats_.lng_applied_choices++;
+                    } else if (c.ops.size() > 1) {
+                        raw_text = advhd_cp932_to_utf8(c.ops[1].s);
+                    }
                 }
                 ++choice_index;
                 item.text = clean_message_text(raw_text);
                 int kind = c.ops.size() > 2 ? (int)c.ops[2].num() : 0;
                 int16_t fidx = c.ops.size() > 3 ? (int16_t)c.ops[3].num() : -1;
-                item.enabled = kind == 0 && flag(fidx);
+                // Legacy (V1/V2) choices carry plain id/condition pairs; the flag
+                // index is never pre-armed, so kind==0 alone marks an enabled entry.
+                item.enabled = legacy_.active ? (kind == 0) : (kind == 0 && flag(fidx));
                 select_items_.push_back(std::move(item));
             }
             select_sel_ = 0;
@@ -1774,11 +2012,18 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
             wait_.deadline = 0;
             wait_.click_skip = false;
             log_line("[vm] choice screen scene=" + scene_ + " items=" + std::to_string(select_items_.size()));
+            if (legacy_.active) {
+                for (size_t ci = 0; ci < select_items_.size(); ++ci)
+                    log_line("[legacy] choice item " + std::to_string(ci) + " id=" + std::to_string(select_items_[ci].id) +
+                             " enabled=" + (select_items_[ci].enabled ? "1" : "0") + " text=[" + select_items_[ci].text + "]");
+            }
             break;
         }
         case 0x11: {
             std::string name = S(0);
-            timers_[name] = now + std::max(0.0, F(2)) * 1000.0;
+            // V3 layout "sbf" (byte config before the float); V1/V2 "sf" (no config byte).
+            double secs = program.ws2_version <= 2 ? F(1) : F(2);
+            timers_[name] = now + std::max(0.0, secs) * 1000.0;
             break;
         }
         case 0x12: {
@@ -1807,7 +2052,14 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
                 already_utf8 = true;
                 stats_.lng_applied++;
             } else {
-                raw_text = o.size() > 2 ? o[2].s : std::string();
+                auto ov = o.size() > 2 ? program.text_override.find(o[2].off) : program.text_override.end();
+                if (ov != program.text_override.end()) {
+                    raw_text = ov->second;
+                    already_utf8 = true;
+                    stats_.legacy_applied_messages++;
+                } else {
+                    raw_text = o.size() > 2 ? o[2].s : std::string();
+                }
             }
             show_message(id, raw_text, already_utf8);
             wait_.kind = WaitKind::Text;
@@ -1816,7 +2068,16 @@ void AdvhdEngine::exec_instruction(const AdvhdProgram& program, const AdvhdInstr
             break;
         }
         case 0x15:
-            if (!o.empty()) show_speaker(o[0].s);
+            if (!o.empty()) {
+                auto ov = program.text_override.find(o[0].off);
+                if (ov != program.text_override.end()) {
+                    msg_.speaker_raw = ov->second;
+                    msg_.speaker = strip_alignment(ov->second);
+                    stats_.legacy_applied_names++;
+                } else {
+                    show_speaker(o[0].s);
+                }
+            }
             break;
         case 0x16:
             close_message();
@@ -2301,8 +2562,16 @@ void AdvhdEngine::update_title_selection(int delta) {
 void AdvhdEngine::title_confirm() {
     switch (title_sel_) {
         case 0:
-            log_line("[ui] title -> START GAME (S0_01)");
-            start_story("S0_01");
+            if (legacy_.active) {
+                // Legacy story chain: logical AL_01 (the prologue script that the
+                // patch ships as AL_01.txt / packed as title.ws2) continues via
+                // 0x07 AL_02 -> AL_03 -> ... in script.
+                log_line("[ui] title -> START GAME (legacy AL_01)");
+                start_story("AL_01");
+            } else {
+                log_line("[ui] title -> START GAME (S0_01)");
+                start_story("S0_01");
+            }
             break;
         case 1:
             log_line("[ui] title -> CONTINUE (latest VGADV slot)");
@@ -2626,34 +2895,51 @@ void AdvhdEngine::draw_notice(SoftSurface& surface, const std::string& text, int
 
 void AdvhdEngine::draw_message_overlay(SoftSurface& surface) {
     if (!msg_.open && msg_.speaker.empty() && msg_.text.empty()) return;
-    // Real dialog frame from SysGraphic.arc (PNAP canvas 1280x190), bottom-aligned.
+    // Real dialog frame from SysGraphic.arc (PNAP canvas 1280x190 for V3,
+    // 1280x217 for legacy builds), bottom-aligned.
     auto pna = load_pna("Sys_Dialog.pna");
-    const int base_y = stats_.height - 190;
+    const int canvas_h = (pna && pna->ok && pna->canvas_h > 0) ? pna->canvas_h : 190;
+    const int base_y = stats_.height - canvas_h;
     if (pna && pna->ok) {
-        for (int i = (int)pna->parts.size() - 1; i >= 0; --i) {
-            const PnaPartImage& p = pna->parts[(size_t)i];
-            if (!p.ok || p.image.bgra.empty()) continue;
-            uint8_t op = (uint8_t)std::lround(std::max(0.0, std::min(1.0, p.opacity)) * 255.0);
-            surface.blit_bgra(p.image, p.x, base_y + p.y, op);
+        if (legacy_.active) {
+            // Legacy Sys_Dialog.pna packs many UI variants plus a debug
+            // font-test bitmap (id 2: "1234567890 / テストTEST"); only the
+            // full-width frame background (id 1) belongs to the message box.
+            for (int i = (int)pna->parts.size() - 1; i >= 0; --i) {
+                const PnaPartImage& p = pna->parts[(size_t)i];
+                if (p.id != 1 || !p.ok || p.image.bgra.empty()) continue;
+                uint8_t op = (uint8_t)std::lround(std::max(0.0, std::min(1.0, p.opacity)) * 255.0);
+                surface.blit_bgra(p.image, p.x, base_y + p.y, op);
+            }
+        } else {
+            for (int i = (int)pna->parts.size() - 1; i >= 0; --i) {
+                const PnaPartImage& p = pna->parts[(size_t)i];
+                if (!p.ok || p.image.bgra.empty()) continue;
+                uint8_t op = (uint8_t)std::lround(std::max(0.0, std::min(1.0, p.opacity)) * 255.0);
+                surface.blit_bgra(p.image, p.x, base_y + p.y, op);
+            }
         }
     }
     if (!glyph_) return;
+    const int speaker_y = base_y + (legacy_.active ? 26 : 16);
+    const int text_y = base_y + (legacy_.active ? 86 : 62);
     if (!msg_.speaker.empty()) {
         SoftTextStyle ns;
         ns.size = 26;
         ns.r = 255; ns.g = 226; ns.b = 130; ns.a = 255;
         ns.line_height = 32;
         ns.shadow = true;
-        soft_draw_text(surface, glyph_, msg_.speaker, 178, base_y + 16, 420, ns, 1);
+        soft_draw_text(surface, glyph_, msg_.speaker, 178, speaker_y, 420, ns, 1);
     }
     if (!msg_.text.empty()) {
         SoftTextStyle ts;
         int psize = std::max(16, std::min(48, settings_.text_size));
         ts.size = psize;
-        ts.r = 255; ts.g = 255; ts.b = 255; ts.a = 255;
+        ts.r = 40; ts.g = 30; ts.b = 40; ts.a = 255;  // legacy frames are light pink: dark ink
+        if (!legacy_.active) { ts.r = 255; ts.g = 255; ts.b = 255; }
         ts.line_height = psize + 9;
-        ts.shadow = true;
-        soft_draw_text(surface, glyph_, msg_.text, 178, base_y + 62, 930, ts, 4);
+        ts.shadow = legacy_.active ? false : true;
+        soft_draw_text(surface, glyph_, msg_.text, 178, text_y, 930, ts, 4);
     }
 }
 
@@ -2687,21 +2973,31 @@ void AdvhdEngine::build_title_base() {
     SoftSurface s;
     s.reset(stats_.width, stats_.height);
     s.clear(0, 0, 0, 255);
-    // Real title UI composition from SysGraphic.arc!sys_nms.pna (1280x720 PNAP).
-    auto pna = load_pna("sys_nms.pna");
-    if (pna && pna->ok) {
-        for (int i = (int)pna->parts.size() - 1; i >= 0; --i) {
-            const PnaPartImage& p = pna->parts[(size_t)i];
-            if (!p.ok || p.image.bgra.empty()) continue;
-            uint8_t op = (uint8_t)std::lround(std::max(0.0, std::min(1.0, p.opacity)) * 255.0);
-            s.blit_bgra(p.image, p.x, p.y, op);
+    // Real title UI composition: SysGraphic.arc!sys_nms.pna for V3 games. Legacy
+    // builds keep their title art/logo/buttons inside Lua-driven Sys_title.pna
+    // groups; compose a clean academy backdrop from Chip2.arc instead.
+    std::string title_asset = legacy_.active ? "BG_001AL.png" : "sys_nms.pna";
+    if (!legacy_.active) {
+        auto pna = load_pna(title_asset);
+        if (pna && pna->ok) {
+            for (int i = (int)pna->parts.size() - 1; i >= 0; --i) {
+                const PnaPartImage& p = pna->parts[(size_t)i];
+                if (!p.ok || p.image.bgra.empty()) continue;
+                uint8_t op = (uint8_t)std::lround(std::max(0.0, std::min(1.0, p.opacity)) * 255.0);
+                s.blit_bgra(p.image, p.x, p.y, op);
+            }
+        } else {
+            auto logo = load_image("logo.PNG");
+            if (logo) s.blit_bgra_scaled(*logo, 240, 180, 800, 360, 255);
         }
     } else {
-        auto logo = load_image("logo.PNG");
-        if (logo) s.blit_bgra_scaled(*logo, 240, 180, 800, 360, 255);
+        auto bg = load_image("BG_001AL.png");
+        if (bg && !bg->bgra.empty()) s.blit_bgra_scaled(*bg, 0, 0, stats_.width, stats_.height, 255);
+        else s.clear(12, 16, 34, 255);
     }
     title_base_rgba_ = s.rgba;
-    log_line("[title] base built from sys_nms.pna decoded_parts=" + std::to_string(pna ? pna->parts.size() : 0));
+    log_line("[title] base built from " + title_asset + " decoded_parts=" + std::to_string(0) +
+             (legacy_.active ? " (legacy academy backdrop)" : ""));
 }
 
 void AdvhdEngine::draw_title_overlay(SoftSurface& surface) {
@@ -3438,6 +3734,7 @@ void AdvhdEngine::draw_title_backdrop(SoftSurface& surface) {
 }
 
 void AdvhdEngine::draw_title_screen(SoftSurface& surface) {
+    if (legacy_.active) { draw_legacy_title(surface); return; }
     static const char* kZh[6] = {"开始游戏", "继续游戏", "读取存档", "设置", "画廊", "退出"};
     static const char* kJp[6] = {"はじめから", "つづきから", "ロード", "コンフィグ", "ギャラリー", "終了"};
     draw_title_backdrop(surface);
@@ -3467,6 +3764,46 @@ void AdvhdEngine::draw_title_screen(SoftSurface& surface) {
     surface.fill_rect(802, 660, 454, 38, 0, 0, 0, 150);
     ui_draw_text(surface, glyph_, "↑↓ 选择    Enter 确认    Esc 退出", 824, 668, 420, 19, 236, 224, 188);
     ui_draw_text(surface, glyph_, "VGEmu · AdvHD", 1050, 22, 200, 16, 206, 196, 170);
+}
+
+// Legacy builds (txt/idx external text patch): the original title screen is a
+// Lua 5.1 script (Script.arc) with its own art in SysGraphic.arc!sys_title.pna;
+// compose that art with our native menu items along the bottom edge.
+void AdvhdEngine::draw_legacy_title(SoftSurface& surface) {
+    if (!title_base_built_) build_title_base();
+    surface.reset(stats_.width, stats_.height);
+    if (title_base_rgba_.size() == (size_t)stats_.width * stats_.height * 4) surface.rgba = title_base_rgba_;
+    else surface.clear(10, 14, 28, 255);
+    static const char* kMenus[6] = {"开始游戏", "继续游戏", "读取存档", "设置", "画廊", "退出"};
+    // Soft warm vignette behind the title block and menu bar.
+    surface.fill_rect(0, 0, stats_.width, 150, 6, 10, 24, 130);
+    surface.fill_rect(48, 56, 640, 96, 8, 12, 26, 170);
+    ui_border(surface, 48, 56, 640, 96, 206, 176, 102, 200);
+    ui_draw_text(surface, glyph_, "有少女唱响的爱之恋曲", 72, 68, 600, 42, 255, 228, 150);
+    surface.fill_rect(72, 116, 590, 1, 206, 176, 102, 180);
+    ui_draw_text(surface, glyph_, "简体中文文本补丁 · Moonreel 原生菜单", 74, 122, 580, 16, 214, 208, 190);
+    const int bar_y = 640, bar_h = 64;
+    surface.fill_rect(0, bar_y, stats_.width, bar_h, 0, 0, 0, 150);
+    surface.fill_rect(0, bar_y, stats_.width, 1, 206, 176, 102, 200);
+    int count = title_items_ < 6 ? title_items_ : 6;
+    int total_w = count * 200;
+    int start_x = (stats_.width - total_w) / 2;
+    for (int i = 0; i < count; ++i) {
+        bool sel = (i == title_sel_);
+        int x = start_x + i * 200;
+        if (sel) {
+            surface.fill_rect(x + 10, bar_y + 12, 180, 40, 255, 222, 110, 40);
+            surface.fill_rect(x + 10, bar_y + 51, 180, 3, 255, 222, 110, 235);
+        }
+        ui_draw_text(surface, glyph_, kMenus[i], x + 30, bar_y + 18, 160, 24, sel ? 255 : 232, sel ? 222 : 232,
+                     sel ? 110 : 220, 255);
+    }
+    int nsave = 0;
+    for (const auto& s : save_slots_) if (s.exists) ++nsave;
+    char info[240];
+    std::snprintf(info, sizeof(info), "存档 %d/8  ·  ↑↓ 选择  Enter 确认", nsave);
+    surface.fill_rect(950, 20, 310, 34, 0, 0, 0, 140);
+    ui_draw_text(surface, glyph_, info, 962, 27, 292, 18, 236, 226, 190);
 }
 
 void AdvhdEngine::draw_menu_backdrop(SoftSurface& surface, double now) {
@@ -3905,6 +4242,16 @@ bool AdvhdEngine::debug_patch_report(std::string& out) const {
            std::to_string(stats_.name_table_applied) + "\n";
     out += "  .lng: " + lng_report_ + "\n";
     out += "  .PTF font: " + ptf_info_ + "\n";
+    out += "  legacy txt/idx: " + std::string(legacy_.active ? "ACTIVE " : "inactive ") + legacy_report_ + "\n";
+    if (legacy_.active) {
+        out += "  legacy applied: messages=" + std::to_string(stats_.legacy_applied_messages) +
+               " names=" + std::to_string(stats_.legacy_applied_names) +
+               " choices=" + std::to_string(stats_.legacy_applied_choices) + "\n";
+        for (const auto& lm : legacy_.logical_to_file) {
+            const LegacyEntry& en = legacy_.entries[legacy_.file_to_entry.at(lm.second)];
+            out += "    " + lm.first + " <- ws2 " + lm.second + " lines=" + std::to_string(en.lines.size()) + "\n";
+        }
+    }
     out += "-- runtime --\n";
     char buf[512];
     std::snprintf(buf, sizeof(buf),

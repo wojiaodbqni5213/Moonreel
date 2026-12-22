@@ -35,6 +35,7 @@ Usage:
 import argparse
 import collections
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -714,7 +715,10 @@ add(
     fam("systemc", "SystemC (CandySoft/Interheart ACT/SPT)", [
         m_magic(exts=[".fpk"], offset=0, magic=b"FPK 2.00", w="high"),
         m_magic(exts=[".fpk"], offset=0, magic=b"FPK ", w="medium"),
-        m_exe([b"SystemC", b"systemC"], "medium"),
+        # Bare exe substring "SystemC" false-positives on unrelated
+        # "SystemComponent*.exe" binaries (seen on E:/新建文件夹 (9)/LeiGod_Acc);
+        # only an exact SystemC.exe filename counts as a medium marker now.
+        m_file("SystemC.exe", "medium"),
         m_ext([".spt"], "low"),
         m_ext([".act"], "low"),
         m_ext([".fpk"], "low"),
@@ -1212,8 +1216,14 @@ def scan_root(root_arg, families, max_depth=DEFAULT_MAX_DEPTH, progress=True):
                      "implemented_in_vgemu": f["implemented_in_vgemu"],
                      "vgemu_engine": f["vgemu_engine"], "markers": len(f["markers"]),
                      "source": f["source"], "note": f.get("note", "")} for f in families]
+    try:
+        with open(os.path.abspath(__file__), "rb") as _tf:
+            tool_sha256 = hashlib.sha256(_tf.read()).hexdigest()
+    except OSError:
+        tool_sha256 = None
     result = {
         "schema": SCHEMA, "tool": "tools/engine_detect.py", "version": TOOL_VERSION,
+        "tool_sha256": tool_sha256,
         "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "readonly": True, "not_playable_claim": True, "root": disp_root,
         "max_depth": max_depth, "max_dirs_per_top": MAX_DIRS_PER_TOP,

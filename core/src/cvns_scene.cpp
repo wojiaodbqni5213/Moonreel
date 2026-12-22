@@ -2077,19 +2077,16 @@ inline bool clip_axis(int start, int end, long long dest, int image, int screen,
 void cvns_render_scene(const CvnsScene& scene, int width, int height, std::vector<uint8_t>& rgba) {
     if (width <= 0 || height <= 0) return;
     size_t n = (size_t)width * (size_t)height;
-    rgba.assign(n * 4, 0);
+    rgba.resize(n * 4);  // R9 性能：单趟写满（原先 assign(0) 清零 + 再写底色两趟 1.9MB）
     uint8_t br = 0, bg = 0, bb = 0;
     if (scene.backdrop_enabled) {
         br = R(scene.clear_color);
         bg = G(scene.clear_color);
         bb = B(scene.clear_color);
     }
-    for (size_t i = 0; i < n; ++i) {
-        rgba[i * 4 + 0] = br;
-        rgba[i * 4 + 1] = bg;
-        rgba[i * 4 + 2] = bb;
-        rgba[i * 4 + 3] = 255;
-    }
+    uint32_t fill = (uint32_t)br | ((uint32_t)bg << 8) | ((uint32_t)bb << 16) | 0xFF000000u;
+    uint32_t* p32 = reinterpret_cast<uint32_t*>(rgba.data());
+    for (size_t i = 0; i < n; ++i) p32[i] = fill;
     std::vector<const CvnsSprite*> list;
     list.reserve(64);
     for (int s = kCvnsSprites - 1; s >= 0; --s) {

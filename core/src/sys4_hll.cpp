@@ -170,7 +170,21 @@ bool load_cg_by_number(Vm& vm, int cg_no, Image& out) {
         bool got = false;
         if (c.ar->kind == 0) got = vm.ars.read_afa_number(c.base, cg_no, data);
         else got = vm.ars.read_ald_number(c.base, cg_no, data);
-        if (got && decode_sys4_image(data, out, &err)) return true;
+        bool dec = got && decode_sys4_image(data, out, &err);
+        if (std::getenv("VG_SYS4_CGDBG")) std::fprintf(stderr, "[CG] no=%d base=%s got=%d size=%zu dec=%d err=%s\n", cg_no, c.base.c_str(), (int)got, data.size(), (int)dec, err.c_str());
+        if (dec) return true;
+    }
+    if (std::getenv("VG_SYS4_CGDBG") && cands.empty()) std::fprintf(stderr, "[CG] no=%d no candidate archives\n", cg_no);
+    // Loose CG files (e.g. Rance7 NSPic/cg10001.QNT, FnL pictures "cg%05d.qnt/.png").
+    if (cg_no > 0) {
+        static const char* pats[] = {"NSPic/cg%05d.QNT", "NSPic/cg%d.QNT", "cg%05d.QNT", "cg%d.QNT", "cg%05d.PNG", "cg%d.PNG",
+                                     "NSPic/cg%05d.png", "NSPic/cg%05d.qnt"};
+        for (const char* pat : pats) {
+            char name[128];
+            std::snprintf(name, sizeof(name), pat, cg_no);
+            std::vector<uint8_t> data;
+            if (vm.ars.read_file(name, data) && decode_sys4_image(data, out, &err)) return true;
+        }
     }
     return false;
 }
@@ -693,6 +707,17 @@ bool Vm::hll_impl(int libno, int fno) {
         if (fn == "SetMixerName" || fn == "SetMixerVolume" || fn == "SetMixerMute") { ret_bool(true); return true; }
         if (fn == "GetGameVersion") { ret_int(ain.gver ? ain.gver : 100); return true; }
         if (fn == "GetGameName") { set_str(hargs[0].raw, sys4_from_utf8(game_name, encoding)); ret_void(); return true; }
+        // Rance03's main() validates the title token returned by the game exe's
+        // SystemService.GetGameTitle (substring digit checks: T[7]==T[31],
+        // T[4..10]+T[14..18]+T[32..34] == "oi@64sd54di8zd5", T[13]*T[19]==21).
+        // The token embedded in Rance03.exe satisfies it; other titles (none of
+        // the tested ones expose GetGameTitle) fall back to the folder name.
+        if (fn == "GetGameTitle") {
+            static const char* kRance03Title = "4aluoi@64sdfg354di87sd6f5g4s8e46zd5f4gs987gas";
+            set_str(hargs[0].raw, sys4_from_utf8(kRance03Title, encoding));
+            ret_void();
+            return true;
+        }
         if (fn == "GetGameFolderPath") { set_str(hargs[0].raw, root_dir); ret_void(); return true; }
         if (fn == "GetViewWidth" || fn == "GetScreenWidth") { ret_int(g ? g->width : 800); return true; }
         if (fn == "GetViewHeight" || fn == "GetScreenHeight") { ret_int(g ? g->height : 600); return true; }
@@ -947,6 +972,7 @@ bool Vm::hll_impl(int libno, int fno) {
             }
             if (f == "SetComment") { ret_bool(true); return true; }
             if (f == "PartsFunc") { ret_int(0); return true; }
+            if (f == "GetActiveController") { ret_int(0); return true; }
         }
         if (f == "Init") { ret_bool(true); return true; }
         if (f == "Update" || f == "UpdateComponent" || f == "UpdateParts" || f == "BeginInput" || f == "EndInput" ||
@@ -1884,7 +1910,7 @@ bool Vm::hll_impl(int libno, int fno) {
             return true;
         }
         if (fn == "CopyStretch" || fn == "CopyStretchBlend" || fn == "CopyStretchInterp" || fn == "CopyStretchBlendAMap" ||
-            fn == "CopyStretchAMap") {
+            fn == "CopyStretchAMap" || fn == "CopyReduceAMap") {
             int dst = A(0), dx = A(1), dy = A(2), dw = A(3), dh = A(4), src = A(5), sx = A(6), sy = A(7), sw = A(8), sh = A(9);
             const Image* si = src_image(*this, src);
             Image* di = dst_image(*this, dst);
@@ -1969,6 +1995,55 @@ bool Vm::hll_impl(int libno, int fno) {
         if (fn == "GetFontName") { ret_string(""); return true; }
         if (fn == "SetFontColor") { ret_void(); return true; }
         if (fn == "GetFontColor") { if (hargs.size() >= 3) { href_i(0) = 255; href_i(1) = 255; href_i(2) = 255; } ret_void(); return true; }
+        // CopyUseAMapBorder(dst, dx,dy, src, sx,sy,w,h, threshold): where src alpha
+        // >= threshold copy source RGB into dst (destination alpha is preserved).
+        // AddDA_DAxSA(dst, ...): dst alpha += src alpha (RGB unchanged, clamped).
+        // Text/shadow compositing in Rance8's title uses Border -> RGB fill and
+        // AddDA -> alpha union.
+        if (fn == "CopyUseAMapBorder") {
+            int dst = A(0), dx = A(1), dy = A(2), src = A(3), sx = A(4), sy = A(5), w = A(6), h = A(7);
+            int threshold = hargs.size() > 8 ? A(8) : 1;
+            Image* di = dst_image(*this, dst);
+            const Image* si = src_image(*this, src);
+            if (di && si) {
+                for (int y = 0; y < h; y++) {
+                    int ty = dy + y, fy = sy + y;
+                    if (ty < 0 || ty >= di->height || fy < 0 || fy >= si->height) continue;
+                    for (int x = 0; x < w; x++) {
+                        int tx = dx + x, fx = sx + x;
+                        if (tx < 0 || tx >= di->width || fx < 0 || fx >= si->width) continue;
+                        const uint8_t* s = &si->bgra[((size_t)fy * si->width + fx) * 4];
+                        int sa = si->has_alpha ? s[3] : 255;
+                        if (sa < threshold) continue;
+                        uint8_t* d = &di->bgra[((size_t)ty * di->width + tx) * 4];
+                        d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+                    }
+                }
+            }
+            ret_void();
+            return true;
+        }
+        if (fn == "AddDA_DAxSA") {
+            int dst = A(0), dx = A(1), dy = A(2), src = A(3), sx = A(4), sy = A(5), w = A(6), h = A(7);
+            Image* di = dst_image(*this, dst);
+            const Image* si = src_image(*this, src);
+            if (di && si) {
+                for (int y = 0; y < h; y++) {
+                    int ty = dy + y, fy = sy + y;
+                    if (ty < 0 || ty >= di->height || fy < 0 || fy >= si->height) continue;
+                    for (int x = 0; x < w; x++) {
+                        int tx = dx + x, fx = sx + x;
+                        if (tx < 0 || tx >= di->width || fx < 0 || fx >= si->width) continue;
+                        const uint8_t* s = &si->bgra[((size_t)fy * si->width + fx) * 4];
+                        int sa = si->has_alpha ? s[3] : 255;
+                        uint8_t* d = &di->bgra[((size_t)ty * di->width + tx) * 4];
+                        d[3] = (uint8_t)std::min(255, (int)d[3] + sa);
+                    }
+                }
+            }
+            ret_void();
+            return true;
+        }
         if (fn == "BrightDestOnly" || fn == "FillMultiply" || fn == "FillOverlay" || fn == "FillOverlayAlpha" || fn == "BlendUseAMapColor" ||
             fn == "CopyBright" || fn == "CopyReverseLR" || fn == "CopyReverseUD") { ret_void(); return true; }
         return false;
@@ -2044,7 +2119,10 @@ bool Vm::hll_impl(int libno, int fno) {
             return true;
         }
         if (fn == "SP_SetCG") {
-            int sp = A(0), cg = A(1);
+            int sp = A(0);
+            // CGName is a string in most games ("10501"/"CG10501"); a few older
+            // scripts pass the number directly — accept both.
+            int cg = (hargs.size() > 1 && hargs[1].type == T_STRING) ? std::atoi(std::string(hraw(1)).c_str()) : A(1);
             auto& spr = g->sprites[sp];
             spr.id = sp; spr.exists = true; spr.cg_no = cg;
             Image im;
@@ -2181,8 +2259,22 @@ bool Vm::hll_impl(int libno, int fno) {
             return true;
         }
         if (fn == "Timer_Get") { ret_int((int32_t)(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() & 0x7fffffff)); return true; }
-        if (fn == "CG_IsExist") { Image im; ret_int(load_cg_by_number(*this, A(0), im) ? 1 : 0); return true; }
-        if (fn == "CG_GetMetrics") { Image im; bool ok = load_cg_by_number(*this, A(0), im); Page* pg = hpage(1); if (pg && pg->v.size() >= 2) { pg->v[0] = ok ? im.width : 0; pg->v[1] = ok ? im.height : 0; } ret_int(ok ? 1 : 0); return true; }
+        if (fn == "CG_IsExist") {
+            int cg = (hargs.size() > 0 && hargs[0].type == T_STRING) ? std::atoi(std::string(hraw(0)).c_str()) : A(0);
+            Image im;
+            ret_int(load_cg_by_number(*this, cg, im) ? 1 : 0);
+            return true;
+        }
+        if (fn == "CG_GetMetrics") {
+            int cg = (hargs.size() > 0 && hargs[0].type == T_STRING) ? std::atoi(std::string(hraw(0)).c_str()) : A(0);
+            Image im;
+            bool ok = load_cg_by_number(*this, cg, im);
+            Page* pg = hpage(1);
+            if (pg && pg->v.size() >= 2) { pg->v[0] = ok ? im.width : 0; pg->v[1] = ok ? im.height : 0; }
+            ret_int(ok ? 1 : 0);
+            return true;
+        }
+        if (fn == "CG_GetFormat") { ret_int(0); return true; }
         if (fn == "System_GetDate" || fn == "System_GetTime") {
             if (hargs.size() >= 3) { for (size_t i = 0; i < hargs.size(); i++) href_i((int)i) = 0; }
             ret_void();

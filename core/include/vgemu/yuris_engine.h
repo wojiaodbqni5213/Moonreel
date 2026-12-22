@@ -8,11 +8,14 @@
 //     Copyright (C) 2014-2018 morkt (YPF swap-table / checksum conventions).
 // Re-implemented in C++17 for VGEmu; no third-party source file is copied verbatim.
 //
-// Scope (honest): read-only archive/YBN/YMV decoding + a scenario-text player
-// (external scenario/*.txt tracks for YSTB 555 titles, extracted WORD track for
-// YSTB 474/500/481 titles) with software rendering, keyboard/pointer input, backlog,
-// BGM decode (Ogg Vorbis via core/audio) and VGEMU_SAVEDIR save slots.
-// The compiled YSTB bytecode VM / E-ris system UI is NOT executed here.
+// Scope (honest): read-only archive/YSTB decoding + a scenario-text player
+// (external scenario/*.txt tracks for YSTB 555 titles; R9: compiled-script macro walk for
+// split-layout titles without scenario txt — euphoria HD 474 — giving per-line bg/bgm)
+// with software rendering, keyboard/pointer input, backlog, BGM decode (Ogg Vorbis via
+// core/audio), VGEMU_SAVEDIR save slots and R9 YSMV animation overlay playback.
+// R9: YSTB parsing covers split (474/481/500/555) and interleaved (247/290) layouts and
+// decodes every expression token stream; the full YSTB bytecode VM / E-ris system UI
+// (IF/LOOP/LET/GO control flow, tasks, variables) is NOT executed here.
 #pragma once
 
 #include <cstddef>

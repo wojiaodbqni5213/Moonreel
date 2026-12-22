@@ -466,6 +466,21 @@ int run_selftest() {
     // --- markup strip ---
     check(renpy_strip_markup("a{i}b{/i}{w}{font=gui/font/gothic.otf}c{/font}{{d}}") == "abc{d}", "strip_markup");
     check(renpy_strip_markup("x{size=+10}Y{/size}") == "xY", "strip_markup2");
+    // --- R9: PCM WAV decode (RIFF/WAVE fmt=1 16-bit mono) ---
+    {
+        std::vector<uint8_t> w;
+        auto p16 = [&](uint16_t v) { w.push_back((uint8_t)(v & 0xff)); w.push_back((uint8_t)(v >> 8)); };
+        auto p32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) w.push_back((uint8_t)((v >> (8 * i)) & 0xff)); };
+        w.insert(w.end(), {'R', 'I', 'F', 'F'}); p32(36 + 16); w.insert(w.end(), {'W', 'A', 'V', 'E'});
+        w.insert(w.end(), {'f', 'm', 't', ' '}); p32(16); p16(1); p16(1); p32(8000); p32(16000); p16(2); p16(16);
+        w.insert(w.end(), {'d', 'a', 't', 'a'}); p32(16);
+        for (int i = 0; i < 8; ++i) p16((uint16_t)(int16_t)((i - 4) * 1000));
+        OggPcm pcm;
+        bool ok = renpy_decode_audio(w.data(), w.size(), pcm);
+        check(ok && pcm.sample_rate == 8000 && pcm.channels == 1 && pcm.frames() == 8, "audio_wav_header");
+        check(ok && pcm.pcm.size() == 8 && pcm.pcm[0] == -4000 && pcm.pcm[7] == 3000, "audio_wav_samples");
+        check(!renpy_decode_audio(w.data(), 20, pcm), "audio_reject_truncated");
+    }
     std::printf("RENPY_SELF_TEST checks=%d failures=%d\n", checks, fails);
     std::printf("RENPY_SELF_TEST=%s\n", fails == 0 ? "PASS" : "FAIL");
     return fails == 0 ? 0 : 1;
@@ -493,6 +508,8 @@ int main(int argc, char** argv) {
     int frames_limit = 0;
     std::vector<Shot> shots;
     std::string lang = "english";
+    std::string screen_name;
+    bool save_test = false;
     bool skip_splash = false, auto_flag = false, start_flag = false, probe_only = false, quiet = false,
          no_glyph = false;
     int advance = -1, choice = 0, hold = 2, says_n = 0;
@@ -536,6 +553,10 @@ int main(int argc, char** argv) {
             quiet = true;
         } else if (a == "--no-glyph") {
             no_glyph = true;
+        } else if (a == "--screen") {
+            screen_name = next();
+        } else if (a == "--save-test") {
+            save_test = true;
         } else if (!a.empty() && a[0] != '-' && root.empty()) {
             root = a;
         } else if (!a.empty() && a[0] != '-' && i == 1) {
@@ -588,6 +609,35 @@ int main(int argc, char** argv) {
                 pos = nl + 1;
             }
         }
+    }
+
+    if (!screen_name.empty()) {
+        bool sok = eng.open_screen(screen_name);
+        std::printf("SCREEN_OPEN %s ok=%d\n", screen_name.c_str(), (int)sok);
+    }
+    if (save_test) {
+        int rc = 0;
+        if (!eng.click_button("start")) { std::printf("SAVE_TEST_FAIL cannot click start\n"); return 3; }
+        for (int k = 0; k < 4; ++k) eng.confirm();
+        const RenpyStats s0 = eng.stats();
+        int before_pc = s0.pc, before_seen = s0.say_seen;
+        std::string before_text = eng.current_text();
+        std::string serr, lerr;
+        bool ok_save = eng.save_slot(1, &serr);
+        eng.confirm();
+        eng.confirm();
+        const RenpyStats s1 = eng.stats();
+        int mid_pc = s1.pc, mid_seen = s1.say_seen;
+        bool ok_load = eng.load_slot(1, &lerr);
+        const RenpyStats s2 = eng.stats();
+        bool ok = ok_save && ok_load && s2.pc == before_pc && s2.say_seen == before_seen && eng.current_text() == before_text &&
+                  (mid_pc != before_pc || mid_seen != before_seen) && eng.waiting_say();
+        const char* dir = std::getenv("VGEMU_SAVEDIR");
+        std::printf("SAVE_TEST %s before_pc=%d mid_pc=%d after_pc=%d before_say=%d mid_say=%d after_say=%d save_ok=%d load_ok=%d waiting=%d saves=%d loads=%d dir=%s serr=%s lerr=%s\n",
+                    ok ? "PASS" : "FAIL", before_pc, mid_pc, s2.pc, before_seen, mid_seen, s2.say_seen, (int)ok_save, (int)ok_load,
+                    (int)eng.waiting_say(), s2.saves, s2.loads, dir ? dir : "(memory)", serr.c_str(), lerr.c_str());
+        if (!ok) rc = 4;
+        return rc;
     }
 
     const bool auto_actions = start_flag || auto_flag || advance >= 0;
@@ -670,8 +720,13 @@ int main(int argc, char** argv) {
         "images_failed=%d images_missing=%d\n",
         s.bg_draws, s.sprite_draws, s.cg_draws, s.textbox_draws, s.title_draws, s.choice_draws, s.text_lines_drawn,
         s.buttons_drawn, s.images_decoded, s.images_failed, s.images_missing);
-    std::printf("AUDIO bgm=\"%s\" playing=%d bgm_plays=%d sfx_plays=%d (PCM decoding not implemented)\n", s.bgm.c_str(),
-                (int)s.bgm_playing, s.bgm_plays, s.sfx_plays);
+    std::printf("AUDIO bgm=\"%s\" playing=%d bgm_plays=%d sfx_plays=%d\n", s.bgm.c_str(), (int)s.bgm_playing, s.bgm_plays, s.sfx_plays);
+    std::printf("AUDIO_PCM decodes=%d fail=%d bgm_pcm_frames=%d samples_out=%lld peak=%d clipped=%d sfx_decodes=%d sfx_peak=%d bgm_volume=%.2f sfx_volume=%.2f\n",
+                s.audio_decodes, s.audio_fail, s.bgm_pcm_frames, s.audio_samples_out, s.audio_peak, s.audio_clipped,
+                s.sfx_decodes, s.sfx_peak, s.bgm_volume, s.sfx_volume);
+    std::printf("SAVE saves=%d loads=%d fail=%d\n", s.saves, s.loads, s.save_fail);
+    std::printf("SCREEN screen=\"%s\" gallery_items=%d gallery_pages=%d gallery_draws=%d prefs_draws=%d transitions=%d transition_frames=%d\n",
+                s.screen.c_str(), s.gallery_items, s.gallery_pages, s.gallery_draws, s.prefs_draws, s.transitions, s.transition_frames);
     std::printf("CURRENT speaker=\"%s\" text=\"%s\"\n", eng.current_speaker().c_str(), eng.current_text().c_str());
     if (!eng.buttons().empty()) {
         std::printf("BUTTONS");

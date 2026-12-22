@@ -708,12 +708,46 @@ bool qlie_decode_script(const VgemuConfig& cfg, const uint8_t* raw, size_t size,
     if (size == 0) return true;
     TextEncoding used = TextEncoding::Unknown;
     std::string derr;
-    if (game_config_decode_text(cfg, raw, size, out_utf8, &used, &derr)) {
-        if (enc_name) *enc_name = text_encoding_name(used);
-        return true;
+    if (cfg.text.has_encoding) {
+        // User / env explicit encoding: strict only, never fall back.
+        if (game_config_decode_text(cfg, raw, size, out_utf8, &used, &derr)) {
+            if (enc_name) *enc_name = text_encoding_name(used);
+            return true;
+        }
+        return false;
     }
-    if (cfg.text.has_encoding) return false;  // strict per-game choice failed: never fall back
-    // Lax fallback for unconfigured titles: BOM / NUL-pattern UTF-16LE / CP932.
+    // Auto mode. ImoScript is Shift-JIS (CP932) or UTF-16LE (with or without BOM); generic
+    // statistics can mislabel Shift-JIS as GBK, so try in format order with strict decoding.
+    auto strict = [&](TextEncoding te, const char* name, std::string& o) -> bool {
+        VgemuConfig t;
+        t.text.has_encoding = true;
+        t.text.encoding = te;
+        t.text.encoding_name = name;
+        std::string e2;
+        TextEncoding u2 = TextEncoding::Unknown;
+        return game_config_decode_text(t, raw, size, o, &u2, &e2);
+    };
+    const bool bom16 = size >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF));
+    const bool bom8 = size >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
+    bool looks16 = bom16;
+    if (!looks16 && size >= 8) {
+        size_t nul_even = 0, nul_odd = 0, n = std::min<size_t>(size, 512) & ~(size_t)1;
+        for (size_t i = 0; i < n; i += 2) { if (raw[i] == 0) ++nul_even; if (raw[i + 1] == 0) ++nul_odd; }
+        looks16 = nul_odd > n / 8 && nul_even == 0;
+    }
+    if (bom8) {
+        if (strict(TextEncoding::Utf8, "UTF-8", out_utf8)) { if (enc_name) *enc_name = "UTF-8"; return true; }
+    } else if (looks16) {
+        const char* nm = bom16 && raw[0] == 0xFE ? "UTF-16BE" : "UTF-16LE";
+        if (strict(bom16 && raw[0] == 0xFE ? TextEncoding::Utf16BE : TextEncoding::Utf16LE, nm, out_utf8)) {
+            if (enc_name) *enc_name = nm;
+            return true;
+        }
+    }
+    if (strict(TextEncoding::Cp932, "CP932", out_utf8)) { if (enc_name) *enc_name = "CP932"; return true; }
+    if (strict(TextEncoding::Gbk, "GBK", out_utf8)) { if (enc_name) *enc_name = "GBK"; return true; }
+    if (strict(TextEncoding::Utf8, "UTF-8", out_utf8)) { if (enc_name) *enc_name = "UTF-8"; return true; }
+    // Lax fallback for unconfigured titles with non-standard bytes.
     used = TextEncoding::Unknown;
     out_utf8 = decode_text_to_utf8(raw, size, &used, TextEncoding::Cp932);
     if (enc_name) *enc_name = text_encoding_name(used);
@@ -750,7 +784,11 @@ std::string clean_dialogue_text(const std::string& in) {
         o.push_back(s[i]);
         ++i;
     }
-    return trim(o);
+    std::string r = trim(o);
+    // ImoScripter indents narration with full-width spaces (U+3000); they are layout, not text.
+    while (starts_with(r, "\xE3\x80\x80")) r = r.substr(3);
+    while (!r.empty() && r.back() == ' ') r.pop_back();
+    return r;
 }
 bool is_ascii_word_char(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
 }  // namespace
@@ -1095,16 +1133,19 @@ struct QlieEngine::Impl {
                     log_line("title: button image failed: " + o.name + " -> " + o.list_images[0].second + " " + derr);
                 }
             } else if (!leaves.empty()) {
-                // background / free image: pick the largest decodable leaf
-                Image best;
-                std::string best_nm;
+                // background / free image: prefer the first decodable leaf (ABMP lays the base
+                // art first); keep the largest as a fallback when the first leaf is tiny.
+                Image best, fallback;
+                std::string best_nm, fallback_nm;
                 for (const auto& lf : leaves) {
                     Image im;
                     std::string derr;
                     if (decode_image_auto(lf.second.data(), lf.second.size(), im, &derr) && im.width > 0 && im.height > 0) {
-                        if ((int64_t)im.width * im.height > (int64_t)best.width * best.height) { best = std::move(im); best_nm = lf.first; }
+                        if (best.width == 0 && im.width >= 128 && im.height >= 96) { best = std::move(im); best_nm = lf.first; }
+                        if ((int64_t)im.width * im.height > (int64_t)fallback.width * fallback.height) { fallback = std::move(im); fallback_nm = lf.first; }
                     }
                 }
+                if (best.width == 0) { best = std::move(fallback); best_nm = fallback_nm; }
                 if (best.width > 0) {
                     ++stats.title_images_decoded;
                     if (!is_full && (int64_t)best.width * best.height < (int64_t)W * H / 3) {
@@ -1141,6 +1182,14 @@ struct QlieEngine::Impl {
                 uint8_t v = (uint8_t)(10 + (y * 28) / std::max(1, H));
                 title_surf.fill_rect(0, y, W, 1, (uint8_t)(v + 12), v, (uint8_t)(v + 22), 255);
             }
+        }
+        // Some titles ship a pre-composited title art ("タイトル画面" JPEG) that already has the
+        // menu baked in; overlaying the layout buttons again would double them.
+        bool baked = bg_name.find("\xE3\x82\xBF\xE3\x82\xA4\xE3\x83\x88\xE3\x83\xAB") != std::string::npos ||
+                     lower_ascii(bg_name).find("title") != std::string::npos;
+        if (baked && !draws.empty()) {
+            log_line("title: background art already contains the menu; skip " + std::to_string(draws.size()) + " button overlays");
+            draws.clear();
         }
         for (auto& d : draws) title_surf.blit_bgra(d.img, d.x, d.y, 255);
         title_backup = title_surf.rgba;

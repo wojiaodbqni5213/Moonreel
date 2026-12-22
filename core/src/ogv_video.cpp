@@ -250,8 +250,74 @@ struct OgvVideoFile::Impl {
         uint64_t save_read = bytes_read;
         bool found = false;
         uint32_t ser = 0;
-        uint64_t sp = 0;
         int count = 0;
+        if (fp) {
+            // 文件模式：顺序 fread（页头 27B + lacing nseg B），正文用相对 seek 跳过——
+            // 每页 1 次 seek 而非 read_page_info 的 2 次绝对 seek，149MB/3724 帧文件打开 ~1.2s → ~0.2s
+            if (fseek64(fp, 0, SEEK_SET) != 0) return 0;
+            uint8_t hdr[27], lace[255];
+            for (long pages = 0; pages < 50000000L; ++pages) {
+                if (std::fread(hdr, 1, 27, fp) != 27) break;
+                if (std::memcmp(hdr, "OggS", 4) != 0) {
+                    // 容错：向后逐块找下一个 OggS
+                    uint8_t win[30];
+                    std::memcpy(win, hdr, 27);
+                    size_t wl = 27;
+                    bool ok = false;
+                    while (true) {
+                        size_t hit = (size_t)-1;
+                        for (size_t i = 0; i + 4 <= wl; ++i)
+                            if (win[i] == 'O' && win[i + 1] == 'g' && win[i + 2] == 'g' && win[i + 3] == 'S') {
+                                hit = i;
+                                break;
+                            }
+                        if (hit != (size_t)-1) {
+                            size_t keep = wl - hit;
+                            std::memmove(win, win + hit, keep);
+                            wl = keep;
+                            size_t need = 27 - wl;
+                            size_t g2 = std::fread(win + wl, 1, need, fp);
+                            wl += g2;
+                            if (wl < 27) break;
+                            ok = true;
+                            break;
+                        }
+                        if (wl < 4) break;
+                        std::memmove(win, win + wl - 3, 3);
+                        wl = 3;
+                        size_t g2 = std::fread(win + wl, 1, 27 - wl, fp);
+                        wl += g2;
+                        if (wl < 27) break;
+                    }
+                    if (!ok) break;
+                    std::memcpy(hdr, win, 27);
+                }
+                const uint8_t hdr_type = hdr[5];
+                const uint32_t serial = rd32(hdr + 14);
+                const int nseg = hdr[26];
+                if (nseg > 0 && std::fread(lace, 1, (size_t)nseg, fp) != (size_t)nseg) break;
+                uint32_t total = 0;
+                for (int i = 0; i < nseg; ++i) total += lace[i];
+                uint32_t consumed = 0;
+                if (!found && (hdr_type & 0x02) && nseg > 0 && lace[0] >= 7 && total >= 7) {
+                    uint8_t id[7];
+                    if (std::fread(id, 1, 7, fp) != 7) break;
+                    consumed = 7;
+                    if (id[0] == 0x80 && std::memcmp(id + 1, "theora", 6) == 0) {
+                        found = true;
+                        ser = serial;
+                    }
+                }
+                if (found && serial == ser) {
+                    for (int i = 0; i < nseg; ++i)
+                        if (lace[i] < 255) ++count;
+                }
+                if (fseek64(fp, (int64_t)(total - consumed), SEEK_CUR) != 0) break;
+            }
+            bytes_read = save_read;
+            return count;
+        }
+        uint64_t sp = 0;
         while (true) {
             PageInfo pi;
             uint64_t next = sp;

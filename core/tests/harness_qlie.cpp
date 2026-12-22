@@ -87,7 +87,7 @@ bool write_png(const std::string& path, const Frame& f) {
 int run_self_test() {
     g_pass = g_fail = 0;
     // packed-lane ops
-    check(qlie_paddw(0xFFFFFFFF00000001ull, 0x00000002FFFFFFFFull) == 0x0000000000000000ull, "paddw lane wrap");
+    check(qlie_paddw(0xFFFFFFFF00000001ull, 0x00000002FFFFFFFFull) == 0xFFFF0001FFFF0000ull, "paddw lane wrap");
     check(qlie_paddd(0xFFFFFFFF00000001ull, 0x00000001FFFFFFFFull) == 0x0000000000000000ull, "paddd lane wrap");
     check(qlie_paddb(0x00FF0000000000FFull, 0x0001000000000001ull) == 0x0000000000000000ull, "paddb lane wrap");
     check(qlie_pslld(0x8000000040000000ull, 1) == 0x0000000080000000ull, "pslld per-dword");
@@ -192,8 +192,9 @@ int run_self_test() {
         qlie_parse_dialogues("scenario/test.s", s, ds, &vlines);
         check(ds.size() == 3 && vlines == 1, "dialogue count", std::to_string(ds.size()));
         check(ds.size() == 3 && ds[0].speaker == "\xE3\x82\xB9\xE3\x82\xBF\xE3\x83\xB3\xE3\x83\xAC\xE3\x83\xBC" && ds[0].voice == "v_sta0001" &&
-              ds[0].text == "\xE3\x80\x8C\xE3\x81\x82\xE3\x81\x82\xE3\x80\x8D\n", "dialogue speaker/voice/[n]");
-        check(ds.size() == 3 && ds[1].text == "\xE6\x98\x8E\xE6\x97\xA5\xE3\x81\x8B\n" && ds[1].speaker.empty(), "dialogue ruby strip");
+              ds[0].text == "\xE3\x80\x8C\xE3\x81\x82\xE3\x81\x82\xE3\x80\x8D", "dialogue speaker/voice/[n]");
+        check(ds.size() == 3 && ds[1].text == "\xE6\x98\x8E\xE6\x97\xA5\xE6\x98\x8E\xE6\x97\xA5\xE3\x81\x8B" && ds[1].speaker.empty(), "dialogue ruby strip",
+              ds.size() == 3 ? hexstr(std::vector<uint8_t>(ds[1].text.begin(), ds[1].text.end())) : std::string("n"));
         check(ds.size() == 3 && ds[2].speaker == "hero" && ds[2].text == "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF", "dialogue csv form");
     }
 

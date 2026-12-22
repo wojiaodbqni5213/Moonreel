@@ -277,6 +277,50 @@ static void sys4_ini_view_size(const std::string& root, int& w, int& h) {
     if (vw >= 320 && vw <= 4096 && vh >= 240 && vh <= 4096) { w = vw; h = vh; }
 }
 
+// System40 `config.ini` [set] Fontname=/FontSize= (fan patches set e.g. 黑体 / 100).
+// Fontname names a UI face for the glyph rasterizer; FontSize is a percent scale.
+static void sys4_config_ini_font(const std::string& root, std::string& face_utf8, int& font_scale) {
+    std::vector<DirEntry> ents;
+    if (!list_dir_utf8(root, ents)) return;
+    std::string path;
+    for (const auto& e : ents) {
+        if (e.is_dir) continue;
+        if (lower_str(e.name) == "config.ini") { path = root + "/" + e.name; break; }
+    }
+    if (path.empty()) return;
+    std::vector<uint8_t> raw;
+    if (!read_file_utf8(path, raw) || raw.empty()) return;
+    std::string txt((const char*)raw.data(), raw.size());
+    if (txt.size() >= 3 && (unsigned char)txt[0] == 0xEF && (unsigned char)txt[1] == 0xBB && (unsigned char)txt[2] == 0xBF) txt.erase(0, 3);
+    size_t pos = 0;
+    while (pos <= txt.size()) {
+        size_t nl = txt.find_first_of("\r\n", pos);
+        std::string line = txt.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = nl == std::string::npos ? txt.size() + 1 : nl + 1;
+        auto trim = [](std::string x) {
+            size_t a = x.find_first_not_of(" \t");
+            size_t b = x.find_last_not_of(" \t");
+            return a == std::string::npos ? std::string() : x.substr(a, b - a + 1);
+        };
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = lower_str(trim(line.substr(0, eq)));
+        std::string val = trim(line.substr(eq + 1));
+        if (val.size() >= 2 && val.front() == '"' && val.back() == '"') val = val.substr(1, val.size() - 2);
+        if (key == "fontname" && !val.empty()) {
+            if (is_valid_utf8(val)) face_utf8 = val;
+            else {
+                std::string u = sys4_to_utf8(val, "gbk");
+                if (u.empty() || !is_valid_utf8(u)) u = sys4_to_utf8(val, "cp932");
+                face_utf8 = u;
+            }
+        } else if (key == "fontsize") {
+            int n = std::atoi(val.c_str());
+            if (n >= 50 && n <= 300) font_scale = n;
+        }
+    }
+}
+
 int Sys4Engine::probe(const GameSource& src) const {
     std::vector<DirEntry> ents;
     if (!list_dir_utf8(src.root, ents)) return 0;
@@ -461,6 +505,26 @@ bool Sys4Engine::start_impl(const GameSource& src, std::string* err) {
 #endif
         } else {
             std::fprintf(stderr, "[vgemu_config] font ignored: %s\n", ferr.c_str());
+        }
+    }
+    // Game's own config.ini font (used when no external vgemu_config font was applied).
+    {
+        std::string face;
+        int fscale = 100;
+        sys4_config_ini_font(src.root, face, fscale);
+        if (!face.empty() && !im.cfg_font_active) {
+#ifdef _WIN32
+            std::wstring wface = sys4_widen(face);
+            SoftGlyphRaster r = sys4_make_gdi_raster(wface);
+            if (r) {
+                im.glyph = r;
+                vm.glyph = r;
+                im.cfg_font_active = true;
+                std::fprintf(stderr, "[config.ini] font applied: face=%s scale=%d%%\n", face.c_str(), fscale);
+            }
+#else
+            std::fprintf(stderr, "[config.ini] font resolved (%s, %d%%); platform glyph raster is external on this build\n", face.c_str(), fscale);
+#endif
         }
     }
     im.started = true;

@@ -2375,7 +2375,16 @@ bool Sv20Vm::load(const OverlaySource& ov) {
         if (read("File.dat", raw) && raw.size() >= 16) {
             const uint32_t cnt = sv20_rd32(raw, 12);
             file_decrypted.assign(raw.begin() + 16, raw.end());
-            pac_sv20_decrypt(file_decrypted.data(), file_decrypted.size());
+            // R9-03: newer builds (e.g. file header "_FILE_LIST__") ship File.dat unencrypted.
+            // Choose the plaintext interpretation when the encrypted one does not yield printable slots.
+            auto printable_score = [](const std::vector<uint8_t>& b, size_t n) {
+                int sc = 0; const size_t lim = std::min(n, b.size());
+                for (size_t i = 0; i < lim; ++i) sc += (b[i] == 0 || (b[i] >= 0x20 && b[i] < 0x7f)) ? 1 : 0;
+                return sc;
+            };
+            const int raw_score = printable_score(file_decrypted, 64);
+            if (raw_score < 48) pac_sv20_decrypt(file_decrypted.data(), file_decrypted.size());
+            else stats_.file_plain = 1;
             if (cnt && file_decrypted.size() >= (size_t)cnt && file_decrypted.size() % (size_t)cnt == 0) {
                 impl_->file_stride_ = (uint32_t)(file_decrypted.size() / (size_t)cnt);
                 stats_.file_entries = (int)cnt;

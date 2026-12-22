@@ -894,6 +894,7 @@ bool yuris_ymv_decode_frame(const uint8_t* data, size_t size, int index, Image& 
     } else {
         for (size_t i = 0; i < npix; ++i) col.bgra[i * 4 + 3] = 255;
     }
+    col.has_alpha = (info.alpha_mode != 0);
     out = std::move(col);
     return true;
 }
@@ -2377,8 +2378,14 @@ bool YurisEngine::ymv_play(const std::string& rel, int x, int y, std::string* er
     if (!ends_with(key, ".ymv")) key += ".ymv";
     std::vector<uint8_t> raw;
     if (!I.read_overlay(key, raw)) {
-        if (err) *err = "ymv resource not found in overlay: " + key;
-        return false;
+        // YMV files usually sit loose in pac/ next to the YPF archives.
+        bool ok = false;
+        if (I.src.read_file) ok = I.src.read_file("pac/" + key, raw);
+        if (!ok) ok = read_file_utf8(I.src.root + "/pac/" + key, raw);
+        if (!ok) {
+            if (err) *err = "ymv resource not found in overlay or pac/: " + key;
+            return false;
+        }
     }
     YurisYmvInfo info;
     if (!yuris_ymv_parse(raw.data(), raw.size(), info)) {

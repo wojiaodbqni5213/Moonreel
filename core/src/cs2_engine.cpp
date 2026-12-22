@@ -294,6 +294,9 @@ bool Cs2Engine::start(const GameSource& src, std::string* err) {
     vcode_.clear();
     vcode_key_ = 0;
     game_title_.clear();
+    bgm_tracks_.clear();
+    se_tracks_.clear();
+    voice_track_ = AudioTrack{};
     auto fail = [&](const std::string& m) {
         err_ = m;
         if (err) *err = m;
@@ -516,6 +519,9 @@ void Cs2Engine::reset_story() {
     has_message_ = false;
     wait_frames_ = 0;
     auto_timer_ = 0;
+    bgm_tracks_.clear();
+    se_tracks_.clear();
+    voice_track_ = AudioTrack{};
 }
 
 void Cs2Engine::enter_scene(const std::string& name, bool push) {
@@ -636,6 +642,260 @@ void Cs2Engine::set_pointer(int x, int y) {
     pointer_y_ = y;
 }
 
+namespace {
+// 最小 RIFF/WAVE PCM 解码（16-bit PCM；CatSystem2 归档里绝大多数是 OGG，少量 WAV）
+bool cs2_decode_wav_pcm(const uint8_t* d, size_t n, OggPcm& out) {
+    out = OggPcm{};
+    if (n < 44 || std::memcmp(d, "RIFF", 4) != 0 || std::memcmp(d + 8, "WAVE", 4) != 0) return false;
+    size_t p = 12;
+    int fmt = 0, ch = 0, rate = 0, bits = 0;
+    const uint8_t* data = nullptr;
+    size_t dlen = 0;
+    while (p + 8 <= n) {
+        uint32_t sz = (uint32_t)d[p + 4] | ((uint32_t)d[p + 5] << 8) | ((uint32_t)d[p + 6] << 16) | ((uint32_t)d[p + 7] << 24);
+        const uint8_t* c = d + p + 8;
+        size_t avail = n - (p + 8);
+        if (sz > avail) sz = (uint32_t)avail;
+        if (std::memcmp(d + p, "fmt ", 4) == 0 && sz >= 16) {
+            fmt = (int)(c[0] | (c[1] << 8));
+            ch = c[2] | (c[3] << 8);
+            rate = (int)((uint32_t)c[4] | ((uint32_t)c[5] << 8) | ((uint32_t)c[6] << 16) | ((uint32_t)c[7] << 24));
+            bits = c[14] | (c[15] << 8);
+        } else if (std::memcmp(d + p, "data", 4) == 0) {
+            data = c;
+            dlen = sz;
+            break;
+        }
+        p += 8 + (size_t)sz + (sz & 1u);
+    }
+    if (!data || fmt != 1 || (ch != 1 && ch != 2) || bits != 16 || rate <= 0 || rate > 192000) return false;
+    out.sample_rate = rate;
+    out.channels = ch;
+    size_t samples = dlen / 2;
+    samples -= samples % (size_t)ch;
+    out.pcm.resize(samples);
+    for (size_t i = 0; i < samples; ++i) {
+        uint16_t v = (uint16_t)(data[i * 2] | (data[i * 2 + 1] << 8));
+        out.pcm[i] = (int16_t)v;
+    }
+    return samples > 0;
+}
+}  // namespace
+
+bool Cs2Engine::load_audio_asset(const std::string& name, OggPcm& out) {
+    out = OggPcm{};
+    if (name.empty()) return false;
+    std::string low = lower_ascii(name);
+    std::vector<std::string> cands;
+    auto has_ext = [](const std::string& s) {
+        return (s.size() >= 4 && (s.compare(s.size() - 4, 4, ".ogg") == 0 || s.compare(s.size() - 4, 4, ".wav") == 0));
+    };
+    if (has_ext(low)) {
+        cands.push_back(low);
+    } else {
+        cands.push_back(low + ".ogg");
+        cands.push_back(low + ".wav");
+        cands.push_back("sound/" + low + ".ogg");
+        cands.push_back("bgm/" + low + ".ogg");
+    }
+    for (const auto& c : cands) {
+        std::vector<uint8_t> bytes;
+        if (!read_file(c, bytes) || bytes.size() < 12) continue;
+        OggPcm pcm;
+        bool ok = false;
+        if (std::memcmp(bytes.data(), "OggS", 4) == 0) ok = decode_ogg(bytes.data(), bytes.size(), pcm);
+        else if (std::memcmp(bytes.data(), "RIFF", 4) == 0) ok = cs2_decode_wav_pcm(bytes.data(), bytes.size(), pcm);
+        if (ok && pcm.frames() > 0) {
+            out = std::move(pcm);
+            log_line("[cs2] audio: " + name + " -> " + c + " sr=" + std::to_string(out.sample_rate) + " ch=" +
+                     std::to_string(out.channels) + " frames=" + std::to_string(out.frames()));
+            return true;
+        }
+    }
+    return false;
+}
+
+void Cs2Engine::handle_audio_command(const std::vector<std::string>& w, const std::string& verb) {
+    if (verb == "pcm") {
+        if (w.size() < 2) return;
+        std::string sub = lower_ascii(w[1]);
+        if (sub == "stop" || sub == "end" || sub == "all") {
+            voice_track_ = AudioTrack{};
+            return;
+        }
+        OggPcm pcm;
+        if (!load_audio_asset(w[1], pcm)) {
+            stats_.audio_failed++;
+            log_line("[cs2] pcm missing: " + w[1]);
+            return;
+        }
+        AudioTrack t;
+        t.pcm = std::move(pcm);
+        t.pos = 0.0;
+        t.active = true;
+        t.loop = false;
+        t.gain = t.gain_to = 1.0;
+        voice_track_ = std::move(t);
+        stats_.audio_pcm_plays++;
+        return;
+    }
+    int ch = w.size() >= 2 ? std::atoi(w[1].c_str()) : 0;
+    if (w.size() < 3) return;
+    std::string sub = lower_ascii(w[2]);
+    if (verb == "se") {
+        if (sub == "stop" || sub == "end" || sub == "all" || sub == "clear") {
+            se_tracks_.erase(ch);
+            return;
+        }
+        OggPcm pcm;
+        if (!load_audio_asset(w[2], pcm)) {
+            stats_.audio_failed++;
+            log_line("[cs2] se missing: " + w[2]);
+            return;
+        }
+        AudioTrack t;
+        t.pcm = std::move(pcm);
+        t.pos = 0.0;
+        t.active = true;
+        t.loop = false;
+        t.gain = t.gain_to = 1.0;
+        se_tracks_[ch] = std::move(t);
+        stats_.audio_se_plays++;
+        return;
+    }
+    // bgm <channel> <sub|name> [args...]
+    if (sub == "end" || sub == "stop" || sub == "all" || sub == "clear") {
+        auto it = bgm_tracks_.find(ch);
+        if (it == bgm_tracks_.end()) return;
+        int fade = (w.size() >= 4 && sub != "stop") ? std::atoi(w[3].c_str()) : 0;
+        if (fade > 0 && it->second.active) {
+            it->second.gain_from = it->second.gain;
+            it->second.gain_to = 0.0;
+            it->second.fade_total = fade;
+            it->second.fade_t = 0;
+            it->second.stop_after_fade = true;
+        } else {
+            bgm_tracks_.erase(it);
+        }
+        return;
+    }
+    if (sub == "fade") {
+        // bgm <ch> fade <frames> <from%> <to%>
+        auto it = bgm_tracks_.find(ch);
+        if (it == bgm_tracks_.end()) return;
+        int frames = w.size() >= 4 ? std::atoi(w[3].c_str()) : 0;
+        double from = (w.size() >= 5 ? std::atof(w[4].c_str()) : 0.0) / 100.0;
+        double to = (w.size() >= 6 ? std::atof(w[5].c_str()) : 100.0) / 100.0;
+        if (from < 0) from = 0;
+        if (to < 0) to = 0;
+        it->second.gain_from = from;
+        it->second.gain = from;
+        it->second.gain_to = to;
+        it->second.fade_total = frames;
+        it->second.fade_t = 0;
+        it->second.stop_after_fade = false;
+        return;
+    }
+    if (sub == "vol" || sub == "volume" || sub == "amp") {
+        auto it = bgm_tracks_.find(ch);
+        if (it == bgm_tracks_.end() || w.size() < 4) return;
+        double g = std::atof(w[3].c_str()) / 100.0;
+        if (g < 0) g = 0;
+        it->second.gain = it->second.gain_to = it->second.gain_from = g;
+        it->second.fade_total = 0;
+        return;
+    }
+    // bgm <ch> <name>：循环播放
+    OggPcm pcm;
+    if (!load_audio_asset(w[2], pcm)) {
+        stats_.audio_failed++;
+        log_line("[cs2] bgm missing: " + w[2]);
+        return;
+    }
+    AudioTrack t;
+    t.pcm = std::move(pcm);
+    t.pos = 0.0;
+    t.active = true;
+    t.loop = true;
+    t.gain = t.gain_to = t.gain_from = 1.0;
+    bgm_tracks_[ch] = std::move(t);
+    stats_.audio_bgm_plays++;
+}
+
+void Cs2Engine::pump_audio(AudioChunk& audio) {
+    audio = AudioChunk{};
+    const int out_rate = 44100;
+    const size_t nframes = (size_t)out_rate * 16 / 1000;  // 与 60fps 帧节拍一致（约 16ms）
+    bool any = false;
+    auto is_live = [](const AudioTrack& t) { return t.active && t.pcm.frames() > 0; };
+    for (const auto& kv : bgm_tracks_) if (is_live(kv.second)) any = true;
+    for (const auto& kv : se_tracks_) if (is_live(kv.second)) any = true;
+    if (is_live(voice_track_)) any = true;
+    if (!any) return;
+    std::vector<int32_t> acc(nframes * 2, 0);
+    auto mix = [&](AudioTrack& t) {
+        if (!t.active || t.pcm.frames() == 0) return;
+        int tr = t.pcm.sample_rate > 0 ? t.pcm.sample_rate : out_rate;
+        int ch = t.pcm.channels > 0 ? t.pcm.channels : 1;
+        size_t total = t.pcm.frames();
+        const int16_t* src = t.pcm.pcm.data();
+        if (t.fade_total > 0) {
+            t.fade_t += (int)nframes;
+            double k = (double)t.fade_t / (double)t.fade_total;
+            if (k > 1.0) k = 1.0;
+            t.gain = t.gain_from + (t.gain_to - t.gain_from) * k;
+            if (t.fade_t >= t.fade_total) {
+                t.gain = t.gain_to;
+                t.fade_total = 0;
+                if (t.stop_after_fade) {
+                    t.active = false;
+                    return;
+                }
+            }
+        }
+        double step = (double)tr / (double)out_rate;
+        double g = t.gain;
+        for (size_t i = 0; i < nframes; ++i) {
+            if (t.pos >= (double)total) {
+                if (t.loop) {
+                    t.pos = std::fmod(t.pos, (double)total);
+                } else {
+                    t.active = false;
+                    break;
+                }
+            }
+            size_t idx = (size_t)t.pos;
+            if (idx >= total) idx = total - 1;
+            int16_t l = src[idx * (size_t)ch];
+            int16_t r = ch > 1 ? src[idx * (size_t)ch + 1] : l;
+            acc[i * 2] += (int32_t)((double)l * g);
+            acc[i * 2 + 1] += (int32_t)((double)r * g);
+            t.pos += step;
+        }
+    };
+    for (auto& kv : bgm_tracks_) mix(kv.second);
+    for (auto& kv : se_tracks_) mix(kv.second);
+    mix(voice_track_);
+    // 清理结束的一次性轨道
+    for (auto it = se_tracks_.begin(); it != se_tracks_.end();) {
+        if (!it->second.active) it = se_tracks_.erase(it);
+        else ++it;
+    }
+    if (!voice_track_.active) voice_track_ = AudioTrack{};
+    audio.sample_rate = out_rate;
+    audio.channels = 2;
+    audio.pcm.resize(nframes * 2);
+    for (size_t i = 0; i < nframes * 2; ++i) {
+        int32_t v = acc[i];
+        if (v > 32767) { v = 32767; stats_.audio_clipped++; }
+        if (v < -32768) { v = -32768; stats_.audio_clipped++; }
+        audio.pcm[i] = (int16_t)v;
+        int a = v < 0 ? -v : v;
+        if (a > stats_.audio_peak) stats_.audio_peak = a;
+    }
+    stats_.audio_samples += (long long)(nframes * 2);
+}
+
 void Cs2Engine::execute_command(const std::string& line) {
     std::string s = trim(line);
     if (s.empty()) return;
@@ -645,6 +905,7 @@ void Cs2Engine::execute_command(const std::string& line) {
     std::string verb = lower_ascii(w[0]);
     // 去掉 if(...) 前导：本实现只支持简单情况（条件不满足时跳过整行）
     if (verb == "if") return;
+    if (verb == "bgm" || verb == "se" || verb == "pcm") { handle_audio_command(w, verb); return; }
     if (verb == "bg" || verb == "cg" || verb == "eg" || verb == "fg" || verb == "fw") {
         std::map<int, Picture>& layers = (verb == "bg") ? bg_ : (verb == "cg") ? cg_ : eg_;
         bool is_bg = verb == "bg";
@@ -1092,6 +1353,7 @@ bool Cs2Engine::step(Frame& frame, AudioChunk& audio) {
     } else {
         surface_.clear(0, 0, 0, 255);
     }
+    pump_audio(audio);
     surface_.to_frame(frame);
     return true;
 }

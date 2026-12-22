@@ -2069,6 +2069,23 @@ bool HaisonEngine::step(Frame& frame, AudioChunk& audio) {
         if (!I.title_ready_) I.build_title();
         I.surface_.reset(kScreenW, kScreenH);
         I.surface_.rgba = I.title_surface_.rgba;
+        // Title light-sweep animation (approximates the logo light pass in sys/title.c):
+        // a soft diagonal highlight band crosses the title once every ~3.2 s (192 frames @60fps).
+        {
+            const int period = kScreenW + 520;
+            int bx = (int)((I.stats.title_frames * 14) % period) - 260;
+            for (int dx = -90; dx <= 90; ++dx) {
+                int a = 52 - (abs(dx) * 52) / 92;
+                if (a <= 0) continue;
+                int x = bx + dx;
+                if (x < 0 || x >= kScreenW) continue;
+                for (int y = 120; y < 520; ++y) {
+                    int sx = x + (y - 120) / 2;
+                    if (sx < 0 || sx >= kScreenW) continue;
+                    I.surface_.blend_pixel(sx, y, 255, 240, 214, (uint8_t)a);
+                }
+            }
+        }
         I.stats.title_frames++;
         bool confirm = I.pending_confirm_;
         if (I.auto_click_ && ++I.auto_frames_ >= 18) confirm = true;

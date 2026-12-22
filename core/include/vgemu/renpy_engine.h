@@ -17,9 +17,15 @@
 //     basic input (confirm/cancel/up/down + pointer),
 //   * game_config consumption (load_vgemu_config, strict font override).
 //
+// R9 additions: PCM audio (Ogg Vorbis via core/audio + PCM WAV, audio-def loop ranges,
+// BGM/SFX mixing, title music from config.main_menu_music, volume preferences), own-format
+// save/load slots ("VGRP1" under VGEMU_SAVEDIR), native title sub-screens (gallery from
+// gallery.rpyc g.button declarations, load, preferences, about, help), and crossfade
+// rendering for `with <transition>` (dissolve/fade/wipe names).
 // Not implemented (reported as PARTIAL): Python bytecode execution, full
-// screen language (SL2) evaluation, ATL animation/transitions, MPEG movie
-// backgrounds (gui/mm_bg.mpg), audio decoding, save/load, real Python
+// screen language (SL2) evaluation, real ATL animation blocks, MPEG movie
+// backgrounds (gui/mm_bg.mpg), image-dissolve masks (approximated by crossfade),
+// Ren'Py-format .save files (own VGRP1 slots are used instead), real Python
 // semantics in arbitrary Python blocks.
 //
 // Format facts were derived from the game's shipped, MIT-licensed Ren'Py
@@ -106,6 +112,10 @@ bool renpy_rpyc_payload(const uint8_t* data, size_t size, std::vector<uint8_t>& 
 // and unescapes "{{" / "}}" into literal braces.
 std::string renpy_strip_markup(const std::string& text);
 
+// R9: decode an audio resource to PCM (Ogg Vorbis via core/audio, or 8/16-bit PCM WAV).
+// Used by the script runtime and exposed for harness self-tests.
+bool renpy_decode_audio(const uint8_t* data, size_t size, OggPcm& out);
+
 // One displayed dialogue line (for logs / harness).
 struct RenpyDialogueLine {
     std::string id;        // Translate identifier (e.g. start_d6ed7888) or empty
@@ -169,10 +179,22 @@ struct RenpyStats {
     int text_lines_drawn = 0;
     int images_decoded = 0, images_failed = 0, images_missing = 0;
     int buttons_drawn = 0;
-    // audio bookkeeping (decoding not implemented)
+    // audio bookkeeping
     std::string bgm;
     bool bgm_playing = false;
     int bgm_plays = 0, sfx_plays = 0;
+    // R9: PCM audio decoding (Ogg Vorbis via core/audio, PCM WAV), save slots, screens, transition.
+    int audio_decodes = 0, audio_fail = 0;
+    int bgm_pcm_frames = 0;          // decoded BGM length (frames)
+    long long audio_samples_out = 0; // interleaved samples handed to AudioChunk
+    int audio_peak = 0, audio_clipped = 0;
+    int sfx_decodes = 0, sfx_peak = 0;
+    int saves = 0, loads = 0, save_fail = 0;
+    std::string screen;              // "" (title root) / gallery / load / preferences / about / help
+    int gallery_draws = 0, prefs_draws = 0, gallery_pages = 0, gallery_items = 0;
+    double bgm_volume = 0.8, sfx_volume = 0.8;
+    int transitions = 0;         // transitions started (dissolve/fade crossfade)
+    int transition_frames = 0;   // dissolve/fade blend frames actually rendered
     // config / env
     bool config_consumed = false;
     bool config_present = false;
@@ -232,6 +254,13 @@ public:
     // Read an arbitrary resource through the layered loader (loose game file
     // first, then archives in index order). Exposed for tests/diagnostics.
     bool read_resource(const std::string& rel, std::vector<uint8_t>& out) const;
+
+    // R9: own-format save slots ("VGRP1", under VGEMU_SAVEDIR; memory-only when unset).
+    bool save_slot(int slot, std::string* err = nullptr);
+    bool load_slot(int slot, std::string* err = nullptr);
+    // R9: open a title sub-screen directly ("gallery"/"load"/"preferences"/"about"/"help"/"").
+    bool open_screen(const std::string& name);
+    friend bool renpy_decode_audio(const uint8_t* data, size_t size, OggPcm& out);
 
 private:
     friend struct RenpyImplAccess;

@@ -1199,6 +1199,30 @@ struct RenpyEngine::Impl {
     bool ui_hidden_ = false;
     std::string bgm_name_;
     bool bgm_playing_ = false;
+    // --- R9: PCM audio, save slots, title sub-screens, transitions ---
+    struct BgmStream {
+        OggPcm pcm;
+        size_t pos = 0, loop_start = 0, loop_end = 0;
+        int rate = 0, ch = 0;
+        std::string name;
+        bool playing = false;
+    } bgm_pcm_;
+    struct SfxStream {
+        OggPcm pcm;
+        size_t pos = 0;
+        int rate = 0, ch = 0;
+        std::string name;
+    };
+    std::vector<SfxStream> sfx_streams_;
+    double bgm_volume_ = 0.8, sfx_volume_ = 0.8;
+    int pref_text_speed_ = 1;
+    std::map<int, std::vector<uint8_t>> save_mem_;
+    std::string screen_;
+    std::vector<std::string> gallery_names_;
+    int gallery_page_ = 0, gallery_view_ = -1, screen_hover_ = 0;
+    SoftSurface prev_frame_;
+    int trans_frames_left_ = 0, trans_total_ = 0;
+    std::string trans_kind_;
     std::vector<RenpyButton> buttons_;
     std::vector<RenpyChoice> choice_buttons_;
     int title_key_hover_ = 0;
@@ -1549,6 +1573,15 @@ struct RenpyEngine::Impl {
         while (std::getline(iss, line)) {
             std::string l = trim_copy(line);
             if (l.empty() || l[0] == '#') continue;
+            if (is_init && (starts_with(l, "g.button") || starts_with(l, "g.unlock_image"))) {
+                // R9: gallery.rpyc Gallery() declarations -> ordered CG list for the Gallery screen.
+                if (starts_with(l, "g.button")) {
+                    auto q = extract_quoted(l);
+                    if (!q.empty() && std::find(gallery_names_.begin(), gallery_names_.end(), q[0]) == gallery_names_.end())
+                        gallery_names_.push_back(q[0]);
+                }
+                continue;
+            }
             std::string lhs, op, rhs;
             if (!parse_simple_assign(l, lhs, op, rhs)) {
                 if (is_init) st_.init_python_lines_skipped++;
@@ -2109,6 +2142,7 @@ struct RenpyEngine::Impl {
     void activate_button(int idx);
     void compute_title_buttons();
     void compute_choice_buttons();
+    void maybe_title_music();
     bool startup(RenpyEngine* owner, const GameSource& src, std::string* err);
     bool do_step(Frame& frame, AudioChunk& audio);
     void handle_input(int key, bool down);
@@ -2117,7 +2151,711 @@ struct RenpyEngine::Impl {
         st_.language = lang_;
         e_->language_ = lang_;
     }
+
+    // ======================================================================
+    // R9: PCM audio (Ogg Vorbis via core/audio, 8/16-bit PCM WAV), logical
+    // audio-def resolution (<loop A to B>path), SFX mixing, volume preferences.
+    // ======================================================================
+    static bool decode_wav_pcm(const uint8_t* p, size_t n, OggPcm& out) {
+        if (n < 44 || std::memcmp(p, "RIFF", 4) != 0 || std::memcmp(p + 8, "WAVE", 4) != 0) return false;
+        size_t pos = 12;
+        int fmt = 0, ch = 0, rate = 0, bits = 0;
+        const uint8_t* data = nullptr;
+        size_t data_len = 0;
+        while (pos + 8 <= n) {
+            uint32_t sz = (uint32_t)p[pos + 4] | ((uint32_t)p[pos + 5] << 8) | ((uint32_t)p[pos + 6] << 16) | ((uint32_t)p[pos + 7] << 24);
+            const uint8_t* body = p + pos + 8;
+            if (pos + 8 + (size_t)sz > n) sz = (uint32_t)(n - pos - 8);
+            if (std::memcmp(p + pos, "fmt ", 4) == 0 && sz >= 16) {
+                fmt = body[0] | (body[1] << 8);
+                ch = body[2] | (body[3] << 8);
+                rate = body[4] | (body[5] << 8) | (body[6] << 16) | ((int)(uint32_t)body[7] << 24);
+                bits = body[14] | (body[15] << 8);
+            } else if (std::memcmp(p + pos, "data", 4) == 0) {
+                data = body;
+                data_len = sz;
+            }
+            pos += 8 + (size_t)sz + (sz & 1);
+        }
+        if (fmt != 1 || ch <= 0 || ch > 2 || rate <= 0 || !data) return false;
+        out.sample_rate = rate;
+        out.channels = ch;
+        out.pcm.clear();
+        if (bits == 16) {
+            size_t cnt = data_len / 2;
+            out.pcm.resize(cnt);
+            for (size_t i = 0; i < cnt; ++i) out.pcm[i] = (int16_t)((uint16_t)data[i * 2] | ((uint16_t)data[i * 2 + 1] << 8));
+        } else if (bits == 8) {
+            out.pcm.resize(data_len);
+            for (size_t i = 0; i < data_len; ++i) out.pcm[i] = (int16_t)(((int)data[i] - 128) << 8);
+        } else {
+            return false;
+        }
+        return !out.pcm.empty();
+    }
+    static bool decode_audio_any(const std::vector<uint8_t>& data, OggPcm& out) {
+        if (data.size() >= 12 && std::memcmp(data.data(), "RIFF", 4) == 0 && std::memcmp(data.data() + 8, "WAVE", 4) == 0)
+            return decode_wav_pcm(data.data(), data.size(), out);
+        return decode_ogg(data.data(), data.size(), out);
+    }
+    bool resource_exists_rel(const std::string& rel) const {
+        for (const auto& ar : archives_)
+            if (ar->by_name.count(rel) || ar->lower_to_name.count(lower_copy(rel))) return true;
+        uint64_t sz = 0;
+        return src_.file_size && src_.file_size("game/" + rel, sz);
+    }
+    static bool parse_audio_def_value(const std::string& raw, std::string& path, double& loop_a, double& loop_b) {
+        std::string v = trim_copy(raw);
+        loop_a = loop_b = -1.0;
+        if (!v.empty() && v[0] == '<') {
+            size_t gt = v.find('>');
+            if (gt != std::string::npos) {
+                std::string tag = v.substr(1, gt - 1);
+                if (tag.compare(0, 4, "loop") == 0) {
+                    double a = 0, b = 0;
+                    if (std::sscanf(tag.c_str(), "loop %lf to %lf", &a, &b) == 2 && a >= 0 && b > a) {
+                        loop_a = a;
+                        loop_b = b;
+                    }
+                }
+                v = trim_copy(v.substr(gt + 1));
+            }
+        }
+        if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) v = v.substr(1, v.size() - 2);
+        path = trim_copy(v);
+        return !path.empty();
+    }
+    // Resolve a `play music NAME` / `play sound NAME` token to an archive-relative path.
+    std::string resolve_audio_token(const std::string& token, double& loop_a, double& loop_b, bool& is_path) {
+        loop_a = loop_b = -1.0;
+        is_path = false;
+        std::string t = trim_copy(token);
+        if (t.size() >= 2 && ((t.front() == '"' && t.back() == '"') || (t.front() == '\'' && t.back() == '\''))) t = t.substr(1, t.size() - 2);
+        std::string defkey = t;
+        if (defkey.compare(0, 6, "audio.") == 0) defkey = defkey.substr(6);
+        auto it = audio_defs_.find(defkey);
+        if (it != audio_defs_.end()) {
+            std::string p;
+            if (parse_audio_def_value(it->second, p, loop_a, loop_b)) { is_path = true; return p; }
+        }
+        if (t.find('/') != std::string::npos || t.find('.') != std::string::npos) { is_path = true; return t; }
+        for (const char* cand : {"music/", "sfx/", "bgm/", "audio/"}) {
+            std::string p = std::string(cand) + t + ".ogg";
+            if (resource_exists_rel(p)) { is_path = true; return p; }
+            p = std::string(cand) + t + ".wav";
+            if (resource_exists_rel(p)) { is_path = true; return p; }
+        }
+        return t;
+    }
+    void stop_bgm_audio() { bgm_pcm_ = BgmStream(); }
+    bool start_bgm_token(const std::string& token) {
+        double la = -1, lb = -1;
+        bool is_path = false;
+        std::string path = resolve_audio_token(token, la, lb, is_path);
+        std::vector<uint8_t> data;
+        if (path.empty() || (!read_resource("game/" + path, data) && !read_resource(path, data))) {
+            ++st_.audio_fail;
+            log("audio: bgm resource missing: " + token + " -> " + path);
+            return false;
+        }
+        OggPcm pcm;
+        if (!decode_audio_any(data, pcm) || pcm.pcm.empty() || pcm.sample_rate <= 0 || pcm.channels <= 0) {
+            ++st_.audio_fail;
+            log("audio: bgm decode failed: " + path);
+            return false;
+        }
+        bgm_pcm_ = BgmStream();
+        bgm_pcm_.pcm = std::move(pcm);
+        bgm_pcm_.rate = bgm_pcm_.pcm.sample_rate;
+        bgm_pcm_.ch = bgm_pcm_.pcm.channels;
+        bgm_pcm_.name = path;
+        size_t total = bgm_pcm_.pcm.frames();
+        if (la >= 0 && lb > la) {
+            bgm_pcm_.loop_start = (size_t)(la * bgm_pcm_.rate);
+            bgm_pcm_.loop_end = (size_t)(lb * bgm_pcm_.rate);
+            if (bgm_pcm_.loop_end > total) bgm_pcm_.loop_end = total;
+            if (bgm_pcm_.loop_end <= bgm_pcm_.loop_start || bgm_pcm_.loop_start >= total) {
+                bgm_pcm_.loop_start = 0;
+                bgm_pcm_.loop_end = total;
+            }
+        } else {
+            bgm_pcm_.loop_start = 0;
+            bgm_pcm_.loop_end = total;
+        }
+        bgm_pcm_.pos = 0;
+        bgm_pcm_.playing = true;
+        ++st_.audio_decodes;
+        st_.bgm_pcm_frames = (int)total;
+        log("audio: bgm decoded " + path + " sr=" + std::to_string(bgm_pcm_.rate) + " ch=" + std::to_string(bgm_pcm_.ch) +
+            " frames=" + std::to_string(total) + " loop=" + std::to_string(bgm_pcm_.loop_start) + ".." + std::to_string(bgm_pcm_.loop_end));
+        return true;
+    }
+    void play_sfx_token(const std::string& token) {
+        double la = -1, lb = -1;
+        bool is_path = false;
+        std::string path = resolve_audio_token(token, la, lb, is_path);
+        std::vector<uint8_t> data;
+        if (path.empty() || (!read_resource("game/" + path, data) && !read_resource(path, data))) {
+            ++st_.audio_fail;
+            log("audio: sfx resource missing: " + token + " -> " + path);
+            return;
+        }
+        OggPcm pcm;
+        if (!decode_audio_any(data, pcm) || pcm.pcm.empty() || pcm.sample_rate <= 0) {
+            ++st_.audio_fail;
+            log("audio: sfx decode failed: " + path);
+            return;
+        }
+        int pk = 0;
+        for (int16_t v : pcm.pcm) { int a = v < 0 ? -(int)v : (int)v; if (a > pk) pk = a; }
+        if (pk > st_.sfx_peak) st_.sfx_peak = pk;
+        SfxStream s;
+        s.rate = pcm.sample_rate;
+        s.ch = pcm.channels;
+        s.pcm = std::move(pcm);
+        s.pos = 0;
+        s.name = path;
+        if (sfx_streams_.size() >= 8) sfx_streams_.erase(sfx_streams_.begin());
+        sfx_streams_.push_back(std::move(s));
+        ++st_.audio_decodes;
+        ++st_.sfx_decodes;
+        if (st_.audio_decodes <= 20) log("audio: sfx decoded " + path + " sr=" + std::to_string(sfx_streams_.back().rate) + " ch=" + std::to_string(sfx_streams_.back().ch));
+    }
+    void fill_audio(AudioChunk& audio) {
+        audio = AudioChunk{};
+        int rate = 44100, ch = 2;
+        if (bgm_pcm_.playing && bgm_pcm_.rate > 0 && bgm_pcm_.ch > 0) { rate = bgm_pcm_.rate; ch = bgm_pcm_.ch; }
+        else if (!sfx_streams_.empty()) { rate = sfx_streams_[0].rate; ch = sfx_streams_[0].ch; }
+        else return;
+        size_t per = (size_t)std::max(1, rate / 60);
+        std::vector<float> mix(per * (size_t)ch, 0.0f);
+        bool any = false;
+        if (bgm_pcm_.playing && bgm_pcm_.rate == rate && bgm_pcm_.ch == ch && !bgm_pcm_.pcm.pcm.empty()) {
+            size_t total = bgm_pcm_.pcm.frames();
+            size_t ls = std::min(bgm_pcm_.loop_start, total - 1);
+            size_t le = std::min(std::max(bgm_pcm_.loop_end, ls + 1), total);
+            const float vol = (float)bgm_volume_;
+            for (size_t i = 0; i < per; ++i) {
+                size_t f = bgm_pcm_.pos++;
+                if (f >= le) { f = ls; bgm_pcm_.pos = ls + 1; }
+                for (int c = 0; c < ch; ++c) mix[i * (size_t)ch + (size_t)c] += (float)bgm_pcm_.pcm.pcm[f * (size_t)ch + (size_t)c] * vol;
+            }
+            any = true;
+        }
+        const float svol = (float)sfx_volume_;
+        for (auto& s : sfx_streams_) {
+            if (s.rate != rate || s.ch != ch) continue;
+            size_t total = s.pcm.frames();
+            for (size_t i = 0; i < per && s.pos < total; ++i) {
+                size_t f = s.pos++;
+                for (int c = 0; c < ch; ++c) mix[i * (size_t)ch + (size_t)c] += (float)s.pcm.pcm[f * (size_t)ch + (size_t)c] * svol;
+            }
+            any = true;
+        }
+        sfx_streams_.erase(std::remove_if(sfx_streams_.begin(), sfx_streams_.end(),
+                                          [](const SfxStream& s) { return s.pos >= s.pcm.frames(); }),
+                           sfx_streams_.end());
+        if (!any) return;
+        audio.sample_rate = rate;
+        audio.channels = ch;
+        audio.pcm.resize(per * (size_t)ch);
+        for (size_t i = 0; i < mix.size(); ++i) {
+            float v = mix[i];
+            if (v > 32767.f || v < -32768.f) {
+                ++st_.audio_clipped;
+                v = std::max(-32768.f, std::min(32767.f, v));
+            }
+            int iv = (int)std::lround(v);
+            if (iv > 32767) iv = 32767;
+            if (iv < -32768) iv = -32768;
+            audio.pcm[i] = (int16_t)iv;
+            int a = iv < 0 ? -iv : iv;
+            if (a > st_.audio_peak) st_.audio_peak = a;
+        }
+        st_.audio_samples_out += (long long)audio.pcm.size();
+    }
+
+    // ======================================================================
+    // R9: own-format save slots ("VGRP1" binary; never writes into the game dir)
+    // ======================================================================
+    static void put_u32(std::vector<uint8_t>& b, uint32_t v) {
+        b.push_back((uint8_t)v); b.push_back((uint8_t)(v >> 8)); b.push_back((uint8_t)(v >> 16)); b.push_back((uint8_t)(v >> 24));
+    }
+    static void put_f64(std::vector<uint8_t>& b, double d) {
+        uint64_t u = 0;
+        std::memcpy(&u, &d, 8);
+        put_u32(b, (uint32_t)u);
+        put_u32(b, (uint32_t)(u >> 32));
+    }
+    static void put_str(std::vector<uint8_t>& b, const std::string& s) {
+        put_u32(b, (uint32_t)s.size());
+        b.insert(b.end(), s.begin(), s.end());
+    }
+    static bool get_u32(const std::vector<uint8_t>& b, size_t& p, uint32_t& v) {
+        if (p + 4 > b.size()) return false;
+        v = (uint32_t)b[p] | ((uint32_t)b[p + 1] << 8) | ((uint32_t)b[p + 2] << 16) | ((uint32_t)b[p + 3] << 24);
+        p += 4;
+        return true;
+    }
+    static bool get_f64(const std::vector<uint8_t>& b, size_t& p, double& d) {
+        uint32_t lo = 0, hi = 0;
+        if (!get_u32(b, p, lo) || !get_u32(b, p, hi)) return false;
+        uint64_t u = (uint64_t)lo | ((uint64_t)hi << 32);
+        std::memcpy(&d, &u, 8);
+        return true;
+    }
+    static bool get_str(const std::vector<uint8_t>& b, size_t& p, std::string& s) {
+        uint32_t n = 0;
+        if (!get_u32(b, p, n) || p + n > b.size()) return false;
+        s.assign((const char*)b.data() + p, n);
+        p += n;
+        return true;
+    }
+    std::string save_dir() const {
+        const char* e = std::getenv("VGEMU_SAVEDIR");
+        return (e && *e) ? std::string(e) : std::string();
+    }
+    std::string slot_path(int slot) const {
+        std::string dir = save_dir();
+        if (dir.empty()) return std::string();
+        return dir + "/vgrp_slot" + std::to_string(slot) + ".sav";
+    }
+    bool read_slot_bytes(int slot, std::vector<uint8_t>& out) const {
+        std::string path = slot_path(slot);
+        if (!path.empty() && path_exists_utf8(path)) return read_file_utf8(path, out);
+        auto it = save_mem_.find(slot);
+        if (it == save_mem_.end()) return false;
+        out = it->second;
+        return true;
+    }
+    bool save_slot_impl(int slot, std::string* err);
+    bool load_slot_impl(int slot, std::string* err);
+    std::string slot_summary(int slot) const {
+        std::vector<uint8_t> b;
+        if (!read_slot_bytes(slot, b)) return std::string();
+        if (b.size() < 28 || std::memcmp(b.data(), "VGRP1", 5) != 0) return std::string();
+        size_t p = 8;
+        uint32_t ver = 0, sl = 0, pc = 0, seen = 0, ch = 0, flags = 0, fr = 0;
+        if (!get_u32(b, p, ver) || !get_u32(b, p, sl) || !get_u32(b, p, pc) || !get_u32(b, p, seen) || !get_u32(b, p, ch) ||
+            !get_u32(b, p, flags) || !get_u32(b, p, fr))
+            return std::string();
+        std::string id, sp, text;
+        if (!get_str(b, p, id) || !get_str(b, p, sp) || !get_str(b, p, text)) return std::string();
+        std::string snip;
+        for (char c : text) {
+            if (snip.size() >= 42) { snip += "..."; break; }
+            if (c != '\n' && c != '\r' && c != '\t') snip.push_back(c);
+        }
+        return (lang_ == "chinese" ? "第 " : "line ") + std::to_string(seen) + (lang_ == "chinese" ? " 句 " : "  ") + snip;
+    }
+
+    // ======================================================================
+    // R9: title sub-screens (gallery / load / preferences / about / help)
+    // ======================================================================
+    static std::string ui_str(const std::string& cn, const std::string& en) { return cn + " / " + en; }
+    void compute_screen_buttons() {
+        buttons_.clear();
+        if (screen_.empty()) return;
+        const int bh = 44, gap = 14;
+        auto push_list = [&](const std::vector<std::pair<std::string, std::string>>& items) {
+            int x = (gw() - 520) / 2;
+            int total = (int)items.size() * bh + ((int)items.size() - 1) * gap;
+            int y = std::max(120, (gh() - total) / 2 + 20);
+            for (const auto& it : items) {
+                RenpyButton b;
+                b.action = it.first;
+                b.label = it.second;
+                b.x = x; b.y = y; b.w = 520; b.h = bh;
+                buttons_.push_back(b);
+                y += bh + gap;
+            }
+        };
+        std::string back = (lang_ == "chinese") ? "返回" : "Back";
+        if (screen_ == "gallery") {
+            if (gallery_view_ >= 0) {
+                push_list({{"back", back}});
+                return;
+            }
+            const int cols = 4, rows = 3, per = cols * rows;
+            const int cw = 250, chh = 150, gx = 26, gy = 22;
+            int grid_w = cols * cw + (cols - 1) * gx;
+            int x0 = (gw() - grid_w) / 2;
+            int y0 = 128;
+            gallery_page_ = std::max(0, std::min(gallery_page_, ((int)gallery_names_.size() - 1) / per));
+            for (int i = 0; i < (int)gallery_names_.size(); ++i) {
+                int pg = i / per;
+                if (pg != gallery_page_) continue;
+                int k = i % per;
+                RenpyButton b;
+                b.action = "gal:" + std::to_string(i);
+                b.label = gallery_names_[(size_t)i];
+                b.x = x0 + (k % cols) * (cw + gx);
+                b.y = y0 + (k / cols) * (chh + gy);
+                b.w = cw; b.h = chh;
+                buttons_.push_back(b);
+            }
+            int by = y0 + rows * (chh + gy) + 18;
+            int pages = ((int)gallery_names_.size() + per - 1) / per;
+            if (pages > 1) {
+                RenpyButton pv; pv.action = "gallery_prev"; pv.label = "<"; pv.x = x0; pv.y = by; pv.w = 90; pv.h = 40;
+                buttons_.push_back(pv);
+                RenpyButton nx; nx.action = "gallery_next"; nx.label = ">"; nx.x = x0 + grid_w - 90; nx.y = by; nx.w = 90; nx.h = 40;
+                buttons_.push_back(nx);
+            }
+            RenpyButton bk; bk.action = "back"; bk.label = back; bk.x = (gw() - 180) / 2; bk.y = std::min(gh() - 56, by); bk.w = 180; bk.h = 40;
+            buttons_.push_back(bk);
+            return;
+        }
+        if (screen_ == "preferences") {
+            static const char* speed_cn[3] = {"慢", "普通", "快"};
+            static const char* speed_en[3] = {"Slow", "Normal", "Fast"};
+            auto pct = [](double v) { return std::to_string((int)std::lround(v * 100)) + "%"; };
+            std::vector<std::pair<std::string, std::string>> items;
+            if (lang_ == "chinese") {
+                items.push_back({"pref_text_speed", std::string("文字速度：") + speed_cn[pref_text_speed_]});
+                items.push_back({"pref_bgm_down", "BGM 音量 -   " + pct(bgm_volume_)});
+                items.push_back({"pref_bgm_up", "BGM 音量 +   " + pct(bgm_volume_)});
+                items.push_back({"pref_sfx_down", "音效音量 -   " + pct(sfx_volume_)});
+                items.push_back({"pref_sfx_up", "音效音量 +   " + pct(sfx_volume_)});
+                items.push_back({"pref_lang", "语言：中文（切换 English）"});
+                items.push_back({"back", back});
+            } else {
+                items.push_back({"pref_text_speed", std::string("Text speed: ") + speed_en[pref_text_speed_]});
+                items.push_back({"pref_bgm_down", "BGM volume -   " + pct(bgm_volume_)});
+                items.push_back({"pref_bgm_up", "BGM volume +   " + pct(bgm_volume_)});
+                items.push_back({"pref_sfx_down", "Sound volume -   " + pct(sfx_volume_)});
+                items.push_back({"pref_sfx_up", "Sound volume +   " + pct(sfx_volume_)});
+                items.push_back({"pref_lang", "Language: English (switch to 中文)"});
+                items.push_back({"back", back});
+            }
+            push_list(items);
+            return;
+        }
+        if (screen_ == "load") {
+            std::vector<std::pair<std::string, std::string>> items;
+            for (int s = 1; s <= 8; ++s) {
+                std::string sum = slot_summary(s);
+                std::string label;
+                if (lang_ == "chinese") label = "存档 " + std::to_string(s) + "：" + (sum.empty() ? std::string("（空）") : sum);
+                else label = "Slot " + std::to_string(s) + ": " + (sum.empty() ? std::string("(empty)") : sum);
+                items.push_back({"load:" + std::to_string(s), label});
+            }
+            items.push_back({"back", back});
+            push_list(items);
+            return;
+        }
+        push_list({{"back", back}});
+    }
+    void set_screen(const std::string& name) {
+        screen_ = name;
+        st_.screen = screen_;
+        screen_hover_ = 0;
+        gallery_view_ = -1;
+        buttons_.clear();
+        if (!screen_.empty()) compute_screen_buttons();
+        else if (state_ == "title") compute_title_buttons();
+    }
+    void open_screen_impl(const std::string& name) {
+        if (name != "gallery") gallery_page_ = 0;
+        set_screen(name);
+        log("screen -> " + (name.empty() ? std::string("(title)") : name));
+    }
+    void handle_screen_action(const std::string& action) {
+        if (action == "back") {
+            if (screen_ == "gallery" && gallery_view_ >= 0) {
+                gallery_view_ = -1;
+                compute_screen_buttons();
+            } else {
+                set_screen("");
+            }
+            return;
+        }
+        if (action.compare(0, 4, "gal:") == 0) {
+            int idx = std::atoi(action.c_str() + 4);
+            if (idx >= 0 && idx < (int)gallery_names_.size()) {
+                gallery_view_ = idx;
+                compute_screen_buttons();
+                log("gallery view: " + gallery_names_[(size_t)idx]);
+            }
+            return;
+        }
+        if (action == "gallery_prev") { --gallery_page_; set_screen("gallery"); return; }
+        if (action == "gallery_next") { ++gallery_page_; set_screen("gallery"); return; }
+        if (action == "pref_text_speed") { pref_text_speed_ = (pref_text_speed_ + 1) % 3; compute_screen_buttons(); return; }
+        auto clamp01 = [](double v) { return std::max(0.0, std::min(1.0, v)); };
+        if (action == "pref_bgm_down") { bgm_volume_ = clamp01(bgm_volume_ - 0.1); st_.bgm_volume = bgm_volume_; compute_screen_buttons(); log("pref bgm_volume=" + std::to_string(bgm_volume_)); return; }
+        if (action == "pref_bgm_up") { bgm_volume_ = clamp01(bgm_volume_ + 0.1); st_.bgm_volume = bgm_volume_; compute_screen_buttons(); log("pref bgm_volume=" + std::to_string(bgm_volume_)); return; }
+        if (action == "pref_sfx_down") { sfx_volume_ = clamp01(sfx_volume_ - 0.1); st_.sfx_volume = sfx_volume_; compute_screen_buttons(); return; }
+        if (action == "pref_sfx_up") { sfx_volume_ = clamp01(sfx_volume_ + 0.1); st_.sfx_volume = sfx_volume_; compute_screen_buttons(); return; }
+        if (action == "pref_lang") { toggle_lang(); compute_screen_buttons(); return; }
+        if (action.compare(0, 5, "load:") == 0) {
+            int slot = std::atoi(action.c_str() + 5);
+            std::string lerr;
+            if (load_slot_impl(slot, &lerr)) {
+                set_screen("");
+            } else {
+                notice_ = (lang_ == "chinese" ? "读取失败：" : "Load failed: ") + lerr;
+                notice_timer_ = 150;
+            }
+            return;
+        }
+    }
+    void render_screen() {
+        if (screen_.empty()) return;
+        const int W = gw(), H = gh();
+        // full-screen warm dark panel (Moonreel-ish plum/indigo gradient)
+        for (int y = 0; y < H; ++y) {
+            float t = (float)y / (float)std::max(1, H - 1);
+            surface_.fill_rect(0, y, W, 1, (uint8_t)(24 + 22 * t), (uint8_t)(18 + 16 * t), (uint8_t)(40 + 34 * t), 255);
+        }
+        surface_.fill_rect(40, 36, W - 80, 2, 0xe8, 0xb4, 0x8c, 220);
+        surface_.fill_rect(40, H - 38, W - 80, 2, 0xe8, 0xb4, 0x8c, 160);
+        std::string title;
+        if (screen_ == "gallery") title = (lang_ == "chinese") ? "画廊 GALLERY" : "Gallery";
+        else if (screen_ == "load") title = (lang_ == "chinese") ? "读取 LOAD" : "Load";
+        else if (screen_ == "preferences") title = (lang_ == "chinese") ? "系统设置 PREFERENCES" : "Preferences";
+        else if (screen_ == "about") title = (lang_ == "chinese") ? "关于 ABOUT" : "About";
+        else title = (lang_ == "chinese") ? "帮助 HELP" : "Help";
+        draw_centered(title, W / 2, 52, 34, 0xff, 0xe2, 0xc0, true);
+        int hover = hit_button(pointer_x_, pointer_y_);
+        if (hover < 0) hover = screen_hover_;
+        if (screen_ == "gallery") {
+            st_.gallery_draws++;
+            st_.gallery_items = (int)gallery_names_.size();
+            st_.gallery_pages = ((int)gallery_names_.size() + 11) / 12;
+            if (gallery_view_ >= 0 && gallery_view_ < (int)gallery_names_.size()) {
+                const std::string& nm = gallery_names_[(size_t)gallery_view_];
+                auto it = image_defs_.find(nm);
+                const Image* img = nullptr;
+                if (it != image_defs_.end() && it->second.kind == ImageDef::File) img = get_image(it->second.path);
+                if (img && img->width > 0 && img->height > 0) {
+                    int maxw = W - 160, maxh = H - 200;
+                    double sc = std::min((double)maxw / img->width, (double)maxh / img->height);
+                    int dw = std::max(1, (int)(img->width * sc)), dh = std::max(1, (int)(img->height * sc));
+                    surface_.fill_rect((W - dw) / 2 - 3, (H - dh) / 2 - 3, dw + 6, dh + 6, 0xe8, 0xb4, 0x8c, 200);
+                    surface_.blit_bgra_scaled(*img, (W - dw) / 2, (H - dh) / 2, dw, dh, 255);
+                    st_.cg_draws++;
+                } else {
+                    draw_centered((lang_ == "chinese" ? "未收录：" : "not available: ") + nm, W / 2, H / 2 - 16, 24, 0xee, 0xdd, 0xcc, true);
+                }
+            } else {
+                for (int i = 0; i < (int)buttons_.size(); ++i) {
+                    const RenpyButton& b = buttons_[(size_t)i];
+                    if (b.action.compare(0, 4, "gal:") != 0) continue;
+                    const std::string& nm = gallery_names_[(size_t)std::atoi(b.action.c_str() + 4)];
+                    auto it = image_defs_.find(nm);
+                    const Image* img = nullptr;
+                    if (it != image_defs_.end() && it->second.kind == ImageDef::File) img = get_image(it->second.path);
+                    bool hov = (i == hover);
+                    surface_.fill_rect(b.x, b.y, b.w, b.h, hov ? 0x3a : 0x1c, hov ? 0x2c : 0x18, hov ? 0x54 : 0x30, 230);
+                    if (img && img->width > 0 && img->height > 0) {
+                        double sc = std::min((double)b.w / img->width, (double)b.h / img->height);
+                        int dw = std::max(1, (int)(img->width * sc)), dh = std::max(1, (int)(img->height * sc));
+                        surface_.blit_bgra_scaled(*img, b.x + (b.w - dw) / 2, b.y + (b.h - dh) / 2, dw, dh, 255);
+                        st_.cg_draws++;
+                    } else {
+                        draw_centered(nm, b.x + b.w / 2, b.y + b.h / 2 - 12, 20, 0xcc, 0xcc, 0xdd, true);
+                    }
+                    surface_.fill_rect(b.x, b.y, b.w, 1, 0xe8, 0xb4, 0x8c, hov ? 240 : 120);
+                }
+                std::string pg = std::to_string(gallery_page_ + 1) + " / " + std::to_string(std::max(1, st_.gallery_pages));
+                draw_centered(pg, W / 2, 100, 20, 0xe0, 0xd0, 0xc0, true);
+            }
+        } else if (screen_ == "preferences") {
+            st_.prefs_draws++;
+        } else if (screen_ == "about" || screen_ == "help") {
+            std::vector<std::string> lines;
+            if (screen_ == "about") {
+                if (lang_ == "chinese") {
+                    lines = {config_name_ + "  " + config_version_, "Ren'Py 数据层引擎（VGEmu core）",
+                             "只读载入游戏脚本与资源，不执行游戏 EXE/Python；", "中文译文来自游戏自带 tl/chinese。",
+                             "游戏版权归原作者所有。"};
+                } else {
+                    lines = {config_name_ + "  " + config_version_, "Ren'Py data-layer engine (VGEmu core)",
+                             "Loads scripts and assets read-only; never runs the game EXE/Python.", "Chinese text comes from the game's bundled tl/chinese.",
+                             "Game copyright belongs to its authors."};
+                }
+            } else {
+                if (lang_ == "chinese") {
+                    lines = {"操作：点击 / 空格 / 回车 推进对白，右键隐藏界面。", "选项：点击或上下键 + 确认。", "标题界面：点击按钮或上下键选择，回车确认。",
+                             "F5 快速存档，F9 读取最近存档（若已配置存档目录）。", "系统设置可调整文字速度与 BGM/音效音量。"};
+                } else {
+                    lines = {"Controls: click / Space / Enter advances dialogue; right-click hides the UI.", "Choices: click, or Up/Down + confirm.", "Title: click a button, or Up/Down + Enter.",
+                             "F5 quick-saves, F9 loads the latest slot (when a save directory is configured).", "Preferences adjust text speed and BGM/SFX volume."};
+                }
+            }
+            int y = 180;
+            for (const auto& ln : lines) {
+                draw_centered(ln, W / 2, y, 24, 0xf2, 0xe6, 0xd8, true);
+                y += 46;
+            }
+        }
+        // buttons (generic draw for list screens / gallery nav)
+        for (int i = 0; i < (int)buttons_.size(); ++i) {
+            const RenpyButton& b = buttons_[(size_t)i];
+            bool hov = (i == hover);
+            surface_.fill_rect(b.x, b.y, b.w, b.h, hov ? 0x44 : 0x22, hov ? 0x30 : 0x1c, hov ? 0x5c : 0x3a, 225);
+            surface_.fill_rect(b.x, b.y, b.w, 1, 0xe8, 0xb4, 0x8c, hov ? 240 : 150);
+            int ts = 20;
+            std::string lbl = b.label;
+            while (ts > 12 && soft_text_width(lbl, ts) > b.w - 16) --ts;
+            int tw = soft_text_width(lbl, ts);
+            draw_text_line(lbl, b.x + (b.w - tw) / 2, b.y + (b.h - ts) / 2 - 1, ts, hov ? 0xff : 0xee, hov ? 0xf2 : 0xe2, hov ? 0xdc : 0xd0, 255, true);
+            st_.buttons_drawn++;
+        }
+        if (!notice_.empty() && notice_timer_ > 0) draw_notice();
+        st_.title_draws++;
+        st_.screen = screen_;
+    }
 };
+
+// ===========================================================================
+// R9: save/load implementation (own "VGRP1" format; memory-only without VGEMU_SAVEDIR)
+// ===========================================================================
+bool RenpyEngine::Impl::save_slot_impl(int slot, std::string* err) {
+    if (slot < 1 || slot > 99) { if (err) *err = "bad slot"; return false; }
+    if (state_ != "game") { ++st_.save_fail; if (err) *err = "save only available while in game"; return false; }
+    if (choice_active_ || pending_menu_ >= 0) { ++st_.save_fail; if (err) *err = "cannot save while a choice is active"; return false; }
+    std::vector<uint8_t> b;
+    const char magic[8] = {'V', 'G', 'R', 'P', '1', 0, 0, 0};
+    b.insert(b.end(), magic, magic + 8);
+    put_u32(b, 1);  // version
+    put_u32(b, (uint32_t)slot);
+    put_u32(b, (uint32_t)pc_);
+    put_u32(b, (uint32_t)st_.say_seen);
+    put_u32(b, (uint32_t)st_.choices_made);
+    put_u32(b, (waiting_say_ ? 1u : 0u) | (window_visible_ ? 2u : 0u) | (ui_hidden_ ? 4u : 0u));
+    put_u32(b, (uint32_t)frame_no_);
+    put_str(b, cur_say_id_);
+    put_str(b, cur_speaker_);
+    put_str(b, cur_text_);
+    put_str(b, cur_raw_text_);
+    put_str(b, cur_who_var_);
+    put_str(b, cur_say_translated_ ? "1" : "0");
+    put_str(b, st_.last_label);
+    put_str(b, state_);
+    put_u32(b, (uint32_t)call_stack_.size());
+    for (int v : call_stack_) put_u32(b, (uint32_t)v);
+    put_u32(b, (uint32_t)vars_.size());
+    for (const auto& kv : vars_) { put_str(b, kv.first); put_str(b, kv.second); }
+    put_u32(b, (uint32_t)master_.size());
+    for (const auto& li : master_) {
+        put_str(b, li.tag);
+        put_str(b, li.img_key);
+        put_f64(b, li.tr.xalign);
+        put_f64(b, li.tr.yalign);
+        put_f64(b, li.tr.xoffset);
+        put_f64(b, li.tr.yoffset);
+        put_u32(b, (li.is_bg ? 1u : 0u) | (li.is_cg ? 2u : 0u) | (li.is_sprite ? 4u : 0u));
+    }
+    save_mem_[slot] = b;
+    std::string path = slot_path(slot);
+    if (!path.empty()) {
+        std::string dir = save_dir();
+        if (!dir.empty()) ensure_dir_utf8(dir);
+        if (!write_file_utf8(path, b.data(), b.size())) {
+            ++st_.save_fail;
+            if (err) *err = "write failed: " + path;
+            return false;
+        }
+    }
+    ++st_.saves;
+    log("save slot " + std::to_string(slot) + " pc=" + std::to_string(pc_) + " say_seen=" + std::to_string(st_.say_seen) +
+        " bytes=" + std::to_string(b.size()) + (path.empty() ? " (memory)" : " -> " + path));
+    return true;
+}
+
+bool RenpyEngine::Impl::load_slot_impl(int slot, std::string* err) {
+    if (slot < 1 || slot > 99) { if (err) *err = "bad slot"; return false; }
+    std::vector<uint8_t> b;
+    if (!read_slot_bytes(slot, b)) { ++st_.save_fail; if (err) *err = "empty slot " + std::to_string(slot); return false; }
+    if (b.size() < 36 || std::memcmp(b.data(), "VGRP1", 5) != 0) { ++st_.save_fail; if (err) *err = "bad save magic"; return false; }
+    size_t p = 8;
+    uint32_t ver = 0, sl = 0, pc = 0, seen = 0, chm = 0, flags = 0, fr = 0;
+    if (!get_u32(b, p, ver) || !get_u32(b, p, sl) || !get_u32(b, p, pc) || !get_u32(b, p, seen) || !get_u32(b, p, chm) ||
+        !get_u32(b, p, flags) || !get_u32(b, p, fr) || ver != 1 || sl != (uint32_t)slot) {
+        ++st_.save_fail;
+        if (err) *err = "incompatible save";
+        return false;
+    }
+    std::string id, sp, tx, raw, who, trflag, last_label, state;
+    if (!get_str(b, p, id) || !get_str(b, p, sp) || !get_str(b, p, tx) || !get_str(b, p, raw) || !get_str(b, p, who) ||
+        !get_str(b, p, trflag) || !get_str(b, p, last_label) || !get_str(b, p, state)) {
+        ++st_.save_fail;
+        if (err) *err = "truncated save (strings)";
+        return false;
+    }
+    uint32_t ncs = 0;
+    if (!get_u32(b, p, ncs) || ncs > 100000) { if (err) *err = "bad call stack"; return false; }
+    std::vector<int> cs;
+    for (uint32_t i = 0; i < ncs; ++i) { uint32_t v = 0; if (!get_u32(b, p, v)) { if (err) *err = "truncated call stack"; return false; } cs.push_back((int)v); }
+    uint32_t nv = 0;
+    if (!get_u32(b, p, nv) || nv > 1000000) { if (err) *err = "bad var table"; return false; }
+    std::map<std::string, std::string> vs;
+    for (uint32_t i = 0; i < nv; ++i) {
+        std::string k, v;
+        if (!get_str(b, p, k) || !get_str(b, p, v)) { if (err) *err = "truncated vars"; return false; }
+        vs[k] = v;
+    }
+    uint32_t nm = 0;
+    if (!get_u32(b, p, nm) || nm > 100000) { if (err) *err = "bad layer table"; return false; }
+    std::vector<LayerItem> layers;
+    for (uint32_t i = 0; i < nm; ++i) {
+        LayerItem li;
+        uint32_t fl = 0;
+        if (!get_str(b, p, li.tag) || !get_str(b, p, li.img_key) || !get_f64(b, p, li.tr.xalign) || !get_f64(b, p, li.tr.yalign) ||
+            !get_f64(b, p, li.tr.xoffset) || !get_f64(b, p, li.tr.yoffset) || !get_u32(b, p, fl)) {
+            ++st_.save_fail;
+            if (err) *err = "truncated layers";
+            return false;
+        }
+        li.is_bg = (fl & 1u) != 0;
+        li.is_cg = (fl & 2u) != 0;
+        li.is_sprite = (fl & 4u) != 0;
+        layers.push_back(std::move(li));
+    }
+    // restore
+    pc_ = (int)pc;
+    st_.say_seen = (int)seen;
+    st_.choices_made = (int)chm;
+    frame_no_ = (int)fr;
+    window_visible_ = (flags & 2u) != 0;
+    ui_hidden_ = (flags & 4u) != 0;
+    cur_say_id_ = id;
+    cur_speaker_ = sp;
+    cur_text_ = tx;
+    cur_raw_text_ = raw;
+    cur_who_var_ = who;
+    cur_say_translated_ = (trflag == "1");
+    st_.last_label = last_label;
+    state_ = state.empty() ? "game" : state;
+    st_.state = state_;
+    call_stack_ = std::move(cs);
+    vars_ = std::move(vs);
+    master_ = std::move(layers);
+    override_say_ = nullptr;
+    choice_active_ = false;
+    pending_menu_ = -1;
+    visible_opts_.clear();
+    choice_buttons_.clear();
+    notice_.clear();
+    notice_timer_ = 0;
+    trans_frames_left_ = 0;
+    stop_bgm_audio();
+    bgm_playing_ = false;
+    bgm_name_.clear();
+    st_.bgm_playing = false;
+    st_.bgm.clear();
+    waiting_say_ = (flags & 1u) != 0;
+    if (waiting_say_) {
+        st_.pc = pc_ - 1;  // pc_ points past the Say instruction that is being displayed
+    } else {
+        run_until_pause();
+    }
+    ++st_.loads;
+    log("load slot " + std::to_string(slot) + " pc=" + std::to_string(pc_) + " say_seen=" + std::to_string(st_.say_seen));
+    return true;
+}
 
 // ===========================================================================
 // Section 5: program compilation
@@ -2456,32 +3194,49 @@ void RenpyEngine::Impl::exec_user(const PV* node) {
         else if (w2 == "show") window_visible_ = true;
     } else if (w1 == "play" || w1 == "queue") {
         iss >> w2;
-        if (w2 == "music" || w2 == "audio" || w2 == "ambient" || w2 == "ambience") {
-            std::string track;
-            iss >> track;
-            if (!track.empty() && track.front() == '"') {
-                size_t q = line.find('"');
-                if (q != std::string::npos) {
-                    size_t e2 = line.find('"', q + 1);
-                    if (e2 != std::string::npos) track = line.substr(q + 1, e2 - q - 1);
-                }
+        // R9: tokens after the channel: quoted path or bare audio-def name, followed by
+        // fadein/fadeout/loop/noloop/volume/if_changed modifiers.
+        auto rest_token = [&](const std::string& after) -> std::string {
+            size_t p = 0;
+            while (p < after.size() && (after[p] == ' ' || after[p] == '\t')) ++p;
+            if (p >= after.size()) return std::string();
+            if (after[p] == '"' || after[p] == '\'') {
+                char q = after[p];
+                size_t e = after.find(q, p + 1);
+                if (e != std::string::npos) return after.substr(p + 1, e - p - 1);
+                return after.substr(p + 1);
             }
+            size_t e = p;
+            while (e < after.size() && after[e] != ' ' && after[e] != '\t') ++e;
+            return after.substr(p, e - p);
+        };
+        size_t chpos = line.find(w2);
+        std::string after = chpos == std::string::npos ? std::string() : line.substr(chpos + w2.size());
+        if (w2 == "music" || w2 == "audio" || w2 == "ambient" || w2 == "ambience") {
+            std::string track = rest_token(after);
             if (w1 == "play" || !bgm_playing_) {
                 bgm_name_ = track;
                 bgm_playing_ = true;
                 st_.bgm = track;
                 st_.bgm_playing = true;
                 st_.bgm_plays++;
+                stop_bgm_audio();
+                if (track.empty() || !start_bgm_token(track)) {
+                    // old behaviour kept bookkeeping even when decoding fails
+                }
             }
         } else if (w2 == "sound" || w2 == "voice") {
+            std::string tok = rest_token(after);
             st_.sfx_plays++;
+            if (!tok.empty()) play_sfx_token(tok);
         }
     } else if (w1 == "stop") {
         iss >> w2;
-        if (w2 == "music") {
+        if (w2 == "music" || w2 == "sound") {
             bgm_playing_ = false;
             st_.bgm_playing = false;
             st_.bgm.clear();
+            stop_bgm_audio();
         }
     }
     // pause: no timed wait in the subset (the player advances immediately).
@@ -2533,6 +3288,11 @@ void RenpyEngine::Impl::enter_game() {
     bgm_name_.clear();
     st_.bgm.clear();
     st_.bgm_playing = false;
+    stop_bgm_audio();
+    sfx_streams_.clear();
+    trans_frames_left_ = 0;
+    screen_.clear();
+    st_.screen.clear();
     st_.pc = 0;
     st_.last_label = "start";
     auto it = labels_.find("start");
@@ -2674,10 +3434,26 @@ void RenpyEngine::Impl::run_until_pause() {
                 ++pc_;
                 break;
             }
-            case Op::With:
+            case Op::With: {
                 st_.with_cmds++;
+                // R9: dissolve/fade/wipe transitions render as an N-frame crossfade from the last
+                // presented frame to the new scene (image-dissolve masks are approximated).
+                std::string tn = field_text(in.node, "expr");
+                if (tn.empty() || tn == "None") tn = field_text(in.node, "paired");
+                if (!tn.empty() && tn != "None" && state_ == "game" && prev_frame_.width == surface_.width &&
+                    prev_frame_.height == surface_.height && prev_frame_.rgba.size() == surface_.rgba.size() &&
+                    !prev_frame_.rgba.empty()) {
+                    trans_kind_ = tn;
+                    int n = 14;
+                    if (tn.find("slow") != std::string::npos || tn.find("fade") != std::string::npos) n = 26;
+                    if (tn.find("fast") != std::string::npos) n = 8;
+                    trans_total_ = trans_frames_left_ = n;
+                    ++st_.transitions;
+                    log("transition start: " + tn + " frames=" + std::to_string(n));
+                }
                 ++pc_;
                 break;
+            }
             case Op::User:
                 exec_user(in.node);
                 st_.user_cmds++;
@@ -2854,7 +3630,16 @@ int RenpyEngine::Impl::hit_choice(int x, int y) const {
 void RenpyEngine::Impl::activate_button(int idx) {
     if (idx < 0 || idx >= (int)buttons_.size()) return;
     const RenpyButton b = buttons_[(size_t)idx];
+    if (!screen_.empty()) {
+        handle_screen_action(b.action);
+        return;
+    }
+    if (b.action == "gallery" || b.action == "load" || b.action == "preferences" || b.action == "about" || b.action == "help") {
+        open_screen_impl(b.action);
+        return;
+    }
     if (b.action == "start") {
+        prev_frame_ = surface_;
         enter_game();
     } else if (b.action == "language") {
         toggle_lang();
@@ -3072,22 +3857,54 @@ bool RenpyEngine::Impl::do_step(Frame& frame, AudioChunk& audio) {
     if (state_ == "splash" && frame_no_ >= e_->splash_frames_) {
         state_ = "title";
         buttons_.clear();
+        if (!screen_.empty()) compute_screen_buttons();
     }
+    if (state_ == "title") maybe_title_music();
     if (e_->auto_click_ && state_ == "game" && waiting_say_) {
         waiting_say_ = false;
         cur_speaker_.clear();
         cur_text_.clear();
         cur_who_var_.clear();
+        prev_frame_ = surface_;
         run_until_pause();
     }
     if (state_ == "splash") render_splash();
-    else if (state_ == "title") render_title();
-    else if (state_ == "game") render_game();
-    else if (state_ == "ended") render_ended();
+    else if (state_ == "title") {
+        render_title();
+        if (!screen_.empty()) render_screen();
+    } else if (state_ == "game") {
+        render_game();
+        // R9: transition crossfade (prev presented frame -> newly rendered frame).
+        if (trans_frames_left_ > 0 && prev_frame_.width == surface_.width && prev_frame_.height == surface_.height &&
+            prev_frame_.rgba.size() == surface_.rgba.size()) {
+            float t = 1.0f - (float)trans_frames_left_ / (float)std::max(1, trans_total_);
+            const std::vector<uint8_t>& a = prev_frame_.rgba;
+            std::vector<uint8_t>& c = surface_.rgba;
+            for (size_t i = 0; i < c.size(); i += 4)
+                for (int k = 0; k < 4; ++k) c[i + k] = (uint8_t)std::lround(a[i + k] * (1.0f - t) + c[i + k] * t);
+            --trans_frames_left_;
+            ++st_.transition_frames;
+        }
+    } else if (state_ == "ended") render_ended();
+    fill_audio(audio);
     surface_.to_frame(frame);
     st_.state = state_;
     st_.frames = frame_no_;
+    st_.screen = screen_;
     return true;
+}
+
+void RenpyEngine::Impl::maybe_title_music() {
+    if (bgm_playing_ || state_ != "title") return;
+    auto it = vars_.find("config.main_menu_music");
+    if (it == vars_.end() || it->second.empty()) return;
+    std::string p = strip_quotes(trim_copy(it->second));
+    if (p.empty()) return;
+    bgm_name_ = "menu";
+    bgm_playing_ = true;
+    st_.bgm = "menu";
+    st_.bgm_playing = true;
+    if (!start_bgm_token(p)) log("audio: title music failed: " + p);
 }
 
 void RenpyEngine::Impl::handle_input(int key, bool down) {
@@ -3098,6 +3915,26 @@ void RenpyEngine::Impl::handle_input(int key, bool down) {
         return;
     }
     if (state_ == "title") {
+        if (!screen_.empty()) {
+            if (buttons_.empty()) compute_screen_buttons();
+            if (key == 0) {
+                int hi = hit_button(pointer_x_, pointer_y_);
+                if (hi < 0) hi = screen_hover_;
+                activate_button(hi);
+            } else if (key == 2) {
+                int n = (int)buttons_.size();
+                if (n > 0) screen_hover_ = (screen_hover_ + n - 1) % n;
+            } else if (key == 3) {
+                int n = (int)buttons_.size();
+                if (n > 0) screen_hover_ = (screen_hover_ + 1) % n;
+            } else if (key == 1) {
+                handle_screen_action("back");
+            } else if (key == 9) {
+                toggle_lang();
+                compute_screen_buttons();
+            }
+            return;
+        }
         if (buttons_.empty()) compute_title_buttons();
         if (key == 0) {
             int hi = hit_button(pointer_x_, pointer_y_);
@@ -3117,12 +3954,23 @@ void RenpyEngine::Impl::handle_input(int key, bool down) {
         return;
     }
     if (state_ == "game") {
+        if (key == 10) {  // host-mapped quick save (e.g. F5)
+            std::string serr;
+            if (!save_slot_impl(1, &serr)) { notice_ = serr; notice_timer_ = 120; }
+            else { notice_ = (lang_ == "chinese" ? "已快速存档到槽 1" : "Quick-saved to slot 1"); notice_timer_ = 90; }
+            return;
+        }
+        if (key == 11) {  // host-mapped quick load (e.g. F9)
+            std::string lerr;
+            if (!load_slot_impl(1, &lerr)) { notice_ = lerr; notice_timer_ = 120; }
+            return;
+        }
         if (choice_active_) {
             int n = (int)visible_opts_.size();
             if (key == 0) {
                 int hi = hit_choice(pointer_x_, pointer_y_);
                 if (hi < 0) hi = choice_hover_;
-                if (hi >= 0 && hi < n) selection_apply(hi);
+                if (hi >= 0 && hi < n) { prev_frame_ = surface_; selection_apply(hi); }
             } else if (key == 2) {
                 if (n > 0) choice_hover_ = (choice_hover_ + n - 1) % n;
             } else if (key == 3) {
@@ -3134,6 +3982,7 @@ void RenpyEngine::Impl::handle_input(int key, bool down) {
                 cur_speaker_.clear();
                 cur_text_.clear();
                 cur_who_var_.clear();
+                prev_frame_ = surface_;
                 run_until_pause();
             } else if (key == 1) {
                 ui_hidden_ = !ui_hidden_;
@@ -3225,6 +4074,13 @@ bool RenpyEngine::Impl::startup(RenpyEngine* owner, const GameSource& src, std::
     }
     surface_.reset(screen_w_, screen_h_);
     surface_.clear(0, 0, 0, 255);
+    st_.bgm_volume = bgm_volume_;
+    st_.sfx_volume = sfx_volume_;
+    st_.gallery_items = (int)gallery_names_.size();
+    st_.gallery_pages = ((int)gallery_names_.size() + 11) / 12;
+    st_.screen = screen_;
+    log("r9 features: audio=ogg+wav pcm, saves=VGRP1(" + (save_dir().empty() ? std::string("memory") : save_dir()) + "), gallery_items=" +
+        std::to_string(gallery_names_.size()) + ", screens=gallery/load/preferences/about/help");
     if (owner->skip_splash_ || image_defs_.find("splash") == image_defs_.end()) {
         state_ = "title";
         buttons_.clear();
@@ -3233,6 +4089,7 @@ bool RenpyEngine::Impl::startup(RenpyEngine* owner, const GameSource& src, std::
         state_ = "splash";
     }
     st_.state = state_;
+    if (state_ == "title") maybe_title_music();
     return true;
 }
 
@@ -3411,6 +4268,22 @@ void RenpyEngine::toggle_language() {
 bool RenpyEngine::read_resource(const std::string& rel, std::vector<uint8_t>& out) const {
     if (!impl_) return false;
     return impl_->read_resource(rel, out);
+}
+
+bool renpy_decode_audio(const uint8_t* data, size_t size, OggPcm& out) {
+    if (!data || size == 0) return false;
+    std::vector<uint8_t> d(data, data + size);
+    return RenpyEngine::Impl::decode_audio_any(d, out);
+}
+
+bool RenpyEngine::save_slot(int slot, std::string* err) { return impl_ && impl_->save_slot_impl(slot, err); }
+bool RenpyEngine::load_slot(int slot, std::string* err) { return impl_ && impl_->load_slot_impl(slot, err); }
+bool RenpyEngine::open_screen(const std::string& name) {
+    if (!impl_) return false;
+    static const char* kOk[] = {"", "gallery", "load", "preferences", "about", "help"};
+    for (const char* k : kOk)
+        if (name == k) { impl_->set_screen(name); return true; }
+    return false;
 }
 
 REGISTER_ENGINE(RenpyEngine, "renpy", "Ren'Py");

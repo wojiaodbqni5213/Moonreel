@@ -310,6 +310,7 @@ public:
     const std::string& speaker() const { return msg_.speaker; }
     const std::string& message_text() const { return msg_.text; }
     const std::string& last_text_log() const { return last_text_log_; }
+    const std::string& text_history() const { return text_history_; }
     bool message_open() const { return msg_.open; }
     bool waiting_click() const { return wait_.kind == WaitKind::Text || wait_.kind == WaitKind::Attention; }
     bool language_patch_active() const { return lang_patch_; }

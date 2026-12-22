@@ -177,7 +177,7 @@ private:
     // 音频（R9）：BGM 双通道循环、SE 多通道一次性、PCM 语音一次性
     struct AudioTrack {
         OggPcm pcm;
-        size_t pos = 0;          // 当前采样帧
+        double pos = 0.0;        // 当前采样帧（含重采样小数步进）
         bool active = false;
         bool loop = false;
         double gain = 1.0;       // 当前增益

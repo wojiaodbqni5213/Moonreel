@@ -1343,17 +1343,23 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
     auto t0 = clk::now();
     out.width = width;
     out.height = height;
+    if (width <= 0 || height <= 0) {
+        out.rgba.clear();
+        return;
+    }
     {
+        // R9 性能：单趟写满不透明黑（原实现 assign(0) 清零 + 再写 0xFF000000 两趟 3.7MB）。
         size_t n = (size_t)width * (size_t)height;
-        out.rgba.assign(n * 4, 0);
+        out.rgba.resize(n * 4);
         uint32_t* p32 = reinterpret_cast<uint32_t*>(out.rgba.data());
         for (size_t i = 0; i < n; ++i) p32[i] = 0xFF000000u;  // R=G=B=0, A=255（小端）
     }
-    if (width <= 0 || height <= 0) return;
     // CVNS（PSS0 时代）：场景由独立的图像缓冲/精灵子系统绘制（800×600 原生，缩放到输出分辨率）
     if (vm.cvns.used) {
         const int kW = 800, kH = 600;
-        std::vector<uint8_t> src;
+        // R9 性能：线程局部复用 800x600 画布缓冲（避免每帧 ~1.9MB 重新分配），且本分支不再做无用的
+        // 全屏黑底初始化（下方按目标区域写满；黑边仅在需要时填不透明黑）。
+        static thread_local std::vector<uint8_t> src;
         cvns_render_scene(vm.cvns, kW, kH, src);
         if ((int)src.size() >= kW * kH * 4) {
             cvns_render_messages(vm.cvns, kW, kH, src);
@@ -1396,12 +1402,29 @@ void render_vm_frame(const Ps2aVm& vm, int width, int height, Frame& out, const 
             if (dw < 1) dw = 1;
             if (dh < 1) dh = 1;
             int offx = (width - dw) / 2, offy = (height - dh) / 2;
+            // 最近邻 x 映射预计算（每帧 O(dw) 除法 -> 每像素查表）
+            static thread_local std::vector<int> xmap;
+            xmap.resize((size_t)dw);
+            for (int x = 0; x < dw; ++x) xmap[(size_t)x] = (int)((long long)x * kW / dw);
+            // 黑边一次性填不透明黑（先前全屏已清；只补 letterbox 区域）
+            if (offy > 0) {
+                std::vector<uint8_t> row((size_t)width * 4, 0);
+                uint32_t* r32 = reinterpret_cast<uint32_t*>(row.data());
+                for (int x = 0; x < width; ++x) r32[x] = 0xFF000000u;
+                for (int y = 0; y < offy; ++y) std::memcpy(&out.rgba[(size_t)y * width * 4], row.data(), row.size());
+                for (int y = offy + dh; y < height; ++y) std::memcpy(&out.rgba[(size_t)y * width * 4], row.data(), row.size());
+            }
             for (int y = 0; y < dh; ++y) {
                 int sy = (int)((long long)y * kH / dh);
-                for (int x = 0; x < dw; ++x) {
-                    int sx = (int)((long long)x * kW / dw);
-                    const uint8_t* p = &src[((size_t)sy * kW + sx) * 4];
-                    uint8_t* d = &out.rgba[((size_t)(offy + y) * width + (offx + x)) * 4];
+                const uint8_t* srow = &src[(size_t)sy * kW * 4];
+                uint8_t* d = &out.rgba[(size_t)(offy + y) * width * 4];
+                if (offx > 0) {
+                    for (int x = 0; x < offx; ++x) { d[x * 4 + 3] = 255; }
+                    for (int x = offx + dw; x < width; ++x) { d[x * 4 + 3] = 255; }
+                }
+                d += (size_t)offx * 4;
+                for (int x = 0; x < dw; ++x, d += 4) {
+                    const uint8_t* p = srow + (size_t)xmap[(size_t)x] * 4;
                     d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = 255;
                 }
             }

@@ -403,7 +403,7 @@ int wmain(int argc, wchar_t** wargv) {
 int main(int argc, char** argv) {
 #endif
     std::string root, dump_prefix, out_dir, start_scene, dump_ptf, dump_lng, save_file, load_file;
-    std::string savedir, native_savedir, ccst_file, keys_spec, clicks_spec;
+    std::string savedir, native_savedir, ccst_file, keys_spec, clicks_spec, dump_history;
     int frames = 1200, auto_click = 0, save_at = 0, load_at = 0, auto_choice = -1;
     std::vector<int> shots, click_frames;
     struct KeyEv { int frame; int key; };
@@ -429,6 +429,7 @@ int main(int argc, char** argv) {
         else if (a == "--savedir") savedir = next();
         else if (a == "--native-savedir") native_savedir = next();
         else if (a == "--ccst") ccst_file = next();
+        else if (a == "--dump-history") dump_history = next();
         else if (a == "--keys") keys_spec = next();
         else if (a == "--clicks") clicks_spec = next();
         else if (a == "--selftest") selftest = true;
@@ -638,6 +639,15 @@ int main(int argc, char** argv) {
                 st.lng_messages_total, (unsigned)st.lng_xor_key, st.ptf_bytes, st.ptf_decoded);
     std::printf("TITLE_SELECTION=%d\n", eng.title_selection());
     std::printf("UI_STATE %s\n", eng.ui_state().c_str());
+    std::printf("STATS_LEGACY active=%d txt=%d idx=%d pairs=%d matched=%d lines=%d msgs=%d names=%d choices=%d report=[%s]\n",
+                eng.legacy_patch_active() ? 1 : 0, st.legacy_txt_files, st.legacy_idx_files, st.legacy_pairs,
+                st.legacy_matched, st.legacy_lines, st.legacy_applied_messages, st.legacy_applied_names,
+                st.legacy_applied_choices, eng.legacy_report().c_str());
+    if (!dump_history.empty()) {
+        const std::string& hist = eng.text_history();
+        bool hw = vgemu::write_file_utf8(dump_history, hist.data(), hist.size());
+        std::printf("HISTORY_DUMP wrote=%d bytes=%zu path=%s\n", hw ? 1 : 0, hist.size(), dump_history.c_str());
+    }
     std::printf("STATS_NEW castoff_calls=%d castoff_resolved=%d castoff_unresolved=%d cfg_encoding=%s cfg_encoding_used=%d "
                 "cfg_decode_failed=%d cfg_font_state=%d cfg_font_path=[%s] native_saves=%d native_blocks=%d gallery_cgs=%d "
                 "save_dir=[%s] native_save_dir=[%s]\n",

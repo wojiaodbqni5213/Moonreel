@@ -1,5 +1,6 @@
 // VGEmu core — Artemis Engine 骨架实现（PFS/PF8 + .ast Lua 表脚本）
 #include "vgemu/artemis_engine.h"
+#include "vgemu/wmv_mf.h"
 
 #include <algorithm>
 #include <cctype>
@@ -370,7 +371,7 @@ void ArtemisEngine::reset_state() {
     pointer_x_ = pointer_y_ = 0; auto_mode_ = skip_mode_ = false;
     movie_playing_ = false; movie_cancel_ = true; movie_name_.clear();
     movie_frames_.clear(); movie_index_ = 0; movie_ms_ = 0; movie_decoded_ = false;
-    movie_dec_.reset(); movie_img_ = Image{}; movie_frame_ms_ = 33;
+    movie_dec_.reset(); movie_wmv_.reset(); movie_img_ = Image{}; movie_frame_ms_ = 33;
     anime_dec_.reset(); anime_img_ = Image{}; anime_ms_ = 0; anime_frame_ms_ = 33;
     anime_active_ = false; anime_loop_ = false; anime_ended_ = false; anime_name_.clear();
     ipt_frames_.clear(); ipt_index_ = 0; ipt_ms_ = 0; ipt_frame_ms_ = 100; ipt_loop_ = 0;
@@ -1228,11 +1229,14 @@ void ArtemisEngine::advance_effects(int ms) {
         }
     }
     if (movie_playing_) {
-        if (movie_dec_ && movie_dec_->valid()) {
+        const bool have_mp4 = movie_dec_ && movie_dec_->valid();
+        const bool have_wmv = movie_wmv_ && movie_wmv_->valid();
+        if (have_mp4 || have_wmv) {
             movie_ms_ += ms;
             while (movie_playing_ && movie_ms_ >= movie_frame_ms_) {
                 movie_ms_ -= movie_frame_ms_;
-                if (!movie_dec_->decode_next()) {
+                const bool more = have_mp4 ? movie_dec_->decode_next() : movie_wmv_->decode_next();
+                if (!more) {
                     movie_playing_ = false;
                     log_line("movie end: " + movie_name_);
                 } else {
@@ -1373,9 +1377,21 @@ void ArtemisEngine::on_ui_exec(const std::string& exec) {
 }
 
 void ArtemisEngine::grab_movie_frame() {
-    if (!movie_dec_) return;
-    const uint8_t* b = movie_dec_->frame_bgra();
-    int w = movie_dec_->width(), h = movie_dec_->height();
+    const uint8_t* b = nullptr;
+    int w = 0, h = 0;
+    if (movie_dec_ && movie_dec_->valid()) {
+        b = movie_dec_->frame_bgra();
+        w = movie_dec_->width();
+        h = movie_dec_->height();
+    } else if (movie_wmv_ && movie_wmv_->valid()) {
+        b = movie_wmv_->frame_bgra();
+        w = movie_wmv_->frame_w();
+        h = movie_wmv_->frame_h();
+        if (w <= 0) w = movie_wmv_->width();
+        if (h <= 0) h = movie_wmv_->height();
+    } else {
+        return;
+    }
     if (!b || w <= 0 || h <= 0) return;
     movie_img_.width = w;
     movie_img_.height = h;
@@ -2413,6 +2429,7 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
             movie_ms_ = 0;
             movie_decoded_ = false;
             movie_dec_.reset();
+            movie_wmv_.reset();
             movie_img_ = Image{};
             movie_frame_ms_ = 33;
             if (!movie_name_.empty()) {
@@ -2441,8 +2458,50 @@ bool ArtemisEngine::step(Frame& frame, AudioChunk& audio) {
                                  std::to_string((int)(fps + 0.5)) + "fps, " +
                                  std::to_string(movie_dec_->sample_count()) + " samples)");
                     } else {
-                        log_line("movie: " + movie_name_ + " (" + std::to_string(raw.size()) +
-                                 " bytes, decode failed: " + verr + ")");
+                        // R9: 旧式 PC 作品 movie/*.dat 实为 ASF/WMV（头 GUID 30 26 b2 75 8e 66 cf 11 a6 d9 00 aa 00 62 ce 6c）。
+                        // 尝试 Windows Media Foundation（wmv_mf，动态加载 mfplat/mfreadwrite；iOS/非 Windows 返回不可用）。
+                        static const uint8_t kAsfGuid[16] = {0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
+                                                             0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c};
+                        bool is_asf = raw.size() >= 16 && std::memcmp(raw.data(), kAsfGuid, 16) == 0;
+                        if (!is_asf && raw.size() >= 12 && std::memcmp(raw.data(), "ftyp", 4) == 0) is_asf = false;
+                        // MP4 解析失败但头不是 ASF：也尝试 MF（能解 MPEG-2/其它）
+                        bool tried_wmv = false;
+                        if (is_asf || raw.size() >= 16) {
+                            std::string mpath;
+                            if (src_.file_size) {
+                                const std::string cands[2] = {"movie/" + movie_name_ + ".dat", "movie/" + movie_name_};
+                                for (const auto& c : cands) {
+                                    uint64_t sz = 0;
+                                    if (src_.file_size(c, sz) && sz == raw.size()) { mpath = src_.root + "/" + c; break; }
+                                }
+                            }
+                            if (!mpath.empty()) {
+                                auto wm = std::make_unique<WmvMfVideoFile>();
+                                std::string werr;
+                                if (wm->open_file(mpath, &werr) && wm->decode_next(&werr)) {
+                                    movie_wmv_ = std::move(wm);
+                                    double fps = movie_wmv_->fps();
+                                    movie_frame_ms_ = std::max(1, (int)(1000.0 / (fps > 1.0 ? fps : 30.0) + 0.5));
+                                    grab_movie_frame();
+                                    movie_decoded_ = true;
+                                    tried_wmv = true;
+                                    log_line("movie: " + movie_name_ + " (" + std::to_string(raw.size()) +
+                                             " bytes, " + (is_asf ? "ASF/WMV" : "MediaFoundation") + " codec=" +
+                                             movie_wmv_->codec() + " " + std::to_string(movie_wmv_->width()) + "x" +
+                                             std::to_string(movie_wmv_->height()) + " @" +
+                                             std::to_string((int)(fps + 0.5)) + "fps)");
+                                } else if (is_asf) {
+                                    log_line("movie: " + movie_name_ + " (" + std::to_string(raw.size()) +
+                                             " bytes, ASF/WMV detected; Media Foundation unavailable/failed: " + werr + ")");
+                                }
+                            } else if (is_asf) {
+                                log_line("movie: " + movie_name_ + " (" + std::to_string(raw.size()) +
+                                         " bytes, ASF/WMV in archive; Media Foundation needs a disk path, skipped)");
+                            }
+                        }
+                        if (!tried_wmv)
+                            log_line("movie: " + movie_name_ + " (" + std::to_string(raw.size()) +
+                                     " bytes, decode failed: " + verr + ")");
                     }
                 } else {
                     log_line("movie: " + movie_name_ + " (missing)");

@@ -343,7 +343,7 @@ static int cmd_probe(const std::string& dir) {
 // ---------------- ONS / Tyrano ----------------
 static int run_shell(const std::string& id, const std::string& dir, int frames, const std::string& out,
                      const std::vector<ClickEv>& clicks, const std::vector<KeyEv>& keys, const std::vector<ShotEv>& shots,
-                     bool auto_click, int maxw, int trace) {
+                     bool auto_click, int maxw, int trace, const std::string& save_dir = std::string()) {
     auto engine = EngineRegistry::instance().create(id);
     if (!engine) { std::printf("no %s engine registered\n", id.c_str()); return 1; }
     auto* ons = dynamic_cast<OnsEngine*>(engine.get());
@@ -354,6 +354,7 @@ static int run_shell(const std::string& id, const std::string& dir, int frames, 
     std::printf("engine=%s probe=%d\n", id.c_str(), score);
     if (ons) ons->set_glyph_raster(make_unicode_glyph_raster());
     if (ty) ty->set_glyph_raster(make_unicode_glyph_raster());
+    if (ons && !save_dir.empty()) ons->set_save_dir(save_dir);  // R9: 通用 store 保存目录（显式；不写游戏目录）
     std::string err;
     auto t0 = std::chrono::steady_clock::now();
     if (!engine->start(src, &err)) {
@@ -852,8 +853,8 @@ static int run_cli(int argc, char** argv) {
         setenv("VGEMU_SAVEDIR", save_dir.c_str(), 1);
 #endif
     }
-    if (cmd == "ons-run") return run_shell("ons", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
-    if (cmd == "tyrano-run") return run_shell("tyrano", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
+    if (cmd == "ons-run") return run_shell("ons", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace, save_dir);
+    if (cmd == "tyrano-run") return run_shell("tyrano", dir, frames, out, clicks, keys, shots, auto_click, maxw, trace, save_dir);
     if (cmd == "artemis-run") return run_artemis(dir, frames, out, clicks, keys, shots, auto_click, maxw, trace);
     if (cmd == "cmvs-run") return run_cmvs(dir, frames, out, clicks, keys, shots, auto_click, maxw, story, seed, text_tail, holds, no_cn, save_dir);
     std::cerr << "unknown command " << cmd << "\n";

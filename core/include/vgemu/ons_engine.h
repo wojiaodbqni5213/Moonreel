@@ -23,6 +23,7 @@
 #include "vgemu/pb3.h"
 #include "vgemu/soft_surface.h"
 #include "vgemu/game_config.h"
+#include "vgemu/game_store.h"
 
 namespace vgemu {
 
@@ -65,6 +66,16 @@ public:
     const std::string& status_text() const { return status_; }
     const std::string& log_text() const { return log_; }
     const std::string& page_text() const { return page_text_; }  // 当前文本窗内容（验收/调试）
+
+    // R9: 通用存档槽/设置（显式保存目录；空 = 仅内存模式，不写游戏目录）
+    void set_save_dir(const std::string& dir);
+    const std::string& save_dir() const { return save_dir_; }
+    bool save_slot(int slot);
+    bool load_slot(int slot);
+    int slot_count() const { return 3; }
+    int ui_mode() const { return ui_mode_; }          // 0 关闭 1 系统菜单 2 保存 3 读取 4 设置
+    const std::string& ui_message() const { return ui_msg_; }
+    void set_setting(const std::string& k, const std::string& v);  // 运行时/外置改设置（会持久化）
 
     // 测试/调试钩子
     int archive_count() const;
@@ -255,6 +266,26 @@ private:
     int dbg_msp_log_ = 0;  // 临时调试计数
     bool yield_frame_ = false;
     VgemuConfig game_cfg_;  // R7-09: vgemu_config.json + 外置 env（编码/字体辅助）
+
+    // R9: 通用 store + 系统菜单/存档/设置界面
+    GameStore store_;
+    std::string save_dir_;
+    int ui_mode_ = 0;                 // 0 关闭 / 1 系统菜单 / 2 保存 / 3 读取 / 4 设置
+    std::string ui_msg_;
+    uint64_t ui_msg_until_ms_ = 0;
+    std::map<std::string, std::string> settings_;
+    std::string bg_name_;             // 当前背景名（bg 命令；存档恢复用）
+    int auto_delay_frames_ = 12;      // 设置：自动点击间隔帧
+    float bgm_gain_ = 1.0f;           // 设置：BGM 音量（0..1）
+    void ui_open(int mode);
+    void ui_close();
+    void ui_click(int x, int y);
+    void ui_cycle(const std::string& key);
+    void ui_persist();
+    void ui_reload_settings();
+    std::string serialize_state() const;
+    bool restore_state(const std::string& blob, std::string* err);
+    void render_ui();
 };
 
 }  // namespace vgemu

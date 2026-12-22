@@ -561,6 +561,7 @@ bool CmvIndex::parse(const uint8_t* data, size_t size, bool allow_alpha, std::st
     auto fail = [&](const char* msg) { if (err) *err = msg; return false; };
     if (size < 44) return fail("CMV header truncated");
     if (std::memcmp(data, "CMV6", 4) == 0) alpha = false;
+    else if (std::memcmp(data, "CMV3", 4) == 0) alpha = false;  // R9: CVNS/旧版 CMVS（色恋華 op.cmv）同布局索引 + JBPD 帧
     else if (std::memcmp(data, "CMV8", 4) == 0 && allow_alpha) alpha = true;
     else return fail("unsupported CMV signature");
     uint32_t w[10];

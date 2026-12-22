@@ -648,6 +648,108 @@ bool decode_qnt(const uint8_t* data, size_t size, Image& out, std::string* err) 
     return true;
 }
 
+// Truevision TGA: Rance8/Rance9 CG archives ship CG*.tga (24/32-bit truecolor,
+// RLE or uncompressed, optionally colormapped). Output BGRA with top-down rows.
+static bool decode_tga(const std::vector<uint8_t>& d, Image& out) {
+    if (d.size() < 18) return false;
+    int idlen = d[0], cmap = d[1], type = d[2];
+    if (!(type == 1 || type == 2 || type == 3 || type == 9 || type == 10 || type == 11)) return false;
+    if (cmap != 0 && cmap != 1) return false;
+    int cmap_first = d[3] | (d[4] << 8);
+    int cmap_len = d[5] | (d[6] << 8);
+    int cmap_bits = d[7];
+    int w = d[12] | (d[13] << 8), h = d[14] | (d[15] << 8);
+    int bpp = d[16], desc = d[17];
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return false;
+    if (bpp != 8 && bpp != 15 && bpp != 16 && bpp != 24 && bpp != 32) return false;
+    bool rle = type >= 9;
+    int base_type = type >= 9 ? type - 8 : type;
+    size_t pos = 18 + (size_t)idlen;
+    if (pos > d.size()) return false;
+    std::vector<uint8_t> pal;
+    if (cmap) {
+        if (cmap_bits != 15 && cmap_bits != 16 && cmap_bits != 24 && cmap_bits != 32) return false;
+        size_t cb = (size_t)cmap_len * (cmap_bits / 8);
+        if (pos + cb > d.size()) return false;
+        pal.resize((size_t)cmap_len * 4);
+        for (int i = 0; i < cmap_len; i++) {
+            const uint8_t* p = &d[pos + (size_t)i * (cmap_bits / 8)];
+            if (cmap_bits == 24 || cmap_bits == 32) {
+                pal[i * 4 + 0] = p[0]; pal[i * 4 + 1] = p[1]; pal[i * 4 + 2] = p[2];
+                pal[i * 4 + 3] = cmap_bits == 32 ? p[3] : 255;
+            } else {
+                int v = p[0] | (p[1] << 8);
+                pal[i * 4 + 0] = (uint8_t)((v & 31) * 255 / 31);
+                pal[i * 4 + 1] = (uint8_t)(((v >> 5) & 31) * 255 / 31);
+                pal[i * 4 + 2] = (uint8_t)(((v >> 10) & 31) * 255 / 31);
+                pal[i * 4 + 3] = 255;
+            }
+        }
+        pos += cb;
+    }
+    int bypp = (bpp + 7) / 8;
+    size_t npx = (size_t)w * h;
+    std::vector<uint8_t> raw(npx * 4, 0);
+    auto decode_px = [&](const uint8_t* p, uint8_t* o) {
+        if (base_type == 3) { o[0] = o[1] = o[2] = p[0]; o[3] = 255; return; }
+        if (base_type == 1) {
+            int idx = bpp == 8 ? p[0] : (p[0] | (p[1] << 8));
+            idx -= cmap_first;
+            if (idx < 0 || idx >= (int)pal.size() / 4) { o[0] = o[1] = o[2] = 0; o[3] = 255; return; }
+            std::memcpy(o, &pal[(size_t)idx * 4], 4);
+            return;
+        }
+        if (bpp == 15 || bpp == 16) {
+            int v = p[0] | (p[1] << 8);
+            o[0] = (uint8_t)((v & 31) * 255 / 31);
+            o[1] = (uint8_t)(((v >> 5) & 31) * 255 / 31);
+            o[2] = (uint8_t)(((v >> 10) & 31) * 255 / 31);
+            o[3] = 255;
+        } else if (bpp == 24) {
+            o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = 255;
+        } else {
+            o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3];
+        }
+    };
+    size_t idx = 0;
+    if (!rle) {
+        if (pos + npx * (size_t)bypp > d.size()) return false;
+        for (size_t i = 0; i < npx; i++) decode_px(&d[pos + i * (size_t)bypp], &raw[i * 4]);
+    } else {
+        while (idx < npx) {
+            if (pos >= d.size()) return false;
+            uint8_t hd = d[pos++];
+            int cnt = (hd & 0x7f) + 1;
+            if (hd & 0x80) {
+                if (pos + (size_t)bypp > d.size()) return false;
+                uint8_t px[4];
+                decode_px(&d[pos], px);
+                pos += bypp;
+                for (int c = 0; c < cnt && idx < npx; c++, idx++) std::memcpy(&raw[idx * 4], px, 4);
+            } else {
+                if (pos + (size_t)cnt * (size_t)bypp > d.size()) return false;
+                for (int c = 0; c < cnt && idx < npx; c++, idx++) { decode_px(&d[pos], &raw[idx * 4]); pos += bypp; }
+            }
+        }
+    }
+    bool top = (desc & 0x20) != 0;
+    bool right = (desc & 0x10) != 0;
+    out.width = w;
+    out.height = h;
+    out.has_alpha = bpp == 32 && (desc & 0x0f) != 0;
+    out.bgra.assign(npx * 4, 255);
+    for (int y = 0; y < h; y++) {
+        int sy = top ? y : (h - 1 - y);
+        for (int x = 0; x < w; x++) {
+            int sx = right ? (w - 1 - x) : x;
+            std::memcpy(&out.bgra[((size_t)y * w + x) * 4], &raw[((size_t)sy * w + sx) * 4], 4);
+        }
+    }
+    if (bpp == 32 && !out.has_alpha)
+        for (size_t i = 0; i < npx; i++) out.bgra[i * 4 + 3] = 255;
+    return true;
+}
+
 bool decode_sys4_image(const std::vector<uint8_t>& data, Image& out, std::string* err) {
     if (data.size() >= 4 && std::memcmp(data.data(), "QNT\0", 4) == 0) return decode_qnt(data.data(), data.size(), out, err);
     if (decode_image_auto(data.data(), data.size(), out, err)) return true;
@@ -675,6 +777,7 @@ bool decode_sys4_image(const std::vector<uint8_t>& data, Image& out, std::string
             }
         }
     }
+    if (decode_tga(data, out)) return true;
     if (err) *err = "unsupported image format";
     return false;
 }
