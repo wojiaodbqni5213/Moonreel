@@ -22,15 +22,17 @@ void set_script_text_config(const VgemuConfig* cfg) { g_script_text_cfg = cfg; }
 // ---------------------------------------------------------------- 文本解码
 
 std::string decode_script_text(const std::vector<uint8_t>& raw) {
-    if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
-        // UTF-16LE → UTF-8
+    auto decode_utf16 = [&](size_t start, bool little) -> std::string {
         std::string out;
-        size_t n = (raw.size() - 2) / 2;
+        if (raw.size() < start) return out;
+        size_t n = (raw.size() - start) / 2;
         out.reserve(n);
         for (size_t i = 0; i < n; ++i) {
-            uint32_t cp = (uint32_t)raw[2 + i * 2] | ((uint32_t)raw[2 + i * 2 + 1] << 8);
+            uint32_t b0 = raw[start + i * 2], b1 = raw[start + i * 2 + 1];
+            uint32_t cp = little ? (b0 | (b1 << 8)) : ((b0 << 8) | b1);
             if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < n) {
-                uint32_t lo = (uint32_t)raw[2 + (i + 1) * 2] | ((uint32_t)raw[2 + (i + 1) * 2 + 1] << 8);
+                uint32_t c0 = raw[start + (i + 1) * 2], c1 = raw[start + (i + 1) * 2 + 1];
+                uint32_t lo = little ? (c0 | (c1 << 8)) : ((c0 << 8) | c1);
                 if (lo >= 0xDC00 && lo < 0xE000) {
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                     ++i;
@@ -53,6 +55,20 @@ std::string decode_script_text(const std::vector<uint8_t>& raw) {
             }
         }
         return out;
+    };
+    if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) return decode_utf16(2, true);
+    if (raw.size() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) return decode_utf16(2, false);
+    // 无 BOM 的 UTF-16 脚本/文本（部分汉化补丁脚本会保存为无 BOM UTF-16LE）：ASCII 源码中隔位为 0x00。
+    // 若不识别，词法器会把 NUL 当空白跳过，但字符串字面量会保留 "\x00c\x00h..." 造成 storage 名错误。
+    if (raw.size() >= 8) {
+        size_t n = raw.size() / 2;
+        size_t zeroOdd = 0, zeroEven = 0, nonzeroOdd = 0, nonzeroEven = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (raw[i * 2] == 0) ++zeroEven; else ++nonzeroEven;
+            if (raw[i * 2 + 1] == 0) ++zeroOdd; else ++nonzeroOdd;
+        }
+        if (zeroOdd * 3 > n && zeroOdd > zeroEven * 3 && nonzeroEven > 0) return decode_utf16(0, true);
+        if (zeroEven * 3 > n && zeroEven > zeroOdd * 3 && nonzeroOdd > 0) return decode_utf16(0, false);
     }
     if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
         return std::string((const char*)raw.data() + 3, raw.size() - 3);
