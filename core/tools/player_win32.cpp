@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -916,6 +917,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!eng->start(src, &err)) {
         std::fprintf(stderr, "start FAIL: %s\n", err.c_str());
         return 1;
+    }
+    if (bgi) {
+        // Round 9 (bgi-dev): 3-slot BGI disk saves. VGEMU_SAVE_DIR overrides;
+        // default is %LOCALAPPDATA%\\VGEmu\\saves\\bgi (never the game folder).
+        std::string sdir;
+        if (const char* e = std::getenv("VGEMU_SAVE_DIR"); e && *e) sdir = e;
+        else {
+            char b[MAX_PATH] = {0};
+            if (GetEnvironmentVariableA("LOCALAPPDATA", b, MAX_PATH)) sdir = std::string(b) + "\\VGEmu\\saves\\bgi";
+        }
+        if (!sdir.empty()) bgi->set_save_dir(sdir);
     }
     if (cmvs && cmvs->vm()) {
         cmvs->vm()->auto_click = false;
