@@ -14,6 +14,12 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#ifndef TRUE
+#define TRUE 1
+#endif
+#ifndef FALSE
+#define FALSE 0
+#endif
 
 extern "C" {
 #include "../third_party/pl_mpeg/pl_mpeg.h"
