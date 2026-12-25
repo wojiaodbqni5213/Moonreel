@@ -12,7 +12,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
-#if (TARGET_OS_IPHONE || TARGET_OS_OSX) && !TARGET_OS_SIMULATOR
+#if TARGET_OS_OSX && !TARGET_OS_SIMULATOR
 #include <pthread.h>
 extern int pthread_jit_write_protect_supported_np(void);
 #endif
@@ -58,7 +58,7 @@ void vg_compat_probe(VgCompatProbe *out) {
     out->jit_native_compiled = a64_exec_native_available();
     out->exec_rw_rx_ok = vg_a64_probe_exec_map(VG_A64_MAP_RW_RX, &out->exec_rw_rx_errno);
     out->exec_map_jit_ok = vg_a64_probe_exec_map(VG_A64_MAP_JIT, &out->exec_map_jit_errno);
-#if defined(__APPLE__) && (TARGET_OS_IPHONE || TARGET_OS_OSX) && !TARGET_OS_SIMULATOR
+#if defined(__APPLE__) && TARGET_OS_OSX && !TARGET_OS_SIMULATOR
     out->write_protect_np = pthread_jit_write_protect_supported_np() ? 1 : 0;
 #else
     out->write_protect_np = 0;

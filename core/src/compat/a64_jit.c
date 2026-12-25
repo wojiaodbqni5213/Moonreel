@@ -24,7 +24,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
-#if (TARGET_OS_IPHONE || TARGET_OS_OSX) && !TARGET_OS_SIMULATOR
+#if TARGET_OS_OSX && !TARGET_OS_SIMULATOR
 #include <pthread.h>
 #define VG_HAVE_APPLE_JIT 1
 extern int pthread_jit_write_protect_supported_np(void);
