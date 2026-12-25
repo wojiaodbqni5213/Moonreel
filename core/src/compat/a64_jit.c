@@ -82,9 +82,10 @@ typedef uint32_t (*A64Fn)(uint32_t *);
 static int native_call(const uint32_t *words, int nwords, uint32_t gpr[8]) {
     size_t bytes = (size_t)nwords * 4u;
     void *mem = MAP_FAILED;
+    int jit_ok = 0;
+    (void)jit_ok;
 #ifdef VG_HAVE_MMAP
 #ifdef VG_HAVE_APPLE_JIT
-    int jit_ok = 0;
     if (pthread_jit_write_protect_supported_np()) {
         mem = mmap(NULL, bytes ? bytes : 16, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
