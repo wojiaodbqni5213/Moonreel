@@ -171,8 +171,9 @@ struct VGExternalMetaDataset: Codable, Equatable {
                         let s = localizedString(v)
                         if !s.isEmpty && !alts.contains(s) { alts.append(s) }
                     }
-                } else if let s = localizedString(item[key]), !s.isEmpty, !alts.contains(s) {
-                    alts.append(s)
+                } else {
+                    let s = localizedString(item[key])
+                    if !s.isEmpty && !alts.contains(s) { alts.append(s) }
                 }
             }
             var fields: [String: String] = [:]
