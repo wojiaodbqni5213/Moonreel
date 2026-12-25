@@ -1399,6 +1399,14 @@ void KrkrHost::register_constants() {
     // tTVPHitType
     vm_.set_global("htMask", I(0));
     vm_.set_global("htProvince", I(1));
+    // tTVPBBStretchType（Layer.affineCopy / stretchCopy 等的插值类型；AffineLayer 默认 stFastLinear|stRefNoClip）
+    vm_.set_global("stNearest", I(0));
+    vm_.set_global("stFastLinear", I(1));
+    vm_.set_global("stLinear", I(2));
+    vm_.set_global("stCubic", I(3));
+    vm_.set_global("stTypeMask", I(0xf));
+    vm_.set_global("stFlagMask", I(0xf0));
+    vm_.set_global("stRefNoClip", I(0x10));
     // 字体选择标志
     vm_.set_global("fsfFixedPitch", I(1));
     vm_.set_global("fsfSameCharSet", I(2));
@@ -1818,8 +1826,15 @@ void KrkrHost::register_natives() {
 
     // ---------------- System ----------------
     auto sys_obj = vm_.make_object("System");
+    // System.getTickCount：KiriKiri 返回真实经过毫秒。KAGEX 系作品（星相町 Utility.tjs 的 Wait()）
+    // 以 `while ((t0 + time) < System.getTickCount())` 忙等；若返回每帧 +16ms 的虚拟时钟则永不前进而死循环。
     vm_.define_native_method(sys_obj, "getTickCount", [](Vm& v, const Value&, std::vector<Value>&) {
-        return Value::integer((int64_t)host_of(v)->now_ms_);
+        static const auto tick_origin = std::chrono::steady_clock::now();
+        const int64_t real_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - tick_origin)
+                                    .count();
+        const int64_t virt_ms = (int64_t)host_of(v)->now_ms_;
+        return Value::integer(real_ms > virt_ms ? real_ms : virt_ms);
     });
     vm_.define_native_method(sys_obj, "getArgument", [](Vm& v, const Value&, std::vector<Value>& a) {
         if (a.empty()) return Value::void_();

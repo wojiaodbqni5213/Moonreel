@@ -1,5 +1,6 @@
 // VGEmu core — CMV 容器 + JBPD/JBPE 解码（标量单线程移植自 cmvs-rs format/cmv.rs、format/jbpd.rs）
 #include "vgemu/cmv.h"
+#include "vgemu/pb2.h"
 
 #include <algorithm>
 #include <cstring>
@@ -622,6 +623,13 @@ bool CmvIndex::decode_frame(const uint8_t* data, size_t size, uint32_t frame,
     uint64_t off = (uint64_t)resource_offset + e.offset;
     if (off + e.stored_size > size) return fail("CMV entry outside the file");
     int w = 0, h = 0;
+    // CMV3（旧版 CVNS/CMVS 视频，如 色恋華 data/video/op.cmv）：帧为独立 JBP1 流（24bpp，复用 PB2 codec 3/4 解码器）
+    if (e.stored_size >= 4 && std::memcmp(data + off, "JBP1", 4) == 0) {
+        if (alpha || bit_count != 24) return fail("CMV JBP1 frame requires 24-bit opaque output");
+        if (!jbp1_stream_decode(data + off, e.stored_size, w, h, rgba, err)) return false;
+        if ((uint32_t)w != width || (uint32_t)h != height) return fail("JBP1 dimensions differ from CMV header");
+        return true;
+    }
     if (!jbpd_decode(data + off, e.stored_size, alpha, rgba, w, h, err)) return false;
     if ((uint32_t)w != width || (uint32_t)h != height) return fail("JBPD dimensions differ from CMV header");
     return true;

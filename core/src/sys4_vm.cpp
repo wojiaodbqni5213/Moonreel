@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/zip.h"
 #include "vgemu/sys4_internal.h"
 
 namespace vgemu {
@@ -1080,6 +1081,15 @@ const std::string& Vm::hraw(int i) {
 }
 std::string Vm::decode_native(const std::string& raw) {
     if (raw.empty()) return raw;
+    // Fan patches mix encodings inside one game: original CP932/GBK script text
+    // plus UTF-8 strings injected by the translator. A byte run that is already
+    // valid UTF-8 with at least one multi-byte sequence is passed through
+    // untouched instead of being re-decoded into mojibake.
+    {
+        bool hi = false;
+        for (unsigned char c : raw) if (c >= 0x80) { hi = true; break; }
+        if (hi && is_valid_utf8(raw)) return raw;
+    }
     if (game_cfg.text.has_encoding) {
         std::string out, derr;
         vgemu::TextEncoding used = vgemu::TextEncoding::Unknown;

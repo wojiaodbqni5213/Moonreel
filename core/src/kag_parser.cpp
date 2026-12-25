@@ -397,6 +397,14 @@ void KagParser::load_scenario(const std::string& name) {
             }
             src = tjs2::decode_script_text(raw);
         }
+        if (const char* dd = std::getenv("VG_DUMP_SCENARIO")) {
+            std::string safe = name;
+            for (auto& ch : safe)
+                if (ch == '/' || ch == '\\' || ch == ':' || ch == '>' || ch == '<' || ch == '*' || ch == '?' || ch == '"' || ch == '|')
+                    ch = '_';
+            FILE* fp = std::fopen((std::string(dd) + "/" + safe).c_str(), "wb");
+            if (fp) { std::fwrite(src.data(), 1, src.size(), fp); std::fclose(fp); }
+        }
         lines_ = split_scenario_lines(src);
         if (lines_.empty()) vm_.raise("KAG scenario has no lines: " + name);
         labels_cached_ = false;

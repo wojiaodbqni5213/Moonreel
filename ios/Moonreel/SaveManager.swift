@@ -37,6 +37,7 @@ struct VGSaveManifest: Codable {
     var createdAtText: String
     var files: [Entry]
     var note: String?
+    var pinned: Bool?
 }
 
 struct VGSaveSet: Identifiable, Hashable {
@@ -47,6 +48,8 @@ struct VGSaveSet: Identifiable, Hashable {
     let fileCount: Int
     let byteCount: Int
     let hasManifest: Bool
+    /// R10-15：固定备份。固定的存档集不会被「自动清理旧备份」删除，需手动取消固定或删除。
+    var pinned: Bool = false
 
     var id: String { url.path }
 }
@@ -346,7 +349,8 @@ enum VGSaveManager {
             if let data = try? Data(contentsOf: manifestURL), let m = try? JSONDecoder().decode(VGSaveManifest.self, from: data) {
                 let created = VGToolbox.date(fromISO: m.createdAtText) ?? Date(timeIntervalSince1970: m.createdAt)
                 sets.append(VGSaveSet(name: name, url: item, createdAt: created, createdAtText: VGToolbox.dateTimeText(created),
-                                      fileCount: m.files.count, byteCount: m.files.reduce(0) { $0 + $1.bytes }, hasManifest: true))
+                                      fileCount: m.files.count, byteCount: m.files.reduce(0) { $0 + $1.bytes }, hasManifest: true,
+                                      pinned: m.pinned ?? false))
             } else {
                 let stats = VGToolbox.directoryStats(item.appendingPathComponent("files", isDirectory: true))
                 let attrs = try? fm.attributesOfItem(atPath: item.path)
@@ -392,7 +396,7 @@ enum VGSaveManager {
             let now = Date()
             let manifest = VGSaveManifest(version: 1, gameTitle: game.displayTitle, engine: game.engine, gameRoot: game.root,
                                           setName: finalName, createdAt: now.timeIntervalSince1970, createdAtText: VGToolbox.isoText(now),
-                                          files: entries, note: "Moonreel 存档集备份")
+                                          files: entries, note: "Moonreel 存档集备份", pinned: false)
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             try enc.encode(manifest).write(to: dest.appendingPathComponent("manifest.json"), options: .atomic)
@@ -400,6 +404,11 @@ enum VGSaveManager {
             let set = VGSaveSet(name: finalName, url: dest, createdAt: now, createdAtText: VGToolbox.dateTimeText(now),
                                 fileCount: entries.count, byteCount: byteTotal, hasManifest: true)
             VGLog.write("save.backup.create root=\(game.root) set=\(finalName) files=\(entries.count) bytes=\(byteTotal)")
+            // R10-15：新建备份后按保留策略清理旧备份（只清未固定的，新备份与固定备份永不在此被删）
+            let pruned = VGSaveRetention.apply(for: game.root, protecting: finalName)
+            if !pruned.isEmpty {
+                VGLog.write("save.retention.pruned root=\(game.root) removed=\(pruned.joined(separator: ","))")
+            }
             return (set, nil)
         } catch {
             try? fm.removeItem(at: dest)
@@ -420,6 +429,28 @@ enum VGSaveManager {
             return "删除失败：" + error.localizedDescription
         }
         VGLog.write("save.backup.delete root=\(root) set=\(set.name)")
+        return nil
+    }
+
+    /// R10-15：固定 / 取消固定备份存档集（写回 manifest.json 的 pinned 字段；只改 Moonreel 自己的备份目录）
+    static func setPinned(_ pinned: Bool, for root: String, set: VGSaveSet) -> String? {
+        let fm = FileManager.default
+        let base = gameBackupRoot(for: root).standardizedFileURL.path + "/"
+        let target = set.url.standardizedFileURL
+        guard target.path.hasPrefix(base), fm.fileExists(atPath: target.path) else { return "找不到该存档集" }
+        let manifestURL = target.appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: manifestURL), var manifest = try? JSONDecoder().decode(VGSaveManifest.self, from: data) else {
+            return "存档集缺少可读的 manifest.json，无法固定"
+        }
+        manifest.pinned = pinned
+        do {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try enc.encode(manifest).write(to: manifestURL, options: .atomic)
+        } catch {
+            return "保存固定标记失败：" + error.localizedDescription
+        }
+        VGLog.write("save.backup.pin root=\(root) set=\(set.name) pinned=\(pinned ? 1 : 0)")
         return nil
     }
 
@@ -519,6 +550,7 @@ enum VGSaveManager {
             updated.createdAt = now.timeIntervalSince1970
             updated.createdAtText = VGToolbox.isoText(now)
             updated.note = "从 " + url.lastPathComponent + " 导入（原集合：" + manifest.setName + "）"
+            updated.pinned = false
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             try enc.encode(updated).write(to: dest.appendingPathComponent("manifest.json"), options: .atomic)
@@ -617,5 +649,62 @@ enum VGSaveManager {
             }
         }
         return (sets, bytes)
+    }
+}
+
+/// R10-15：固定备份与自动清理策略。默认关闭；开启后每个游戏只保留最近 N 套「未固定」备份，
+/// 固定备份（pinned）永不自动删除，只能手动取消固定或手动删除。
+enum VGSaveRetention {
+    static let enabledKey = "vgemu.save.retention.enabled"
+    static let limitKey = "vgemu.save.retention.limit"
+    static let defaultLimit = 8
+    static let minLimit = 2
+    static let maxLimit = 50
+
+    private static var defaults: UserDefaults { UserDefaults.standard }
+
+    static var isEnabled: Bool { defaults.bool(forKey: enabledKey) }
+
+    static var limit: Int {
+        let v = defaults.integer(forKey: limitKey)
+        if v < minLimit || v > maxLimit { return defaultLimit }
+        return v
+    }
+
+    static func setEnabled(_ on: Bool) {
+        defaults.set(on, forKey: enabledKey)
+        VGLog.write("save.retention.config enabled=\(on ? 1 : 0) limit=\(limit)")
+    }
+
+    static func setLimit(_ value: Int) {
+        let clamped = min(maxLimit, max(minLimit, value))
+        defaults.set(clamped, forKey: limitKey)
+        VGLog.write("save.retention.config enabled=\(isEnabled ? 1 : 0) limit=\(clamped)")
+    }
+
+    /// 按保留策略清理某游戏最旧的未固定备份；返回被删除的存档集名。
+    /// protecting 为刚创建/恢复使用的存档集名（计入名额且永不删除）。
+    @discardableResult
+    static func apply(for root: String, protecting: String? = nil) -> [String] {
+        guard isEnabled else { return [] }
+        let keep = limit
+        let sets = VGSaveManager.listBackupSets(for: root)   // 按创建时间倒序
+        var unpinnedKept = 0
+        var removed: [String] = []
+        for set in sets {
+            if set.pinned { continue }                        // 固定备份：不占名额，永不自动删除
+            if let protecting, set.name == protecting {
+                unpinnedKept += 1
+                continue
+            }
+            if unpinnedKept < keep {
+                unpinnedKept += 1
+                continue
+            }
+            if VGSaveManager.deleteBackupSet(for: root, set: set) == nil {
+                removed.append(set.name)
+            }
+        }
+        return removed
     }
 }

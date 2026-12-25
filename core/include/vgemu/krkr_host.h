@@ -54,6 +54,7 @@ struct KrkrLayer {
     std::shared_ptr<tjs2::Object> tjs;  // 对应 TJS 对象（用于事件回调）
     bool is_primary = false;
     bool explicit_visible = false;  // 脚本是否显式给 visible 赋过值（krkr2 默认 Visible=false；投命中判定用）
+    bool call_on_paint = false;     // krkr2 CallOnPaint：脚本 Layer.update() 置位，下次绘制前触发一次 onPaint 后清除
     int z = 0;
 };
 

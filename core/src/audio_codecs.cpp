@@ -1,15 +1,26 @@
-// VGEmu core — WAV / AAC(MF) / MIDI 解码补充实现
+// VGEmu core — WAV / AAC(MF/Apple AudioToolbox) / MIDI 解码补充实现
 #include "vgemu/audio_codecs.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "vgemu/wmv_mf.h"
 
 #ifdef _WIN32
 #include <windows.h>
+#endif
+
+// R10：Apple 平台（iOS/macOS）AAC 走系统 AudioToolbox（ExtAudioFile），无 GPL、无第三方。
+// 只在系统 SDK 头可用时启用；其它非 Windows 平台沿用 MF stub（返回 false）。
+#if defined(__APPLE__) && defined(__has_include)
+#if __has_include(<AudioToolbox/AudioToolbox.h>)
+#define VGEMU_HAVE_AUDIOTOOLBOX 1
+#include <AudioToolbox/AudioToolbox.h>
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 #endif
 
 namespace vgemu {
@@ -161,10 +172,92 @@ bool decode_wav_file(const std::string& path, OggPcm& out) {
     return decode_wav(buf.data(), buf.size(), out);
 }
 
-// ------------------------------- AAC / WMA (MF) -------------------------------
+// ------------------------------- AAC / WMA (MF / Apple AudioToolbox) -------------------------------
+#if defined(VGEMU_HAVE_AUDIOTOOLBOX)
+// R10 Apple 路径：ExtAudioFile 打开 .m4a/.aac/.alac（AAC-LC/HE-AAC/ALAC 由系统解码），输出交错 int16 PCM。
+// 采样率保持源采样率（不重采样）；>2 声道由系统 AudioConverter 下混到立体声。静态审查通过，未在真机实测。
+bool decode_aac_file(const std::string& path, OggPcm& out, std::string* err) {
+    out = OggPcm{};
+    if (path.empty()) {
+        if (err) *err = "aac(apple): empty path";
+        return false;
+    }
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (const UInt8*)path.data(),
+                                                           (CFIndex)path.size(), false);
+    if (!url) {
+        if (err) *err = "aac(apple): CFURL create failed";
+        return false;
+    }
+    ExtAudioFileRef ef = nullptr;
+    OSStatus st = ExtAudioFileOpenURL(url, &ef);
+    CFRelease(url);
+    if (st != noErr || !ef) {
+        if (err) *err = "aac(apple): ExtAudioFileOpenURL failed code=" + std::to_string((int)st);
+        return false;
+    }
+    AudioStreamBasicDescription src{};
+    UInt32 sz = (UInt32)sizeof(src);
+    st = ExtAudioFileGetProperty(ef, kExtAudioFileProperty_FileDataFormat, &sz, &src);
+    if (st != noErr || src.mSampleRate <= 0 || src.mChannelsPerFrame == 0) {
+        ExtAudioFileDispose(ef);
+        if (err) *err = "aac(apple): file format unavailable code=" + std::to_string((int)st);
+        return false;
+    }
+    const int out_ch = src.mChannelsPerFrame >= 2 ? 2 : 1;
+    AudioStreamBasicDescription client{};
+    client.mSampleRate = src.mSampleRate;
+    client.mFormatID = kAudioFormatLinearPCM;
+    client.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    client.mChannelsPerFrame = (UInt32)out_ch;
+    client.mBitsPerChannel = 16;
+    client.mFramesPerPacket = 1;
+    client.mBytesPerFrame = (UInt32)(2 * out_ch);
+    client.mBytesPerPacket = client.mBytesPerFrame;
+    st = ExtAudioFileSetProperty(ef, kExtAudioFileProperty_ClientDataFormat, (UInt32)sizeof(client), &client);
+    if (st != noErr) {
+        ExtAudioFileDispose(ef);
+        if (err) *err = "aac(apple): set client format failed code=" + std::to_string((int)st);
+        return false;
+    }
+    out.sample_rate = (int)(src.mSampleRate + 0.5);
+    out.channels = out_ch;
+    const UInt32 kChunk = 8192;
+    int16_t* buf = (int16_t*)std::malloc((size_t)kChunk * (size_t)out_ch * sizeof(int16_t));
+    if (!buf) {
+        ExtAudioFileDispose(ef);
+        if (err) *err = "aac(apple): out of memory";
+        return false;
+    }
+    st = noErr;
+    for (;;) {
+        UInt32 frames = kChunk;
+        AudioBufferList abl;
+        abl.mNumberBuffers = 1;
+        abl.mBuffers[0].mNumberChannels = (UInt32)out_ch;
+        abl.mBuffers[0].mDataByteSize = kChunk * (UInt32)out_ch * 2;
+        abl.mBuffers[0].mData = buf;
+        st = ExtAudioFileRead(ef, &frames, &abl);
+        if (st != noErr || frames == 0) break;
+        out.pcm.insert(out.pcm.end(), buf, buf + (size_t)frames * (size_t)out_ch);
+    }
+    std::free(buf);
+    ExtAudioFileDispose(ef);
+    if (st != noErr) {
+        out = OggPcm{};
+        if (err) *err = "aac(apple): read failed code=" + std::to_string((int)st);
+        return false;
+    }
+    if (out.pcm.empty()) {
+        if (err) *err = "aac(apple): no audio frames";
+        return false;
+    }
+    return true;
+}
+#else
 bool decode_aac_file(const std::string& path, OggPcm& out, std::string* err) {
     return mf_decode_audio_file(path, out, err);
 }
+#endif
 
 // ------------------------------- MIDI (SMF + 最小合成器) -------------------------------
 namespace {

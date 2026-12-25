@@ -15,8 +15,12 @@ Usage (Git Bash):
   py tools/compat_scan.py D:/ --out-json G:/VGEmuTmp/compat7/compat_scan.json \
       --out-md G:/VGEmuTmp/compat7/protected_readonly.md
   py tools/compat_scan.py D:/ E:/ --max-depth 4 --key-dlls
+  py tools/compat_scan.py --selftest      # 合成 PE fixture 自测（不读真实样本）
 
 Schema: vgemu.compat_scan/1  (stdlib only; Python >= 3.8)
+Changelog:
+  1.1.0  Enigma 新变体指纹扩展：TAGGANT(Enigma Protector) 节 + 任意随机/标点 loader 节
+         （如 `.???`；样本 AdvHD_虜ノ雫gpt.exe / 秋色恋華.exe）；新增 `--selftest`。
 """
 import argparse
 import datetime
@@ -25,11 +29,13 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
+import tempfile
 from collections import Counter
 
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 SCHEMA = "vgemu.compat_scan/1"
 
 SKIP_DIRS = {"$RECYCLE.BIN", "System Volume Information", "__MACOSX", "$Recycle.Bin", "Config.Msi"}
@@ -187,6 +193,7 @@ KNOWN_PROTECTED = [
     ("幼女汽水.exe", "Enigma", "少女波子汽水 汉化 exe"),
     ("haison2_ai.exe", "Enigma", "廃村少女 弐 AI 翻译 exe"),
     ("月彼SSR汉化补丁.exe", "Enigma", "SiglusEngine 月彼 SSR 汉化补丁"),
+    ("AdvHD_虜ノ雫gpt.exe", "Enigma", "虜ノ雫 AdvHD GPT 汉化 exe（Enigma 新变体：.??? loader + TAGGANT）"),
     ("银色遥远V5（简体中文大陆专用）.exe", "VMProtect", "银色遥远 CN exe"),
     ("SaDisticBlooD_chs.0110.exe", "VMProtect", "狂之血 汉化 exe"),
     ("protect.exe", "UPX", "Guilty 系 protect.exe"),
@@ -476,7 +483,8 @@ def analyze_pe(path, deep=True, full_hash_cap=16 << 20, section_sample=1 << 20):
             info["overlay_bytes"] = overlay
             info["cert_bytes"] = cert_size
             if deep:
-                for s in secs:
+                taggant = None
+                for si, s in enumerate(secs):
                     data = b""
                     if s["raw_ptr"] and s["raw_size"] and s["raw_ptr"] < size:
                         data = _read_at(f, s["raw_ptr"], min(s["raw_size"], section_sample))
@@ -484,8 +492,22 @@ def analyze_pe(path, deep=True, full_hash_cap=16 << 20, section_sample=1 << 20):
                     s["exec"] = bool(s["chars"] & 0x20000000)
                     s["write"] = bool(s["chars"] & 0x80000000)
                     s["sample_len"] = len(data)
+                    # TAGGANT: a section that starts with "TAGG" (Authenticode taggant
+                    # certificate, e.g. Enigma Protector 7.x new variant). Only the
+                    # first 32KB are inspected for the vendor string.
+                    if taggant is None and data[:4] == b"TAGG":
+                        head_t = data[:0x8000]
+                        taggant = {
+                            "present": True,
+                            "enigma": (b"Enigma Protector" in head_t
+                                       or b"enigmaprotector" in head_t
+                                       or b"TAGGANT" in head_t),
+                            "section": s["name"] or "#%d" % si,
+                        }
                     if s["name"].lower() in (".text", ".rdata", "code", "data") and data:
                         info.setdefault("_samples", []).append(data[:6 << 20] if len(data) > (4 << 20) else data)
+                if taggant is not None:
+                    info["taggant"] = taggant
             info["sections"] = secs
             # UPX marker probe (first 4KB + last 1KB)
             tail = _read_at(f, max(0, size - 1024), 1024) if size > 1024 else b""
@@ -512,8 +534,19 @@ def analyze_pe(path, deep=True, full_hash_cap=16 << 20, section_sample=1 << 20):
     return info
 
 
+_RAND_LOADER_RE = re.compile(r"^\.[a-z0-9]{5,10}$")
+_PUNCT_LOADER_RE = re.compile(r"^\.[^a-z0-9_]{1,7}$")
+
+
+def _is_random_loader_name(name):
+    """Enigma 新变体 loader 节名：`.jdc83ns` 类随机字母数字，或 `.???` 类标点名。"""
+    if not name or name in KNOWN_SECTION_NAMES:
+        return False
+    return bool(_RAND_LOADER_RE.match(name) or _PUNCT_LOADER_RE.match(name))
+
+
 def classify_packer(info):
-    """Fingerprint packer from section names (+ UPX! magic). Returns dict."""
+    """Fingerprint packer from section names (+ TAGGANT / UPX! magic). Returns dict."""
     fams = []
     ev = []
     secs_lower = [(s.get("name", "").lower()) for s in info.get("sections", [])]
@@ -522,19 +555,29 @@ def classify_packer(info):
         if hit:
             ev.append("sections:" + ",".join(hit))
             fams.append((PACKER_ORDER.index(fam) if fam in PACKER_ORDER else 99, fam, label, conf))
-    # Heuristic for Enigma Protector newer variant: original section VA layout kept but
-    # section names wiped (blank), contents encrypted (entropy ~8.0), plus one random-named
-    # loader section (e.g. ".jdc83ns") containing encrypted entry/import/TLS dirs.
-    # Verified on 2026-12-20 D: scan: only 月彼SSR汉化补丁.exe (x2 copies) matches.
-    rand_loader = [s for s in secs_lower if s and s not in KNOWN_SECTION_NAMES and re.match(r"^\.[a-z0-9]{5,10}$", s)]
+    # Enigma Protector newer variant (7.x): original section names wiped (blank),
+    # contents encrypted (entropy ~8.0), a loader section with a random/punctuation
+    # name (".jdc83ns", ".???") or ".data", and a TAGGANT certificate section starting
+    # with "TAGG" + "Enigma Protector" vendor string.
+    #   TAGGANT 命中 -> high（月彼SSR汉化补丁.exe / 秋色恋華.exe(.data) / AdvHD_虜ノ雫gpt.exe(.???)）
+    #   仅结构（>=3 空名节 + ent>=7.5 + loader 节）-> medium（结构判定疑似）
+    rand_loader = [s for s in secs_lower if _is_random_loader_name(s)]
     blank_secs = [s for s in info.get("sections", []) if not s.get("name")]
-    if len(blank_secs) >= 3 and rand_loader:
-        max_blank_ent = max([s.get("entropy", 0.0) for s in blank_secs] or [0.0])
-        if max_blank_ent >= 7.5:
-            ev.append("heuristic:%d blank-named sections(entropy %.2f)+random loader section %s (Enigma 新变体疑似)" % (
-                len(blank_secs), max_blank_ent, ",".join(rand_loader)))
-            if not any(x[1] == "Enigma" for x in fams):
-                fams.append((PACKER_ORDER.index("Enigma") + 0.5, "Enigma", "Enigma Protector(新变体/随机节名，结构判定疑似)", "medium"))
+    tagg = info.get("taggant") or {}
+    tagg_enigma = bool(tagg.get("enigma"))
+    hi_blank = [s for s in blank_secs if s.get("entropy", 0.0) >= 7.5]
+    max_blank_ent = max([s.get("entropy", 0.0) for s in blank_secs] or [0.0])
+    loaders = ",".join(rand_loader)
+    if tagg_enigma:
+        ev.append("taggant:Enigma Protector @%s; blank-named sections=%d(entropy>=7.5: %d) loader=%s" % (
+            tagg.get("section"), len(blank_secs), len(hi_blank), loaders or "-"))
+        if not any(x[1] == "Enigma" for x in fams):
+            fams.append((PACKER_ORDER.index("Enigma") + 0.25, "Enigma", "Enigma Protector(新变体/TAGGANT)", "high"))
+    elif len(blank_secs) >= 3 and rand_loader and max_blank_ent >= 7.5:
+        ev.append("heuristic:%d blank-named sections(entropy %.2f)+random loader section %s (Enigma 新变体疑似)" % (
+            len(blank_secs), max_blank_ent, loaders))
+        if not any(x[1] == "Enigma" for x in fams):
+            fams.append((PACKER_ORDER.index("Enigma") + 0.5, "Enigma", "Enigma Protector(新变体/随机节名，结构判定疑似)", "medium"))
     if info.get("upx_magic"):
         ev.append("UPX! magic in header/tail")
         if not any(x[1] == "UPX" for x in fams):
@@ -1130,6 +1173,214 @@ def build_markdown(res):
     return "\n".join(L) + "\n"
 
 
+# ----------------------------------------------------------------------------- selftest
+def _st_hi(n, seed):
+    """Deterministic pseudo-random bytes (entropy ~8.0 for n >= 64KB)."""
+    x = seed & 0x7FFFFFFF
+    out = bytearray(n)
+    for i in range(n):
+        x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+        out[i] = (x >> 16) & 0xFF
+    return bytes(out)
+
+
+_ST_TAGGANT_CERT = (
+    b"TAGG" + b"\x00\x30\x00\x00" + b"\x8e\x0c\x00\x00" + b"\x01\x00\x30\x82\x0c\x8a"
+    b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02\xa0\x82\x0c\x7b\x30\x82\x0c\x77"
+    b"\x31\x0b\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00\x31\x0f\x30\x0d\x06\x09"
+    b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x04\x05\x00\x30\x0b\x06\x09\x2a\x86\x48\x86"
+    b"\xf7\x0d\x01\x01\x01\x04\x82\x0c\x50\x53\x30\x82\xa1\x00\x31\x0b\x30\x09\x06"
+    b"\x03\x55\x04\x06\x13\x02\x52\x55\x31\x11\x30\x0f\x06\x03\x55\x04\x0a\x13\x08"
+    b"Enigma Protector" b"\x31\x15\x30\x13\x06\x03\x55\x04\x0b\x13\x0c" b"Enigma Protector CA"
+    b"\x30\x1e\x17\x0d" b"160204000000Z" b"\x17\x0d" b"260201235959Z" b"\x00\x31\x0f\x30\x0d\x06"
+    b"\x03\x55\x04\x03\x13\x06" b"tg211\x00"
+)
+
+_ST_PLAIN = b"plain baseline section data for selftest; no packer markers here. " * 64
+
+
+def _st_make_pe(path, sections, tail=b""):
+    """Minimal PE32 (x86) image. sections: list of (name, bytes, chars)."""
+    nsec = len(sections)
+    e_lfanew = 0x80
+    opt_size = 0xE0
+    raw = bytearray(0x400)
+    raw[0:2] = b"MZ"
+    struct.pack_into("<I", raw, 0x3C, e_lfanew)
+    raw[e_lfanew:e_lfanew + 4] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", raw, e_lfanew + 4, 0x014C, nsec, 0x5F5E1000, 0, 0, opt_size, 0x0102)
+    opt = e_lfanew + 24
+    struct.pack_into("<H", raw, opt, 0x10B)              # PE32 magic
+    struct.pack_into("<I", raw, opt + 16, 0x1000)        # AddressOfEntryPoint
+    struct.pack_into("<I", raw, opt + 28, 0x400000)      # ImageBase
+    struct.pack_into("<I", raw, opt + 32, 0x1000)        # SectionAlignment
+    struct.pack_into("<I", raw, opt + 36, 0x200)         # FileAlignment
+    struct.pack_into("<I", raw, opt + 56, 0x400000)      # SizeOfImage
+    struct.pack_into("<I", raw, opt + 60, 0x400)         # SizeOfHeaders
+    struct.pack_into("<HH", raw, opt + 68, 2, 0x8140)    # Subsystem GUI, DllCharacteristics
+    struct.pack_into("<I", raw, opt + 92, 0)             # NumberOfRvaAndSizes (no dirs)
+    sec_tbl = opt + opt_size
+    va = 0x1000
+    for i, (name, data, chars) in enumerate(sections):
+        sh = sec_tbl + i * 40
+        nb = name.encode("latin1")[:8].ljust(8, b"\0")
+        raw[sh:sh + 8] = nb
+        vsize = max(len(data), 0x200)
+        struct.pack_into("<IIII", raw, sh + 8, vsize, va, len(data), (len(raw) if data else 0))
+        struct.pack_into("<I", raw, sh + 36, chars)
+        raw += data
+        va += (vsize + 0xFFF) & ~0xFFF
+    raw += tail
+    with open(path, "wb") as fo:
+        fo.write(bytes(raw))
+    return path
+
+
+def _st_cases():
+    hi = lambda seed, n=0x10000: _st_hi(n, seed)
+    E = 0xE0000040  # RWX
+    tagg = _ST_TAGGANT_CERT + _st_hi(0x4000, 99)
+    return [
+        # --- 经典壳节名 ---
+        {"id": "enigma_classic", "sections": [(".text", _ST_PLAIN, 0x60000020), (".enigma1", hi(1), E), (".enigma2", hi(2), E)],
+         "primary": "Enigma", "conf": "high", "ev": "sections:.enigma1,.enigma2"},
+        {"id": "vmprotect_classic", "sections": [(".text", _ST_PLAIN, 0x60000020), (".vmp0", hi(3), E), (".vmp1", hi(4), E)],
+         "primary": "VMProtect", "conf": "high", "ev": "sections:.vmp0,.vmp1"},
+        {"id": "upx_sections", "sections": [("UPX0", b"", E), ("UPX1", hi(5, 0x4000), E), (".rsrc", _ST_PLAIN, E)],
+         "primary": "UPX", "conf": "high", "ev": "sections:upx0,upx1"},
+        {"id": "upx_magic_only", "sections": [(".text", _ST_PLAIN, 0x60000020)], "tail": b"UPX!\x00\x00",
+         "primary": "UPX", "conf": "medium", "ev": "UPX! magic"},
+        {"id": "mpress_sections", "sections": [(".MPRESS1", hi(6, 0x4000), E), (".MPRESS2", _ST_PLAIN, E), (".rsrc", _ST_PLAIN, E)],
+         "primary": "MPRESS", "conf": "medium", "ev": "sections:.mpress1,.mpress2"},
+        {"id": "adata_low", "sections": [(".text", _ST_PLAIN, 0x60000020), (".adata", _ST_PLAIN[:512], E)],
+         "primary": "adata", "conf": "low", "ev": "sections:.adata"},
+        {"id": "themida_sections", "sections": [(".text", _ST_PLAIN, 0x60000020), (".themida", hi(7, 0x4000), E)],
+         "primary": "Themida", "conf": "high", "ev": "sections:.themida"},
+        {"id": "aspack_sections", "sections": [(".text", _ST_PLAIN, 0x60000020), (".aspack", hi(8, 0x4000), E)],
+         "primary": "ASPack", "conf": "medium", "ev": "sections:.aspack"},
+        # --- Enigma 新变体 ---
+        # AdvHD_虜ノ雫gpt.exe 形状：多空名高熵节 + `.???` loader 节 + TAGGANT -> high
+        {"id": "enigma_new_taggant_gpt", "taggant": True,
+         "sections": [("", hi(11), E), ("", hi(12, 0x4000), E), ("", b"", E), ("", hi(13, 0x4000), E),
+                      ("", b"", E), ("", _ST_PLAIN[:256], E), (".rsrc", _ST_PLAIN[:512], E),
+                      ("", hi(14), E), (".???", tagg, E)],
+         "primary": "Enigma", "conf": "high", "ev": "taggant:Enigma Protector @.???", "ev2": ".???"},
+        # 秋色恋華.exe 形状：空名节 + `.data`(TAGGANT 在节首，无随机 loader 节) -> high
+        {"id": "enigma_new_taggant_data", "taggant": True,
+         "sections": [("", hi(21), E), ("", hi(22, 0x4000), E), ("", hi(23, 0x4000), E), (".rsrc", _ST_PLAIN[:512], E),
+                      ("", hi(24), E), (".data", tagg, E)],
+         "primary": "Enigma", "conf": "high", "ev": "taggant:Enigma Protector @.data"},
+        # 月彼SSR汉化补丁.exe 形状：空名高熵节 + `.jdc83ns` loader + TAGGANT -> high
+        {"id": "enigma_new_taggant_jdc", "taggant": True,
+         "sections": [("", hi(31), E), ("", hi(32, 0x4000), E), (".rsrc", hi(33, 0x1000), E), ("", hi(34), E),
+                      (".jdc83ns", tagg, E)],
+         "primary": "Enigma", "conf": "high", "ev": "taggant:Enigma Protector @.jdc83ns"},
+        # 无 TAGGANT，仅结构：随机字母数字 loader -> medium
+        {"id": "enigma_new_heuristic_jdc", "taggant": False,
+         "sections": [("", hi(41), E), ("", hi(42, 0x4000), E), ("", hi(43, 0x4000), E), (".rsrc", _ST_PLAIN[:512], E),
+                      (".jdc83ns", hi(44), E)],
+         "primary": "Enigma", "conf": "medium", "ev": "random loader section .jdc83ns"},
+        # 无 TAGGANT，仅结构：标点 loader `.???` -> medium（本次为 gpt 节名新增的规则）
+        {"id": "enigma_new_heuristic_qmark", "taggant": False,
+         "sections": [("", hi(51), E), ("", hi(52, 0x4000), E), ("", hi(53, 0x4000), E), (".rsrc", _ST_PLAIN[:512], E),
+                      (".???", hi(54), E)],
+         "primary": "Enigma", "conf": "medium", "ev": "random loader section .???"},
+        # --- 负例 ---
+        {"id": "plain_pe", "sections": [(".text", _ST_PLAIN, 0x60000020), (".rdata", _ST_PLAIN, 0x40000040), (".data", _ST_PLAIN, 0xC0000040)],
+         "primary": "none", "conf": "none"},
+        # 空名低熵节 + 随机名节：不得触发 Enigma
+        {"id": "blank_low_entropy", "sections": [("", _ST_PLAIN, E), ("", _ST_PLAIN, E), ("", _ST_PLAIN, E), ("", _ST_PLAIN, E),
+                                                 (".jdc83ns", _ST_PLAIN, E)],
+         "primary": "none", "conf": "none"},
+        # 空名高熵节但只有已知节名（无 loader、无 TAGGANT）：不得触发
+        {"id": "blank_high_no_loader", "sections": [("", hi(61), E), ("", hi(62, 0x4000), E), ("", hi(63, 0x4000), E),
+                                                    (".rsrc", _ST_PLAIN[:512], E), (".data", hi(64, 0x4000), E)],
+         "primary": "none", "conf": "none"},
+        # 高熵 `.data` 但无 TAGGANT 无空名节：不得误报
+        {"id": "plain_data_high_entropy", "sections": [(".text", _ST_PLAIN, 0x60000020), (".rdata", _ST_PLAIN, 0x40000040),
+                                                       (".data", hi(65), 0xC0000040)],
+         "primary": "none", "conf": "none"},
+        # 非 Enigma 的 TAGGANT（其他厂商）：只记录 taggant.present，不判 Enigma
+        {"id": "taggant_other_vendor", "taggant": False,
+         "sections": [(".text", _ST_PLAIN, 0x60000020), (".data", b"TAGG\x00\x30\x00\x00Other Vendor CA\x00" + _st_hi(0x1000, 77), 0xC0000040)],
+         "primary": "none", "conf": "none"},
+    ]
+
+
+def run_selftest(verbose=True):
+    cases = _st_cases()
+    failed = []
+    passed = 0
+    tmp = tempfile.mkdtemp(prefix="vgcs_")
+    try:
+        for c in cases:
+            p = os.path.join(tmp, c["id"] + ".exe")
+            _st_make_pe(p, c["sections"], c.get("tail", b""))
+            info = analyze_pe(p)
+            pk = classify_packer(info)
+            why = None
+            if "error" in info:
+                why = "parse error: %s" % info["error"]
+            elif pk["primary"] != c["primary"]:
+                why = "primary=%s (want %s)" % (pk["primary"], c["primary"])
+            elif pk["confidence"] != c["conf"]:
+                why = "conf=%s (want %s)" % (pk["confidence"], c["conf"])
+            elif c["primary"] != "none" and c["primary"] not in pk["detected"]:
+                why = "detected=%s missing %s" % (pk["detected"], c["primary"])
+            elif c.get("ev") and not any(c["ev"] in e for e in pk["evidence"]):
+                why = "evidence missing %r: %s" % (c["ev"], pk["evidence"])
+            elif c.get("ev2") and not any(c["ev2"] in e for e in pk["evidence"]):
+                why = "evidence missing %r: %s" % (c["ev2"], pk["evidence"])
+            elif c.get("taggant") is True and not (info.get("taggant") or {}).get("enigma"):
+                why = "taggant not recorded: %r" % (info.get("taggant"),)
+            elif c.get("taggant") is False and (info.get("taggant") or {}).get("enigma"):
+                why = "unexpected enigma taggant: %r" % (info.get("taggant"),)
+            if why:
+                failed.append((c["id"], why))
+                if verbose:
+                    print("SELFTEST FAIL %-28s %s" % (c["id"], why))
+            else:
+                passed += 1
+                if verbose:
+                    print("SELFTEST OK   %-28s primary=%-9s conf=%-6s detected=%s" % (
+                        c["id"], pk["primary"], pk["confidence"], ",".join(pk["detected"]) or "-"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # 可选：本机真实样本（不存在则 SKIP，不计失败）
+    real = [
+        (r"D:/xilie1/虜ノ雫/AdvHD_虜ノ雫gpt.exe", "Enigma", "high", True),
+        (r"E:/新建文件夹 (16)/【PC】色恋華/翻译补丁/秋色恋華.exe", "Enigma", "high", True),
+        (r"D:/SiglusEngine/月彼SSR汉化补丁.exe", "Enigma", "high", True),
+    ]
+    r_ok = r_skip = 0
+    for path, want, conf, want_tagg in real:
+        if not os.path.isfile(path):
+            r_skip += 1
+            if verbose:
+                print("SELFTEST REAL SKIP %s (absent)" % path)
+            continue
+        info = analyze_pe(path)
+        pk = classify_packer(info)
+        ok = pk["primary"] == want and pk["confidence"] == conf and bool((info.get("taggant") or {}).get("enigma")) == want_tagg
+        if ok:
+            r_ok += 1
+            if verbose:
+                print("SELFTEST REAL OK   %-32s primary=%s conf=%s taggant@%s ev=%s" % (
+                    os.path.basename(path), pk["primary"], pk["confidence"],
+                    (info.get("taggant") or {}).get("section"), pk["evidence"]))
+        else:
+            failed.append(("real:" + os.path.basename(path), "primary=%s conf=%s taggant=%r ev=%s" % (
+                pk["primary"], pk["confidence"], info.get("taggant"), pk["evidence"])))
+            if verbose:
+                print("SELFTEST REAL FAIL %s primary=%s conf=%s taggant=%r" % (path, pk["primary"], pk["confidence"], info.get("taggant")))
+    print("SELFTEST fixtures_total=%d passed=%d failed=%d real_ok=%d real_skip=%d" % (
+        len(cases), passed, len(failed), r_ok, r_skip))
+    for fid, why in failed:
+        print("SELFTEST DETAIL %s: %s" % (fid, why))
+    print("SELFTEST_RC=%d" % (0 if not failed else 1))
+    return 0 if not failed else 1
+
+
 def main(argv=None):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1143,7 +1394,10 @@ def main(argv=None):
     ap.add_argument("--out-md", help="输出 Markdown 路径（protected_readonly.md）")
     ap.add_argument("--key-dlls", action="store_true", help="同时解析同目录关键 DLL 的 PE 头（只读）")
     ap.add_argument("--summary", action="store_true", help="只在 stdout 打印摘要")
+    ap.add_argument("--selftest", action="store_true", help="合成 PE fixture 自测壳/指纹规则（含本机真实样本可选核对）")
     a = ap.parse_args(argv)
+    if a.selftest:
+        return run_selftest()
     roots = a.roots or ["D:/"]
     res = scan(roots, max_depth=a.max_depth, want_key_dlls=a.key_dlls)
     if a.out_json:

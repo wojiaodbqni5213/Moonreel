@@ -32,6 +32,13 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private var pipelineRcas: MTLRenderPipelineState?    // FSR1 pass B：RCAS 锐化 + 后处理 → drawable
     private var pipelineXbrz: MTLRenderPipelineState?    // R9：xBRZ 风格 2x 预通道（源纹理 → 2x/4x 中间纹理）
     private var pipelineAnimePush: MTLRenderPipelineState? // R9：Anime4K 风格梯度推采样（源纹理 → viewport 大小中间纹理）
+    // R10-16：神经网络超分（ArtCNN / k7_modernAnime / CuNNy 风格）— 按需编译 + 中间纹理缓存（rgba16Float）
+    private var neuralPipelines: [Int: [MTLRenderPipelineState]] = [:]   // key = MetalNeuralModel.rawValue；顺序 = functions
+    private var neuralUnavailable: Set<Int> = []
+    private var neuralTextures: [String: MTLTexture] = [:]
+    private var neuralTextureDims: [String: (w: Int, h: Int)] = [:]
+    private var neuralModelInUse: MetalNeuralModel?
+    private var neuralLogged = Set<String>()
     private var linearSampler: MTLSamplerState?
     private var nearestSampler: MTLSamplerState?
     private var useSuperResolution = false
@@ -850,6 +857,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         case .fsr1: return 2   // FSR 不可用时回落 bicubic
         case .xbrz: return 2   // xBRZ 管线不可用时回落 bicubic
         case .anime4k: return 2 // Anime4K 管线不可用时回落 bicubic
+        case .cunny, .artcnn, .k7: return 2 // R10：神经管线不可用 / 超预算 / 倍率不足时回落 bicubic
         }
     }
 
@@ -938,6 +946,162 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         return true
     }
 
+    // MARK: - R10-16：神经网络超分（多 pass CNN；MSL 与权重见 MetalNeuralShaders.swift）
+
+    /// 源帧像素预算（1280×720）：超过则回落主 pass 双三次，避免 2x 中间纹理爆内存（720p 时 k7≈77MB / ArtCNN≈91MB）
+    private static let neuralMaxPixels = 1280 * 720
+    /// 仅当显示放大倍率 ≥ 1.2 时才做 CNN 超分（与上游 mpv WHEN OUTPUT.w > HOOKED.w * 1.2 的门槛一致）
+    private static let neuralMinScale = 1.2
+
+    /// 按需编译/获取某模型的全部片段管线（首次选择该滤镜时才编译；失败记入 unavailable 并回落双三次）
+    private func ensureNeuralPipelines(_ model: MetalNeuralModel) -> [MTLRenderPipelineState]? {
+        let key = model.rawValue
+        if neuralUnavailable.contains(key) { return nil }
+        if let ready = neuralPipelines[key], ready.count == model.functions.count { return ready }
+        guard let lib = compileLibrary(source: model.shaderSource, tag: "neural-\(model.tag)"),
+              let vfn = lib.makeFunction(name: "vg_vertex") else {
+            neuralUnavailable.insert(key)
+            return nil
+        }
+        var states: [MTLRenderPipelineState] = []
+        for name in model.functions {
+            guard let ffn = lib.makeFunction(name: name) else {
+                VGLog.write("metal: neural \(model.tag) function missing \(name), fallback bicubic")
+                neuralUnavailable.insert(key)
+                return nil
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vfn
+            desc.fragmentFunction = ffn
+            desc.colorAttachments[0].pixelFormat = .rgba16Float   // 激活/中间结果 16-bit float
+            do {
+                states.append(try device.makeRenderPipelineState(descriptor: desc))
+            } catch {
+                VGLog.write("metal: neural \(model.tag) pipeline error \(error), fallback bicubic")
+                neuralUnavailable.insert(key)
+                return nil
+            }
+        }
+        neuralPipelines[key] = states
+        VGLog.write("metal: neural \(model.tag) pipelines ready passes=\(states.count) weights=\(model.weightCount) macPerPixel=\(model.macsPerPixel)")
+        return states
+    }
+
+    private func ensureNeuralTexture(_ key: String, _ width: Int, _ height: Int) -> MTLTexture? {
+        if let t = neuralTextures[key], let d = neuralTextureDims[key], d.w == width, d.h == height { return t }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .private
+        guard let t = device.makeTexture(descriptor: desc) else {
+            VGLog.write("metal: neural texture alloc failed \(key) \(width)x\(height)")
+            neuralTextures.removeValue(forKey: key)
+            neuralTextureDims.removeValue(forKey: key)
+            return nil
+        }
+        neuralTextures[key] = t
+        neuralTextureDims[key] = (width, height)
+        return t
+    }
+
+    private func encodeNeuralPass(cmd: MTLCommandBuffer, pipeline: MTLRenderPipelineState,
+                                  tex0: MTLTexture, tex1: MTLTexture?, sampler: MTLSamplerState?,
+                                  dst: MTLTexture, dstW: Int, dstH: Int, srcLogicalW: Int, srcLogicalH: Int) -> Bool {
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = dst
+        rp.colorAttachments[0].loadAction = .dontCare
+        rp.colorAttachments[0].storeAction = .store
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rp) else { return false }
+        enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(dstW), height: Double(dstH), znear: 0, zfar: 1))
+        enc.setRenderPipelineState(pipeline)
+        enc.setFragmentTexture(tex0, index: 0)
+        if let t1 = tex1 { enc.setFragmentTexture(t1, index: 1) }
+        if let s = sampler { enc.setFragmentSamplerState(s, index: 0) }
+        var u = VGFilterUniforms()
+        u.srcSize = SIMD2<Float>(Float(srcLogicalW), Float(srcLogicalH))
+        u.dstSize = SIMD2<Float>(Float(dstW), Float(dstH))
+        enc.setFragmentBytes(&u, length: MemoryLayout<VGFilterUniforms>.stride, index: 0)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        enc.endEncoding()
+        return true
+    }
+
+    /// 神经网络路径：源纹理 → N 个卷积 pass（rgba16Float 打包中间纹理）→ final（2x RGBA）→ 主 pass 采样 + 后处理。
+    /// 返回 false 表示未编码（预算/倍率/管线/纹理任一不满足），调用方回落主 pass 双三次。
+    private func drawNeuralPath(cmd: MTLCommandBuffer, rpd: MTLRenderPassDescriptor, model: MetalNeuralModel,
+                                tex: MTLTexture, w: Int, h: Int, rect: CGRect) -> Bool {
+        guard w * h <= MetalRenderer.neuralMaxPixels,
+              Double(rect.width) >= Double(w) * MetalRenderer.neuralMinScale,
+              Double(rect.height) >= Double(h) * MetalRenderer.neuralMinScale else { return false }
+        if neuralUnavailable.contains(model.rawValue) { return false }
+        guard let ps = ensureNeuralPipelines(model) else { return false }
+        if neuralModelInUse != model {
+            neuralTextures.removeAll()
+            neuralTextureDims.removeAll()
+            neuralModelInUse = model
+        }
+        let tag = model.tag
+        let twoW = w * 2
+        let twoH = h * 2
+        var finalTex: MTLTexture?
+        switch model {
+        case .k7ModernAnime:
+            guard let a = ensureNeuralTexture(tag + ".a", twoW, twoH),
+                  let b = ensureNeuralTexture(tag + ".b", twoW, twoH),
+                  let c = ensureNeuralTexture(tag + ".c", w * 3, h) else { return false }
+            // conv0: src→A；conv1..6: A→B→A→B→A→B→A；conv7: A→C(3W×H)；final: C + src → B(2W×2H)
+            var ok = encodeNeuralPass(cmd: cmd, pipeline: ps[0], tex0: tex, tex1: nil, sampler: nil, dst: a, dstW: twoW, dstH: twoH, srcLogicalW: w, srcLogicalH: h)
+            for i in 1...6 where ok {
+                let srcT = (i % 2 == 1) ? a : b
+                let dstT = (i % 2 == 1) ? b : a
+                ok = encodeNeuralPass(cmd: cmd, pipeline: ps[i], tex0: srcT, tex1: nil, sampler: nil, dst: dstT, dstW: twoW, dstH: twoH, srcLogicalW: w, srcLogicalH: h)
+            }
+            if ok { ok = encodeNeuralPass(cmd: cmd, pipeline: ps[7], tex0: a, tex1: nil, sampler: nil, dst: c, dstW: w * 3, dstH: h, srcLogicalW: w, srcLogicalH: h) }
+            if ok { ok = encodeNeuralPass(cmd: cmd, pipeline: ps[8], tex0: c, tex1: tex, sampler: nil, dst: b, dstW: twoW, dstH: twoH, srcLogicalW: w, srcLogicalH: h) }
+            guard ok else { return false }
+            finalTex = b
+        case .artCNN:
+            guard let a = ensureNeuralTexture(tag + ".a", twoW, twoH),
+                  let b = ensureNeuralTexture(tag + ".b", twoW, twoH),
+                  let c = ensureNeuralTexture(tag + ".c", twoW, twoH),
+                  let d = ensureNeuralTexture(tag + ".d", w, h) else { return false }
+            // conv0: src→A；conv1: A→B；conv2: B→C；conv3: C→B；conv4: B→C；conv5: C→B(=conv2d_5)
+            let chain: [(MTLTexture, MTLTexture)] = [(a, b), (b, c), (c, b), (b, c), (c, b)]
+            var ok = encodeNeuralPass(cmd: cmd, pipeline: ps[0], tex0: tex, tex1: nil, sampler: nil, dst: a, dstW: twoW, dstH: twoH, srcLogicalW: w, srcLogicalH: h)
+            for i in 1...5 where ok {
+                ok = encodeNeuralPass(cmd: cmd, pipeline: ps[i], tex0: chain[i - 1].0, tex1: nil, sampler: nil, dst: chain[i - 1].1, dstW: twoW, dstH: twoH, srcLogicalW: w, srcLogicalH: h)
+            }
+            // conv6：texture0 = conv2d_5 (B)，texture1 = conv2d (A，长跳连) → D (1x, 4ch)
+            if ok { ok = encodeNeuralPass(cmd: cmd, pipeline: ps[6], tex0: b, tex1: a, sampler: nil, dst: d, dstW: w, dstH: h, srcLogicalW: w, srcLogicalH: h) }
+            // final：depth-to-space + 色度重建（D + src → C 2x RGBA）
+            if ok { ok = encodeNeuralPass(cmd: cmd, pipeline: ps[7], tex0: d, tex1: tex, sampler: linearSampler, dst: c, dstW: twoW, dstH: twoH, srcLogicalW: w, srcLogicalH: h) }
+            guard ok else { return false }
+            finalTex = c
+        case .cunnyStyle:
+            guard let a = ensureNeuralTexture(tag + ".a", twoW, h),
+                  let b = ensureNeuralTexture(tag + ".b", twoW, h),
+                  let c = ensureNeuralTexture(tag + ".c", w * 3, h),
+                  let d = ensureNeuralTexture(tag + ".d", twoW, twoH) else { return false }
+            // in: src→A(2W×H)；h1: A→B；h2: B→A；out: A→C(3W×H)；final: C + src → D(2W×2H)
+            var ok = encodeNeuralPass(cmd: cmd, pipeline: ps[0], tex0: tex, tex1: nil, sampler: nil, dst: a, dstW: twoW, dstH: h, srcLogicalW: w, srcLogicalH: h)
+            if ok { ok = encodeNeuralPass(cmd: cmd, pipeline: ps[1], tex0: a, tex1: nil, sampler: nil, dst: b, dstW: twoW, dstH: h, srcLogicalW: w, srcLogicalH: h) }
+            if ok { ok = encodeNeuralPass(cmd: cmd, pipeline: ps[2], tex0: b, tex1: nil, sampler: nil, dst: a, dstW: twoW, dstH: h, srcLogicalW: w, srcLogicalH: h) }
+            if ok { ok = encodeNeuralPass(cmd: cmd, pipeline: ps[3], tex0: a, tex1: nil, sampler: nil, dst: c, dstW: w * 3, dstH: h, srcLogicalW: w, srcLogicalH: h) }
+            if ok { ok = encodeNeuralPass(cmd: cmd, pipeline: ps[4], tex0: c, tex1: tex, sampler: linearSampler, dst: d, dstW: twoW, dstH: twoH, srcLogicalW: w, srcLogicalH: h) }
+            guard ok else { return false }
+            finalTex = d
+        }
+        guard let outTex = finalTex else { return false }
+        // 目标视口 ≥ 2x 纹理宽 → 最近邻保持 CNN 输出；否则双线性降采样防混叠（与 xBRZ 路径同一策略）
+        let code: Float = Double(rect.width) >= Double(twoW) - 0.5 ? 0 : 1
+        let logKey = "\(tag)-\(w)x\(h)"
+        if !neuralLogged.contains(logKey) {
+            neuralLogged.insert(logKey)
+            VGLog.write("metal.filter: neural \(tag) src=\(w)x\(h) dst=\(twoW)x\(twoH) passes=\(ps.count)")
+        }
+        drawMainPass(cmd: cmd, rpd: rpd, tex: outTex, srcW: twoW, srcH: twoH, rect: rect, filterCode: code)
+        return true
+    }
+
     func draw(in view: MTKView) {
         guard let session, let pixels = session.framePixels else { return }
         let w = Int(session.frameWidth)
@@ -1020,6 +1184,22 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         var handled = false
         if resolved == .xbrz, let pX = pipelineXbrz, rect.width >= 1, rect.height >= 1 {
             handled = drawXbrzPath(cmd: cmd, rpd: rpd, tex: tex, w: w, h: h, rect: rect, pipeline: pX)
+        }
+
+        // R10：神经网络超分（ArtCNN / k7_modernAnime / CuNNy 风格）多 pass CNN；不可用/超预算/倍率不足 → 回落主 pass 双三次
+        if !resolved.isNeural, neuralModelInUse != nil {
+            // 切回非神经滤镜：释放 CNN 中间纹理（720p 时每套约 50~92MB）
+            neuralTextures.removeAll()
+            neuralTextureDims.removeAll()
+            neuralModelInUse = nil
+        }
+        if !handled, resolved.isNeural, rect.width >= 1, rect.height >= 1 {
+            switch resolved {
+            case .artcnn: handled = drawNeuralPath(cmd: cmd, rpd: rpd, model: .artCNN, tex: tex, w: w, h: h, rect: rect)
+            case .k7: handled = drawNeuralPath(cmd: cmd, rpd: rpd, model: .k7ModernAnime, tex: tex, w: w, h: h, rect: rect)
+            case .cunny: handled = drawNeuralPath(cmd: cmd, rpd: rpd, model: .cunnyStyle, tex: tex, w: w, h: h, rect: rect)
+            default: break
+            }
         }
 
         // FSR1（EASU）与 Anime4K 风格（梯度推采样）共用中间纹理 + RCAS pass B；

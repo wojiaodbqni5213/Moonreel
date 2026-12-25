@@ -79,6 +79,10 @@ struct Sv20Stats {
     uint64_t audio_mixed_frames = 0;  // total stereo frames produced by mix_audio
     int audio_peak = 0;          // peak |sample| observed while mixing
     uint64_t audio_clipped = 0;  // samples that exceeded int16 range and were clamped
+    // R10-09 PAL bitmap font (DEFAULT_FONT.DAT) wired into dialogue rendering.
+    int pal_font_ready = 0;      // 1 when the CP932 glyph table loaded
+    int pal_font_glyphs = 0;     // Unicode codepoints with a glyph
+    int pal_font_texts = 0;      // dialogue/name draws rendered through the PAL font
 };
 
 class Sv20Vm {

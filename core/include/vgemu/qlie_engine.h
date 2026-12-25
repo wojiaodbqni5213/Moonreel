@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -188,6 +189,31 @@ struct QlieAbmpImage {
 // nested "abmp" payloads are returned as images whose data starts with "abmp".
 bool qlie_abmp_parse(const uint8_t* data, size_t size, std::vector<QlieAbmpImage>& out);
 
+// DPNG sprite container (R10): 20-byte header "DPNG" + u32 version, u32 tile_count,
+// u32 canvas_w, u32 canvas_h; then per tile 7*u32 {x, y, w, h, size, flag, reserved}
+// followed by `size` bytes of a regular PNG (RGBA). Tiles are blitted at (x, y).
+bool qlie_is_dpng(const uint8_t* data, size_t size);
+bool qlie_dpng_decode(const uint8_t* data, size_t size, Image& out, std::string* err = nullptr);
+
+// ---------------------------------------------------------------- ImoScript VM (R10)
+// The VM executes ImoScripter scenario scripts: labels, \sub/\ret/\jmp/\go/\if..\then..
+// \else..\end/\for/\case/\ans/\cal/\gvar/\svar/\vexs/\del, expressions, ^commands and
+// dialogue text. Test hook: runs `main_source` (with optional extra files by name) in an
+// isolated machine, auto-answering each ^select with the next index in `choices`.
+struct QlieImoTestResult {
+    std::vector<std::string> trace;    // "label X" | "cmd ^name" | "text ..." | "stub name"
+    std::vector<std::string> texts;    // "speaker|voice|text"
+    std::vector<std::vector<std::string>> choice_sets;
+    std::map<std::string, std::string> vars;  // final global snapshot (scalars; arrays as [i])
+    int64_t steps = 0;
+    bool ended = false;
+    std::string error;
+};
+bool qlie_imo_run_test(const std::string& main_source,
+                       const std::map<std::string, std::string>& extra_files,
+                       const std::map<std::string, std::string>& init_vars,
+                       const std::vector<int>& choices, QlieImoTestResult& out);
+
 // ---------------------------------------------------------------- stats / engine
 struct QlieStats {
     std::string caption;
@@ -208,6 +234,20 @@ struct QlieStats {
     int saves = 0, loads = 0;
     bool cfg_loaded = false, cfg_has_encoding = false, cfg_has_font = false;
     std::string cfg_error, font_path;
+    // R10: VM / sprites / menus / Chinese overlay
+    int vm_mode = 0;                 // 1 = ImoScript VM driving the story
+    int64_t vm_steps = 0;
+    int vm_texts = 0, vm_choices = 0, vm_stub_calls = 0, vm_jmps = 0, vm_includes = 0;
+    int vm_errors = 0;
+    std::string route_file, scene_title, scene_date;
+    int dpng_ok = 0, dpng_fail = 0, sprites_loaded = 0, sprites_drawn = 0, sprites_missing = 0;
+    int bgs_loaded = 0, bg_drawn = 0, faces_loaded = 0, face_drawn = 0;
+    int title_buttons = 0;
+    int overlay_files = 0;           // scripts taken from the Chinese overlay dir
+    std::string overlay_dir;
+    int cjk_glyphs = 0;              // distinct CJK codepoints rasterised in story text
+    int menu_opens = 0, menu_saves = 0, menu_loads = 0;
+    int saves_written = 0, saves_read = 0;
 };
 
 class QlieEngine : public IEngine {
@@ -236,9 +276,25 @@ public:
     int current_index() const;
     bool in_title() const;
     bool finished() const;
-    // VGEMU_SAVEDIR slot saves ("VGQL1" own format; never writes into the game dir).
+    bool quit_requested() const;
+    // VGEMU_SAVEDIR slot saves ("VGQL2" own format; never writes into the game dir).
     bool save_slot(int slot, std::string* err = nullptr);
     bool load_slot(int slot, std::string* err = nullptr);
+    // R10 additions
+    void set_overlay_dir(const std::string& dir);   // Chinese-translated script overlay (dir with scenario/...)
+    const std::string& overlay_dir() const;
+    int ui_mode() const;                            // 0 title, 1 story, 2 end, 3 quit
+    int overlay_menu() const;                       // 0 none, 1 system menu, 2 save list, 3 load list, 4 config
+    bool choice_active() const;
+    const std::vector<std::string>& choices() const;
+    int choice_hover() const;
+    void choose(int index);                         // pick a ^select option
+    bool start_story(const std::string& scenario_file = "scenario/root.s");
+    int title_button_count() const;
+    const std::string& title_button_handler(int i) const;
+    // UI button rectangles in frame coordinates (for pointer/touch hit tests in shells/tests).
+    struct UiRect { int x0, y0, x1, y1; std::string label; };
+    std::vector<UiRect> ui_rects() const;
 
 private:
     struct Impl;

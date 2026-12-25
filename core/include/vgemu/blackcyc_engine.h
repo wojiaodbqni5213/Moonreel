@@ -68,6 +68,12 @@ struct BlackCycStats {
     std::vector<std::string> mode_names;   // modename lines from init/*.xtx
     std::vector<BlackCycButton> buttons;
     std::string spt_note;                  // story VM status (honest)
+    // --- R10 additions: SPT script decoding / story text ---
+    int spt_files_decoded = 0;
+    uint64_t spt_bytes_decoded = 0;
+    int story_lines = 0;
+    uint64_t story_chars = 0;
+    std::string story_source;
 };
 
 class BlackCycEngine : public IEngine {
@@ -88,9 +94,10 @@ public:
     const BlackCycStats& stats() const;
     const std::string& log_text() const;
     const std::string& title_text() const;
-    // 0 = title, 1 = info/"story not implemented" screen
+    // 0 = title, 1 = info screen, 2 = story text page (harvested from decoded SPT string table)
     int phase() const;
     bool exited() const;
+    const std::vector<std::string>& story_lines() const;
 
     // Inspection helpers for the harness.
     bool debug_read_gpk_image(const std::string& gpk_rel, const std::string& member, std::vector<uint8_t>& png_out);

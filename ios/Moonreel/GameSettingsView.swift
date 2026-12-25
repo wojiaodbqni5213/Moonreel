@@ -174,6 +174,28 @@ struct GameSettingsView: View {
                     }
                     .accessibilityLabel("打开本游戏的 VNDB 元数据")
 
+                    // R10-17 / R10-18：外部元数据（CC0 数据集）、汉化补丁管理、动态立绘只读识别
+                    NavigationLink {
+                        ExternalMetadataGameView(game: VGToolGame(title: game.title, root: game.root, engine: game.engine))
+                    } label: {
+                        Label("外部元数据（CC0 数据集）…", systemImage: "books.vertical")
+                    }
+                    .accessibilityLabel("打开本游戏的外部元数据")
+
+                    NavigationLink {
+                        PatchManagerGameView(game: VGToolGame(title: game.title, root: game.root, engine: game.engine))
+                    } label: {
+                        Label("汉化补丁管理…", systemImage: "puzzlepiece.extension")
+                    }
+                    .accessibilityLabel("打开本游戏的汉化补丁管理")
+
+                    NavigationLink {
+                        MotionAssetGameView(game: VGToolGame(title: game.title, root: game.root, engine: game.engine))
+                    } label: {
+                        Label("动态立绘识别（只读）…", systemImage: "theatermasks")
+                    }
+                    .accessibilityLabel("打开本游戏的动态立绘识别")
+
                     NavigationLink {
                         ScreenshotGalleryView()
                     } label: {

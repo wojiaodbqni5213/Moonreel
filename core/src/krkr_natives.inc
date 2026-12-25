@@ -401,8 +401,9 @@ void KrkrHost::register_graphics_natives() {
         set_prop(tv.o.get(), "width", I(0));
         set_prop(tv.o.get(), "height", I(0));
         set_prop(tv.o.get(), "opacity", I(255));
-        // 渲染沿用默认 visible=1（兼容 KAG3 3.28 / KAGEX 系作品依赖默认可见绘制 onPaint 的行为）；
-        // 命中测试则借助 explicit_visible 标志贴近 krkr2 默认 Visible=false 的语义（见 find_front_layer）。
+        // 渲染默认 visible=1：保留 round9 回归基线（献神开场汉化组通知层等脚本从不显式置 visible，依赖默认可见被绘制；
+        // 默认 0 会让献神开场通知/甘神 Logo 动画缺层）。真实 krkr2 默认 Visible=false 的差异由 explicit_visible +
+        // find_front_layer 的模板层过滤兜底（命中测试不拦截），并在 onPaint 上以 CallOnPaint 语义贴近 krkr2（见 render/update）。
         set_prop(tv.o.get(), "visible", I(1));
         set_prop(tv.o.get(), "type", S("ltOpaque"));
         set_prop(tv.o.get(), "children", Value::object(h->vm_.make_array()));
@@ -748,6 +749,9 @@ void KrkrHost::register_graphics_natives() {
     vm_.define_native_method(layer_cls, "flipUD", [layer_of](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "flipLR", [layer_of](Vm& v, const Value& tv, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "getMainPixel", [](Vm& v, const Value&, std::vector<Value>&) { return I(0); });
+    // 领域/遮罩像素查询：未实现领域图时返回 0（KAGEX BaseLayer.GetProvincePixel 依赖返回整数，不能是 void）
+    vm_.define_native_method(layer_cls, "getProvincePixel", [](Vm& v, const Value&, std::vector<Value>&) { return I(0); });
+    vm_.define_native_method(layer_cls, "getMaskPixel", [](Vm& v, const Value&, std::vector<Value>&) { return I(0); });
     vm_.define_native_method(layer_cls, "setMode", [](Vm& v, const Value& tv, std::vector<Value>& a) {
         if (!a.empty()) set_prop(tv.o.get(), "type", a[0]);
         return Value::void_();
@@ -794,7 +798,7 @@ void KrkrHost::register_graphics_natives() {
         pt.src_layer = src_layer;
         pt.self_obj = tv;
         pt.src_obj = src;
-        // 仅对 TJS 的 Sprite 类启用异步转场： Sprite.beginTransition 在 super.beginTransition(...) 返回后才置 _isTransition = true，
+        // 仅对 TJS 的 Sprite 类启用异步转场：Sprite.beginTransition 在 super.beginTransition(...) 返回后才置 _isTransition = true，
         // 同步回调 onTransitionCompleted 会被 _isTransition = true 覆盖导致永久处于转场中（献神 START 后卡 waitUpdate）；
         // 其他 KAG3/KAGEX 类型保持原来的同步立即完成（星相町等回归不变）。
         if (self && src_layer && self != src_layer && time_ms > 0.0 && self->tjs && self->tjs->cls_name == "Sprite") {
@@ -859,6 +863,119 @@ void KrkrHost::register_graphics_natives() {
     };
     vm_.define_native_method(layer_cls, "assignImages", layer_assign_images);
     vm_.define_native_method(layer_cls, "assign", layer_assign_images);
+    // affineCopy(src, sleft, stop, swidth, sheight, affine, A..F, type=stNearest, clear=false)
+    // KiriKiri 2 tTJSNI_BaseLayer::AffineCopy(matrix) 语义（自写最近邻/双线性采样）：
+    //   源矩形内坐标 (x,y)（左上 (0,0)，像素 1x1）映射到目标 x' = a*x + c*y + tx, y' = b*x + d*y + ty。
+    //   affine=false 时 6 参数为目标上 源左上/右上/左下 三点的坐标 (x0,y0,x1,y1,x2,y2)。
+    //   type 低 4 位：0=最近邻，1/2=双线性；0x10(stRefNoClip)=源越界时取最近边缘像素。
+    //   clear=true 先以中性色（全透明）清空目标图层。AffineLayer.onPaint 用它把 _image 旋转/缩放合成到自身。
+    vm_.define_native_method(layer_cls, "affineCopy", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
+        if (a.size() < 12) return Value::void_();
+        auto l = layer_of(v, tv);
+        if (!l) return Value::void_();
+        int face = (int)prop_num(tv.o, "face", 0);
+        if (face == 2 || face == 3) return Value::void_();
+        auto dst = ensure_layer_bmp(v, tv, l);
+        if (!dst || dst->w <= 0 || dst->h <= 0) return Value::void_();
+        Value sv = a[0];
+        if (!sv.isObj()) return Value::void_();
+        int sid = (int)v.get_property(sv, "host_id").asInt();
+        auto* h = host_of(v);
+        auto it = h->layers_.find(sid);
+        if (it == h->layers_.end() || !it->second->bmp) return Value::void_();
+        const KrkrBitmap& src = *it->second->bmp;
+        if (src.w <= 0 || src.h <= 0) return Value::void_();
+        const int sl = (int)arg_i(a, 1), st = (int)arg_i(a, 2);
+        const double sw = a[3].asReal(), sh = a[4].asReal();
+        if (sw <= 0 || sh <= 0) return Value::void_();
+        const bool affine = a[5].truthy();
+        double A, B, C, D, E, F;
+        if (affine) {
+            A = a[6].asReal(); B = a[7].asReal(); C = a[8].asReal();
+            D = a[9].asReal(); E = a[10].asReal(); F = a[11].asReal();
+        } else {
+            const double x0 = a[6].asReal(), y0 = a[7].asReal(), x1 = a[8].asReal(), y1 = a[9].asReal(),
+                         x2 = a[10].asReal(), y2 = a[11].asReal();
+            A = (x1 - x0) / sw; B = (y1 - y0) / sw;
+            C = (x2 - x0) / sh; D = (y2 - y0) / sh;
+            E = x0; F = y0;
+        }
+        const int type = a.size() > 12 ? (int)arg_i(a, 12) : 0;
+        const bool linear = (type & 0xF) == 1 || (type & 0xF) == 2 || (type & 0xF) == 3;
+        const bool noclip = (type & 0x10) != 0;
+        const bool clear = a.size() > 13 && a[13].truthy();
+        if (clear) std::fill(dst->bgra.begin(), dst->bgra.end(), 0);
+        const double det = A * D - B * C;
+        if (std::fabs(det) < 1e-12) return Value::void_();
+        double bx0 = 1e30, by0 = 1e30, bx1 = -1e30, by1 = -1e30;
+        const double cx[4] = {0, sw, 0, sw}, cy[4] = {0, 0, sh, sh};
+        for (int k = 0; k < 4; ++k) {
+            const double px = A * cx[k] + C * cy[k] + E, py = B * cx[k] + D * cy[k] + F;
+            bx0 = std::min(bx0, px); bx1 = std::max(bx1, px);
+            by0 = std::min(by0, py); by1 = std::max(by1, py);
+        }
+        const int ix0 = std::max(0, (int)std::floor(bx0)), ix1 = std::min(dst->w, (int)std::ceil(bx1));
+        const int iy0 = std::max(0, (int)std::floor(by0)), iy1 = std::min(dst->h, (int)std::ceil(by1));
+        const double inv_det = 1.0 / det;
+        const int swi = (int)sw, shi = (int)sh;
+        auto put_pixel = [](uint8_t* d, double sr, double sg, double sb, double sa) {
+            if (sa <= 0.0) return;
+            if (sa > 255.0) sa = 255.0;
+            if (sa >= 254.5) {
+                if (d[3] == 0 || d[3] == 255) {
+                    d[0] = (uint8_t)(sb + 0.5); d[1] = (uint8_t)(sg + 0.5); d[2] = (uint8_t)(sr + 0.5); d[3] = 255;
+                    return;
+                }
+            }
+            const double da = d[3] / 255.0, oa = sa / 255.0 + da * (1.0 - sa / 255.0);
+            if (oa <= 0.0) return;
+            d[0] = (uint8_t)std::min(255.0, std::max(0.0, (sb * (sa / 255.0) + d[0] * da * (1.0 - sa / 255.0)) / oa + 0.5));
+            d[1] = (uint8_t)std::min(255.0, std::max(0.0, (sg * (sa / 255.0) + d[1] * da * (1.0 - sa / 255.0)) / oa + 0.5));
+            d[2] = (uint8_t)std::min(255.0, std::max(0.0, (sr * (sa / 255.0) + d[2] * da * (1.0 - sa / 255.0)) / oa + 0.5));
+            d[3] = (uint8_t)std::min(255.0, oa * 255.0 + 0.5);
+        };
+        for (int dy = iy0; dy < iy1; ++dy) {
+            uint8_t* drow = dst->bgra.data() + (size_t)dy * dst->w * 4;
+            for (int dx = ix0; dx < ix1; ++dx) {
+                const double px = dx + 0.5 - E, py = dy + 0.5 - F;
+                const double u = (D * px - C * py) * inv_det;  // 源相对坐标（像素左上为 0）
+                const double v = (-B * px + A * py) * inv_det;
+                if (!linear) {
+                    int sx = (int)std::floor(u), sy = (int)std::floor(v);
+                    if (sx < 0 || sy < 0 || sx >= swi || sy >= shi) {
+                        if (!noclip) continue;
+                        sx = std::min(swi - 1, std::max(0, sx)); sy = std::min(shi - 1, std::max(0, sy));
+                    }
+                    const int bx = sl + sx, by = st + sy;
+                    if (bx < 0 || by < 0 || bx >= src.w || by >= src.h) continue;
+                    const uint8_t* s = &src.bgra[((size_t)by * src.w + bx) * 4];
+                    put_pixel(drow + (size_t)dx * 4, s[2], s[1], s[0], s[3]);
+                } else {
+                    const double fx = u - 0.5, fy = v - 0.5;
+                    if (!noclip && (fx < -0.5 || fy < -0.5 || fx > swi - 0.5 || fy > shi - 0.5)) continue;
+                    const int x0i = (int)std::floor(fx), y0i = (int)std::floor(fy);
+                    const double tx = fx - x0i, ty = fy - y0i;
+                    double acc[4] = {0, 0, 0, 0};
+                    for (int j = 0; j < 4; ++j) {
+                        int sx = x0i + (j & 1), sy = y0i + (j >> 1);
+                        const double wgt = ((j & 1) ? tx : 1.0 - tx) * ((j >> 1) ? ty : 1.0 - ty);
+                        if (sx < 0 || sy < 0 || sx >= swi || sy >= shi) {
+                            if (!noclip) continue;
+                            sx = std::min(swi - 1, std::max(0, sx)); sy = std::min(shi - 1, std::max(0, sy));
+                        }
+                        const int bx = sl + sx, by = st + sy;
+                        if (bx < 0 || by < 0 || bx >= src.w || by >= src.h) continue;
+                        const uint8_t* s = &src.bgra[((size_t)by * src.w + bx) * 4];
+                        const double sa = s[3] * wgt;
+                        acc[0] += s[2] * sa; acc[1] += s[1] * sa; acc[2] += s[0] * sa; acc[3] += sa;
+                    }
+                    if (acc[3] <= 0.0) continue;
+                    put_pixel(drow + (size_t)dx * 4, acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], acc[3]);
+                }
+            }
+        }
+        return Value::void_();
+    });
     vm_.define_native_method(layer_cls, "startMove", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "stopMove", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
     vm_.define_native_method(layer_cls, "setClip", [](Vm& v, const Value& tv, std::vector<Value>& a) { return Value::void_(); });
@@ -886,18 +1003,24 @@ void KrkrHost::register_graphics_natives() {
         }
         return Value::void_();
     });
-    vm_.define_native_method(layer_cls, "update", [](Vm& v, const Value&, std::vector<Value>&) { return Value::void_(); });
+    // update()：krkr2 kag.update / tTJSNI_BaseLayer::UpdateByScript —— 置 CallOnPaint，下次绘制前触发一次 onPaint。
+    // 区分 onPaint 语义：KAGEX 系（星相町 BaseLayer/TitleObject）用 onPaint 的 PaintFlag 驱动鼠标悬停/按钮点击，
+    // 只有 update() 之后才应触发 onPaint（若每帧无条件触发，DefaultAction 每帧进入 Wait(200) 忙等）。
+    vm_.define_native_method(layer_cls, "update", [layer_of](Vm& v, const Value& tv, std::vector<Value>&) {
+        if (auto l = layer_of(v, tv)) l->call_on_paint = true;
+        return Value::void_();
+    });
     vm_.define_native_method(layer_cls, "setVisible", [layer_of](Vm& v, const Value& tv, std::vector<Value>& a) {
         if (auto l = layer_of(v, tv)) l->explicit_visible = true;
         set_prop(tv.o.get(), "visible", I(!a.empty() && a[0].truthy() ? 1 : 0));
         return Value::void_();
     });
     // 其余 Layer 原生方法（暂为无操作占位，保证脚本流程可推进）
-    for (const char* m : {"adjustGamma", "affineBlend", "affineCopy", "affinePile", "blendRect", "convertType",
+    for (const char* m : {"adjustGamma", "affineBlend", "affinePile", "blendRect", "convertType",
                           "copy9Patch", "copyFromBitmapToMainImage", "copyToBitmapFromMainImage", "doBoxBlur",
                           "doGrayScale", "doUserSelect", "drawGlyph", "dump", "focusNext", "focusPrev",
                           "gaussianBlur", "getEscHeightX", "getEscHeightY", "getEscWidthX", "getEscWidthY",
-                          "getGlyphDrawRect", "getLayerAt", "getList", "getMaskPixel", "getProvincePixel",
+                          "getGlyphDrawRect", "getLayerAt", "getList",
                           "independMainImage", "independProvinceImage", "light", "mapPrerenderedFont",
                           "moveBefore", "moveBehind", "pileRect", "piledCopy", "releaseCapture", "releaseTouchCapture",
                           "removeMode", "saveLayerImage", "setAttentionPos", "setCursorPos",
@@ -1893,6 +2016,15 @@ void KrkrHost::tick(uint64_t now_ms) {
     pending_calls_.erase(std::remove_if(pending_calls_.begin(), pending_calls_.end(),
                                         [now_ms](const PendingCall& p) { return p.at_ms <= now_ms; }),
                          pending_calls_.end());
+    if (std::getenv("VG_TRACE_TICK")) {
+        const long long tick_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - perf_t0)
+                                      .count();
+        if (tick_ms >= 8 || (frame_no_ % 200) == 0)
+            log_line("[tick] f=" + std::to_string((unsigned long long)frame_no_) + " ms=" + std::to_string(tick_ms) +
+                     " handlers=" + std::to_string(continuous_handlers_.size()) + " timers=" + std::to_string(timers_.size()) +
+                     " pending=" + std::to_string(pending_calls_.size()) + " transitions=" + std::to_string(pending_transitions_.size()));
+    }
     {
         const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - perf_t0)
@@ -2089,6 +2221,14 @@ void KrkrHost::render(Frame& frame) {
                 if (prop_num(l->tjs, "visible", 1) == 0) return;
                 if ((int)prop_num(l->tjs, "opacity", 255) <= 0) return;
             }
+            // krkr2 语义：仅当脚本调用过 update()（CallOnPaint）才触发一次 onPaint（BeforeCompletion），
+            // 不是每帧无条件触发。星相町 BaseLayer.onPaint 的 PaintFlag 依赖这一点（见 update() 注释）。
+            if (!l->call_on_paint) {
+                auto kids0 = ordered_children(l);
+                for (auto& c : kids0) paint(c);
+                return;
+            }
+            l->call_on_paint = false;
             Value fn = vm_.get_property(Value::object(l->tjs), "onPaint");
             if (std::getenv("VG_TRACE_PAINT")) {
                 std::fprintf(stderr, "[paint] id=%d fn=%d native=%d before left=%lld top=%lld w=%lld h=%lld vis=%lld op=%lld\n",
@@ -2136,6 +2276,10 @@ void KrkrHost::render(Frame& frame) {
         const uint64_t paint_ns = (uint64_t)duration_cast<nanoseconds>(perf_t_paint - perf_t_clear).count();
         const uint64_t blit_ns = (uint64_t)duration_cast<nanoseconds>(perf_t_end - perf_t_paint).count();
         const uint64_t clear_ns = (uint64_t)duration_cast<nanoseconds>(perf_t_clear - perf_t0).count();
+        if (std::getenv("VG_TRACE_TICK") && (paint_ns + blit_ns) > 30000000ULL)
+            log_line("[render.slow] f=" + std::to_string((unsigned long long)frame_no_) + " paint_ms=" +
+                     std::to_string(paint_ns / 1000000) + " blit_ms=" + std::to_string(blit_ns / 1000000) +
+                     " roots=" + std::to_string(root_layers_.size()));
         perf_paint_ns_ += paint_ns;
         perf_blit_ns_ += blit_ns;
         perf_clear_ns_ += clear_ns;
@@ -2301,12 +2445,9 @@ bool KrkrHost::find_front_layer(const std::shared_ptr<KrkrLayer>& l, int px, int
     // opacity 0（或祖先 opacity 0）的图层不可见，不参与命中（如全屏渐隐 Cover 层）
     if (test_self && (int)prop_num(l->tjs, "opacity", 255) <= 0) return false;
     // krkr2 的 Layer 构造默认 Visible=false：从未被脚本显式赋 visible 的图层在真实引擎里不可见、不参与命中。
-    // 甘神様の恋祭在 system_Initialize.tjs 把 IMG_SAVEDATA_* 等模板层（纯 Layer 及 SavedataHeader 等）挂在
-    // primaryLayer / Title 下且从不设 visible —— 真实 krkr2 不会拦截按钮；本实现渲染保留默认可见（兼容
-    // 星相町/KAG3 3.28 依赖默认可见触发 onPaint 的行为），命中测试则跳过未显式设置过 visible 的图层及其子树。
-    // 仅针对模板层：(一) 直接挂在 primaryLayer 下且无子层、从未显式赋过 visible 的纯原生 Layer；(2) 从未显式赋过 visible 的 SavedataHeader 模板层（含其子层）。
-    // 甘神様の恋祭 在 system_Initialize.tjs/Title 中把这些模板独立挂在 primaryLayer/Title 下而不设 visible，
-    // 真实 krkr2 默认 Visible=false 不拦截点击；其他作品保持默认可见与命中行为不变。
+    // 本实现渲染仍默认可见（见 Layer 构造注释），命中测试对模板层做等价过滤：
+    // (一) 直接挂在 primaryLayer 下且无子层、从未显式赋过 visible 的纯原生 Layer（甘神 IMG_SAVEDATA_* 模板）；
+    // (二) 从未显式赋过 visible 的 SavedataHeader 模板层（含其子层）。
     if (test_self && l->parent && l->parent == primary_layer_ && l->children.empty() && l->tjs->cls_name == "Layer" &&
         !l->explicit_visible)
         return false;

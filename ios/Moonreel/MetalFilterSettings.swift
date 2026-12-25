@@ -93,10 +93,11 @@ struct VGFilterSettings: Equatable {
         return false
     }
 
-    /// 是否启用独立中间纹理多 pass 路径（FSR1 / Anime4K 风格 / xBRZ 风格）
+    /// 是否启用独立中间纹理多 pass 路径（FSR1 / Anime4K 风格 / xBRZ 风格 / R10 神经网络超分）
     var usesMultiPass: Bool {
         switch scaleFilter {
         case .fsr1, .anime4k, .xbrz: return true
+        case .cunny, .artcnn, .k7: return true
         default: return false
         }
     }

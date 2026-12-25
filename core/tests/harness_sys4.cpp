@@ -580,8 +580,10 @@ static int cmd_run(const std::string& dir, int argc, char** argv) {
             if (tx.size() > 28) tx = tx.substr(0, 28) + "...";
             int tnz = 0;
             if (sp.text_img) for (size_t ti = 3; ti < sp.text_img->bgra.size(); ti += 4) if (sp.text_img->bgra[ti]) tnz++;
-            std::printf("sp id=%d exists=%d show=%d z=%d pos=%d,%d %dx%d cg=%d img=%d txt=\"%s\" timg=%dx%d tnz=%d tpos=%d,%d\n", sp.id, (int)sp.exists, (int)sp.show, sp.z,
-                        sp.x, sp.y, sp.w, sp.h, sp.cg_no, sp.img ? (int)sp.img->width : 0, tx.c_str(),
+            int inz = 0;
+            if (sp.img) for (size_t ti = 3; ti < sp.img->bgra.size(); ti += 4) if (sp.img->bgra[ti]) inz++;
+            std::printf("sp id=%d exists=%d show=%d z=%d alpha=%d pos=%d,%d %dx%d cg=%d img=%d inz=%d txt=\"%s\" timg=%dx%d tnz=%d tpos=%d,%d\n", sp.id, (int)sp.exists, (int)sp.show, sp.z, sp.alpha,
+                        sp.x, sp.y, sp.w, sp.h, sp.cg_no, sp.img ? (int)sp.img->width : 0, inz, tx.c_str(),
                         sp.text_img ? sp.text_img->width : 0, sp.text_img ? sp.text_img->height : 0, tnz, sp.text_pos_x, sp.text_pos_y);
         }
     }

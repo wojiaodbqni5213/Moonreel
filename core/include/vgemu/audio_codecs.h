@@ -1,6 +1,8 @@
 // VGEmu core — 通用音频解码补充（WAV / AAC-LC / MIDI；Ogg Vorbis 见 audio.h）
 //   - WAV：PCM 8/16/24/32-bit、IEEE float 32/64、WAVE_FORMAT_EXTENSIBLE（纯 C++，跨平台）
-//   - AAC-LC(.m4a)/WMA：Windows 经 Media Foundation 动态加载（wmv_mf.h）；非 Windows 返回 false
+//   - AAC-LC(.m4a)/WMA：Windows 经 Media Foundation 动态加载（wmv_mf.h）；
+//     R10：Apple(iOS/macOS) 经系统 AudioToolbox ExtAudioFile（.m4a/.aac/.alac → PCM16，无 GPL/无第三方）；
+//     其它平台返回 false。WMA 无 Apple 路径（仅 Windows MF）。
 //   - MIDI：SMF format 0/1 解析 + 内置最小软件合成器（正弦+泛音 ADSR；不依赖任何 GPL 音源/FFmpeg）
 //   - FAudio(zlib) 评估结论：仅 DirectSound/XAudio2/WASAPI 等实时输出抽象，不提供 SMF/解码，
 //     且需链接/适配 Windows 音频 API；本 core 采用「解码到 PCM(OggPcm) 交平台播放」路线，暂不引入。

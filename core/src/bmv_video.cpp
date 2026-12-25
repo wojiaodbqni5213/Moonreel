@@ -24,6 +24,16 @@ inline uint32_t rd32le(const uint8_t* p) {
 }
 inline int32_t rd32s(const uint8_t* p) { return (int32_t)rd32le(p); }
 
+// JPEG Annex K 标准量化表（行优先，8x8）：与 heat5.bm @0x40/@0x80 实测逐字节满足 bmv = std / 5（向下取整）
+const uint8_t kJpegLumaStd[64] = {
+    16, 11, 10, 16, 24, 40, 51, 61,  12, 12, 14, 19, 26, 58, 60, 55,  14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62,  18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99};
+const uint8_t kJpegChromaStd[64] = {
+    17, 18, 24, 47, 99, 99, 99, 99,  18, 21, 26, 66, 99, 99, 99, 99,  24, 26, 56, 99, 99, 99, 99, 99,
+    47, 66, 99, 99, 99, 99, 99, 99,  99, 99, 99, 99, 99, 99, 99, 99,  99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,  99, 99, 99, 99, 99, 99, 99, 99};
+
 }  // namespace
 
 bool probe_bmv(const uint8_t* data, size_t size, BmvHeaderInfo& info, std::string* err, uint64_t total_size) {
@@ -57,6 +67,19 @@ bool probe_bmv(const uint8_t* data, size_t size, BmvHeaderInfo& info, std::strin
         if (err) *err = "bmv: bad header dimensions/frame_count";
         return false;
     }
+    // R10 取证：@0x40 / @0x80 两张 8x8 量化表（头 64..191 字节）。只记录，不作为合法性条件。
+    if (size >= 0xC0) {
+        std::memcpy(info.quant_tables[0], data + 0x40, 64);
+        std::memcpy(info.quant_tables[1], data + 0x80, 64);
+        info.has_quant_tables = true;
+        bool match = true;
+        for (int i = 0; i < 64 && match; ++i) {
+            if (info.quant_tables[0][i] != (uint8_t)(kJpegLumaStd[i] / 5)) match = false;
+            if (info.quant_tables[1][i] != (uint8_t)(kJpegChromaStd[i] / 5)) match = false;
+        }
+        info.quant_tables_jpeg_div5 = match;
+    }
+    info.key_interval = info.dword8;
     // 帧偏移表：@0xC0 起 frame_count 个 u32（小端），需严格递增且 < 文件大小
     const size_t kTableOff = 0xC0;
     if (info.frame_count > 0 && kTableOff + (size_t)info.frame_count * 4 <= size) {

@@ -923,4 +923,9 @@ bool pb2_decode(const uint8_t* data, size_t size, Image& out, std::string* err) 
     }
 }
 
+bool jbp1_stream_decode(const uint8_t* data, size_t size, int& w, int& h, std::vector<uint8_t>& rgba,
+                        std::string* err) {
+    return jbp1_decode(data, size, w, h, rgba, err);
+}
+
 }  // namespace vgemu

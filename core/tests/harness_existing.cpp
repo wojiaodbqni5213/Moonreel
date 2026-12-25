@@ -355,6 +355,7 @@ static int run_shell(const std::string& id, const std::string& dir, int frames, 
     if (ons) ons->set_glyph_raster(make_unicode_glyph_raster());
     if (ty) ty->set_glyph_raster(make_unicode_glyph_raster());
     if (ons && !save_dir.empty()) ons->set_save_dir(save_dir);  // R9: 通用 store 保存目录（显式；不写游戏目录）
+    if (ty && !save_dir.empty()) ty->set_save_dir(save_dir);    // R10-13: Tyrano 存档/设置（同一通用 store）
     std::string err;
     auto t0 = std::chrono::steady_clock::now();
     if (!engine->start(src, &err)) {

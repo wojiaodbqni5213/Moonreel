@@ -214,4 +214,5 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.moonreel.app
         PRODUCT_NAME: Moonreel
         SWIFT_OBJC_BRIDGING_HEADER: "$(SRCROOT)/Moonreel/Moonreel-Bridging-Header.h"
-        OTHER_LDFLAGS: "$(inherited) -liconv"
+        # R10：core audio_codecs.cpp 的 Apple AAC 路径用 AudioToolbox ExtAudioFile（系统框架，无 GPL）
+        OTHER_LDFLAGS: "$(inherited) -liconv -framework AudioToolbox -framework CoreFoundation"

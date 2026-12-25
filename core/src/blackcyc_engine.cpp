@@ -180,6 +180,55 @@ const Image* find_button_image(const std::map<std::string, Image>& m, const std:
     return it == m.end() ? nullptr : &it->second;
 }
 
+// ---- R10: Black Cyc .spt script text ------------------------------------------------
+// .spt files are XOR-0xFF obfuscated. After decoding, the VM image holds a plaintext
+// string heap (NUL-terminated CP932/ASCII strings; SDB_S01.spt of the English build is
+// ASCII narrative + dialogue). The opcode dispatcher is NOT executed here: we harvest
+// the string table (the story text) and step through it for the body-text page.
+bool spt_text_candidate(const uint8_t* p, size_t n, std::string& utf8) {
+    if (n < 4 || n > 200) return false;
+    int letters = 0, chars = 0;
+    for (size_t i = 0; i < n;) {
+        uint8_t c = p[i];
+        if (c < 0x20) return false;
+        if (c >= 0xa1 && c <= 0xdf) return false;   // half-width kana garbage from binary
+        if (c >= 0x80) {
+            if (c >= 0xf0 || i + 1 >= n) return false;   // user-defined / truncated
+            uint8_t t = p[i + 1];
+            if (!((t >= 0x40 && t <= 0x7e) || (t >= 0x80 && t <= 0xfc))) return false;
+            ++letters; ++chars; i += 2;
+        } else {
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++letters;
+            ++chars; ++i;
+        }
+    }
+    if (letters < 3 || letters * 100 < chars * 45) return false;
+    std::string low((const char*)p, n);
+    for (char& c : low) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (low.compare(0, 9, "sptheader") == 0) return false;
+    static const char* kExt[] = {".akb", ".ogg", ".xtx", ".gpk", ".vpk", ".wav", ".png", ".bmp", ".spt", ".dat", ".avi", ".mpg", ".wm"};
+    for (const char* e : kExt) {
+        size_t el = strlen(e);
+        if (low.size() >= el && low.compare(low.size() - el, el, e) == 0) return false;
+    }
+    utf8 = cp932_to_utf8(p, n);
+    return true;
+}
+
+void harvest_spt_strings(const std::vector<uint8_t>& raw, std::vector<std::string>& out) {
+    std::vector<uint8_t> dec(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) dec[i] = (uint8_t)(raw[i] ^ 0xff);
+    size_t start = 0;
+    for (size_t i = 0; i <= dec.size(); ++i) {
+        if (i < dec.size() && dec[i] != 0) continue;
+        if (i > start) {
+            std::string u;
+            if (spt_text_candidate(dec.data() + start, i - start, u)) out.push_back(u);
+        }
+        start = i + 1;
+    }
+}
+
 }  // namespace
 
 struct BlackCycEngine::Impl {
@@ -200,6 +249,8 @@ struct BlackCycEngine::Impl {
     size_t bgm_pos = 0;
     bool have_bgm = false;
     int fade = 0;
+    std::vector<std::string> story;
+    size_t story_page = 0;
 
     void addlog(const std::string& s) { log += s; log += "\n"; }
 };
@@ -212,6 +263,7 @@ const BlackCycStats& BlackCycEngine::stats() const { return p_->stats; }
 const std::string& BlackCycEngine::log_text() const { return p_->log; }
 const std::string& BlackCycEngine::title_text() const { return p_->title; }
 int BlackCycEngine::phase() const { return p_->phase; }
+const std::vector<std::string>& BlackCycEngine::story_lines() const { return p_->story; }
 bool BlackCycEngine::exited() const { return p_->exited; }
 std::string BlackCycEngine::last_error() const { return p_->err; }
 
@@ -462,8 +514,31 @@ bool BlackCycEngine::start(const GameSource& src, std::string* err) {
         }
     }
 
-    p_->stats.spt_note = "spt bytecode VM NOT implemented (SDB_S01.spt 1,865,164 B, SDB_backscript.spt 105,128 B); no decoded story text";
-    p_->addlog(p_->stats.spt_note);
+    // ---- R10: .spt obfuscation = XOR 0xFF; harvest the string heap as story text ----
+    p_->story.clear();
+    p_->story_page = 0;
+    {
+        static const char* kSptFiles[] = {"spt/SDB_S01.spt", "spt/SDB_backscript.spt", "spt/sys.spt"};
+        for (const char* rel : kSptFiles) {
+            if (!p_->src.read_file(rel, buf) || buf.empty()) continue;
+            ++p_->stats.spt_files_decoded;
+            p_->stats.spt_bytes_decoded += buf.size();
+            std::vector<std::string> got;
+            harvest_spt_strings(buf, got);
+            p_->addlog(std::string("spt ") + rel + " xorff ok bytes=" + std::to_string(buf.size()) + " strings=" + std::to_string(got.size()));
+            if (strcmp(rel, "spt/SDB_S01.spt") == 0) {
+                p_->story = std::move(got);
+                p_->stats.story_source = rel;
+            }
+        }
+        uint64_t chars = 0;
+        for (const auto& s : p_->story) chars += s.size();
+        p_->stats.story_lines = (int)p_->story.size();
+        p_->stats.story_chars = chars;
+        p_->stats.spt_note = "SPT XOR-0xFF decoded; SDB_S01.spt string heap harvested: " + std::to_string(p_->stats.story_lines) +
+                             " story strings / " + std::to_string(chars) + " chars; opcode dispatcher VM not executed -> PARTIAL (text layer only)";
+        p_->addlog(p_->stats.spt_note);
+    }
     p_->started = true;
     p_->stats.probe_score = 100;
     p_->phase = 0;
@@ -518,8 +593,15 @@ std::string BlackCycEngine::debug_index_report() const {
 void BlackCycEngine::input(int key, bool down) {
     if (!down) return;
     // key codes follow harness: 13/0x0d Enter, 27 Esc, 32 Space
-    if (key == 13 || key == 32 || key == 10) {
-        if (p_->phase == 0) p_->phase = 1;
+    if (key == 13 || key == 10) {
+        if (p_->phase == 0) p_->phase = 2;        // title -> story text page
+        else if (p_->phase == 2) p_->phase = 1;   // story -> info
+        else p_->phase = 0;                       // info -> title
+    } else if (key == 32) {
+        if (p_->phase == 2 && !p_->story.empty()) {
+            size_t pages = (p_->story.size() + 11) / 12;
+            p_->story_page = (p_->story_page + 1) % pages;
+        }
     } else if (key == 27) {
         p_->phase = 0;
     }
@@ -575,7 +657,26 @@ bool BlackCycEngine::step(Frame& frame, AudioChunk& audio) {
         }
         if (p_->glyph) {
             SoftTextStyle st; st.size = 22; st.r = 255; st.g = 240; st.b = 230; st.shadow = true;
-            soft_draw_text(s, p_->glyph, p_->title + "  [Black Cyc]  Enter: info", 24, kScreenH - 34, kScreenW - 48, st, 1);
+            soft_draw_text(s, p_->glyph, p_->title + "  [Black Cyc]  Enter: story text", 24, kScreenH - 34, kScreenW - 48, st, 1);
+        }
+    } else if (p_->phase == 2) {
+        s.clear(10, 8, 12, 255);
+        s.fill_rect(0, 0, kScreenW, 64, 56, 14, 18, 255);
+        s.fill_rect(48, 82, kScreenW - 96, 2, 200, 70, 70, 255);
+        if (p_->glyph) {
+            SoftTextStyle h; h.size = 30; h.r = 250; h.g = 228; h.b = 210; h.shadow = true;
+            soft_draw_text(s, p_->glyph, p_->title + " — SPT decoded story text (" + p_->stats.story_source + ")", 56, 16, kScreenW - 112, h, 1);
+            size_t base = p_->story_page * 12;
+            std::string body;
+            for (size_t i = base; i < p_->story.size() && i < base + 12; ++i) { body += p_->story[i]; body += "\n"; }
+            SoftTextStyle st; st.size = 22; st.r = 240; st.g = 232; st.b = 224; st.line_height = 36;
+            soft_draw_text(s, p_->glyph, body, 64, 100, kScreenW - 128, st, 13);
+            std::ostringstream fs;
+            fs << "page " << (p_->story_page + 1) << "/" << ((p_->story.size() + 11) / 12)
+               << "  strings=" << p_->stats.story_lines << "  chars=" << p_->stats.story_chars
+               << "   [Space] next  [Enter] info  [Esc] title";
+            SoftTextStyle f; f.size = 18; f.r = 210; f.g = 190; f.b = 190;
+            soft_draw_text(s, p_->glyph, fs.str(), 56, kScreenH - 32, kScreenW - 112, f, 1);
         }
     } else {
         s.clear(22, 14, 16, 255);
@@ -589,7 +690,8 @@ bool BlackCycEngine::step(Frame& frame, AudioChunk& audio) {
             os << "GPK: " << p_->stats.gpk_packs << " packs, " << p_->stats.gpk_entries << " entries\n";
             os << "VPK: " << p_->stats.vpk_packs << " packs, " << p_->stats.vpk_entries << " entries, BGM peak " << p_->stats.title_bgm_peak << "\n";
             os << "Xtx configs: " << p_->stats.xtx_files << " files, " << p_->stats.xtx_lines << " lines\n";
-            os << "SPT story VM: not implemented (PARTIAL)\n";
+            os << "SPT: xorFF decoded " << p_->stats.spt_files_decoded << " files/" << p_->stats.spt_bytes_decoded
+               << " B, story strings " << p_->stats.story_lines << " chars " << p_->stats.story_chars << " (VM not executed)\n";
             os << "Esc: back to title";
             soft_draw_text(s, p_->glyph, os.str(), 84, 150, kScreenW - 180, st, 12);
         }

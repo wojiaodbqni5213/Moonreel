@@ -3,6 +3,7 @@
 #include "vgemu/pac_sv20.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -932,7 +933,7 @@ static const Sv20BuiltinInfo kSv20Builtin[] = {
     {0x030027U,4,0}, {0x030028U,6,0}, {0x030029U,3,0}, {0x03002aU,1,0}, {0x03002bU,1,0}, {0x03002cU,1,0},
     {0x03002dU,1,0}, {0x03002eU,1,0}, {0x03002fU,1,0}, {0x030030U,1,0}, {0x030031U,5,0}, {0x030032U,4,0},
     {0x030033U,1,0}, {0x030034U,3,0}, {0x030035U,2,0}, {0x030036U,1,0}, {0x030037U,9,0}, {0x030038U,9,0},
-    {0x030039U,3,0}, {0x03003aU,5,0}, {0x03003bU,0,0}, {0x03003cU,2,0}, {0x03003dU,0,0}, {0x03003eU,3,0},
+    {0x030039U,3,0}, {0x03003aU,5,0}, {0x03003bU,2,0}, {0x03003cU,2,0}, {0x03003dU,0,0}, {0x03003eU,3,0},
     {0x03003fU,6,0}, {0x030040U,3,0}, {0x030041U,4,0}, {0x040000U,7,0}, {0x040001U,2,0}, {0x040002U,0,0},
     {0x040003U,0,0}, {0x040004U,0,0}, {0x040005U,3,0}, {0x040006U,2,0}, {0x040007U,3,0}, {0x040008U,1,0},
     {0x040009U,5,0}, {0x04000aU,3,0}, {0x04000bU,0,0}, {0x04000cU,0,0}, {0x04000dU,1,0}, {0x04000eU,1,0},
@@ -952,8 +953,8 @@ static const Sv20BuiltinInfo kSv20Builtin[] = {
     {0x080024U,1,0}, {0x080025U,2,0}, {0x080026U,2,0}, {0x080027U,2,0}, {0x080028U,3,0}, {0x080029U,13,0},
     {0x08002aU,1,0}, {0x090000U,1,0}, {0x090001U,0,0}, {0x090002U,1,0}, {0x090003U,0,0}, {0x090004U,1,0},
     {0x090005U,0,0}, {0x090006U,1,0}, {0x090007U,1,0}, {0x090008U,1,0}, {0x090009U,0,0}, {0x09000aU,0,0},
-    {0x09000bU,0,0}, {0x09000cU,2,0}, {0x09000dU,3,0}, {0x09000eU,0,0}, {0x09000fU,0,0}, {0x090010U,0,0},
-    {0x090011U,1,0}, {0x090012U,2,0}, {0x090013U,2,0}, {0x090014U,0,0}, {0x090015U,0,0}, {0x090016U,0,0},
+    {0x09000bU,0,0}, {0x09000cU,2,0}, {0x09000dU,3,0}, {0x09000eU,0,0}, {0x09000fU,1,0}, {0x090010U,0,0},
+    {0x090011U,1,0}, {0x090012U,2,0}, {0x090013U,2,0}, {0x090014U,1,0}, {0x090015U,0,0}, {0x090016U,0,0},
     {0x090017U,1,0}, {0x090018U,1,0}, {0x090019U,0,0}, {0x09001aU,0,0}, {0x09001bU,1,0}, {0x09001cU,0,0},
     {0x09001dU,0,0}, {0x09001eU,1,0}, {0x09001fU,0,0}, {0x090020U,0,0}, {0x090021U,0,0}, {0x090022U,0,0},
     {0x090023U,0,0}, {0x090024U,2,0}, {0x090025U,1,0}, {0x090026U,1,0}, {0x090027U,0,0}, {0x090028U,0,0},
@@ -967,26 +968,26 @@ static const Sv20BuiltinInfo kSv20Builtin[] = {
     {0x0a0018U,1,0}, {0x0a0019U,0,0}, {0x0a001aU,1,0}, {0x0a001bU,2,0}, {0x0a001cU,1,0}, {0x0a001dU,2,0},
     {0x0a001eU,2,0}, {0x0a001fU,1,0}, {0x0a0020U,2,0}, {0x0a0021U,1,0}, {0x0a0022U,0,0}, {0x0a0023U,0,0},
     {0x0a0024U,1,0}, {0x0a0025U,0,0}, {0x0a0026U,0,0}, {0x0a0027U,0,0}, {0x0a0028U,2,0}, {0x0b0000U,2,0},
-    {0x0b0001U,8,5}, {0x0b0002U,0,0}, {0x0b0003U,0,0}, {0x0b0004U,1,0}, {0x0b0005U,1,0}, {0x0b0006U,2,0},
+    {0x0b0001U,8,5}, {0x0b0002U,1,0}, {0x0b0003U,1,0}, {0x0b0004U,1,0}, {0x0b0005U,1,0}, {0x0b0006U,2,0},
     {0x0b0007U,1,0}, {0x0b0008U,0,0}, {0x0b0009U,0,0}, {0x0b000aU,0,0}, {0x0b000bU,1,0}, {0x0c0000U,3,0},
     {0x0c0001U,1,0}, {0x0c0002U,2,0}, {0x0d0000U,4,0}, {0x0d0001U,2,0}, {0x0d0002U,0,0}, {0x0d0003U,0,0},
     {0x0d0004U,4,0}, {0x0d0005U,3,0}, {0x0d0006U,1,0}, {0x0d0007U,1,0}, {0x0d0008U,4,0}, {0x0d0009U,2,0},
     {0x0d000aU,2,0}, {0x0d000bU,1,0}, {0x0d000cU,3,0}, {0x0d000dU,1,0}, {0x0d000eU,1,0}, {0x0d000fU,1,0},
-    {0x0d0010U,4,0}, {0x0d0011U,0,0}, {0x0d0012U,1,0}, {0x0d0013U,3,0}, {0x0d0014U,1,0}, {0x0d0015U,0,0},
+    {0x0d0010U,4,0}, {0x0d0011U,0,0}, {0x0d0012U,1,0}, {0x0d0013U,3,0}, {0x0d0014U,1,0}, {0x0d0015U,1,0},
     {0x0d0016U,0,0}, {0x0d0017U,2,0}, {0x0d0018U,1,0}, {0x0d0019U,4,0}, {0x0d001aU,1,0}, {0x0d001bU,1,0},
     {0x0d001cU,0,0}, {0x0e0000U,9,0}, {0x0e0001U,0,0}, {0x0e0002U,0,0}, {0x0e0003U,0,0}, {0x0e0004U,1,0},
     {0x0e0005U,0,0}, {0x0e0006U,0,0}, {0x0e0007U,0,0}, {0x0e0008U,0,0}, {0x0e0009U,0,0}, {0x0e000aU,4,0},
     {0x0e000bU,0,0}, {0x0e000cU,1,0}, {0x0e000dU,2,0}, {0x0e000eU,0,0}, {0x0e000fU,3,0}, {0x0e0010U,0,0},
     {0x0e0011U,1,0}, {0x0e0012U,1,0}, {0x0e0013U,0,0}, {0x0e0014U,4,0}, {0x0e0015U,0,0}, {0x0e0016U,5,0},
-    {0x0e0017U,0,0}, {0x0e0018U,2,0}, {0x0e0019U,2,0}, {0x0f0000U,1,0}, {0x0f0001U,0,0}, {0x0f0002U,2,0},
+    {0x0e0017U,0,0}, {0x0e0018U,3,0}, {0x0e0019U,2,0}, {0x0f0000U,1,0}, {0x0f0001U,0,0}, {0x0f0002U,2,0},
     {0x0f0003U,0,0}, {0x0f0004U,2,0}, {0x0f0005U,1,0}, {0x0f0006U,0,0}, {0x0f0007U,0,0}, {0x0f0008U,0,0},
     {0x0f0009U,1,0}, {0x0f000aU,0,0}, {0x0f000bU,1,0}, {0x0f000cU,0,0}, {0x0f000dU,0,0}, {0x100000U,2,0},
     {0x100001U,4,0}, {0x100002U,4,0}, {0x100003U,4,0}, {0x100004U,4,0}, {0x100005U,4,0}, {0x110000U,2,0},
-    {0x110001U,2,0}, {0x110002U,2,0}, {0x110003U,1,0}, {0x110004U,1,0}, {0x110005U,1,0}, {0x110006U,1,0},
-    {0x110007U,1,0}, {0x110008U,1,0}, {0x110009U,1,0}, {0x11000aU,1,0}, {0x11000bU,1,0}, {0x11000cU,0,0},
-    {0x11000dU,0,0}, {0x11000eU,1,0}, {0x11000fU,1,0}, {0x110010U,1,0}, {0x110011U,1,0}, {0x110012U,1,0},
-    {0x110013U,1,0}, {0x110014U,1,0}, {0x110015U,1,0}, {0x110017U,1,0}, {0x110018U,0,0}, {0x110019U,1,0},
-    {0x11001aU,1,0}, {0x11001bU,1,0}, {0x11001cU,0,0}, {0x11001dU,1,0}, {0x11001eU,1,0}, {0x11001fU,1,0},
+    {0x110001U,2,0}, {0x110002U,2,0}, {0x110003U,1,0}, {0x110004U,1,0}, {0x110005U,6,0}, {0x110006U,5,0},
+    {0x110007U,5,0}, {0x110008U,4,0}, {0x110009U,2,0}, {0x11000aU,6,0}, {0x11000bU,4,0}, {0x11000cU,0,0},
+    {0x11000dU,0,0}, {0x11000eU,6,0}, {0x11000fU,6,0}, {0x110010U,5,0}, {0x110011U,6,0}, {0x110012U,5,0},
+    {0x110013U,7,0}, {0x110014U,5,0}, {0x110015U,7,0}, {0x110017U,1,0}, {0x110018U,0,0}, {0x110019U,1,0},
+    {0x11001aU,1,0}, {0x11001bU,1,0}, {0x11001cU,0,0}, {0x11001dU,6,0}, {0x11001eU,1,0}, {0x11001fU,1,0},
     {0x110020U,1,0}, {0x110021U,1,0}, {0x110022U,1,0}, {0x110023U,1,0}, {0x110024U,1,0}, {0x120001U,0,0},
     {0x120002U,0,0}, {0x120003U,0,0}, {0x120004U,1,0}, {0x120005U,3,0}, {0x120006U,0,0}, {0x120007U,3,0},
     {0x120008U,0,0}, {0x120009U,3,0}, {0x12000aU,1,0}, {0x12000bU,0,0}, {0x12000cU,1,0}, {0x12000dU,1,0},
@@ -1002,7 +1003,7 @@ static const Sv20BuiltinInfo kSv20Builtin[] = {
     {0x120044U,2,0}, {0x120045U,0,0}, {0x120046U,1,0}, {0x120047U,0,0}, {0x120048U,2,0}, {0x120049U,1,0},
     {0x12004aU,0,0}, {0x12004bU,0,0}, {0x12004cU,0,0}, {0x12004dU,0,0}, {0x12004eU,0,0}, {0x12004fU,1,0},
     {0x120050U,3,0}, {0x120051U,1,0}, {0x120052U,2,0}, {0x120053U,3,0}, {0x120054U,0,0}, {0x120055U,0,0},
-    {0x120056U,3,0}, {0x120057U,0,0}, {0x120058U,0,0}, {0x120059U,0,0}, {0x12005aU,0,0}, {0x12005bU,0,0},
+    {0x120056U,3,0}, {0x120057U,0,0}, {0x120058U,0,0}, {0x120059U,0,0}, {0x12005aU,8,0}, {0x12005bU,1,0},
     {0x12005cU,0,0}, {0x12005dU,0,0}, {0x12005eU,0,0}, {0x12005fU,0,0}, {0x120060U,0,0}, {0x120061U,2,0},
     {0x120062U,2,0}, {0x120063U,1,0}, {0x120064U,2,0}, {0x120065U,0,0}, {0x120066U,0,0}, {0x120067U,2,0},
     {0x120068U,1,0}, {0x120069U,1,0}, {0x12006aU,1,0}, {0x12006bU,1,0}, {0x12006cU,0,0}, {0x12006dU,0,0},
@@ -1127,6 +1128,7 @@ struct Sv20Vm::Impl {
     std::map<std::string, DecodedClip> pcm_cache;   // upper-case resource name -> decoded PCM
     AudioChannel bgm_ch, bgm_preload, voice_ch;
     std::vector<AudioChannel> se_chs;
+    std::array<std::string, 16> se_slot_names;   // R10-09: se_load(name, slot, volume) preload table
     int bgm_volume = 100, se_volume = 100, voice_volume = 100, master_volume = 100;
     bool bgm_muted = false;
     int n_bgm_decoded = 0, n_voice_decoded = 0, n_se_decoded = 0;
@@ -1471,7 +1473,7 @@ struct Sv20Vm::Impl {
         }
         return s;
     }
-    std::shared_ptr<Image> load_image_named(const std::string& name) {
+    std::shared_ptr<Image> load_image_named(const std::string& name, PacImageInfo* meta_out = nullptr) {
         if (!res_loader_ || name.empty()) return nullptr;
         if (name[0] == '#' || name.rfind("BK_", 0) == 0 && name == "BK_BLACK") { /* try real asset first, fallback handled by caller */ }
         std::vector<std::string> cands;
@@ -1489,7 +1491,127 @@ struct Sv20Vm::Impl {
             return res_loader_ && res_loader_(b, out);
         };
         if (!pac_pgd_decode_ex(raw.data(), raw.size(), lookup, *img, &info, nullptr)) return nullptr;
+        if (meta_out) *meta_out = info;
         return img;
+    }
+    // ---- R10-09 PAL bitmap font (DEFAULT_FONT.DAT, CP932/SJIS glyph cells) ----
+    // Layout (verified on ikikoi / RE:D / setsuna / white / yureaka): 0x00..0x7F zero, a u32
+    // slot table at 0x80 (slot = single byte b, or ((hi+0x80)&0xFF)*255 + lo; 0 = missing),
+    // 24-byte glyph records {w,h,ox,oy i32, incx/incy i16, bitmap_bytes u32} + 64-level
+    // coverage bitmap (row stride = (w+3)&~3), then a 56-byte metric footer (height, ascent).
+    struct PalGlyph { uint32_t off = 0; uint16_t w = 0, h = 0; int16_t ox = 0, oy = 0, incx = 0; uint32_t nb = 0; };
+    struct PalFont {
+        bool tried = false, ready = false;
+        int height = 36, ascent = 31, glyph_count = 0;
+        mutable int draw_calls = 0;
+        std::vector<uint8_t> dat;
+        std::unordered_map<uint32_t, PalGlyph> by_cp;
+    };
+    PalFont pal_font;
+    void load_pal_font(const std::function<bool(const char*, std::vector<uint8_t>&)>& reader) {
+        if (pal_font.tried) return;
+        pal_font.tried = true;
+        std::vector<uint8_t> raw;
+        if (!reader("DEFAULT_FONT.DAT", raw) || raw.size() < 0x100) return;
+        const size_t sz = raw.size();
+        const int fh = (int)sv20_rd32(raw, sz - 56), fa = (int)sv20_rd32(raw, sz - 52);
+        if (fh < 8 || fh > 128 || fa < 1 || fa > fh) return;
+        const uint32_t first = sv20_rd32(raw, 0x80);
+        if (first <= 0x80 || first > sz - 56 || (first - 0x80) % 4 != 0) return;
+        const size_t n_slots = (first - 0x80) / 4;
+        pal_font.height = fh; pal_font.ascent = fa; pal_font.dat = raw;
+        for (size_t slot = 1; slot < n_slots; ++slot) {
+            const uint32_t off = sv20_rd32(raw, 0x80 + slot * 4);
+            if (off < first || (size_t)off + 24 > sz - 56) continue;
+            const uint32_t w = sv20_rd32(raw, off), h = sv20_rd32(raw, off + 4);
+            const int32_t ox = (int32_t)sv20_rd32(raw, off + 8), oy = (int32_t)sv20_rd32(raw, off + 12);
+            const int16_t incx = (int16_t)sv20_rd32(raw, off + 16);
+            const uint32_t nb = sv20_rd32(raw, off + 20);
+            if (w == 0 || h == 0 || w > 128 || h > 128 || (size_t)off + 24 + nb > sz - 56) continue;
+            if (nb < h * ((w + 3) & ~3u)) continue;
+            // slot -> CP932 byte sequence -> Unicode codepoint (portable via decode_text_strict).
+            // Slot packing (validated against glyph shapes): row = slot / 255, rem = slot % 255,
+            // trail byte = rem + 0x20; row 0 = single-byte ASCII 0x20..0x7E, row >= 1 = lead byte
+            // (row + 0x80) & 0xFF (0x81..0x9F, 0xE0..0xEE, 0xFA..0xFC).  e.g. '!'=slot 1, あ=0x27E.
+            const uint32_t row = (uint32_t)(slot / 255), rem = (uint32_t)(slot % 255), lo = rem + 0x20;
+            if (lo > 0xff) continue;
+            uint8_t sj[2]; size_t sn = 0;
+            if (row == 0) { if (lo >= 0x80) continue; sj[0] = (uint8_t)lo; sn = 1; }
+            else { if (row >= 0x80) continue; sj[0] = (uint8_t)((row + 0x80) & 0xff); sj[1] = (uint8_t)lo; sn = 2; }
+            std::string u8;
+            if (!decode_text_strict(sj, sn, TextEncoding::Cp932, u8) || u8.empty()) continue;
+            const std::vector<uint32_t> cps = utf8_codepoints(u8);
+            if (cps.size() != 1) continue;
+            PalGlyph g; g.off = off; g.w = (uint16_t)w; g.h = (uint16_t)h; g.ox = (int16_t)ox; g.oy = (int16_t)oy; g.incx = incx; g.nb = nb;
+            pal_font.by_cp[cps[0]] = g;
+        }
+        pal_font.glyph_count = (int)pal_font.by_cp.size();
+        pal_font.ready = pal_font.glyph_count > 0;
+    }
+    const PalGlyph* pal_find(uint32_t cp) const {
+        auto it = pal_font.by_cp.find(cp);
+        return it == pal_font.by_cp.end() ? nullptr : &it->second;
+    }
+    bool pal_can_draw(const std::string& text) const {
+        if (!pal_font.ready) return false;
+        // Japanese CP932 lines: the JP glyph set covers nearly all of them and kana is present.
+        // CN/GBK lines (white/yureaka) have no kana and low coverage -> platform raster fallback.
+        int need = 0, have = 0, kana = 0;
+        for (uint32_t cp : utf8_codepoints(text)) {
+            if (cp == '\r' || cp == '\n' || cp == ' ' || cp == 0x3000) continue;
+            ++need; if (pal_find(cp)) ++have;
+            if ((cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0xff61 && cp <= 0xff9f)) ++kana;
+        }
+        return need > 0 && have * 100 >= need * 85 && kana * 100 >= need * 20;
+    }
+    // Draws with the PAL cell metrics: advance = cell_inc_x, glyph top-left = pen + origin,
+    // baseline = line top + ascent. Coverage levels are 0..0x40 (64 steps).
+    int pal_draw_text(SoftSurface& surface, const std::string& text, int x, int y, int max_width, const SoftTextStyle& style, int max_lines) const {
+        const PalFont& f = pal_font;
+        if (!f.ready || style.size <= 0 || f.dat.empty()) return 0;
+        const double s = (double)style.size / (double)f.height;
+        auto sc = [s](int v) { return (int)std::lround((double)v * s); };
+        const int line_h = style.line_height > 0 ? style.line_height : sc(f.height) + 4;
+        int cx = x, cy = y, lines = 1;
+        for (uint32_t cp : utf8_codepoints(text)) {
+            if (cp == '\r') continue;
+            if (cp == '\n') {
+                if (max_lines > 0 && lines >= max_lines) break;
+                ++lines; cx = x; cy += line_h; continue;
+            }
+            const bool space = cp == ' ' || cp == 0x3000;
+            const PalGlyph* g = space ? nullptr : pal_find(cp);
+            int adv;
+            if (space) adv = cp < 0x80 ? std::max(1, sc(f.height / 2)) : sc(f.height);
+            else if (g) adv = std::max(1, sc(g->incx));
+            else adv = cp < 0x80 ? std::max(1, style.size / 2) : style.size;
+            if (max_width > 0 && cx > x && cx + adv > x + max_width) {
+                if (max_lines > 0 && lines >= max_lines) break;
+                ++lines; cx = x; cy += line_h;
+            }
+            if (g && g->w > 0 && g->h > 0 && g->incx > 0) {
+                const int gw = std::max(1, sc((int)g->w)), gh = std::max(1, sc((int)g->h));
+                SoftGlyph sg; sg.width = gw; sg.height = gh; sg.alpha.assign((size_t)gw * (size_t)gh, 0);
+                const size_t stride = ((size_t)g->w + 3) & ~(size_t)3;
+                const uint8_t* src = f.dat.data() + g->off + 24;
+                for (int yy = 0; yy < gh; ++yy) {
+                    const size_t sy = (size_t)yy * (size_t)g->h / (size_t)gh;
+                    for (int xx = 0; xx < gw; ++xx) {
+                        const size_t sx = (size_t)xx * (size_t)g->w / (size_t)gw;
+                        uint8_t v = src[sy * stride + sx];
+                        if (v > 0x40) v = 0x40;
+                        sg.alpha[(size_t)yy * (size_t)gw + (size_t)xx] = (uint8_t)(v == 0x40 ? 255 : v * 255 / 64);
+                    }
+                }
+                const int baseline = cy + sc(f.ascent);
+                const int gx = cx + sc(g->ox), gy = baseline - sc(g->oy);
+                if (style.shadow) surface.draw_glyph(sg, gx + 2, gy + 2, 0, 0, 0, (uint8_t)(style.a * 3 / 4));
+                surface.draw_glyph(sg, gx, gy, style.r, style.g, style.b, style.a);
+            }
+            cx += adv + style.spacing;
+        }
+        ++f.draw_calls;
+        return lines;
     }
     void log_audio(const std::string& s) { if (audio_events_) audio_events_->push_back(s); }
     bool halted = false;
@@ -1832,8 +1954,11 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             b.name = resolve_resource_name(a[2]);
             b.callback = a[3];
             b.seq = btn_seq++;
-            b.img = load_image_named(b.name);
+            PacImageInfo binfo;
+            b.img = load_image_named(b.name, &binfo);
             if (b.img) {
+                // R10-09: PGD origin metadata is the native button placement (softpal-rs btn_set: desc.position = decoded.offset).
+                if ((binfo.x != 0 || binfo.y != 0) && binfo.x >= -20000 && binfo.x < 60000 && binfo.y >= -20000 && binfo.y < 60000) { b.x = binfo.x; b.y = binfo.y; }
                 b.w = b.img->width;
                 // Title buttons are vertical strips of 4 state cells (346x244 => 346x61 cells).
                 b.h = (b.img->height > 0 && b.img->height % 4 == 0 && b.img->height / 4 >= 40 && b.img->height / 4 <= 120) ? b.img->height / 4 : b.img->height;
@@ -1975,23 +2100,57 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             bgm_muted = a[0] != 0;
             log_audio(std::string("bgm_mute value=") + (bgm_muted ? "1" : "0")); vars[param] = 1; return;
         }
-        case 0x050000: case 0x050001: {  // se_load / se_play (3 args: slot, id, volume/flags)
+        case 0x050000: {  // se_load(name_value, slot, volume): native sub_462ED0 pop order = name, slot, volume.
             const auto a = take(3);
-            last_se_name = resolve_resource_name(a[1]);
-            if (c == 0x050001) {
-                ++n_se_plays;
-                if (!last_se_name.empty()) {
-                    AudioChannel ch;
-                    bool is_new = false, ok = false; auto pcm = decode_clip(last_se_name, &is_new, &ok);
-                    if (pcm) {
-                        if (is_new) ++n_se_decoded;
-                        if (se_chs.size() >= 4) se_chs.erase(se_chs.begin());
-                        ch.name = last_se_name; ch.pcm = pcm; ch.active = true; ch.loop = false; ch.volume = se_volume;
-                        se_chs.push_back(std::move(ch));
-                    } else if (is_new) ++n_se_decode_failed;
-                }
-                log_audio("se_play id=" + std::to_string(a[1]) + " name=" + last_se_name);
+            const std::string nm = resolve_resource_name(a[0]);
+            const int slot = (int)a[1] & 15;
+            if (!nm.empty()) se_slot_names[slot] = nm;
+            last_se_name = nm;
+            log_audio("se_load slot=" + std::to_string(slot) + " id=" + std::to_string(a[0]) + " name=" + nm);
+            vars[param] = 1; return;
+        }
+        case 0x050001: {  // se_play(slot, flags, fade_ms): plays the SE slot preloaded by se_load.
+            const auto a = take(3);
+            const int slot = (int)a[0] & 15;
+            last_se_name = se_slot_names[slot];
+            ++n_se_plays;
+            bool decoded_now = false;
+            if (!last_se_name.empty()) {
+                AudioChannel ch;
+                bool is_new = false, ok = false; auto pcm = decode_clip(last_se_name, &is_new, &ok);
+                if (pcm) {
+                    if (is_new) ++n_se_decoded;
+                    decoded_now = true;
+                    if (se_chs.size() >= 4) se_chs.erase(se_chs.begin());
+                    ch.name = last_se_name; ch.pcm = pcm; ch.active = true; ch.loop = false; ch.volume = se_volume;
+                    se_chs.push_back(std::move(ch));
+                } else if (is_new) ++n_se_decode_failed;
             }
+            log_audio("se_play slot=" + std::to_string(slot) + " flags=" + std::to_string((int)a[1]) + " name=" + last_se_name +
+                      (last_se_name.empty() ? std::string() : (decoded_now ? " pcm=ok" : " pcm=none")));
+            vars[param] = 1; return;
+        }
+        case 0x050002: {  // se_play_ex(slot, name_value, unknown, flags, volume): 5 args, carries its own name (native sub_462990).
+            const auto a = take(5);
+            const int slot = (int)a[0] & 15;
+            const std::string nm = resolve_resource_name(a[1]);
+            if (!nm.empty()) se_slot_names[slot] = nm;
+            last_se_name = nm;
+            ++n_se_plays;
+            bool decoded_now = false;
+            if (!nm.empty()) {
+                AudioChannel ch;
+                bool is_new = false, ok = false; auto pcm = decode_clip(nm, &is_new, &ok);
+                if (pcm) {
+                    if (is_new) ++n_se_decoded;
+                    decoded_now = true;
+                    if (se_chs.size() >= 4) se_chs.erase(se_chs.begin());
+                    ch.name = nm; ch.pcm = pcm; ch.active = true; ch.loop = false; ch.volume = se_volume;
+                    se_chs.push_back(std::move(ch));
+                } else if (is_new) ++n_se_decode_failed;
+            }
+            log_audio("se_play_ex slot=" + std::to_string(slot) + " id=" + std::to_string(a[1]) + " name=" + nm +
+                      (nm.empty() ? std::string() : (decoded_now ? " pcm=ok" : " pcm=none")));
             vars[param] = 1; return;
         }
         case 0x050003: { (void)take(2); if (c == 0x050003) { se_chs.clear(); log_audio("se_stop"); } vars[param] = 1; return; }
@@ -2057,6 +2216,7 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             if (is_dyn_str(a[0])) { ensure_dyn(a[0] & 0x0fffffffu); dyn_strings[a[0] & 0x0fffffffu] = val; }
             vars[param] = 1; return;
         }
+        case 0x120079: { vars[param] = tick; return; }  // pal_time_ms: monotonically advancing PAL millisecond clock (drives wait/tween loops)
         case 0x120008: {  // file_exist(path)
             const auto a = take(1);
             const std::string name = resolve_res_str(a[0]);
@@ -2395,6 +2555,10 @@ bool Sv20Vm::load(const OverlaySource& ov) {
             impl_->file_dec_ = &file_decrypted;
         }
     }
+    // R10-09: load the PAL bitmap font (DEFAULT_FONT.DAT) for dialogue/name rendering.
+    impl_->load_pal_font([&](const char* name, std::vector<uint8_t>& out) { return read(name, out); });
+    stats_.pal_font_glyphs = impl_->pal_font.glyph_count;
+    stats_.pal_font_ready = impl_->pal_font.ready ? 1 : 0;
     stats_.loaded = true;
     return true;
 }
@@ -2415,7 +2579,7 @@ void Sv20Vm::reset(uint32_t entry_pc) {
     impl_->n_bgm_plays = impl_->n_se_plays = impl_->n_voice_plays = impl_->n_saves_written = impl_->n_saves_read = 0;
     // R9-03: stop every PCM lane and drop decoded clips on reset (res_loader_ is preserved).
     impl_->bgm_ch = Impl::AudioChannel{}; impl_->bgm_preload = Impl::AudioChannel{}; impl_->voice_ch = Impl::AudioChannel{};
-    impl_->se_chs.clear(); impl_->pcm_cache.clear();
+    impl_->se_chs.clear(); impl_->pcm_cache.clear(); impl_->se_slot_names.fill(std::string());
     impl_->bgm_volume = impl_->se_volume = impl_->voice_volume = impl_->master_volume = 100; impl_->bgm_muted = false;
     impl_->n_bgm_decoded = impl_->n_voice_decoded = impl_->n_se_decoded = 0;
     impl_->n_bgm_decode_failed = impl_->n_voice_decode_failed = impl_->n_se_decode_failed = 0;
@@ -2480,6 +2644,8 @@ bool Sv20Vm::step() {
             std::fprintf(stderr, "[watch] pc=%x step=%llu tick=%u mbase=%u v0=%u v1=%u v2=%u v3=%u argtop=%u stksize=%zu m45f=%x m45e=%x temp=%u param=%u\n", pc0,
                          (unsigned long long)stats_.steps, m.tick, m.mbase, m.vars[0], m.vars[1], m.vars[2], m.vars[3],
                          m.argstk.empty() ? 0 : m.argstk.back(), m.stk.size(), m.memd_read(0x45f), m.memd_read(0x45e), m.temp, m.param);
+            std::fprintf(stderr, "[watch2] x1[0]=%u x1[85..88]=%u,%u,%u,%u x2[250]=%x x2[251]=%x x2[263]=%u x2[0]=%x x2[1]=%x\n",
+                         m.a1[0], m.a1[85], m.a1[86], m.a1[87], m.a1[88], m.a2[250], m.a2[251], m.a2[263], m.a2[0], m.a2[1]);
         }
     }
     if (g != 1) { m.halted = true; m.halt_reason = "bad top-level command"; stats_.halted = true; stats_.halt_reason = m.halt_reason; return false; }
@@ -2538,6 +2704,13 @@ bool Sv20Vm::step() {
         const uint32_t now = m.memd_read(wmem_idx);
         if (now != wmem_old) std::fprintf(stderr, "[wmem] idx=%x pc=%x step=%llu %x -> %x\n", wmem_idx, pc0, (unsigned long long)stats_.steps, wmem_old, now);
     }
+    if (std::getenv("VG_PAC_WATCH_MBASE")) {
+        static uint32_t prev_mbase = 0;
+        if (m.mbase != prev_mbase) {
+            std::fprintf(stderr, "[mbase] pc=%x step=%llu %x -> %x (op lo=%x)\n", pc0, (unsigned long long)stats_.steps, prev_mbase, m.mbase, lo);
+            prev_mbase = m.mbase;
+        }
+    }
     if (m.halted) { stats_.halted = true; stats_.halt_reason = m.halt_reason; }
     (void)pc0;
     return !m.halted;
@@ -2561,6 +2734,9 @@ void Sv20Vm::run(int max_steps) {
     stats_.audio_sample_rate = impl_->mixed_frames ? Impl::kAudioRate : 0;
     stats_.audio_mixed_frames = impl_->mixed_frames; stats_.audio_peak = impl_->mixed_peak; stats_.audio_clipped = impl_->clipped_samples;
     stats_.interactive = impl_->interactive;
+    stats_.pal_font_ready = impl_->pal_font.ready ? 1 : 0;
+    stats_.pal_font_glyphs = impl_->pal_font.glyph_count;
+    stats_.pal_font_texts = impl_->pal_font.draw_calls;
 }
 
 namespace {
@@ -2590,14 +2766,21 @@ bool Sv20Vm::render_dialogue(SoftSurface& surface, const SoftGlyphRaster& glyph,
     surface.fill_rect(box_x, box_y, box_w, 2, 196, 206, 240, 220);
     surface.fill_rect(box_x, box_y + box_h - 2, box_w, 2, 196, 206, 240, 220);
     int ty = box_y + 14;
-    if (!cur_name.empty() && glyph) {
+    const Impl& m = *impl_;
+    // R10-09: PAL bitmap glyphs (DEFAULT_FONT.DAT) take priority when they cover the string;
+    // CN/GBK text not present in the JP glyph set falls back to the platform raster.
+    auto draw_line = [&](const std::string& raw, int py, const SoftTextStyle& st, int max_lines) -> bool {
+        const std::string plain = sv20_plain_text(raw);
+        if (m.pal_can_draw(plain)) { m.pal_draw_text(surface, plain, box_x + 28, py, box_w - 56, st, max_lines); return true; }
+        if (glyph) { soft_draw_text(surface, glyph, plain, box_x + 28, py, box_w - 56, st, max_lines); return true; }
+        return false;
+    };
+    if (!cur_name.empty()) {
         SoftTextStyle ns; ns.size = 28; ns.r = 255; ns.g = 224; ns.b = 132; ns.a = 255; ns.shadow = true;
-        soft_draw_text(surface, glyph, sv20_plain_text(cur_name), box_x + 28, ty, box_w - 56, ns, 1);
-        ty += 42;
+        if (draw_line(cur_name, ty, ns, 1)) ty += 42;
     }
-    if (!glyph) return false;
     SoftTextStyle ts; ts.size = 28; ts.r = 246; ts.g = 246; ts.b = 255; ts.a = 255; ts.shadow = true; ts.line_height = 38;
-    soft_draw_text(surface, glyph, sv20_plain_text(cur_text), box_x + 28, ty, box_w - 56, ts, 5);
+    if (!draw_line(cur_text, ty, ts, 5)) return false;
     return true;
 }
 

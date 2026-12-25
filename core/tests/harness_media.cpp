@@ -706,6 +706,58 @@ int cmd_bmv(int argc, char** argv) {
         std::printf(" first_off=%llu last_off=%llu", (unsigned long long)info.frame_offsets.front(),
                     (unsigned long long)info.frame_offsets.back());
     std::printf("\n");
+    std::printf("quant_tables=%s jpeg_annex_k_div5=%s key_interval=%d\n", info.has_quant_tables ? "present" : "absent",
+                info.quant_tables_jpeg_div5 ? "yes" : "no", info.key_interval);
+    // R10 帧结构取证（只读统计，不声称解码）：关键帧/预测帧字节特征+尾部零填充
+    if (info.has_offset_table && !info.frame_offsets.empty()) {
+        FILE* f = nullptr;
+#ifdef _WIN32
+        int wn = MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, nullptr, 0);
+        if (wn > 0) {
+            std::wstring wp((size_t)wn, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, &wp[0], wn);
+            f = _wfopen(wp.c_str(), L"rb");
+        }
+#endif
+        if (!f) f = std::fopen(argv[2], "rb");
+        if (f && std::fseek(f, 0, SEEK_END) == 0) {
+            long sz = std::ftell(f);
+            std::vector<uint8_t> all(sz > 0 ? (size_t)sz : 0);
+            if (sz > 0 && std::fseek(f, 0, SEEK_SET) == 0 && std::fread(all.data(), 1, all.size(), f) == all.size()) {
+                const size_t n = info.frame_offsets.size();
+                int key_like = 0, ztail = 0, inter_byte18_min = 999, inter_byte18_max = -1;
+                uint64_t kmin = ~0ull, kmax = 0, imin = ~0ull, imax = 0;
+                for (size_t k = 0; k < n; ++k) {
+                    uint64_t a = info.frame_offsets[k];
+                    uint64_t b = (k + 1 < n) ? info.frame_offsets[k + 1] : (uint64_t)all.size();
+                    if (a >= b || b > all.size() || b - a < 64) continue;
+                    size_t len = (size_t)(b - a);
+                    const uint8_t* p = all.data() + a;
+                    if (p[18] == 1) {
+                        ++key_like;
+                        kmin = std::min<uint64_t>(kmin, len);
+                        kmax = std::max<uint64_t>(kmax, len);
+                    } else {
+                        imin = std::min<uint64_t>(imin, len);
+                        imax = std::max<uint64_t>(imax, len);
+                        inter_byte18_min = std::min(inter_byte18_min, (int)p[18]);
+                        inter_byte18_max = std::max(inter_byte18_max, (int)p[18]);
+                    }
+                    if (len >= 762) {
+                        bool z = true;
+                        for (size_t i = len - 762; i < len; ++i)
+                            if (p[i]) { z = false; break; }
+                        if (z) ++ztail;
+                    }
+                }
+                std::printf("frame_evidence: key_like(byte18==1)=%d/%zu key_size=%llu..%llu inter_size=%llu..%llu "
+                            "inter_byte18=%d..%d zero_tail_762=%d/%zu\n",
+                            key_like, n, (unsigned long long)kmin, (unsigned long long)kmax, (unsigned long long)imin,
+                            (unsigned long long)imax, inter_byte18_min, inter_byte18_max, ztail, n);
+            }
+        }
+        if (f) std::fclose(f);
+    }
     BmvVideoFile vf;
     if (!vf.open_file(argv[2], &err)) {
         std::printf("OPEN FAIL: %s\n", err.c_str());

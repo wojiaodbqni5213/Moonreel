@@ -22,6 +22,7 @@
 #include "vgemu/pb3.h"
 #include "vgemu/soft_surface.h"
 #include "vgemu/game_config.h"
+#include "vgemu/game_store.h"
 
 namespace vgemu {
 
@@ -60,6 +61,17 @@ public:
 
     size_t pc() const { return (size_t)pc_; }
     const std::string& current_script() const { return cur_script_; }
+    std::string page_text() const;  // 当前文本窗内容（验收/调试）
+
+    // R10-13: 通用存档槽/设置（显式保存目录；空 = 仅内存模式，不写游戏目录）
+    void set_save_dir(const std::string& dir);
+    const std::string& save_dir() const { return save_dir_; }
+    bool save_slot(int slot);
+    bool load_slot(int slot);
+    int slot_count() const { return 3; }
+    int ui_mode() const { return ui_mode_; }  // 0 关闭 1 系统菜单 2 保存 3 读取 4 设置
+    const std::string& ui_message() const { return ui_msg_; }
+    void set_setting(const std::string& k, const std::string& v);  // 运行时/外置改设置（会持久化）
 
 private:
     struct Token {
@@ -102,6 +114,7 @@ private:
         int draw_x = 0, draw_y = 0;
         int img_w = 0, img_h = 0;
         std::string storage;
+        std::string img_dir;  // 图像所在目录：bgimage / image / fgimage（存档恢复用）
     };
     struct Button {
         int x = 0, y = 0, w = 0, h = 0;
@@ -128,6 +141,7 @@ private:
         OggPcm pcm;
         size_t pos = 0;
         bool playing = false;
+        std::string storage;  // 最近一次 bgm 的 storage（存档恢复用）
     };
     struct Macro {
         std::shared_ptr<Script> script;
@@ -249,6 +263,26 @@ private:
     std::unordered_map<std::string, int> vars_;
     std::unordered_map<std::string, int> unsupported_seen_;
     VgemuConfig game_cfg_;  // R7-09: vgemu_config.json + 外置 env（编码/字体辅助）
+
+    // R10-13: 通用 store + 系统菜单/存档/设置界面
+    GameStore store_;
+    std::string save_dir_;
+    int ui_mode_ = 0;                 // 0 关闭 / 1 系统菜单 / 2 保存 / 3 读取 / 4 设置
+    std::string ui_msg_;
+    uint64_t ui_msg_until_ms_ = 0;
+    bool ui_swallow_up_ = false;      // UI 点击后吞掉同一次左键 up，避免穿透到 do_click
+    std::map<std::string, std::string> settings_;
+    float bgm_gain_ = 1.0f;           // 设置：BGM 音量（0..1）
+    int text_speed_ms_ = 0;           // 设置：自动点击间隔 ms（0 = 按 ch_speed_ 推导）
+    void ui_open(int mode);
+    void ui_close();
+    void ui_click(int x, int y);
+    void ui_cycle(const std::string& key);
+    void ui_persist();
+    void ui_reload_settings();
+    std::string serialize_state() const;
+    bool restore_state(const std::string& blob, std::string* err);
+    void render_ui();
 };
 
 }  // namespace vgemu

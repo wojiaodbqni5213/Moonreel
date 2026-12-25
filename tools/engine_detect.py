@@ -44,7 +44,11 @@ import struct
 import sys
 import tempfile
 
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
+# 1.1.0 (R10-20): align implemented_in_vgemu metadata with the runtime
+# REGISTER_ENGINE engines (qlie/leaf/tanuki/silkyplus/system-nnn->blackcyc);
+# moonstone implemented in R10-11 (probe/archive; sample detected by
+# this tool at D:/那一天，去往何方). Detection rules unchanged: 98/342, 97/97.
 SCHEMA = "vgemu.engine_detect/1"
 DEFAULT_MAX_DEPTH = 4
 MAX_DIRS_PER_TOP = 600
@@ -695,7 +699,9 @@ add(
         m_ext([".gpk"], "low"),
         m_ext([".vpk"], "low"),
     ], aliases=["blackcyc", "emberfall", "systemnnn", "System-NNN"],
-       source="ShinkiEMU crysirror/projects.rs (spt/sys.spt) + compat7/fingerprints.md N-11"),
+       implemented=True, vgemu_engine="blackcyc",
+       source="ShinkiEMU crysirror/projects.rs (spt/sys.spt) + compat7/fingerprints.md N-11",
+       note="R9 blackcyc engine (SaDistic BlooD); title/audio PASS, SPT body VM still PARTIAL."),
     fam("entisgls", "EntisGLS / Cotopha", [
         m_magic(exts=[".csx", ".noa", ".eri"], offset=0, magic=b"Enti", w="high"),
         m_magic(exts=[".csx"], offset=0, magic=b"Entis\x1a\0\0", w="high"),
@@ -727,8 +733,9 @@ add(
         m_file("AISYS.EXE", "medium"),
         m_file("AISYS.COM", "medium"),
         m_exe([b"System3.exe", b"System3.0", b"System 3", b"AISYS"], "low"),
-    ], aliases=["system1", "system2", "alicesoft-system3"], source="public AliceSoft System1-3 facts (exe AISYS/System3) + GARbro AliceSoft",
-       note="Legacy AliceSoft engines; low public format coverage."),
+    ], aliases=["system1", "system2", "alicesoft-system3"], implemented=True, vgemu_engine="system3",
+       source="public AliceSoft System1-3 facts (exe AISYS/System3) + GARbro AliceSoft",
+       note="Legacy AliceSoft engines; low public format coverage. R10-14: probe-only system3 engine (start FAIL; playable path via sys35)."),
     fam("nexas", "NeXAS", [
         m_magic(exts=[".pac"], offset=0, magic=b"PAC\0", w="high"),
         m_ext([".pac"], "low"),
@@ -876,7 +883,8 @@ add(
         m_ext([".pack"], "medium"),
         m_exe([b"QLIE", b"IMOSURUME", b"ImoScript", b"ImoScripter", b"FilePackVer"], "medium"),
         m_file("\u30a8\u30f3\u30b8\u30f3\u8a2d\u5b9a.exe", "low"),
-    ], aliases=["qlie", "warmth"], source="ShinkiEMU builtin.rs (FilePackVer footer) + compat7 N-05/N-10 evidence"),
+    ], aliases=["qlie", "warmth"], implemented=True, vgemu_engine="qlie",
+       source="ShinkiEMU builtin.rs (FilePackVer footer) + compat7 N-05/N-10 evidence"),
     fam("leaf", "Leaf / AQUAPLUS", [
         m_magic(exts=[".pak"], offset=0, magic=[b"KCAP", b"LAC\0"], w="high"),
         m_magic(exts=[".pck", ".sdat"], offset=0, magic=b"Filename\0", w="high"),
@@ -885,7 +893,8 @@ add(
         m_ext([".pck"], "low"),
         m_ext([".chs"], "low"),
         m_exe([b"WHITE ALBUM", b"Leaf"], "low"),
-    ], aliases=["leaf", "aquaplus"], source="ShinkiEMU formats.rs/leaf.rs (KCAP/LAC) + compat7 N-06 (Filename/Texture)"),
+    ], aliases=["leaf", "aquaplus"], implemented=True, vgemu_engine="leaf",
+       source="ShinkiEMU formats.rs/leaf.rs (KCAP/LAC) + compat7 N-06 (Filename/Texture)"),
     fam("tanuki", "TanukiSoft (TArc)", [
         m_magic(exts=[".tac"], offset=0, magic=[b"TArc1.10\0\0\0\0", b"TArc1.00\0\0\0\0"], w="high"),
         m_magic(exts=[".tac"], offset=0, magic=b"TArc", w="medium"),
@@ -893,20 +902,24 @@ add(
         m_ext([".tac"], "low"),
         m_exe([b"TanukiSoft", b"Tanuki Soft"], "medium"),
         m_file("EnvSetting.exe", "low"),
-    ], aliases=["tanuki", "tanukisoft"], source="GARbro TanukiSoft/ArcTAC.cs (TArc) + compat7 N-07"),
+    ], aliases=["tanuki", "tanukisoft"], implemented=True, vgemu_engine="tanuki",
+       source="GARbro TanukiSoft/ArcTAC.cs (TArc) + compat7 N-07"),
     fam("moonstone", "Moonstone mts (DATA$TOP)", [
         m_magic(exts=[".pak"], offset=0, magic=b"DATA$TOP", w="high"),
         m_exe([b"Moonstone", b"\x83\x80\x81\x5b\x83\x93\x83\x58\x83\x67\x81\x5b\x83\x93"], "medium"),
         m_ext([".pak"], "low"),
-    ], aliases=["moonstone", "mts"], source="compat7 N-08 fingerprint (DATA$TOP header, CompanyName Moonstone)",
-       note="Extra family not in ShinkiEMU 84 list."),
+    ], aliases=["moonstone", "mts"], implemented=True, vgemu_engine="moonstone",
+       source="compat7 N-08 fingerprint (DATA$TOP header, CompanyName Moonstone)",
+       note="Extra family not in ShinkiEMU 84 list. R10-11: moonstone_engine real probe/archive/info page "
+            "in Makefile SRC (probe=100; DATA$TOP 5 packages/15592 records); script VM not done; .mts unobserved."),
     fam("silkyplus", "Silky's PLUS (.arc/FileInfo.xml)", [
         m_content("FileInfo.xml", b"ScriptArchive", "medium"),
         m_file("FileInfo.xml", "medium"),
         m_exe([b"Silky's PLUS", b"Silky's Plus", b"SilkyPlus"], "medium"),
         m_ext([".arc"], "low"),
-    ], aliases=["silkyplus", "silkys-plus"], source="compat7 N-09 fingerprint (FileInfo.xml + Silky's PLUS exe)",
-       note="Extra family; distinct from old Silky Engine (IFLS)."),
+    ], aliases=["silkyplus", "silkys-plus"], implemented=True, vgemu_engine="silkyplus",
+       source="compat7 N-09 fingerprint (FileInfo.xml + Silky's PLUS exe)",
+       note="Extra family; distinct from old Silky Engine (IFLS). R9 engine: index/names only (PARTIAL)."),
 )
 # ============================================================================
 # C. Remaining ShinkiEMU 84/86-family probe facts (archive magics etc.).

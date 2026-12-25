@@ -356,6 +356,19 @@ struct SpriteState {
     int32_t mul_r = 255, mul_g = 255, mul_b = 255;
 };
 
+// One queued operation of the PartsEngine "construction process" (Rance03/09/10):
+// a list of draw commands applied to the part's build texture, incrementally, by
+// BuildPartsConstructionProcess.
+struct HllCpOp {
+    enum Kind { CREATE, CREATE_CG, FILL, FILL_ALPHA, FILL_AMAP, FILL_WITH_ALPHA, DRAW_RECT, DRAW_LINE, DRAW_CUT_CG, COPY_CUT_CG, DRAW_TEXT, COPY_TEXT };
+    Kind kind = CREATE;
+    int32_t x = 0, y = 0, w = 0, h = 0, r = 255, g = 255, b = 255, a = 255;
+    int32_t x2 = 0, y2 = 0;
+    int32_t dx = 0, dy = 0, dw = 0, dh = 0, sx = 0, sy = 0, sw = 0, sh = 0;
+    std::string str;  // CG name or UTF-8 text
+    int32_t font_type = 0, font_size = 24, bold = 0, er = 0, eg = 0, eb = 0, edge_w = 0, char_space = 0, line_space = 0;
+};
+
 // A GUI part tracked by the legacy parts engine (GUIEngine.Parts_* / GoatGUIEngine.*)
 struct HllPart {
     bool exists = false;
@@ -366,6 +379,9 @@ struct HllPart {
     bool clickable = true, drag = false, pass_cursor = false;
     int32_t group = -1;
     std::string cg_name;
+    std::vector<HllCpOp> cp_ops;   // construction process op list
+    size_t cp_built = 0;           // number of ops already applied to build_img
+    int32_t cp_area_x = 0, cp_area_y = 0, cp_area_w = 0, cp_area_h = 0;
     std::shared_ptr<Image> img;
     std::shared_ptr<Image> build_img;
     std::string text;

@@ -312,6 +312,10 @@ int run_cli(int argc, char** argv) {
 
     std::printf("STATS xml_archives=%d opened=%d entries=%d akb=%d ascii_names=%d script_entries=%d voice_entries=%d\n\n", st.xml_archives, st.archives_opened, st.entries, st.akb_entries, st.ascii_names, st.script_entries, st.voice_entries);
 
+    std::printf("R10 lzss_script=%d/%d fail=%d decoded_bytes=%llu data_ok=%d text_lines=%d text_chars=%llu akb_decoded=%d akb_failed=%d title_bg=%dx%d logo=%dx%d title_p=%dx%d layers=%d has_title=%d\n\n", st.script_lzss_ok, st.script_entries, st.script_lzss_failed, (unsigned long long)st.script_decoded_bytes, st.data_lzss_ok, st.text_lines, (unsigned long long)st.text_chars, st.akb_decoded, st.akb_failed, st.title_bg_w, st.title_bg_h, st.logo_w, st.logo_h, st.title_p_w, st.title_p_h, st.title_layers, (int)st.has_title);
+
+    for (const auto& bl : eng.debug_body_lines()) if (&bl - &eng.debug_body_lines()[0] < 8) std::printf("BODY [%s]\n\n", bl.c_str());
+
     for (const auto& a : st.arcs) std::printf("ARC %s entries=%d key=%d encode=%d index_size=%u ascii=%d first=%s\n\n", a.file.c_str(), a.entries, a.name_key, a.encode, a.index_size, a.ascii_names, a.first_magic.c_str());
 
     for (size_t i = 0; i < st.sample_names.size() && i < 12; ++i) std::printf("NAME %zu [%s]\n\n", i, st.sample_names[i].c_str());
@@ -347,6 +351,35 @@ int run_cli(int argc, char** argv) {
         bool nonblack = false; for (size_t k = 0; k + 3 < fr.rgba.size(); k += 4) if (fr.rgba[k] + fr.rgba[k + 1] + fr.rgba[k + 2] > 30) { nonblack = true; break; }
 
         check(nonblack, "frame non-black");
+
+        check(st.script_lzss_ok == st.script_entries && st.script_entries >= 50, "Encode=1 script LZSS decoded all");
+
+        check(st.data_lzss_ok >= 200, "data.arc LZSS decoded");
+
+        check(st.text_lines > 1000 && st.text_chars > 5000, "MES text harvested");
+
+        check(st.has_title && st.title_bg_w == 1280 && st.title_bg_h == 720, "title background AKB decoded");
+
+        check(st.title_layers >= 3 && st.logo_w > 0 && st.title_p_w > 0, "title AKB layers decoded");
+
+        int distinct_colors = 0; { bool seen[4096] = {false}; for (size_t k = 0; k + 3 < fr.rgba.size(); k += 4) { int key = ((int)(fr.rgba[k] >> 4) << 8) | ((int)(fr.rgba[k + 1] >> 4) << 4) | (int)(fr.rgba[k + 2] >> 4); if (!seen[key]) { seen[key] = true; ++distinct_colors; } } }
+
+        check(distinct_colors > 100, "title frame colour-rich (real AKB art)");
+
+        eng.input(13, true); eng.input(13, false);
+
+        check(eng.phase() == 1, "enter body phase");
+
+        Frame fr2; AudioChunk ac2; bool got2 = eng.step(fr2, ac2);
+
+        int bright2 = 0; for (size_t k = 0; k + 3 < fr2.rgba.size(); k += 4) if ((int)fr2.rgba[k] + fr2.rgba[k + 1] + fr2.rgba[k + 2] > 180) ++bright2;
+
+        check(got2 && fr2.width == 1280 && fr2.height == 720 && bright2 > 1500, "body text page rendered");
+
+        auto dl = eng.debug_body_lines();
+
+        check(dl.size() >= 5, "body lines available");
+
 
         std::printf("SELFTEST pass=%d fail=%d\n\n", pass, fail);
 

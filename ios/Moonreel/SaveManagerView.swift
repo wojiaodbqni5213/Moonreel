@@ -56,7 +56,24 @@ struct SaveManagerHomeView: View {
             } header: {
                 Text("选择游戏")
             } footer: {
-                Text("进入某个游戏后可查看它当前的存档位置、创建多个备份存档集（命名 / 导出 zip / 导入 / 恢复），也可为该游戏启用独立存档目录（存档集切换）。")
+                Text("进入某个游戏后可查看它当前的存档位置、创建多个备份存档集（命名 / 固定 / 导出 zip / 导入 / 恢复），也可为该游戏启用独立存档目录（存档集切换）。")
+            }
+
+            Section {
+                NavigationLink {
+                    SaveSyncView(game: nil)
+                } label: {
+                    Label("跨设备同步（端到端加密）…", systemImage: "lock.icloud")
+                        .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 44)
+                }
+                .accessibilityLabel("打开跨设备同步设置")
+                Text("镜像文件夹传输已可用（只写出密文 .mrsync）；WebDAV / S3 / 局域网为设计骨架，尚未实现传输。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } header: {
+                Text("同步")
             }
         }
         .tint(VGToolPalette.accent)
@@ -96,6 +113,8 @@ struct GameSaveView: View {
     @State private var restoreCandidate: VGSaveSet?
     @State private var deleteCandidate: VGSaveSet?
     @State private var deleteSetCandidate: String?
+    @State private var retentionOn = false
+    @State private var retentionLimit = VGSaveRetention.defaultLimit
 
     private static let importTypes: [UTType] = {
         var types: [UTType] = [.data]
@@ -130,6 +149,7 @@ struct GameSaveView: View {
             saveSetSection
             backupSection
             importSection
+            syncSection
         }
         .tint(VGToolPalette.accent)
         .navigationTitle("存档管理")
@@ -346,14 +366,27 @@ struct GameSaveView: View {
                                  exportURL: exportURLs[set.id],
                                  busy: busyText != nil,
                                  onExport: { generateExport(set) },
+                                 onPin: { togglePin(set) },
                                  onRestore: { restoreCandidate = set },
                                  onDelete: { deleteCandidate = set })
+                }
+            }
+
+            Toggle(isOn: Binding(get: { retentionOn }, set: { on in applyRetentionEnabled(on) })) {
+                Text("自动清理旧备份")
+                    .font(.footnote.weight(.semibold))
+            }
+            if retentionOn {
+                Stepper(value: Binding(get: { retentionLimit }, set: { v in applyRetentionLimit(v) }), in: VGSaveRetention.minLimit...VGSaveRetention.maxLimit) {
+                    Text("保留最近 " + String(retentionLimit) + " 套未固定备份")
+                        .font(.footnote)
+                        .foregroundStyle(VGToolPalette.ink)
                 }
             }
         } header: {
             Text("备份存档集（本地）")
         } footer: {
-            Text("备份只复制当前定位到的存档文件到 Documents/SaveBackups/<游戏键>/<存档集名>/ 并写入 manifest.json；同一游戏可保留多套命名存档集。「导出 zip」为存储模式打包（不压缩），生成后点「分享 zip」存到「文件」或发给其他设备；对方用下方「导入存档集」即可恢复为存档集。")
+            Text("备份只复制当前定位到的存档文件到 Documents/SaveBackups/<游戏键>/<存档集名>/ 并写入 manifest.json；同一游戏可保留多套命名存档集。「固定」的备份带图钉标记，开启「自动清理旧备份」后也永远不会被自动删除（只能手动取消固定或手动删除）；未固定备份超过保留数量时，新建备份后会自动删掉最旧的几套。「导出 zip」为存储模式打包，可分享给其他设备再用「导入存档集」恢复。")
         }
     }
 
@@ -377,6 +410,23 @@ struct GameSaveView: View {
 
     // MARK: - 绑定辅助
 
+    private var syncSection: some View {
+        Section {
+            NavigationLink {
+                SaveSyncView(game: game)
+            } label: {
+                Label("跨设备同步（端到端加密）…", systemImage: "lock.icloud")
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 44)
+            }
+            .accessibilityLabel("打开本游戏的跨设备同步")
+        } header: {
+            Text("同步")
+        } footer: {
+            Text("备份可加密后写到本机镜像文件夹（只生成 .mrsync 密文，可交给「文件」/iCloud 网盘同步）；WebDAV / S3 / 局域网传输为设计骨架。加密与解密都在本机完成，服务器或网盘只看到密文。")
+        }
+    }
+
     private func locationBinding(_ id: String) -> Binding<Bool> {
         return Binding(get: { expandedLocations.contains(id) }, set: { open in
             if open { expandedLocations.insert(id) } else { expandedLocations.remove(id) }
@@ -399,6 +449,8 @@ struct GameSaveView: View {
         setsEnabled = VGSaveSetManager.isEnabled(for: game.root)
         saveSets = VGSaveSetManager.sets(for: game.root)
         activeSet = VGSaveSetManager.activeSet(for: game.root)
+        retentionOn = VGSaveRetention.isEnabled
+        retentionLimit = VGSaveRetention.limit
     }
 
     private func clearStatus() {
@@ -544,21 +596,66 @@ struct GameSaveView: View {
         }
         reload()
     }
+
+    private func togglePin(_ set: VGSaveSet) {
+        clearStatus()
+        if let err = VGSaveManager.setPinned(!set.pinned, for: game.root, set: set) {
+            errorText = err
+        } else if set.pinned {
+            notice = "已取消固定「" + set.name + "」；下次自动清理时会按时间参与保留。"
+        } else {
+            notice = "已固定「" + set.name + "」；自动清理旧备份时不会删除它。"
+        }
+        reload()
+    }
+
+    private func applyRetentionEnabled(_ on: Bool) {
+        clearStatus()
+        VGSaveRetention.setEnabled(on)
+        retentionOn = VGSaveRetention.isEnabled
+        retentionLimit = VGSaveRetention.limit
+        if on {
+            let removed = VGSaveRetention.apply(for: game.root)
+            notice = removed.isEmpty ? "已开启自动清理：当前未固定备份未超出保留数量（" + String(retentionLimit) + " 套）。"
+                : "已开启自动清理：删除了 " + String(removed.count) + " 套最旧的未固定备份（固定备份不受影响）。"
+        } else {
+            notice = "已关闭自动清理；已有备份全部保留。"
+        }
+        reload()
+    }
+
+    private func applyRetentionLimit(_ value: Int) {
+        clearStatus()
+        VGSaveRetention.setLimit(value)
+        retentionLimit = VGSaveRetention.limit
+        if retentionOn {
+            let removed = VGSaveRetention.apply(for: game.root)
+            if removed.isEmpty {
+                notice = "保留数量改为 " + String(retentionLimit) + " 套未固定备份。"
+            } else {
+                notice = "保留数量改为 " + String(retentionLimit) + " 套，删除了 " + String(removed.count) + " 套最旧的未固定备份（固定备份不受影响）。"
+            }
+        } else {
+            notice = "保留数量改为 " + String(retentionLimit) + " 套（开启自动清理后生效）。"
+        }
+        reload()
+    }
 }
 
-/// 备份存档集行：名称 / 时间 / 文件数 / 占用 + 导出 zip（生成后变分享）/ 恢复到游戏 / 删除
+/// 备份存档集行：名称 / 固定标记 / 时间 / 文件数 / 占用 + 固定 / 导出 zip（生成后变分享）/ 恢复到游戏 / 删除
 private struct VGSaveSetRow: View {
     let set: VGSaveSet
     let exportURL: URL?
     let busy: Bool
     let onExport: () -> Void
+    let onPin: () -> Void
     let onRestore: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: "shippingbox.fill")
+                Image(systemName: set.pinned ? "pin.fill" : "shippingbox.fill")
                     .font(.caption)
                     .foregroundStyle(VGToolPalette.accent)
                 Text(set.name)
@@ -566,6 +663,14 @@ private struct VGSaveSetRow: View {
                     .foregroundStyle(VGToolPalette.ink)
                     .lineLimit(2)
                 Spacer(minLength: 4)
+                if set.pinned {
+                    Text("已固定")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VGToolPalette.accentDeep)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(VGToolPalette.warm, in: Capsule())
+                }
                 if !set.hasManifest {
                     Text("无清单")
                         .font(.caption2)
@@ -576,6 +681,14 @@ private struct VGSaveSetRow: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             HStack(spacing: 8) {
+                Button(action: onPin) {
+                    Label(set.pinned ? "取消固定" : "固定", systemImage: set.pinned ? "pin.slash" : "pin")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 36)
+                }
+                .buttonStyle(.bordered)
+                .disabled(busy || !set.hasManifest)
+                .accessibilityLabel((set.pinned ? "取消固定存档集 " : "固定存档集 ") + set.name)
                 if let exportURL {
                     ShareLink(item: exportURL) {
                         Label("分享 zip", systemImage: "square.and.arrow.up")

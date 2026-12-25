@@ -127,7 +127,7 @@ struct SettingsView: View {
             VGSettings.notifyChange()
         }
         .onChange(of: scaleFilter) { value in
-            if value < VGScaleFilter.auto.rawValue || value > VGScaleFilter.anime4k.rawValue {
+            if value < VGScaleFilter.auto.rawValue || value > VGScaleFilter.k7.rawValue {
                 scaleFilter = VGScaleFilter.auto.rawValue
             }
             VGSettings.notifyChange()
@@ -620,10 +620,33 @@ struct SettingsView: View {
                 Label("VNDB 元数据（按游戏）", systemImage: "book.closed")
             }
             .accessibilityLabel("打开 VNDB 元数据")
+
+            // R10-18：VNDB 之外的元数据源评估、CC0 数据集导入与汉化补丁管理（纯本机）
+            NavigationLink {
+                MetadataSourcesHomeView()
+            } label: {
+                Label("元数据源与外部资料（CC0 评估）", systemImage: "books.vertical")
+            }
+            .accessibilityLabel("打开元数据源与外部资料")
+
+            NavigationLink {
+                PatchManagerHomeView()
+            } label: {
+                Label("汉化补丁管理（发现 / 启用 / 顺序）", systemImage: "puzzlepiece.extension")
+            }
+            .accessibilityLabel("打开汉化补丁管理")
+
+            // R10-17：E-mote / Live2D 动态立绘资产只读识别（不渲染、不链接专有 SDK）
+            NavigationLink {
+                MotionAssetHomeView()
+            } label: {
+                Label("动态立绘识别（E-mote / Live2D）", systemImage: "theatermasks")
+            }
+            .accessibilityLabel("打开动态立绘识别")
         } header: {
             Text("工具箱")
         } footer: {
-            Text("全部为本机外置辅助工具：备份与报告只写 Moonreel 自己的 Documents 目录，游戏内与游戏自带设置始终优先；VNDB 联网查询只在你手动点按搜索时发送搜索词。")
+            Text("全部为本机外置辅助工具：备份与报告只写 Moonreel 自己的 Documents 目录，游戏内与游戏自带设置始终优先；VNDB 联网查询只在你手动点按搜索时发送搜索词。元数据源评估、补丁管理清单、动态立绘识别均只读或只写本机。")
         }
     }
 

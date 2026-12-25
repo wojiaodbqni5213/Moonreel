@@ -165,6 +165,8 @@ int run_cli(int argc, char** argv) {
     std::printf("TITLE bg=[%s] %dx%d buttons=%d/%d bgm=[%s] rate=%d ch=%d frames=%d peak=%d\n", st.title_bg_name.c_str(), st.title_bg_w, st.title_bg_h,
                 st.title_buttons_loaded, st.title_buttons_wanted, st.bgm_name.c_str(), st.title_bgm_rate, st.title_bgm_channels, st.title_bgm_samples, st.title_bgm_peak);
     if (!quiet) std::printf("%s\n", eng.log_text().c_str());
+    std::printf("R10 spt_files=%d spt_bytes=%llu story_lines=%d story_chars=%llu story_src=%s\n", st.spt_files_decoded, (unsigned long long)st.spt_bytes_decoded, st.story_lines, (unsigned long long)st.story_chars, st.story_source.c_str());
+    { const auto& sl = eng.story_lines(); for (size_t i = 0; i < sl.size() && i < 6; ++i) std::printf("STORY [%s]\n", sl[i].c_str()); }
     if (!selftest && !quiet) std::printf("%s", eng.debug_index_report().c_str());
 
     if (selftest) {
@@ -187,6 +189,19 @@ int run_cli(int argc, char** argv) {
         bool nonblack = false; for (size_t k = 0; k + 3 < fr.rgba.size(); k += 4) if (fr.rgba[k] + fr.rgba[k + 1] + fr.rgba[k + 2] > 30) { nonblack = true; break; }
         check(nonblack, "frame non-black");
         check(!ac.pcm.empty() && ac.sample_rate > 0, "audio chunk emitted");
+        check(st.spt_files_decoded >= 3 && st.spt_bytes_decoded >= 1900000, "spt xorff decoded");
+        check(st.story_lines > 1000 && st.story_chars > 50000, "spt story text harvested");
+        auto story = eng.story_lines();
+        check(story.size() == (size_t)st.story_lines && story.size() >= 10, "story lines available");
+        eng.input(13, true); eng.input(13, false);
+        check(eng.phase() == 2, "enter story phase");
+        Frame fr3; AudioChunk ac3; bool got3 = eng.step(fr3, ac3);
+        int bright3 = 0; for (size_t k = 0; k + 3 < fr3.rgba.size(); k += 4) if ((int)fr3.rgba[k] + fr3.rgba[k + 1] + fr3.rgba[k + 2] > 150) ++bright3;
+        check(got3 && fr3.width == 1280 && fr3.height == 720 && bright3 > 1500, "story text page rendered");
+        eng.input(32, true); eng.input(32, false);
+        Frame fr4; AudioChunk ac4; bool got4 = eng.step(fr4, ac4);
+        bool page_changed = got4 && !ac4.pcm.empty() && fr4.rgba != fr3.rgba;
+        check(page_changed, "space advances story page");
         std::printf("SELFTEST pass=%d fail=%d\n", pass, fail);
         return fail == 0 ? 0 : 1;
     }

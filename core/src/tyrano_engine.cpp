@@ -178,6 +178,13 @@ void TyranoEngine::reset_state() {
     bgm_ = Bgm{};
     vars_.clear();
     unsupported_seen_.clear();
+    ui_mode_ = 0;
+    ui_msg_.clear();
+    ui_msg_until_ms_ = 0;
+    ui_swallow_up_ = false;
+    settings_.clear();
+    bgm_gain_ = 1.0f;
+    text_speed_ms_ = 0;
 }
 
 void TyranoEngine::set_glyph_raster(SoftGlyphRaster r) {
@@ -285,6 +292,7 @@ bool TyranoEngine::start(const GameSource& src, std::string* err) {
         else log_line("[vgemu_config] font ignored: " + fe);
     }
     load_config();
+    ui_reload_settings();
     stats_.width = width_;
     stats_.height = height_;
     stats_.title = title_;
@@ -592,6 +600,7 @@ bool TyranoEngine::load_bg(const std::string& storage) {
     base.img_w = base.img.width;
     base.img_h = base.img.height;
     base.storage = storage;
+    base.img_dir = "bgimage";
     base.visible = true;
     stats_.images_loaded++;
     log_line("bg " + storage + " " + std::to_string(base.img_w) + "x" + std::to_string(base.img_h));
@@ -617,6 +626,7 @@ bool TyranoEngine::load_layer_image(Layer& layer, const std::string& storage, co
     layer.img_w = layer.img.width;
     layer.img_h = layer.img.height;
     layer.storage = storage;
+    layer.img_dir = dir;
     layer.visible = true;
     stats_.images_loaded++;
     log_line("image " + dir + "/" + storage + " " + std::to_string(layer.img_w) + "x" + std::to_string(layer.img_h));
@@ -656,6 +666,7 @@ bool TyranoEngine::load_bgm(const std::string& storage) {
     bgm_.pcm = std::move(pcm);
     bgm_.pos = 0;
     bgm_.playing = true;
+    bgm_.storage = storage;
     log_line("bgm " + storage + " sr=" + std::to_string(bgm_.pcm.sample_rate));
     return true;
 }
@@ -719,8 +730,13 @@ bool TyranoEngine::click_buttons() {
             if (!copy.storage.empty() || !copy.target.empty()) {
                 exec_jump(copy.storage, copy.target, false);
             } else if (!copy.role.empty()) {
-                // 存档/读档/设置等系统按钮：骨架不实现功能，仅记录
-                log_line("button role unimplemented: " + copy.role);
+                // R10-13: 系统按钮 role 接通用菜单（save/load/config 等）
+                std::string role = lower(copy.role);
+                if (role == "save" || role == "quicksave") ui_open(2);
+                else if (role == "load" || role == "quickload") ui_open(3);
+                else if (role == "config" || role == "setting" || role == "settings") ui_open(4);
+                else if (role == "menu") ui_open(1);
+                else log_line("button role unimplemented: " + copy.role);
             }
             return true;
         }
@@ -1021,7 +1037,7 @@ void TyranoEngine::tick_wait() {
     }
     if (wait_ == Wait::Click && auto_click_) {
         auto_click_timer_ += 16;
-        int limit = 200 + ch_speed_ * 4;
+        int limit = text_speed_ms_ > 0 ? text_speed_ms_ : 200 + ch_speed_ * 4;
         if (auto_click_timer_ >= limit) {
             auto_click_timer_ = 0;
             auto_click_phase_ ^= 1;
@@ -1048,7 +1064,21 @@ void TyranoEngine::do_click() {
 }
 
 void TyranoEngine::input(int action, bool down) {
-    if (action == 0 && !down) do_click();
+    if (!running_) return;
+    if (down && action == 1) {  // ESC/右键：系统菜单开关（UI 打开时不传给游戏）
+        if (ui_mode_ == 1) ui_close();
+        else ui_open(1);
+        return;
+    }
+    if (down && action == 0 && ui_mode_ != 0) {  // UI 打开时左键=点菜单
+        ui_swallow_up_ = true;
+        ui_click(pointer_x_, pointer_y_);
+        return;
+    }
+    if (action == 0 && !down) {
+        if (ui_swallow_up_) { ui_swallow_up_ = false; return; }
+        if (ui_mode_ == 0) do_click();
+    }
 }
 
 TyranoEngine::Flow TyranoEngine::exec_tag(const Token& t) {
@@ -1466,8 +1496,10 @@ bool TyranoEngine::step(Frame& frame, AudioChunk& audio) {
     }
     if (finished_) return false;
     advance_clock_ms(16);
-    tick_wait();
-    run_until_block(4000);
+    if (ui_mode_ == 0) {
+        tick_wait();
+        run_until_block(4000);
+    }
     if (!running_ && finished_) return false;
     render(frame);
     pump_audio(audio);
@@ -1665,6 +1697,7 @@ void TyranoEngine::render(Frame& frame) {
         }
         if (menu_img_.width > 0) surface_.blit_bgra(menu_img_, width_ - menu_img_.width - 4, height_ - menu_img_.height - 4, 255);
     }
+    if (ui_mode_ != 0) render_ui();
     surface_.to_frame(frame);
 }
 
@@ -1682,9 +1715,465 @@ void TyranoEngine::pump_audio(AudioChunk& audio) {
         size_t idx = bgm_.pos % total;
         for (int c = 0; c < 2; ++c) {
             int sc = std::min(c, pcm.channels - 1);
-            audio.pcm.push_back(pcm.pcm[idx * (size_t)pcm.channels + (size_t)sc]);
+            int16_t v = pcm.pcm[idx * (size_t)pcm.channels + (size_t)sc];
+            if (bgm_gain_ < 0.999f) v = (int16_t)((float)v * bgm_gain_);
+            audio.pcm.push_back(v);
         }
         ++bgm_.pos;
+    }
+}
+
+// ============================================================================
+// R10-13: 系统菜单 / 存档槽 / 设置（复用 GameStore，语义对齐 ONS R9）
+// ============================================================================
+
+std::string TyranoEngine::page_text() const {
+    std::string s;
+    for (const auto& r : page_) s += r.text;
+    return s;
+}
+
+void TyranoEngine::set_save_dir(const std::string& dir) {
+    save_dir_ = dir;
+    store_.set_dir(dir);
+}
+
+void TyranoEngine::ui_open(int mode) {
+    ui_mode_ = mode;
+    log_line("[ui] open mode=" + std::to_string(mode));
+}
+
+void TyranoEngine::ui_close() {
+    ui_mode_ = 0;
+    log_line("[ui] close");
+}
+
+void TyranoEngine::ui_persist() {
+    if (save_dir_.empty()) return;
+    std::string err;
+    if (!store_.settings_save("tyrano", settings_, &err)) log_line("[ui] settings save failed: " + err);
+}
+
+void TyranoEngine::ui_reload_settings() {
+    settings_.clear();
+    store_.settings_load("tyrano", settings_);
+    auto iv = settings_.find("bgm_volume");
+    int vol = iv != settings_.end() ? std::atoi(iv->second.c_str()) : 100;
+    bgm_gain_ = (float)std::clamp(vol, 0, 100) / 100.0f;
+    auto it = settings_.find("text_speed");
+    int sp = it != settings_.end() ? std::atoi(it->second.c_str()) : 0;
+    text_speed_ms_ = std::clamp(sp, 0, 5000);
+}
+
+void TyranoEngine::set_setting(const std::string& k, const std::string& v) {
+    settings_[k] = v;
+    ui_persist();
+    ui_reload_settings();
+}
+
+void TyranoEngine::ui_cycle(const std::string& key) {
+    if (key == "bgm_volume") {
+        int cur = (int)(bgm_gain_ * 100.0f + 0.5f);
+        int next = cur > 80 ? 40 : (cur > 55 ? 100 : (cur > 20 ? 80 : 55));
+        settings_["bgm_volume"] = std::to_string(next);
+    } else if (key == "text_speed") {
+        static const int kSpeeds[] = {0, 400, 800, 1600, 3000};
+        int next = 400;
+        for (size_t i = 0; i < sizeof(kSpeeds) / sizeof(kSpeeds[0]); ++i) {
+            if (kSpeeds[i] == text_speed_ms_) { next = kSpeeds[(i + 1) % (sizeof(kSpeeds) / sizeof(kSpeeds[0]))]; break; }
+        }
+        settings_["text_speed"] = std::to_string(next);
+    }
+    ui_persist();
+    ui_reload_settings();
+    log_line("[ui] setting " + key + " -> " + settings_[key]);
+}
+
+std::string TyranoEngine::serialize_state() const {
+    std::string o;
+    auto u8 = [&](uint8_t v) { o.push_back((char)v); };
+    auto u32 = [&](uint32_t v) { o.append((const char*)&v, 4); };
+    auto i32 = [&](int32_t v) { o.append((const char*)&v, 4); };
+    auto u64 = [&](uint64_t v) { o.append((const char*)&v, 8); };
+    auto str = [&](const std::string& x) { u32((uint32_t)x.size()); o.append(x); };
+    o += "TYR9";
+    str(cur_script_);
+    i32(pc_);
+    u32((uint32_t)call_stack_.size());
+    for (const auto& f : call_stack_) {
+        str(f.script_name);
+        i32(f.pc);
+        u8(f.is_macro ? 1 : 0);
+        u32((uint32_t)f.args.size());
+        for (const auto& kv : f.args) { str(kv.first); str(kv.second); }
+    }
+    u32((uint32_t)macro_depth_);
+    u32((uint32_t)vars_.size());
+    for (const auto& kv : vars_) { str(kv.first); i32(kv.second); }
+    u32((uint32_t)page_.size());
+    for (const auto& r : page_) { str(r.text); i32(r.size); u8(r.r); u8(r.g); u8(r.b); u8(r.bold ? 1 : 0); }
+    str(page_speaker_);
+    u8(page_has_speaker_ ? 1 : 0);
+    str(cur_speaker_);
+    i32(font_size_); u8(font_r_); u8(font_g_); u8(font_b_); u8(font_bold_ ? 1 : 0);
+    i32(def_size_); u8(def_r_); u8(def_g_); u8(def_b_); u8(def_bold_ ? 1 : 0);
+    u32((uint32_t)wait_);
+    u8(page_clear_on_wake_ ? 1 : 0);
+    u64(wait_until_ms_ > clock_ms_ ? wait_until_ms_ - clock_ms_ : 0);
+    u64(clock_ms_);
+    str(title_);
+    // 图层（按 layer_order_ 顺序）
+    std::vector<std::string> names;
+    for (const auto& n : layer_order_) if (layers_.count(n)) names.push_back(n);
+    u32((uint32_t)names.size());
+    for (const auto& n : names) {
+        const Layer& L = layers_.at(n);
+        str(n);
+        u8(L.has_pos ? 1 : 0); i32(L.left); i32(L.top); i32(L.width); i32(L.height);
+        i32(L.margint); i32(L.marginl); i32(L.marginr); i32(L.marginb);
+        u8(L.visible ? 1 : 0); u8(L.vertical ? 1 : 0); i32(L.opacity);
+        str(L.frame); u8(L.has_frame ? 1 : 0);
+        str(L.storage); str(L.img_dir); u8(L.has_img ? 1 : 0);
+        i32(L.draw_x); i32(L.draw_y); i32(L.img_w); i32(L.img_h);
+    }
+    u32((uint32_t)charas_.size());
+    for (const auto& kv : charas_) {
+        const Chara& c = kv.second;
+        str(kv.first); str(c.name); str(c.jname); str(c.storage);
+        u32((uint32_t)c.faces.size());
+        for (const auto& f : c.faces) { str(f.first); str(f.second); }
+    }
+    u32((uint32_t)ptexts_.size());
+    for (const auto& kv : ptexts_) {
+        const PText& p = kv.second;
+        str(kv.first); str(p.name); str(p.layer); i32(p.x); i32(p.y); i32(p.size);
+        u8(p.r); u8(p.g); u8(p.b); u8(p.bold ? 1 : 0); u8(p.has_pos ? 1 : 0);
+    }
+    str(name_ptext_);
+    u32((uint32_t)buttons_.size());
+    for (const auto& b : buttons_) {
+        i32(b.x); i32(b.y); i32(b.w); i32(b.h);
+        str(b.graphic); str(b.enterimg); str(b.storage); str(b.target); str(b.role); str(b.text);
+        u8(b.has_img ? 1 : 0); u8(b.is_link ? 1 : 0);
+        u8(b.r); u8(b.g); u8(b.b); i32(b.size);
+    }
+    u8(menu_visible_ ? 1 : 0);
+    u8(message_visible_default_ ? 1 : 0);
+    str(bgm_.storage); u64((uint64_t)bgm_.pos); u8(bgm_.playing ? 1 : 0);
+    return o;
+}
+
+bool TyranoEngine::restore_state(const std::string& blob, std::string* err) {
+    auto fail = [&](const char* m) { if (err) *err = m; return false; };
+    struct Reader {
+        const std::string& b;
+        size_t pos = 0;
+        bool need(size_t n) const { return pos + n <= b.size(); }
+        bool u8(uint8_t& v) { if (!need(1)) return false; v = (uint8_t)b[pos]; pos += 1; return true; }
+        bool u32(uint32_t& v) { if (!need(4)) return false; std::memcpy(&v, b.data() + pos, 4); pos += 4; return true; }
+        bool i32(int32_t& v) { if (!need(4)) return false; std::memcpy(&v, b.data() + pos, 4); pos += 4; return true; }
+        bool u64(uint64_t& v) { if (!need(8)) return false; std::memcpy(&v, b.data() + pos, 8); pos += 8; return true; }
+        bool str(std::string& x) { uint32_t n; if (!u32(n) || n > 16u * 1024 * 1024 || !need(n)) return false; x.assign(b.data() + pos, n); pos += n; return true; }
+    };
+    if (blob.size() < 4 || blob.compare(0, 4, "TYR9") != 0) return fail("bad state magic");
+    Reader r{blob, 4};
+    auto find_script = [&](const std::string& nm) -> const Script* {
+        if (starts_with(nm, "__macro_")) {
+            auto it = macros_.find(lower(nm.substr(8)));
+            if (it != macros_.end() && it->second.script) return it->second.script.get();
+            return nullptr;
+        }
+        auto it = scripts_.find(lower(nm));
+        if (it != scripts_.end()) return it->second.get();
+        Script* raw = nullptr;
+        std::string e;
+        if (load_script(nm, raw, &e)) return raw;
+        return nullptr;
+    };
+    std::string cur_script;
+    int32_t pc = 0;
+    if (!r.str(cur_script) || !r.i32(pc)) return fail("state truncated (head)");
+    const Script* cur_sc = find_script(cur_script);
+    if (!cur_sc) return fail("state script missing");
+    if (pc < 0 || pc > (int)cur_sc->tokens.size()) return fail("state pc outside script");
+    uint32_t ncs = 0;
+    if (!r.u32(ncs) || ncs > 10000) return fail("state call stack bad");
+    std::vector<CallFrame> cstack(ncs);
+    for (uint32_t i = 0; i < ncs; ++i) {
+        CallFrame& f = cstack[i];
+        uint8_t is_macro = 0;
+        uint32_t na = 0;
+        if (!r.str(f.script_name) || !r.i32(f.pc) || !r.u8(is_macro) || !r.u32(na) || na > 10000) return fail("state call frame bad");
+        f.is_macro = is_macro != 0;
+        for (uint32_t k = 0; k < na; ++k) {
+            std::string a, v;
+            if (!r.str(a) || !r.str(v)) return fail("state call args bad");
+            f.args[a] = v;
+        }
+        f.script = find_script(f.script_name);
+        if (!f.script) return fail("state call frame script missing");
+    }
+    uint32_t macro_depth = 0;
+    if (!r.u32(macro_depth)) return fail("state macro depth bad");
+    uint32_t nv = 0;
+    if (!r.u32(nv) || nv > 200000) return fail("state vars bad");
+    std::unordered_map<std::string, int> vars;
+    for (uint32_t i = 0; i < nv; ++i) {
+        std::string k; int32_t v;
+        if (!r.str(k) || !r.i32(v)) return fail("state var bad");
+        vars[k] = v;
+    }
+    uint32_t np = 0;
+    if (!r.u32(np) || np > 100000) return fail("state page bad");
+    std::vector<Run> page(np);
+    for (uint32_t i = 0; i < np; ++i) {
+        Run& run = page[i];
+        uint8_t bold = 0;
+        if (!r.str(run.text) || !r.i32(run.size) || !r.u8(run.r) || !r.u8(run.g) || !r.u8(run.b) || !r.u8(bold)) return fail("state run bad");
+        run.bold = bold != 0;
+    }
+    std::string page_speaker, cur_speaker, title, name_ptext, bgm_storage;
+    uint8_t page_has_speaker = 0, fb = 0, dbb = 0, pcw = 0, menu_vis = 0, msg_vis = 0, bgm_playing = 0;
+    int32_t font_size = 28, def_size = 28;
+    uint8_t fr = 255, fg = 255, fbb = 255, dr = 255, dg = 255, db = 255;
+    uint32_t w = 0;
+    uint64_t wait_rem = 0, clock = 0, bgm_pos = 0;
+    if (!r.str(page_speaker) || !r.u8(page_has_speaker) || !r.str(cur_speaker)) return fail("state speaker bad");
+    if (!r.i32(font_size) || !r.u8(fr) || !r.u8(fg) || !r.u8(fbb) || !r.u8(fb)) return fail("state font bad");
+    if (!r.i32(def_size) || !r.u8(dr) || !r.u8(dg) || !r.u8(db) || !r.u8(dbb)) return fail("state deffont bad");
+    if (!r.u32(w) || !r.u8(pcw) || !r.u64(wait_rem) || !r.u64(clock) || !r.str(title)) return fail("state wait bad");
+    uint32_t nl = 0;
+    if (!r.u32(nl) || nl > 10000) return fail("state layers bad");
+    struct SavedLayer { std::string name; Layer L; };
+    std::vector<SavedLayer> sl(nl);
+    for (uint32_t i = 0; i < nl; ++i) {
+        Layer& L = sl[i].L;
+        uint8_t hp = 0, vis = 0, vert = 0, hf = 0, hi = 0;
+        if (!r.str(sl[i].name) || !r.u8(hp) || !r.i32(L.left) || !r.i32(L.top) || !r.i32(L.width) || !r.i32(L.height) ||
+            !r.i32(L.margint) || !r.i32(L.marginl) || !r.i32(L.marginr) || !r.i32(L.marginb) ||
+            !r.u8(vis) || !r.u8(vert) || !r.i32(L.opacity) || !r.str(L.frame) || !r.u8(hf) ||
+            !r.str(L.storage) || !r.str(L.img_dir) || !r.u8(hi) || !r.i32(L.draw_x) || !r.i32(L.draw_y) ||
+            !r.i32(L.img_w) || !r.i32(L.img_h))
+            return fail("state layer bad");
+        L.has_pos = hp != 0; L.visible = vis != 0; L.vertical = vert != 0; L.has_frame = hf != 0; L.has_img = hi != 0;
+    }
+    uint32_t nch = 0;
+    if (!r.u32(nch) || nch > 10000) return fail("state charas bad");
+    std::map<std::string, Chara> charas;
+    for (uint32_t i = 0; i < nch; ++i) {
+        std::string key; Chara c;
+        uint32_t nf = 0;
+        if (!r.str(key) || !r.str(c.name) || !r.str(c.jname) || !r.str(c.storage) || !r.u32(nf) || nf > 10000) return fail("state chara bad");
+        for (uint32_t k = 0; k < nf; ++k) {
+            std::string a, b2;
+            if (!r.str(a) || !r.str(b2)) return fail("state chara face bad");
+            c.faces[a] = b2;
+        }
+        charas[key] = std::move(c);
+    }
+    uint32_t npt = 0;
+    if (!r.u32(npt) || npt > 10000) return fail("state ptexts bad");
+    std::map<std::string, PText> ptexts;
+    for (uint32_t i = 0; i < npt; ++i) {
+        std::string key; PText p;
+        uint8_t bd = 0, hp = 0;
+        if (!r.str(key) || !r.str(p.name) || !r.str(p.layer) || !r.i32(p.x) || !r.i32(p.y) || !r.i32(p.size) ||
+            !r.u8(p.r) || !r.u8(p.g) || !r.u8(p.b) || !r.u8(bd) || !r.u8(hp))
+            return fail("state ptext bad");
+        p.bold = bd != 0; p.has_pos = hp != 0;
+        ptexts[key] = std::move(p);
+    }
+    if (!r.str(name_ptext)) return fail("state name_ptext bad");
+    uint32_t nb = 0;
+    if (!r.u32(nb) || nb > 10000) return fail("state buttons bad");
+    std::vector<Button> buttons(nb);
+    for (uint32_t i = 0; i < nb; ++i) {
+        Button& b = buttons[i];
+        uint8_t hi = 0, il = 0;
+        int32_t sx = 0, sy = 0, sw = 0, sh = 0;
+        if (!r.i32(sx) || !r.i32(sy) || !r.i32(sw) || !r.i32(sh) || !r.str(b.graphic) || !r.str(b.enterimg) ||
+            !r.str(b.storage) || !r.str(b.target) || !r.str(b.role) || !r.str(b.text) || !r.u8(hi) || !r.u8(il) ||
+            !r.u8(b.r) || !r.u8(b.g) || !r.u8(b.b) || !r.i32(b.size))
+            return fail("state button bad");
+        b.is_link = il != 0;
+        b.x = sx; b.y = sy; b.w = sw; b.h = sh;
+        if (!b.graphic.empty() && hi) {
+            Image img; std::string e;
+            if (load_image_asset("data/image/" + b.graphic, img, &e)) { b.img = std::move(img); b.has_img = true; }
+        }
+        b.x = sx; b.y = sy; b.w = sw; b.h = sh;
+    }
+    if (!r.u8(menu_vis) || !r.u8(msg_vis) || !r.str(bgm_storage) || !r.u64(bgm_pos) || !r.u8(bgm_playing)) return fail("state tail bad");
+    if (r.pos != blob.size()) return fail("state trailing bytes");
+
+    // ---- commit ----
+    cur_script_ = cur_script;
+    script_ = cur_sc;
+    pc_ = pc;
+    call_stack_ = std::move(cstack);
+    macro_depth_ = (int)macro_depth;
+    vars_ = std::move(vars);
+    page_ = std::move(page);
+    logged_page_size_ = page_.size();
+    page_speaker_ = page_speaker;
+    page_has_speaker_ = page_has_speaker != 0;
+    cur_speaker_ = cur_speaker;
+    font_size_ = font_size; font_r_ = fr; font_g_ = fg; font_b_ = fbb; font_bold_ = fb != 0;
+    def_size_ = def_size; def_r_ = dr; def_g_ = dg; def_b_ = db; def_bold_ = dbb != 0;
+    wait_ = (w <= (uint32_t)Wait::Time) ? (Wait)w : Wait::None;
+    page_clear_on_wake_ = pcw != 0;
+    clock_ms_ = clock;
+    wait_until_ms_ = clock + wait_rem;
+    title_ = title;
+    layers_.clear();
+    layer_order_.clear();
+    for (auto& e : sl) {
+        Layer& L = e.L;
+        if (L.has_frame && !L.frame.empty()) {
+            Image fi;
+            if (load_image_asset("data/image/" + L.frame, fi)) { L.frame_img = std::move(fi); L.has_frame = true; }
+            else L.has_frame = false;
+        }
+        if (L.has_img && !L.storage.empty()) {
+            Image img; std::string er; bool ok = false;
+            const std::string dir = L.img_dir.empty() ? (e.name == "base" ? std::string("bgimage") : std::string("image")) : L.img_dir;
+            if (dir == "bgimage") {
+                ok = load_image_asset("data/bgimage/" + L.storage, img, &er);
+                if (!ok && starts_with(lower(L.storage), "bgimage/")) ok = load_image_asset("data/" + L.storage, img, &er);
+            } else {
+                ok = load_image_asset("data/" + dir + "/" + L.storage, img, &er);
+                if (!ok && dir == "image" && load_image_asset("data/fgimage/" + L.storage, img, &er)) ok = true;
+            }
+            if (ok) { L.img = std::move(img); L.has_img = true; L.img_w = L.img.width; L.img_h = L.img.height; }
+            else { L.has_img = false; log_line("[load] image reload failed: " + dir + "/" + L.storage); }
+        } else {
+            L.has_img = false;
+        }
+        layer_order_.push_back(e.name);
+        layers_[e.name] = std::move(L);
+    }
+    charas_ = std::move(charas);
+    ptexts_ = std::move(ptexts);
+    name_ptext_ = name_ptext;
+    buttons_ = std::move(buttons);
+    menu_visible_ = menu_vis != 0;
+    message_visible_default_ = msg_vis != 0;
+    bgm_ = Bgm{};
+    if (bgm_playing && !bgm_storage.empty()) {
+        if (load_bgm(bgm_storage)) { bgm_.pos = (size_t)bgm_pos; bgm_.playing = true; }
+    }
+    ui_mode_ = 0;
+    ui_msg_.clear();
+    ui_swallow_up_ = false;
+    auto_click_timer_ = 0;
+    auto_click_phase_ = 0;
+    finished_ = false;
+    running_ = true;
+    return true;
+}
+
+bool TyranoEngine::save_slot(int slot) {
+    if (slot < 0 || slot >= 3) return false;
+    std::string first;
+    for (char ch : page_text()) {
+        if (ch == '\n' || ch == '\r') { if (!first.empty()) break; continue; }
+        first.push_back(ch);
+        if (first.size() >= 36) break;
+    }
+    std::string meta = "script=" + cur_script_ + " pc=" + std::to_string(pc_) + " " + first;
+    std::string serr;
+    bool ok = store_.save_slot("tyrano", slot, meta, serialize_state(), &serr);
+    ui_msg_ = ok ? ("已保存到存档 " + std::to_string(slot + 1)) : ("保存失败: " + serr);
+    ui_msg_until_ms_ = clock_ms_ + 2500;
+    log_line("[save] slot " + std::to_string(slot) + (ok ? " ok" : " FAIL: " + serr));
+    return ok;
+}
+
+bool TyranoEngine::load_slot(int slot) {
+    if (slot < 0 || slot >= 3) return false;
+    std::string meta, blob, serr;
+    if (!store_.load_slot("tyrano", slot, meta, blob, &serr)) {
+        ui_msg_ = "读取存档 " + std::to_string(slot + 1) + " 失败: " + serr;
+        ui_msg_until_ms_ = clock_ms_ + 2500;
+        log_line("[load] slot " + std::to_string(slot) + " FAIL: " + serr);
+        return false;
+    }
+    if (!restore_state(blob, &serr)) {
+        ui_msg_ = "读档数据损坏: " + serr;
+        ui_msg_until_ms_ = clock_ms_ + 2500;
+        log_line("[load] slot " + std::to_string(slot) + " FAIL: " + serr);
+        return false;
+    }
+    ui_mode_ = 0;
+    log_line("[load] slot " + std::to_string(slot) + " ok script=" + cur_script_ + " pc=" + std::to_string(pc_) + " text=" + page_text());
+    return true;
+}
+
+void TyranoEngine::ui_click(int x, int y) {
+    const int px = width_ / 8, py = height_ / 10, pw = width_ * 3 / 4;
+    const int bx = px + 60, bw = pw - 120, bh = std::clamp(height_ / 16, 34, 56), gap = bh / 4;
+    int y0 = py + std::clamp(height_ / 14, 44, 84);
+    auto hit = [&](int idx) { int ry = y0 + idx * (bh + gap); return x >= bx && x < bx + bw && y >= ry && y < ry + bh; };
+    if (ui_mode_ == 1) {
+        if (hit(0)) ui_open(2);
+        else if (hit(1)) ui_open(3);
+        else if (hit(2)) ui_open(4);
+        else if (hit(3)) ui_close();
+    } else if (ui_mode_ == 2 || ui_mode_ == 3) {
+        for (int sl = 0; sl < 3; ++sl) {
+            if (hit(sl)) {
+                if (ui_mode_ == 2) save_slot(sl);
+                else load_slot(sl);
+                return;
+            }
+        }
+        if (hit(3)) ui_open(1);
+    } else if (ui_mode_ == 4) {
+        if (hit(0)) ui_cycle("bgm_volume");
+        else if (hit(1)) ui_cycle("text_speed");
+        else if (hit(2)) ui_open(1);
+    }
+}
+
+void TyranoEngine::render_ui() {
+    const int px = width_ / 8, py = height_ / 10, pw = width_ * 3 / 4, ph = height_ * 4 / 5;
+    surface_.fill_rect(px - 3, py - 3, pw + 6, ph + 6, 255, 200, 140, 220);
+    surface_.fill_rect(px, py, pw, ph, 26, 24, 30, 242);
+    const int bx = px + 60, bw = pw - 120, bh = std::clamp(height_ / 16, 34, 56), gap = bh / 4;
+    int y0 = py + std::clamp(height_ / 14, 44, 84);
+    const int fsz = std::clamp(height_ / 26, 16, 30);
+    SoftTextStyle st;
+    st.size = fsz;
+    st.r = 255; st.g = 236; st.b = 210; st.a = 255;
+    st.line_height = fsz + 8;
+    st.shadow = false;
+    const char* title = ui_mode_ == 1 ? "系统菜单" : (ui_mode_ == 2 ? "保存进度" : (ui_mode_ == 3 ? "读取进度" : "设置"));
+    if (glyph_) soft_draw_text(surface_, glyph_, title, px + 60, py + 22, bw, st, 1);
+    std::vector<std::string> rows;
+    if (ui_mode_ == 1) rows = {"保存进度", "读取进度", "设置", "返回游戏"};
+    else if (ui_mode_ == 2 || ui_mode_ == 3) {
+        for (int sl = 0; sl < 3; ++sl) {
+            std::string meta;
+            bool have = store_.slot_meta("tyrano", sl, meta);
+            rows.push_back("存档 " + std::to_string(sl + 1) + "  " + (have ? meta : std::string("（空）")));
+        }
+        rows.push_back("返回");
+    } else {
+        std::string sp = text_speed_ms_ > 0 ? (std::to_string(text_speed_ms_) + " ms") : std::string("跟随脚本");
+        rows.push_back("BGM 音量: " + std::to_string((int)(bgm_gain_ * 100.0f + 0.5f)) + "%");
+        rows.push_back("自动点击间隔: " + sp);
+        rows.push_back("返回");
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        int ry = y0 + (int)i * (bh + gap);
+        surface_.fill_rect(bx, ry, bw, bh, 58, 46, 44, 235);
+        surface_.fill_rect(bx, ry, 4, bh, 255, 180, 96, 255);
+        if (glyph_) soft_draw_text(surface_, glyph_, rows[i], bx + 24, ry + (bh - fsz) / 2, bw - 40, st, 1);
+    }
+    if (!ui_msg_.empty() && clock_ms_ < ui_msg_until_ms_) {
+        SoftTextStyle ms = st;
+        ms.r = 255; ms.g = 196; ms.b = 120;
+        if (glyph_) soft_draw_text(surface_, glyph_, ui_msg_, px + 60, py + ph - fsz - 24, bw, ms, 1);
     }
 }
 

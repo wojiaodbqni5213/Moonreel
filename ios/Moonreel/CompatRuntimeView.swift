@@ -18,6 +18,9 @@ private let vgCompatWarm = Color(red: 1.0, green: 0.90, blue: 0.78)
 /// 兼容运行时偏好键（仅保存偏好，不启动 JIT；不修改 AppSettings.swift 以免与其他成员冲突）
 enum VGCompatRuntimeKey {
     static let enabled = "vgemu.compatRuntime.enabled"
+    // R10-02：运行时开关（core vg_compat_apply）：C2 JIT 层开关 + 执行层（0=auto 1=interp 2=jit）
+    static let jitEnabled = "vgemu.compatRuntime.jitEnabled"
+    static let tier = "vgemu.compatRuntime.tier"
 }
 
 // MARK: - 系统调用直连（C 符号；csops 未暴露给 Swift Darwin 模块）
@@ -571,14 +574,18 @@ struct VGCompatSample: Identifiable {
 
 struct CompatRuntimeView: View {
     @AppStorage(VGCompatRuntimeKey.enabled) private var compatEnabled: Bool = false
+    @AppStorage(VGCompatRuntimeKey.jitEnabled) private var compatJITEnabled: Bool = true
+    @AppStorage(VGCompatRuntimeKey.tier) private var compatTier: Int = 0
     @State private var probe: VGCompatJITProbeResult?
     @State private var didAutoProbe = false
+    @State private var runtimeSelfTestSummary: String? = nil
 
     var body: some View {
         Form {
             noticeSection
             statusSection
             toggleSection
+            runtimeExecSection
             guideSection
             samplesSection
             footnoteSection
@@ -590,7 +597,15 @@ struct CompatRuntimeView: View {
             autoProbeIfNeeded()
         }
         .onChange(of: compatEnabled) { value in
-            VGLog.write("compat.runtime.toggle enabled=" + (value ? "1" : "0") + " mode=preference-only jit_started=0")
+            VGLog.write("compat.runtime.toggle enabled=" + (value ? "1" : "0") + " mode=runtime-switch jit_started=0")
+            syncRuntimeSwitches(logProbe: false)
+        }
+        .onChange(of: compatJITEnabled) { value in
+            VGLog.write("compat.runtime.toggle jit_enabled=" + (value ? "1" : "0"))
+            syncRuntimeSwitches(logProbe: false)
+        }
+        .onChange(of: compatTier) { _ in
+            syncRuntimeSwitches(logProbe: false)
         }
     }
 
@@ -735,7 +750,40 @@ struct CompatRuntimeView: View {
         } header: {
             Text("启用开关")
         } footer: {
-            Text("原生引擎优先，兼容运行时备用。本开关只写入本机偏好键 vgemu.compatRuntime.enabled，不会实际启动 JIT，也不修改游戏文件。")
+            Text("原生引擎优先，兼容运行时备用。开关写入本机偏好键并同步到 core 兼容运行时（vg_compat_apply）；不会自动对游戏启动 JIT，也不修改游戏文件。")
+        }
+    }
+
+    // MARK: R10-02 运行时开关 + 真实执行入口
+
+    private var runtimeExecSection: some View {
+        Section {
+            Toggle(isOn: $compatJITEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("启用 C2 JIT 层（x86→ARM64）")
+                    Text("关闭后始终走 IA-32 解释器").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityLabel("启用 C2 JIT 层（x86 到 ARM64）")
+            Picker("执行层", selection: $compatTier) {
+                ForEach(VGCompatRuntimeTier.allCases) { tier in
+                    Text(tier.title).tag(tier.rawValue)
+                }
+            }
+            Button {
+                runRuntimeSelfTest()
+            } label: {
+                Label("运行兼容运行时自检（真实执行）", systemImage: "play.circle")
+                    .frame(minHeight: 36)
+            }
+            .accessibilityLabel("运行兼容运行时自检（真实执行入口）")
+            if let s = runtimeSelfTestSummary {
+                Text(s).font(.footnote).foregroundStyle(vgCompatSubInk).fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text("运行时开关与真实执行")
+        } footer: {
+            Text("开关同步到 core 兼容运行时并输出 compat.runtime.state 日志；自检把内嵌 IA-32 小程序分别交给解释器与 C2 JIT 层执行（x86→IR→AArch64，非 ARM64 宿主由 A64 子集执行器验证），compat.jit.probe / compat.exec.selftest 日志行写入 vgemu.log。")
         }
     }
 
@@ -898,5 +946,26 @@ struct CompatRuntimeView: View {
         let result = VGCompatJITProbe.run()
         probe = result
         VGLog.write(result.logLine)
+        syncRuntimeSwitches(logProbe: true)
+    }
+
+    /// R10-02：把 App 开关同步到 core 兼容运行时；logProbe=true 时追加 core 侧 compat.jit.probe / compat.runtime.state 行。
+    private func syncRuntimeSwitches(logProbe: Bool) {
+        VGCompatBridge.apply(enabled: compatEnabled, jitEnabled: compatJITEnabled, tier: compatTier)
+        for line in VGCompatBridge.drainLogLines() { VGLog.write(line) }
+        if logProbe {
+            let lines = VGCompatBridge.probeText().components(separatedBy: "\n").filter { !$0.isEmpty }
+            for line in lines { VGLog.write(line) }
+        }
+    }
+
+    /// R10-02：真实执行入口自检（内嵌 guest 解释器 pass + C2 JIT tier pass），日志写入 VGLog。
+    private func runRuntimeSelfTest() {
+        syncRuntimeSwitches(logProbe: false)
+        let r = VGCompatBridge.selfTest()
+        for line in r.lines { VGLog.write(line) }
+        let verdict = (r.rc == 0) ? "通过" : "未通过"
+        runtimeSelfTestSummary = "真实执行自检：\(verdict) · pass=\(r.pass) fail=\(r.fail) · 日志 \(r.lines.count) 行已写入 vgemu.log"
+        VGLog.write("compat.exec.selftest ios_view rc=\(r.rc) pass=\(r.pass) fail=\(r.fail) lines=\(r.lines.count)")
     }
 }

@@ -124,8 +124,10 @@ enum VGRenderQuality: Int, CaseIterable, Identifiable {
     }
 }
 
-/// 外置显示层缩放滤镜（R8 约定：键 vgemu.setting.scaleFilter，Int 0...8；由 MetalRenderer 直接读取）
+/// 外置显示层缩放滤镜（R8 约定：键 vgemu.setting.scaleFilter，Int 0...11；由 MetalRenderer 直接读取）
 /// R9 追加 7 xBRZ 风格像素平滑、8 Anime4K 风格边缘增强（均为自写 MSL 实现，未拷贝 GPL 代码）。
+/// R10 追加 9 CuNNy 风格（自训练 3x8 CNN，非 LGPL 上游权重）、10 ArtCNN C4F16（MIT 真移植）、11 k7_modernAnime FHD x2（MIT 真移植）；
+///     神经网络超分为 2x 多 pass CNN（MetalNeuralShaders.swift），需源帧 ≤ 1280×720 且放大倍率 > 1.2，否则回落双三次。
 enum VGScaleFilter: Int, CaseIterable, Identifiable {
     case auto = 0
     case nearest = 1
@@ -136,8 +138,19 @@ enum VGScaleFilter: Int, CaseIterable, Identifiable {
     case fsr1 = 6
     case xbrz = 7
     case anime4k = 8
+    case cunny = 9
+    case artcnn = 10
+    case k7 = 11
 
     var id: Int { rawValue }
+
+    /// R10：是否为神经网络超分（独立 MSL 库 + 多 pass 中间纹理）
+    var isNeural: Bool {
+        switch self {
+        case .cunny, .artcnn, .k7: return true
+        default: return false
+        }
+    }
 
     var title: String {
         switch self {
@@ -150,6 +163,9 @@ enum VGScaleFilter: Int, CaseIterable, Identifiable {
         case .fsr1: return "FSR1 超分（EASU+RCAS）"
         case .xbrz: return "xBRZ 风格像素平滑"
         case .anime4k: return "Anime4K 风格边缘增强"
+        case .cunny: return "CuNNy 风格（自训练 CNN 2x）"
+        case .artcnn: return "ArtCNN C4F16（2x 亮度 CNN）"
+        case .k7: return "k7_modernAnime（2x RGB CNN）"
         }
     }
 
@@ -164,6 +180,9 @@ enum VGScaleFilter: Int, CaseIterable, Identifiable {
         case .fsr1: return "FSR1 风格超分（EASU 边缘自适应放大 + RCAS 锐化），细节与边缘更清晰；开销高于双线性。"
         case .xbrz: return "简化 xBRZ 风格：按对角边角混合做 2x（或 4x 两次迭代）像素平滑，减少像素画/低清立绘的锯齿；自写实现，不拷贝 GPL 的 xBRZ 源码。"
         case .anime4k: return "简化 Anime4K 风格：先按亮度梯度推采样放大，再用 RCAS 做边缘对比增强，适合动画风立绘与文字；非完整 CNN 版，自写实现。"
+        case .cunny: return "CuNNy 风格 2x 残差 CNN（8 特征、4 层 3x3 卷积 + 像素重排）。上游 CuNNy 为 LGPL-3.0 未拷贝，权重为本项目自训练；计算量约为 ArtCNN 的 1/5，共 5 个 GPU pass。"
+        case .artcnn: return "ArtCNN C4F16 真移植（MIT）：6 层卷积 + 长跳连 + Depth-To-Space，仅重建亮度（Rec.709），色度取双线性；适合动画立绘/线稿。8 个 GPU pass，首次选择时编译，720p 约 11.3 GMAC/帧，中低端机型可能掉帧。"
+        case .k7: return "k7_modernAnime FHD x2 真移植（MIT）：8 层 16 通道卷积（PReLU）+ PixelShuffle 残差，直接处理 RGB；锐度最高。9 个 GPU pass，720p 约 14.9 GMAC/帧，最重，建议 A/M 系列芯片或画面少变的场景。"
         }
     }
 

@@ -1,0 +1,550 @@
+// Moonreel iOS — R10-15 跨设备同步界面（端到端加密）：传输方式选择 / 口令 / 加密自检 / 上传备份 / 拉取并导入
+// 只写 Moonreel 自己的 Documents/SyncMirror 与钥匙串；不发起 WebDAV / S3 / 局域网网络请求（阶段 2 骨架）。
+import SwiftUI
+
+struct SaveSyncView: View {
+    let fixedGame: VGToolGame?
+
+    @State private var games: [VGToolGame] = []
+    @State private var selectedRoot: String = ""
+    @State private var sets: [VGSaveSet] = []
+    @State private var remoteItems: [VGSyncRemoteItem] = []
+    @State private var config = VGSyncConfig()
+    @State private var secretInput = ""
+    @State private var hasStoredSecret = false
+    @State private var passphrase = ""
+    @State private var rememberPassphrase = false
+    @State private var busyText: String?
+    @State private var notice: String?
+    @State private var errorText: String?
+    @State private var selfTestItems: [VGSyncSelfTestItem] = []
+    @State private var selfTestRan = false
+
+    init(game: VGToolGame?) {
+        self.fixedGame = game
+        _selectedRoot = State(initialValue: game?.root ?? "")
+    }
+
+    private var selectedGame: VGToolGame? {
+        return games.first(where: { $0.root == selectedRoot })
+    }
+
+    private var selectedGameKey: String {
+        guard let game = selectedGame else { return "" }
+        return VGToolbox.gameKey(for: game.root)
+    }
+
+    private var mirrorDirectoryText: String {
+        let rel = config.remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "Documents/SyncMirror/" + (rel.isEmpty ? "moonreel-saves" : rel) + "/"
+    }
+
+    var body: some View {
+        List {
+            introSection
+            statusSection
+            gameSection
+            providerSection
+            passphraseSection
+            selfTestSection
+            backupSection
+            remoteSection
+            honestySection
+        }
+        .tint(VGToolPalette.accent)
+        .navigationTitle("跨设备同步")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { load() }
+    }
+
+    // MARK: - 分区
+
+    private var introSection: some View {
+        Section {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "lock.shield.fill").foregroundStyle(VGToolPalette.accent)
+                Text("备份先在本机打包并用同步口令加密，只有密文（.mrsync）离开设备：密钥由口令经 PBKDF2-HMAC-SHA256 派生，内容用 AES-256-GCM 加密与认证。服务器、网盘或对端拿不到口令，也看不到存档内容。")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(VGToolPalette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(VGToolPalette.warm, in: RoundedRectangle(cornerRadius: 12))
+        } header: {
+            Text("端到端加密")
+        }
+    }
+
+    @ViewBuilder
+    private var statusSection: some View {
+        if busyText != nil || notice != nil || errorText != nil {
+            Section {
+                if let text = busyText {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(text).font(.footnote).foregroundStyle(VGToolPalette.ink)
+                    }
+                }
+                if let text = notice {
+                    Label(text, systemImage: "checkmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(Color(red: 0.22, green: 0.48, blue: 0.26))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let text = errorText {
+                    Label(text, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(Color.red.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var gameSection: some View {
+        Section {
+            if fixedGame != nil {
+                if let game = selectedGame {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(game.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VGToolPalette.ink)
+                        Text(game.engineName + " · " + game.dirName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            } else if games.isEmpty {
+                Text("游戏库还是空的：导入游戏后再来同步备份。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                Picker("游戏", selection: $selectedRoot) {
+                    ForEach(games) { game in
+                        Text(game.displayTitle).tag(game.root)
+                    }
+                }
+                .onChange(of: selectedRoot) { _ in
+                    reloadSets()
+                }
+            }
+        } header: {
+            Text("要同步的游戏")
+        } footer: {
+            Text("远程文件按「游戏键__存档集名.mrsync」命名；下载后会解密并导入为新的备份存档集，仍需回到存档管理点「恢复到游戏」才会写回存档。")
+        }
+    }
+
+    private var providerSection: some View {
+        Section {
+            Picker("传输方式", selection: Binding(get: { config.kind }, set: { next in
+                config.kind = next
+                selfTestRan = false
+            })) {
+                ForEach(VGSyncProviderKind.allCases, id: \.self) { kind in
+                    Text(kind.title).tag(kind)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(minHeight: 36)
+            Text(config.kind.detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextField("远程路径（子目录）", text: $config.remotePath)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityLabel("远程路径")
+
+            switch config.kind {
+            case .localFolder:
+                LabeledContent("镜像目录", value: mirrorDirectoryText)
+                    .font(.caption)
+            case .webdav:
+                TextField("WebDAV 服务地址（https://…）", text: $config.endpoint)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                TextField("用户名（非机密）", text: $config.accessKeyId)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField(hasStoredSecret ? "远程密钥（已存钥匙串；留空保持不变）" : "远程密钥 / 应用密码（存钥匙串）", text: $secretInput)
+            case .s3:
+                TextField("S3 端点（如 https://s3.us-east-1.amazonaws.com 或 MinIO 地址）", text: $config.endpoint)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                TextField("桶名（bucket）", text: $config.bucket)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("区域（region）", text: $config.region)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Access Key ID（非机密）", text: $config.accessKeyId)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField(hasStoredSecret ? "Secret Access Key（已存钥匙串；留空保持不变）" : "Secret Access Key（存钥匙串）", text: $secretInput)
+            case .lan:
+                TextField("局域网地址（可留空，阶段 2 改为 Bonjour 自动发现）", text: $config.endpoint)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                Text("局域网方案不保存远程密钥：两端各自输入相同同步口令即可，口令本身不传输。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                saveConfig()
+            } label: {
+                Label("保存同步设置", systemImage: "tray.and.arrow.down")
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 40)
+            }
+            .buttonStyle(.bordered)
+            .disabled(busyText != nil)
+            .accessibilityLabel("保存同步设置")
+        } header: {
+            Text("传输方式与地址")
+        } footer: {
+            Text("当前只有「镜像文件夹」真正写出密文文件；WebDAV / S3 / 局域网只保存配置并给出协议计划，点上传或刷新时会明确提示尚未实现，不会发起网络请求。")
+        }
+    }
+
+    private var passphraseSection: some View {
+        Section {
+            SecureField("同步口令（至少 8 个字符更稳妥）", text: $passphrase)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityLabel("同步口令")
+            Toggle("在钥匙串中记住口令", isOn: $rememberPassphrase)
+            Text("口令提示：其他设备要解密，必须输入同一口令（区分大小写与全半角，建议用长句或密码管理器生成）。口令只在旧设备的同步设置里保存于本机钥匙串；忘记口令后密文无法恢复。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } header: {
+            Text("同步口令")
+        } footer: {
+            Text("口令不上传、不写日志；加密信封记录 PBKDF2 迭代次数与随机盐，每套备份使用独立盐值与随机 nonce。")
+        }
+    }
+
+    private var selfTestSection: some View {
+        Section {
+            Button {
+                runSelfTest()
+            } label: {
+                Label("运行加密自检", systemImage: "checkmark.shield")
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 40)
+            }
+            .buttonStyle(.bordered)
+            .disabled(busyText != nil)
+            .accessibilityLabel("运行加密自检")
+            if selfTestRan {
+                ForEach(Array(selfTestItems.enumerated()), id: \.offset) { pair in
+                    HStack(spacing: 8) {
+                        Image(systemName: pair.element.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .font(.caption)
+                            .foregroundStyle(pair.element.ok ? Color(red: 0.22, green: 0.48, blue: 0.26) : Color.red.opacity(0.85))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(pair.element.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VGToolPalette.ink)
+                            if !pair.element.detail.isEmpty {
+                                Text(pair.element.detail)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                let passed = selfTestItems.filter { $0.ok }.count
+                Text("自检通过 " + String(passed) + "/" + String(selfTestItems.count) + " 项（纯本机，不联网）")
+                    .font(.caption)
+                    .foregroundStyle(passed == selfTestItems.count ? VGToolPalette.accentDeep : Color.red.opacity(0.85))
+            }
+        } header: {
+            Text("加密自检")
+        } footer: {
+            Text("包含 PBKDF2-HMAC-SHA256 标准测试向量、Python 参考实现生成的跨语言固定信封、AES-256-GCM 往返，以及错口令、篡改密文、篡改信封头必须被拒绝的检查。")
+        }
+    }
+
+    @ViewBuilder
+    private var backupSection: some View {
+        Section {
+            if selectedGame == nil {
+                Text("先选择游戏。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else if sets.isEmpty {
+                Text("这个游戏还没有备份存档集。请先到「存档管理」创建备份（可先点「固定」保护重要进度），再回来上传。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(sets) { set in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                if set.pinned {
+                                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(VGToolPalette.accent)
+                                }
+                                Text(set.name)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(VGToolPalette.ink)
+                                    .lineLimit(1)
+                            }
+                            Text(set.createdAtText + " · " + VGToolbox.bytesText(set.byteCount))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            upload(set)
+                        } label: {
+                            Label("加密上传", systemImage: "arrow.up.doc")
+                                .font(.caption.weight(.semibold))
+                                .frame(minHeight: 36)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(busyText != nil)
+                        .accessibilityLabel("加密上传存档集 " + set.name)
+                    }
+                }
+            }
+        } header: {
+            Text("上传本地备份（仅密文）")
+        } footer: {
+            Text("上传 = 打成存储模式 zip → 本机加密 → 写 .mrsync。同名远程文件会被新密文覆盖（每次随机盐与 nonce，密文不同）；本地原备份不变。")
+        }
+    }
+
+    @ViewBuilder
+    private var remoteSection: some View {
+        Section {
+            Button {
+                refreshRemote()
+            } label: {
+                Label("刷新远程列表", systemImage: "arrow.clockwise")
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 40)
+            }
+            .buttonStyle(.bordered)
+            .disabled(busyText != nil)
+            .accessibilityLabel("刷新远程列表")
+
+            if remoteItems.isEmpty {
+                Text(config.kind == .localFolder ? "镜像目录里还没有 .mrsync 文件。" : "当前传输方式没有远程列表（骨架尚未实现传输）。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(remoteItems) { item in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VGToolPalette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(VGToolbox.bytesText(item.byteCount) + " · " + VGToolbox.dateTimeText(item.modified.map { Date(timeIntervalSince1970: $0) }) + " · 密文")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        if canImport(item) {
+                            Button {
+                                downloadAndImport(item)
+                            } label: {
+                                Label("下载并导入", systemImage: "arrow.down.doc")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(minHeight: 36)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(busyText != nil)
+                            .accessibilityLabel("下载并解密导入 " + item.name)
+                        } else {
+                            Text("非当前游戏")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("远程密文列表")
+        } footer: {
+            Text("只显示 .mrsync；下载后在本机用同步口令解密并校验摘要，再作为新备份存档集导入（不直接写游戏目录）。口令不对或密文被改动的文件会被拒绝。")
+        }
+    }
+
+    private var honestySection: some View {
+        Section {
+            Text("已完成：本地多存档集、命名备份、固定备份与自动清理、导出/导入 zip、加密信封与本机镜像文件夹传输。\n骨架未实现：WebDAV、S3、局域网的真正网络收发（只保存配置与协议计划，界面会如实提示）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } header: {
+            Text("当前状态")
+        }
+    }
+
+    // MARK: - 数据与操作
+
+    private func load() {
+        config = VGSyncConfigStore.load()
+        if let fixed = fixedGame {
+            games = [fixed]
+            selectedRoot = fixed.root
+        } else {
+            games = VGToolbox.games()
+            if selectedRoot.isEmpty { selectedRoot = games.first?.root ?? "" }
+        }
+        hasStoredSecret = VGSyncKeychain.secret(account: VGSyncKeychain.secretAccount) != nil
+        if let stored = VGSyncKeychain.secret(account: VGSyncKeychain.passphraseAccount) {
+            passphrase = stored
+            rememberPassphrase = true
+        }
+        reloadSets()
+        refreshRemote()
+    }
+
+    private func reloadSets() {
+        guard let game = selectedGame else {
+            sets = []
+            return
+        }
+        sets = VGSaveManager.listBackupSets(for: game.root)
+    }
+
+    private func clearStatus() {
+        notice = nil
+        errorText = nil
+    }
+
+    private func saveConfig() {
+        clearStatus()
+        VGSyncConfigStore.save(config)
+        if config.kind != .lan {
+            if !secretInput.isEmpty {
+                if VGSyncKeychain.setSecret(secretInput, account: VGSyncKeychain.secretAccount) {
+                    secretInput = ""
+                } else {
+                    errorText = "远程密钥写入钥匙串失败。"
+                    return
+                }
+            }
+            hasStoredSecret = VGSyncKeychain.secret(account: VGSyncKeychain.secretAccount) != nil
+        }
+        if rememberPassphrase && !passphrase.isEmpty {
+            _ = VGSyncKeychain.setSecret(passphrase, account: VGSyncKeychain.passphraseAccount)
+        } else if !rememberPassphrase {
+            VGSyncKeychain.deleteSecret(account: VGSyncKeychain.passphraseAccount)
+        }
+        notice = "已保存同步设置：传输方式「" + config.kind.title + "」，远程路径 " + config.remotePath + "。"
+    }
+
+    private func runSelfTest() {
+        clearStatus()
+        busyText = "正在运行加密自检…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let items = VGSyncSelfTest.run()
+            DispatchQueue.main.async {
+                busyText = nil
+                selfTestItems = items
+                selfTestRan = true
+                VGLog.write("save.sync.selftest passed=\(items.filter { $0.ok }.count) total=\(items.count)")
+            }
+        }
+    }
+
+    private func refreshRemote() {
+        let cfg = config
+        if !cfg.kind.isTransportReady {
+            remoteItems = []
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let items = try VGSyncEngine.listRemote(config: cfg)
+                DispatchQueue.main.async {
+                    remoteItems = items
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    remoteItems = []
+                    if busyText == nil { errorText = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    private func upload(_ set: VGSaveSet) {
+        clearStatus()
+        guard let game = selectedGame else { return }
+        guard passphrase.count >= 1 else {
+            errorText = "请先输入同步口令。"
+            return
+        }
+        guard config.kind.isTransportReady else {
+            errorText = "「" + config.kind.title + "」传输尚未实现（阶段 2 骨架），当前只能用镜像文件夹上传密文。"
+            return
+        }
+        let cfg = config
+        let pass = passphrase
+        let key = VGToolbox.gameKey(for: game.root)
+        busyText = "正在加密并上传「" + set.name + "」…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let item = try VGSyncEngine.upload(set: set, gameKey: key, config: cfg, password: pass)
+                DispatchQueue.main.async {
+                    busyText = nil
+                    notice = "已加密上传为 " + item.name + "（密文 " + VGToolbox.bytesText(item.byteCount) + "）；镜像目录里只有密文。"
+                    refreshRemote()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    busyText = nil
+                    errorText = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func canImport(_ item: VGSyncRemoteItem) -> Bool {
+        guard let game = selectedGame, !selectedGameKey.isEmpty else { return false }
+        return item.name.hasPrefix(selectedGameKey + "__")
+    }
+
+    private func downloadAndImport(_ item: VGSyncRemoteItem) {
+        clearStatus()
+        guard let game = selectedGame else { return }
+        guard !passphrase.isEmpty else {
+            errorText = "请先输入同步口令。"
+            return
+        }
+        let cfg = config
+        let pass = passphrase
+        busyText = "正在下载并解密 " + item.name + "…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let out = try VGSyncEngine.downloadAndImport(name: item.name, game: game, config: cfg, password: pass)
+                DispatchQueue.main.async {
+                    busyText = nil
+                    notice = "已解密并导入为备份存档集「" + (out.setName ?? "?") + "」（" + String(out.fileCount) + " 个文件）；到存档管理点「恢复到游戏」才会写回。"
+                    reloadSets()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    busyText = nil
+                    errorText = error.localizedDescription
+                }
+            }
+        }
+    }
+}

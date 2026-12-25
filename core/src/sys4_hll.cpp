@@ -851,6 +851,7 @@ bool Vm::hll_impl(int libno, int fno) {
                 return;
             }
             HllPart& p = it->second;
+            sp.id = no;
             sp.exists = p.exists;
             sp.show = p.show;
             sp.z = p.z;
@@ -906,6 +907,14 @@ bool Vm::hll_impl(int libno, int fno) {
         auto load_cg = [&](const std::string& raw_name, Image& im) -> bool {
             for (const auto& nm : name_candidates(raw_name))
                 if (try_read_cg(nm, im)) return true;
+            // Rance03 CG archive carries some system art under a "trim_" prefix.
+            for (const auto& nm : name_candidates(raw_name)) {
+                std::string bn = nm;
+                size_t sl = bn.find_last_of("/\\");
+                std::string dir = sl == std::string::npos ? std::string() : bn.substr(0, sl + 1);
+                std::string base = sl == std::string::npos ? bn : bn.substr(sl + 1);
+                if (try_read_cg(dir + "trim_" + base, im)) return true;
+            }
             bool all_digits = !raw_name.empty();
             for (char c : raw_name) if (c < '0' || c > '9') { all_digits = false; break; }
             if (all_digits) {
@@ -919,6 +928,8 @@ bool Vm::hll_impl(int libno, int fno) {
                     if (ars.read_afa_number(base, no, d) && decode_sys4_image(d, im, nullptr)) return true;
                 }
             }
+            if (std::getenv("VG_SYS4_CGDBG"))
+                std::fprintf(stderr, "[parts CG] not found: %s\n", name_candidates(raw_name).empty() ? raw_name.c_str() : name_candidates(raw_name)[0].c_str());
             return false;
         };
         auto text_width = [&](const HllPart& p) -> int {
@@ -1189,70 +1200,55 @@ bool Vm::hll_impl(int libno, int fno) {
             ret_bool(true);
             return true;
         }
-        // --- parts construction process ---
+        // --- parts construction process (op-list model, built incrementally) ---
+        // Reference behaviour (xsystem4 parts/construction.c): each Add* appends a
+        // draw command; Build applies the commands queued since the previous Build
+        // to the part's build texture. Text/CG use the same argument layout as the
+        // real PartsEngine exports (text is arg #3, not #2).
         if (f == "ClearPartsConstructionProcess") {
             HllPart& p = getp(A(0));
-            p.build_img.reset();
+            p.cp_ops.clear(); p.cp_built = 0; p.build_img.reset();
             ret_bool(true);
             return true;
         }
+        auto cp_push = [&](int no, const HllCpOp& op) { HllPart& p = getp(no); p.cp_ops.push_back(op); };
         if (f == "AddCreateToPartsConstructionProcess" || f == "AddCreatePixelOnlyToPartsConstructionProcess") {
-            HllPart& p = getp(A(0));
-            int w = std::max(1, A(1)), h = std::max(1, A(2));
-            p.build_img = std::make_shared<Image>();
-            p.build_img->width = w; p.build_img->height = h; p.build_img->has_alpha = true;
-            p.build_img->bgra.assign((size_t)w * h * 4, 0);
+            HllCpOp op; op.kind = HllCpOp::CREATE; op.w = A(1); op.h = A(2);
+            if (f == "AddCreatePixelOnlyToPartsConstructionProcess") op.char_space = 1;  // pixel-only flag
+            cp_push(A(0), op);
             ret_bool(true);
             return true;
         }
         if (f == "AddCreateCGToProcess") {
-            HllPart& p = getp(A(0));
             Image im;
             bool ok = load_cg(S(1), im);
-            if (ok) { p.build_img = std::make_shared<Image>(std::move(im)); p.img = p.build_img; p.dirty = true; sync(A(0)); }
+            if (ok) { HllCpOp op; op.kind = HllCpOp::CREATE_CG; op.str = S(1); cp_push(A(0), op); }
             ret_bool(ok);
             return true;
         }
         if (f == "AddFillToPartsConstructionProcess" || f == "AddFillAlphaColorToPartsConstructionProcess" ||
-            f == "AddFillWithAlphaToPartsConstructionProcess" || f == "AddDrawRectToPartsConstructionProcess") {
-            HllPart& p = getp(A(0));
-            if (!p.build_img) {
-                p.build_img = std::make_shared<Image>();
-                p.build_img->width = std::max(1, A(1) + A(3));
-                p.build_img->height = std::max(1, A(2) + A(4));
-                p.build_img->has_alpha = true;
-                p.build_img->bgra.assign((size_t)p.build_img->width * p.build_img->height * 4, 0);
-            }
-            Image& im = *p.build_img;
-            int x = A(1), y = A(2), w = A(3), hh = A(4), r = A(5), gg = A(6), b = A(7);
-            int alpha = 255;
-            if (f == "AddFillAlphaColorToPartsConstructionProcess" || f == "AddFillWithAlphaToPartsConstructionProcess") alpha = std::clamp(A(8), 0, 255);
-            for (int yy = std::max(0, y); yy < std::min(im.height, y + hh); yy++)
-                for (int xx = std::max(0, x); xx < std::min(im.width, x + w); xx++)
-                    blend_px(im, xx, yy, (uint8_t)std::clamp(b, 0, 255), (uint8_t)std::clamp(gg, 0, 255), (uint8_t)std::clamp(r, 0, 255), alpha);
-            p.img = p.build_img; p.dirty = true; sync(A(0));
-            ret_bool(true);
-            return true;
-        }
-        if (f == "AddFillAMapToPartsConstructionProcess") {
-            HllPart& p = getp(A(0));
-            if (p.build_img) {
-                Image& im = *p.build_img;
-                int x = A(1), y = A(2), w = A(3), hh = A(4), alpha = std::clamp(A(5), 0, 255);
-                for (int yy = std::max(0, y); yy < std::min(im.height, y + hh); yy++)
-                    for (int xx = std::max(0, x); xx < std::min(im.width, x + w); xx++) blend_px(im, xx, yy, 0, 0, 0, alpha);
-                p.img = p.build_img; p.dirty = true; sync(A(0));
-            }
+            f == "AddFillWithAlphaToPartsConstructionProcess" || f == "AddDrawRectToPartsConstructionProcess" ||
+            f == "AddFillAMapToPartsConstructionProcess") {
+            HllCpOp op;
+            op.x = A(1); op.y = A(2); op.w = A(3); op.h = A(4);
+            op.r = A(5); op.g = A(6); op.b = A(7); op.a = 255;
+            if (f == "AddFillToPartsConstructionProcess") op.kind = HllCpOp::FILL;
+            else if (f == "AddFillAlphaColorToPartsConstructionProcess") { op.kind = HllCpOp::FILL_ALPHA; op.a = A(8); }
+            else if (f == "AddFillWithAlphaToPartsConstructionProcess") { op.kind = HllCpOp::FILL_WITH_ALPHA; op.a = A(8); }
+            else if (f == "AddFillAMapToPartsConstructionProcess") { op.kind = HllCpOp::FILL_AMAP; op.r = op.g = op.b = 0; op.a = A(5); op.w = A(3); op.h = A(4); }
+            else op.kind = HllCpOp::DRAW_RECT;
+            cp_push(A(0), op);
             ret_bool(true);
             return true;
         }
         if (f == "AddFillGradationHorizonToPartsConstructionProcess") {
+            // Not in the op model; keep the eager behaviour (fills canvas on the fly).
             HllPart& p = getp(A(0));
             if (!p.build_img) {
                 p.build_img = std::make_shared<Image>();
                 p.build_img->width = std::max(1, A(1) + A(3));
                 p.build_img->height = std::max(1, A(2) + A(4));
-                p.build_img->has_alpha = true;
+                p.build_img->has_alpha = false;
                 p.build_img->bgra.assign((size_t)p.build_img->width * p.build_img->height * 4, 0);
             }
             Image& im = *p.build_img;
@@ -1267,20 +1263,14 @@ bool Vm::hll_impl(int libno, int fno) {
             return true;
         }
         if (f == "AddDrawCutCGToPartsConstructionProcess" || f == "AddCopyCutCGToPartsConstructionProcess") {
-            HllPart& p = getp(A(0));
             Image srcim;
             bool ok = load_cg(S(1), srcim);
             if (ok) {
-                int dx = A(2), dy = A(3), dw = A(4), dh = A(5), sx = A(6), sy = A(7), sw = A(8), sh = A(9);
-                if (!p.build_img) {
-                    p.build_img = std::make_shared<Image>();
-                    p.build_img->width = std::max(1, dx + dw);
-                    p.build_img->height = std::max(1, dy + dh);
-                    p.build_img->has_alpha = true;
-                    p.build_img->bgra.assign((size_t)p.build_img->width * p.build_img->height * 4, 0);
-                }
-                blit_img(*p.build_img, srcim, dx, dy, sx, sy, dw, dh, sw, sh);
-                p.img = p.build_img; p.dirty = true; sync(A(0));
+                HllCpOp op;
+                op.kind = f == "AddDrawCutCGToPartsConstructionProcess" ? HllCpOp::DRAW_CUT_CG : HllCpOp::COPY_CUT_CG;
+                op.str = S(1);
+                op.dx = A(2); op.dy = A(3); op.dw = A(4); op.dh = A(5); op.sx = A(6); op.sy = A(7); op.sw = A(8); op.sh = A(9);
+                cp_push(A(0), op);
             }
             ret_bool(ok);
             return true;
@@ -1291,51 +1281,221 @@ bool Vm::hll_impl(int libno, int fno) {
             return true;
         }
         if (f == "AddDrawLineToPartsConstructionProcess") {
-            HllPart& p = getp(A(0));
-            if (!p.build_img) {
-                p.build_img = std::make_shared<Image>();
-                p.build_img->width = std::max(1, std::max(A(1), A(3)) + 1);
-                p.build_img->height = std::max(1, std::max(A(2), A(4)) + 1);
-                p.build_img->has_alpha = true;
-                p.build_img->bgra.assign((size_t)p.build_img->width * p.build_img->height * 4, 0);
-            }
-            Image& im = *p.build_img;
-            int x1 = A(1), y1 = A(2), x2 = A(3), y2 = A(4), alpha = std::clamp(A(8), 0, 255);
-            int steps = std::max(std::abs(x2 - x1), std::abs(y2 - y1));
-            for (int k = 0; k <= steps; k++) {
-                int x = steps ? x1 + (x2 - x1) * k / steps : x1, y = steps ? y1 + (y2 - y1) * k / steps : y1;
-                blend_px(im, x, y, (uint8_t)std::clamp(A(7), 0, 255), (uint8_t)std::clamp(A(6), 0, 255), (uint8_t)std::clamp(A(5), 0, 255), alpha);
-            }
-            p.img = p.build_img; p.dirty = true; sync(A(0));
+            HllCpOp op; op.kind = HllCpOp::DRAW_LINE;
+            op.x = A(1); op.y = A(2); op.x2 = A(3); op.y2 = A(4);
+            op.r = A(5); op.g = A(6); op.b = A(7); op.a = std::clamp(A(8), 0, 255);
+            cp_push(A(0), op);
             ret_bool(true);
             return true;
         }
         if (f == "AddDrawTextToPartsConstructionProcess" || f == "AddCopyTextToPartsConstructionProcess") {
-            HllPart& p = getp(A(0));
-            std::string t = hutf8(2);
-            if (p.text.empty()) p.text = t; else p.text += t;
-            p.font_type = A(3); p.font_size = A(4);
-            p.font_r = A(5); p.font_g = A(6); p.font_b = A(7);
-            p.bold = (int)(F(8) * 10.0f);
-            p.edge_r = A(9); p.edge_g = A(10); p.edge_b = A(11);
-            p.edge_w = std::clamp((int)std::lround(F(12)), 0, 8);
-            p.char_space = A(13); p.line_space = A(14);
-            p.dirty = true;
-            sync(A(0));
+            // (parts_no, x, y, text, type, size, r, g, b, bold_weight, edge_r, edge_g, edge_b, edge_weight, char_space, line_space, state)
+            HllCpOp op;
+            op.kind = f == "AddDrawTextToPartsConstructionProcess" ? HllCpOp::DRAW_TEXT : HllCpOp::COPY_TEXT;
+            op.x = A(1); op.y = A(2);
+            op.str = hutf8(3);
+            op.font_type = A(4); op.font_size = std::clamp(A(5), 1, 300);
+            op.r = A(6); op.g = A(7); op.b = A(8);
+            op.bold = (int)std::lround(F(9) * 10.0f);
+            op.er = A(10); op.eg = A(11); op.eb = A(12);
+            op.edge_w = std::clamp((int)std::lround(F(13)), 0, 8);
+            op.char_space = A(14); op.line_space = A(15);
+            cp_push(A(0), op);
             ret_bool(true);
+            return true;
+        }
+        if (f == "AddPartsConstructionProcess") {
+            // Batch form used by Rance10 (System4.3): the whole construction script is
+            // queued at once as three typed arrays (int/float/string). Field layout
+            // follows the real PartsEngine command record:
+            //  ints[0]=parts_no [1]=state [2]=type [3]=interp [4..7]=sx,sy,sw,sh
+            //  [8..13]=dx,dy,dx2,dy2,dw,dh [14..17]=r,g,b,a [21]=char_space [22]=line_space
+            //  [23]=font_type [24]=font_size [25..27]=font r,g,b [28..30]=edge r,g,b
+            //  floats[0]=bold_weight [1]=edge_weight ; strings[0]=text [1]=cg_name
+            int no = A(0);
+            Page* ai = hpage(1);
+            Page* af = hpage(2);
+            Page* as = hpage(3);
+            if (!ai) { ret_void(); return true; }
+            auto I = [&](int k) -> int32_t { return (ai && k < (int)ai->v.size()) ? ai->v[k] : 0; };
+            auto Fl = [&](int k) -> float { return (af && k < (int)af->v.size()) ? bits_to_float(af->v[k]) : 0.0f; };
+            auto St = [&](int k) -> std::string { return (as && k < (int)as->v.size()) ? decode_native(str(as->v[k])) : std::string(); };
+            int type = I(2);
+            HllCpOp op;
+            op.x = I(8); op.y = I(9); op.w = I(12); op.h = I(13);
+            op.dx = I(8); op.dy = I(9); op.dw = I(12); op.dh = I(13);
+            op.sx = I(4); op.sy = I(5); op.sw = I(6); op.sh = I(7);
+            op.x2 = I(10); op.y2 = I(11);
+            op.r = I(14); op.g = I(15); op.b = I(16); op.a = I(17);
+            op.char_space = I(21); op.line_space = I(22);
+            op.font_type = I(23); op.font_size = I(24) > 0 ? I(24) : 24;
+            op.er = I(28); op.eg = I(29); op.eb = I(30);
+            op.bold = (int)std::lround(Fl(0) * 10.0f);
+            op.edge_w = std::clamp((int)std::lround(Fl(1)), 0, 8);
+            bool pushed = true;
+            switch (type) {
+            case 0: case 1: op.kind = HllCpOp::CREATE; op.char_space = (type == 1) ? 1 : 0; op.w = I(12); op.h = I(13); break;
+            case 2: op.kind = HllCpOp::CREATE_CG; op.str = St(1); { Image im; pushed = load_cg(op.str, im); } break;
+            case 3: op.kind = HllCpOp::FILL; break;
+            case 4: op.kind = HllCpOp::FILL_ALPHA; break;
+            case 5: op.kind = HllCpOp::FILL_AMAP; op.a = I(17); break;
+            case 6: op.kind = HllCpOp::FILL_WITH_ALPHA; break;
+            case 7: case 8:
+                op.kind = type == 7 ? HllCpOp::DRAW_TEXT : HllCpOp::COPY_TEXT;
+                op.str = St(0);
+                op.r = I(25); op.g = I(26); op.b = I(27);
+                break;
+            case 10: op.kind = HllCpOp::DRAW_RECT; break;
+            case 11: case 12: case 13: case 14:
+                op.kind = (type == 11 || type == 13) ? HllCpOp::DRAW_CUT_CG : HllCpOp::COPY_CUT_CG;
+                op.str = St(1);
+                { Image im; pushed = load_cg(op.str, im); }
+                break;
+            case 15: pushed = true; break;  // gray filter: not modelled
+            case 18: op.kind = HllCpOp::DRAW_LINE; break;
+            default: pushed = false; break;  // unsupported command: keep queue aligned with reference (ignored)
+            }
+            if (pushed) cp_push(no, op);
+            if (std::getenv("VG_SYS4_CPDBG"))
+                std::fprintf(stderr, "[AddPartsConstructionProcess] no=%d type=%d pushed=%d n=%zu\n", no, type, (int)pushed, getp(no).cp_ops.size());
+            ret_void();
             return true;
         }
         if (f == "BuildPartsConstructionProcess") {
             int no = A(0);
             HllPart& p = getp(no);
-            if (p.build_img) { p.img = p.build_img; p.dirty = true; }
+            bool ok = true;
+            auto ensure_img = [&]() -> Image* { return p.build_img ? p.build_img.get() : nullptr; };
+            while (p.cp_built < p.cp_ops.size()) {
+                const HllCpOp& op = p.cp_ops[p.cp_built];
+                bool step_ok = true;
+                switch (op.kind) {
+                case HllCpOp::CREATE: {
+                    int w = std::max(1, op.w), h = std::max(1, op.h);
+                    p.build_img = std::make_shared<Image>();
+                    p.build_img->width = w; p.build_img->height = h;
+                    p.build_img->has_alpha = op.char_space == 0;  // pixel-only variant is opaque RGB
+                    p.build_img->bgra.assign((size_t)w * h * 4, 0);
+                    for (int i = 0; i < w * h; i++) p.build_img->bgra[(size_t)i * 4 + 3] = 255;  // opaque black canvas
+                    break;
+                }
+                case HllCpOp::CREATE_CG: {
+                    Image im;
+                    if (!load_cg(op.str, im)) { step_ok = false; break; }
+                    p.build_img = std::make_shared<Image>(std::move(im));
+                    break;
+                }
+                case HllCpOp::FILL:
+                case HllCpOp::FILL_ALPHA:
+                case HllCpOp::FILL_AMAP:
+                case HllCpOp::FILL_WITH_ALPHA:
+                case HllCpOp::DRAW_RECT: {
+                    Image* im = ensure_img();
+                    if (!im) { step_ok = false; break; }
+                    if (op.w == 0 || op.h == 0) break;
+                    int x0 = std::max(0, op.x), y0 = std::max(0, op.y);
+                    int x1 = std::min(im->width, op.x + op.w), y1 = std::min(im->height, op.y + op.h);
+                    if (op.kind == HllCpOp::DRAW_RECT) {
+                        int x2 = op.x + op.w - 1, y2 = op.y + op.h - 1;
+                        uint8_t rr = (uint8_t)std::clamp(op.r, 0, 255), gg = (uint8_t)std::clamp(op.g, 0, 255), bb = (uint8_t)std::clamp(op.b, 0, 255);
+                        auto hline = [&](int xa, int xb, int yy) { for (int xx = std::min(xa, xb); xx <= std::max(xa, xb); xx++) if (xx >= 0 && yy >= 0 && xx < im->width && yy < im->height) blend_px(*im, xx, yy, bb, gg, rr, 255); };
+                        auto vline = [&](int xx, int ya, int yb) { for (int yy = std::min(ya, yb); yy <= std::max(ya, yb); yy++) if (xx >= 0 && yy >= 0 && xx < im->width && yy < im->height) blend_px(*im, xx, yy, bb, gg, rr, 255); };
+                        hline(op.x, x2, op.y); hline(op.x, x2, y2); vline(op.x, op.y, y2); vline(x2, op.y, y2);
+                        break;
+                    }
+                    for (int yy = y0; yy < y1; yy++)
+                        for (int xx = x0; xx < x1; xx++) {
+                            uint8_t* d = &im->bgra[((size_t)yy * im->width + xx) * 4];
+                            uint8_t rr = (uint8_t)std::clamp(op.r, 0, 255), gg = (uint8_t)std::clamp(op.g, 0, 255), bb = (uint8_t)std::clamp(op.b, 0, 255), aa = (uint8_t)std::clamp(op.a, 0, 255);
+                            if (op.kind == HllCpOp::FILL) { d[0] = bb; d[1] = gg; d[2] = rr; d[3] = 255; }
+                            else if (op.kind == HllCpOp::FILL_ALPHA) { d[0] = bb; d[1] = gg; d[2] = rr; d[3] = aa; }
+                            else if (op.kind == HllCpOp::FILL_AMAP) { d[3] = aa; }
+                            else blend_px(*im, xx, yy, bb, gg, rr, aa);
+                        }
+                    break;
+                }
+                case HllCpOp::DRAW_LINE: {
+                    Image* im = ensure_img();
+                    if (!im) { step_ok = false; break; }
+                    int steps = std::max(std::abs(op.x2 - op.x), std::abs(op.y2 - op.y));
+                    for (int k = 0; k <= steps; k++) {
+                        int x = steps ? op.x + (op.x2 - op.x) * k / steps : op.x, y = steps ? op.y + (op.y2 - op.y) * k / steps : op.y;
+                        if (x < 0 || y < 0 || x >= im->width || y >= im->height) continue;
+                        blend_px(*im, x, y, (uint8_t)std::clamp(op.b, 0, 255), (uint8_t)std::clamp(op.g, 0, 255), (uint8_t)std::clamp(op.r, 0, 255), op.a);
+                    }
+                    break;
+                }
+                case HllCpOp::DRAW_CUT_CG:
+                case HllCpOp::COPY_CUT_CG: {
+                    Image* im = ensure_img();
+                    if (!im) { step_ok = false; break; }
+                    if (op.sw <= 0 || op.sh <= 0) break;
+                    Image srcim;
+                    if (!load_cg(op.str, srcim)) { step_ok = false; break; }
+                    blit_img(*im, srcim, op.dx, op.dy, op.sx, op.sy, op.dw, op.dh, op.sw, op.sh);
+                    break;
+                }
+                case HllCpOp::DRAW_TEXT:
+                case HllCpOp::COPY_TEXT: {
+                    Image* im = ensure_img();
+                    if (!im) { step_ok = false; break; }
+                    int size = std::clamp(op.font_size, 1, 300);
+                    int px = op.x, py = op.y;
+                    int line_h = size + op.line_space;
+                    auto cps = utf8_codepoints(op.str);
+                    // COPY_TEXT first clears each line's box to alpha 0 (reference: gfx_fill_with_alpha(..., edge_rgb, 0))
+                    if (op.kind == HllCpOp::COPY_TEXT) {
+                        int maxw = 0;
+                        for (uint32_t cp : cps) { if (cp == '\n') continue; maxw += (cp < 0x80 ? size / 2 : size) + op.char_space; }
+                        int lines = 1; for (uint32_t cp : cps) if (cp == '\n') lines++;
+                        int bx0 = std::max(0, op.x), by0 = std::max(0, op.y);
+                        int bx1 = std::min(im->width, op.x + maxw + 4), by1 = std::min(im->height, op.y + (lines - 1) * line_h + size + 4);
+                        for (int yy = by0; yy < by1; yy++)
+                            for (int xx = bx0; xx < bx1; xx++) im->bgra[((size_t)yy * im->width + xx) * 4 + 3] = 0;
+                    }
+                    for (uint32_t cp : cps) {
+                        if (cp == '\n') { px = op.x; py += line_h; continue; }
+                        if (cp == '\r') continue;
+                        int adv = (cp < 0x80) ? size / 2 : size;
+                        if (cp == ' ' || cp == 0x3000) { px += adv + op.char_space; continue; }
+                        SoftGlyph gl;
+                        bool gok = glyph && glyph(cp, size, gl) && gl.width > 0 && gl.height > 0;
+                        if (gok) {
+                            int gx = px - 2, gy = py - 2;  // glyph bitmaps carry 2px padding
+                            if (op.edge_w > 0) {
+                                for (int oy = -op.edge_w; oy <= op.edge_w; oy++)
+                                    for (int ox = -op.edge_w; ox <= op.edge_w; ox++) {
+                                        if (!ox && !oy) continue;
+                                        if (ox * ox + oy * oy > op.edge_w * op.edge_w + 1) continue;
+                                        for (int yy = 0; yy < gl.height; yy++)
+                                            for (int xx = 0; xx < gl.width; xx++) {
+                                                uint8_t cov = gl.alpha[(size_t)yy * gl.width + xx];
+                                                if (cov) blend_px(*im, gx + xx + ox, gy + yy + oy, (uint8_t)std::clamp(op.eb, 0, 255), (uint8_t)std::clamp(op.eg, 0, 255), (uint8_t)std::clamp(op.er, 0, 255), cov);
+                                            }
+                                    }
+                            }
+                            for (int yy = 0; yy < gl.height; yy++)
+                                for (int xx = 0; xx < gl.width; xx++) {
+                                    uint8_t cov = gl.alpha[(size_t)yy * gl.width + xx];
+                                    if (cov) blend_px(*im, gx + xx, gy + yy, (uint8_t)std::clamp(op.b, 0, 255), (uint8_t)std::clamp(op.g, 0, 255), (uint8_t)std::clamp(op.r, 0, 255), cov);
+                                }
+                        }
+                        px += adv + op.char_space;
+                    }
+                    break;
+                }
+                }
+                if (!step_ok) { p.cp_built = 0; ok = false; break; }
+                p.cp_built++;
+            }
+            if (ok && p.build_img) { p.img = p.build_img; p.dirty = true; }
             sync(no);
-            ret_bool(p.img != nullptr);
+            ret_bool(ok && p.img != nullptr);
             return true;
         }
         if (f == "SetPartsConstructionSurfaceArea") {
             HllPart& p = getp(A(0));
-            p.area_x = A(1); p.area_y = A(2); p.area_w = A(3); p.area_h = A(4);
+            p.cp_area_x = A(1); p.cp_area_y = A(2); p.cp_area_w = A(3); p.cp_area_h = A(4);
             ret_bool(true);
             return true;
         }

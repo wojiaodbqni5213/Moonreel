@@ -4,9 +4,16 @@
 // native menus from Script.arc as precompiled Lua 5.3 bytecode chunks
 // (\x1bLua\x53\x00\x19\x93\r\n\x1a\n) that call back into engine bindings
 // (openTitle / openGallery / ... ws2 opcodes 0x1A / 0x1C). This module embeds
-// the upstream Lua 5.3.6 interpreter so those chunks can be validated and
-// hosted without any third-party bindings. Loading is real; engine API
-// bindings (and therefore menu execution) are tracked separately.
+// the upstream Lua 5.3.6 interpreter so those chunks can be validated, hosted
+// and executed without any third-party bindings.
+//
+// Two layers:
+//   * advhd_lua53_probe_*  — load-only probe (R9 behaviour, kept unchanged).
+//   * AdvhdLuaHost         — real host: runs GameInfo.lua + every include with
+//                            engine API bindings (C closures + cclass/cfunc
+//                            runtime), records API calls/actions, and lets the
+//                            engine invoke Lua callbacks (initLegacyGame,
+//                            executeProcess, openGallery, onLButtonDown, ...).
 #pragma once
 
 #include <cstddef>
@@ -38,5 +45,100 @@ AdvhdLuaProbeResult advhd_lua53_probe_list(
     const std::vector<std::pair<std::string, std::vector<uint8_t>>>& members);
 
 const char* advhd_lua53_version();
+
+// ---------------------------------------------------------------------------
+// AdvHD Lua host (execution layer)
+// ---------------------------------------------------------------------------
+
+struct AdvhdLuaValue {
+    enum Kind { Nil, Number, String, Boolean };
+    Kind kind = Nil;
+    double number = 0.0;
+    bool boolean = false;
+    std::string str;
+
+    static AdvhdLuaValue num(double v) { AdvhdLuaValue x; x.kind = Number; x.number = v; return x; }
+    static AdvhdLuaValue strv(const std::string& s) { AdvhdLuaValue x; x.kind = String; x.str = s; return x; }
+    static AdvhdLuaValue boolean_v(bool b) { AdvhdLuaValue x; x.kind = Boolean; x.boolean = b; return x; }
+};
+
+struct AdvhdLuaCall {
+    std::string name;        // "setButtonState", "cclass.lua_Registry:GetDWORD", "cfunc.LegacyGame__lua_SetVariable"
+    std::string args;        // compact rendering of the arguments
+    bool bound = false;      // true = dedicated engine binding, false = auto-stubbed
+};
+
+// High-level engine action requested by the scripts (openTitle/openGallery/...).
+struct AdvhdLuaAction {
+    std::string name;
+    std::string detail;
+};
+
+struct AdvhdLuaChunkRun {
+    std::string name;
+    bool bytecode = false;
+    bool ran = false;
+    bool ok = false;
+    std::string error;
+};
+
+struct AdvhdLuaHostStats {
+    int chunks = 0;
+    int chunks_ok = 0;
+    int chunk_errors = 0;
+    int globals_functions = 0;   // function-valued globals after load
+    int globals_tables = 0;      // table-valued globals after load
+    int calls = 0;               // engine API / cclass / cfunc calls made by scripts
+    int unbound_calls = 0;       // calls that hit an auto-stub instead of a binding
+    int cclass_calls = 0;
+    int cfunc_calls = 0;
+    int callbacks_ok = 0;        // engine -> Lua invocations that returned without error
+    int callbacks_error = 0;
+    int actions = 0;
+};
+
+struct AdvhdLuaHostImpl;
+
+class AdvhdLuaHost {
+public:
+    AdvhdLuaHost();
+    ~AdvhdLuaHost();
+    AdvhdLuaHost(const AdvhdLuaHost&) = delete;
+    AdvhdLuaHost& operator=(const AdvhdLuaHost&) = delete;
+
+    // Feed the members of Script.arc (e.g. from advhd_arc_parse). GameInfo.lua's
+    // include list decides the load order; any remaining chunks are appended.
+    bool set_members(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& members,
+                     std::string* err = nullptr);
+
+    // Create the Lua state, register the engine API bindings and run every chunk.
+    bool start(std::string* err = nullptr);
+    void stop();
+    bool started() const;
+
+    // Engine -> Lua.
+    bool has_global(const std::string& name) const;
+    bool call(const std::string& name, const std::vector<AdvhdLuaValue>& args,
+              AdvhdLuaValue* ret = nullptr, std::string* err = nullptr);
+
+    // Read back host state.
+    bool get_number_global(const std::string& name, double* out) const;
+    bool get_bool_global(const std::string& name, bool* out) const;
+    bool get_string_global(const std::string& name, std::string* out) const;
+    // Evaluate a source snippet inside the host state (protected). Used by the
+    // harness to drive scenarios; result rendered via tostring().
+    bool eval(const std::string& code, std::string* result = nullptr, std::string* err = nullptr);
+
+    const std::vector<AdvhdLuaChunkRun>& chunk_runs() const;
+    const std::vector<AdvhdLuaCall>& calls() const;
+    const std::vector<AdvhdLuaAction>& actions() const;
+    const AdvhdLuaHostStats& stats() const;
+    const std::string& last_error() const;
+    int callbacks_ok() const { return stats().callbacks_ok; }
+    void clear_log();
+
+private:
+    AdvhdLuaHostImpl* impl_ = nullptr;
+};
 
 }  // namespace vgemu

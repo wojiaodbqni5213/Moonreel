@@ -1,0 +1,1369 @@
+{
+ "schema": "vgemu.compat_samples/1",
+ "generated": "2026-12-23",
+ "title": "Moonreel compat 样本矩阵（只读元数据；不含游戏数据/二进制）",
+ "source_round": "R10-19（prot-dev）：整理 R9 prot9 分级表 + compat7/compat9 样本矩阵",
+ "baseline_commit": "6112d59",
+ "provenance": {
+  "prot9_grade": "G:/VGEmuTmp/prot9/protected_grade.md (round9 prot-dev, 2026-12-22)",
+  "compat7_scan": "G:/VGEmuTmp/compat7/compat_scan.json (round7 compat-dev, 2026-12-20, compat_scan v1.0.0)",
+  "compat9_route": "G:/VGEmuTmp/compat9/SUMMARY.md + logs/{route_samples.r9.log,j08_samples_inspect.r9.log}",
+  "r10_rescan": "G:/VGEmuTmp/r10/R10-19/compat_scan_r10.json (compat_scan v1.1.0, D:/ --key-dlls)",
+  "r10_aki_scan": "G:/VGEmuTmp/r10/R10-19/compat_scan_aki.json (targeted E:/新建文件夹 (16)/【PC】色恋華)"
+ },
+ "compat_scan_baseline_v1_0": {
+  "root": "D:/",
+  "max_depth": 5,
+  "exe_files": 304,
+  "pe_ok": 304,
+  "protected": 41,
+  "x64": 11,
+  "x86": 293,
+  "packer_counts": {
+   "adata": 11,
+   "Enigma": 19,
+   "UPX": 6,
+   "MPRESS": 1,
+   "VMProtect": 4
+  },
+  "known_check": "15/15 PASS"
+ },
+ "compat_scan_r10_v1_1": {
+  "tool_version": "1.1.0",
+  "tool_sha256": "7471d8c5ada6108ad8bbeeacc3c6e457d53027f1653b43ddd804a4d4a5d8de41",
+  "root": "D:/",
+  "max_depth": 5,
+  "exe_files": 305,
+  "pe_ok": 305,
+  "protected": 52,
+  "x64": 11,
+  "x86": 294,
+  "packer_counts": {
+   "adata": 11,
+   "Enigma": 30,
+   "UPX": 6,
+   "MPRESS": 1,
+   "VMProtect": 4
+  },
+  "known_check": "16/16 PASS",
+  "delta_vs_v1_0": {
+   "added_exe": [
+    "D:/_vgemu_noevb/launch/launch.exe (none; 新文件非指纹变化)"
+   ],
+   "reclassified": "13 个 Enigma 新变体（TAGGANT）：月彼SSR×2 medium->high；11 个原 none -> Enigma high"
+  }
+ },
+ "enigma_new_fingerprint": {
+  "rules": [
+   "经典: 节名 .enigma1/.enigma2/.enigma -> Enigma (high)",
+   "新变体/TAGGANT: 某节起始 4 字节为 'TAGG' 且节内前 32KB 含 'Enigma Protector'/'enigmaprotector'/'TAGGANT' -> Enigma Protector(新变体/TAGGANT) (high)",
+   "新变体/结构: 空名节 >=3 且最大节熵 >=7.5 且存在 loader 节（随机字母数字 .xxxxx 或标点 .???）-> Enigma Protector(新变体/随机节名，结构判定疑似) (medium)"
+  ],
+  "taggant_hits": [
+   {
+    "sample": "月彼SSR汉化补丁.exe",
+    "path": "D:/SiglusEngine/月彼SSR汉化补丁.exe",
+    "size": 74818240,
+    "md5": "c53aaa8807fc025cd19e76c5200d36f1",
+    "taggant_section": ".jdc83ns",
+    "sections": 10,
+    "sha256": null,
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.jdc83ns; blank-named sections=8(entropy>=7.5: 5) loader=.jdc83ns"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "Enigma",
+     "confidence": "medium"
+    },
+    "grade_in_prot9": "blocked"
+   },
+   {
+    "sample": "月彼SSR汉化补丁.exe",
+    "path": "D:/SiglusEngine/补丁/月の彼方で逢いましょうSSR（免认证汉化补丁）/月彼SSR汉化补丁.exe",
+    "size": 74818240,
+    "md5": "c53aaa8807fc025cd19e76c5200d36f1",
+    "taggant_section": ".jdc83ns",
+    "sections": 10,
+    "sha256": null,
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.jdc83ns; blank-named sections=8(entropy>=7.5: 5) loader=.jdc83ns"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "Enigma",
+     "confidence": "medium"
+    },
+    "grade_in_prot9": "blocked"
+   },
+   {
+    "sample": "liptrip.exe",
+    "path": "D:/dgg/liptrip.exe",
+    "size": 3123456,
+    "md5": "027d61b5d03a4d0812278dde55e1eb33",
+    "taggant_section": ".data",
+    "sections": 9,
+    "sha256": "de5772e32eb324ed253891256ed95d68cb4b6bac54fade3ab653cec709fe5d98",
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.data; blank-named sections=7(entropy>=7.5: 5) loader=-"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "startup.exe",
+    "path": "D:/dgg/startup.exe",
+    "size": 32040704,
+    "md5": "89eb6a9f4c46b6fde34ff7b020dc7366",
+    "taggant_section": ".data",
+    "sections": 11,
+    "sha256": null,
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.data; blank-named sections=9(entropy>=7.5: 4) loader=-"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "Rance10.exe",
+    "path": "D:/ls/兰斯全集/Rance10_CN/Rance10.exe",
+    "size": 4003864,
+    "md5": "4adf126e5281ead2020665768749fb46",
+    "taggant_section": ".data",
+    "sections": 10,
+    "sha256": "42f87062ab1f370e0190fd86e8e6f3249e01d7d7e0969d59257bcb62a401aec0",
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.data; blank-named sections=8(entropy>=7.5: 4) loader=-"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "startup.exe",
+    "path": "D:/ls/兰斯全集/Rance10_CN/startup.exe",
+    "size": 31837208,
+    "md5": "b9b5b2ae975c4703ded3b039b4bd9504",
+    "taggant_section": ".data",
+    "sections": 11,
+    "sha256": null,
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.data; blank-named sections=9(entropy>=7.5: 4) loader=-"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "Rance10.exe",
+    "path": "D:/ls/兰斯全集/Rance10_CN/补丁/原版备份/Rance10.exe",
+    "size": 4003864,
+    "md5": "d359de4635ddffc6afe0beab76d02908",
+    "taggant_section": ".data",
+    "sections": 10,
+    "sha256": "3e2ca751538ff72d3da46c997e4888d69d6ae279f52c4b91ac63eedb63056cba",
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.data; blank-named sections=8(entropy>=7.5: 4) loader=-"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "AdvHD_虜ノ姉gpt.exe",
+    "path": "D:/xilie1/[Guilty] 虜ノ姉妹 対応豪華版/AdvHD_虜ノ姉gpt.exe",
+    "size": 3902976,
+    "md5": "fac168744285d82f0681b46b93cad74a",
+    "taggant_section": ".???",
+    "sections": 8,
+    "sha256": "736e678bd5950f300e3ba1f7cb18f927145103f32140c6352507b5c87f95ef64",
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.???; blank-named sections=6(entropy>=7.5: 3) loader=.???"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "虜ノ誓_gpt+DLC.exe",
+    "path": "D:/xilie1/[Guilty] 虜ノ誓/虜ノ誓_gpt+DLC.exe",
+    "size": 3042304,
+    "md5": "edb80675b312a06b3f0f0c86dc4ea7a0",
+    "taggant_section": ".???",
+    "sections": 8,
+    "sha256": "17ec0f9981c452589838596afbe1c1f788daaeda82bce5ad74408909b52ba726",
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.???; blank-named sections=6(entropy>=7.5: 5) loader=.???"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "虜ノ麗～claude-3-5-sonnet.exe",
+    "path": "D:/xilie1/xx/虜ノ麗～claude-3-5-sonnet.exe",
+    "size": 4268544,
+    "md5": "5f991be19e5201626547d0f627748ba6",
+    "taggant_section": ".data",
+    "sections": 9,
+    "sha256": "1d8c6818270a2e6134939915477a4f734d437f418798701ddc2f8a31a378cd08",
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.data; blank-named sections=7(entropy>=7.5: 5) loader=-"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "AdvHD_虜ノ歪gpt.exe",
+    "path": "D:/xilie1/虜ノ歪/AdvHD_虜ノ歪gpt.exe",
+    "size": 2723328,
+    "md5": "503f2ebccc887e32424587efc8543a88",
+    "taggant_section": ".???",
+    "sections": 8,
+    "sha256": "669e7630207bb7c8e112bf0892bf92741f63a89d7bec5eb69a5cb407c2e0af1b",
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.???; blank-named sections=6(entropy>=7.5: 3) loader=.???"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "AdvHD_虜ノ雫gpt.exe",
+    "path": "D:/xilie1/虜ノ雫/AdvHD_虜ノ雫gpt.exe",
+    "size": 3693056,
+    "md5": "c33ba1b2e93a560502a7a9147facec5f",
+    "taggant_section": ".???",
+    "sections": 14,
+    "sha256": "8a47b3190dd1714939ee52bad941b7bf46433211d917d2e6e0e7f3b54180d97d",
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.???; blank-named sections=12(entropy>=7.5: 4) loader=.???"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "blocked（§3）"
+   },
+   {
+    "sample": "AdvHD.exe",
+    "path": "D:/献祭/Nightmare×Sisters/AdvHD.exe",
+    "size": 2973440,
+    "md5": "5541bbdc4ee8b61e5cb3352a43f99938",
+    "taggant_section": ".data",
+    "sections": 7,
+    "sha256": "3d6b6f831fdd1eb688b9ac17d7452aa23812472c5ec8dbfa139186c01fe1c682",
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.data; blank-named sections=5(entropy>=7.5: 4) loader=-"
+     ]
+    },
+    "compat_scan_v1_0": {
+     "primary": "none",
+     "confidence": "none"
+    },
+    "grade_in_prot9": "未分级（R10 仅指纹）"
+   },
+   {
+    "sample": "秋色恋華.exe",
+    "path": "E:/新建文件夹 (16)/【PC】色恋華/game/秋色恋華.exe",
+    "size": 59658240,
+    "md5": "ae0f7369542d089cf8a5403b938ac7fa",
+    "taggant_section": ".data",
+    "sections": 7,
+    "sha256": null,
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.data; blank-named sections=5(entropy>=7.5: 4) loader=-"
+     ]
+    },
+    "compat_scan_v1_0": null,
+    "grade_in_prot9": "blocked（§3）"
+   },
+   {
+    "sample": "秋色恋華.exe",
+    "path": "E:/新建文件夹 (16)/【PC】色恋華/翻译补丁/秋色恋華.exe",
+    "size": 59658240,
+    "md5": "ae0f7369542d089cf8a5403b938ac7fa",
+    "taggant_section": ".data",
+    "sections": 7,
+    "sha256": null,
+    "compat_scan_v1_1": {
+     "primary": "Enigma",
+     "confidence": "high",
+     "evidence": [
+      "taggant:Enigma Protector @.data; blank-named sections=5(entropy>=7.5: 4) loader=-"
+     ]
+    },
+    "compat_scan_v1_0": null,
+    "grade_in_prot9": "blocked（§3）"
+   }
+  ],
+  "targeted_e_scan": {
+   "root": "E:/新建文件夹 (16)/【PC】色恋華",
+   "max_depth": 3,
+   "exe_files": 9,
+   "protected": 2,
+   "packer_counts": {
+    "Enigma": 2
+   }
+  }
+ },
+ "protected_grade_summary": {
+  "rows": 41,
+  "groups_unique": "10 组阻塞中文 = 7 组已解 PASS + 2 组未解 BLOCKED + 1 组待定",
+  "counts_by_grade": {
+   "ignore": 23,
+   "pass": 12,
+   "blocked": 4,
+   "pending": 2
+  },
+  "blocking_vgemu_startup": 0,
+  "pass_groups": [
+   "SPIRAL_cn",
+   "乙女理論_chs",
+   "在月之彼岸邂逅",
+   "幼女汽水",
+   "星相町观光科",
+   "red_cherishJF1.0机翻",
+   "kakehana_CrackGPT3.5机翻1.3"
+  ],
+  "blocked_groups": [
+   "月彼SSR汉化补丁",
+   "银色遥远V5"
+  ],
+  "pending_groups": [
+   "SaDisticBlooD_chs.0110"
+  ],
+  "ignore_breakdown": "adata 11 + UPX 6 + MPRESS 1 + 空 EVB 壳 4 + RANCE4 1 = 23"
+ },
+ "protected_grade": [
+  {
+   "id": 1,
+   "sample": "ATRI-MyDearMoments-.exe",
+   "path": "D:/ATRI/ATRI -My Dear Moments-/ATRI -My Dear Moments-/ATRI-MyDearMoments-.exe",
+   "family": "adata",
+   "md5": "7564da0b510923c6b48ab0d89de8f272",
+   "size": 4508160,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 2,
+   "sample": "red_cherishJF1.0机翻.exe",
+   "path": "D:/RE：D Cherish!/red_cherishJF1.0机翻.exe",
+   "family": "Enigma",
+   "md5": "91397f422d056b076f5a64de4ef8df7e",
+   "size": 8686080,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 3,
+   "sample": "red_cherishJF1.0机翻.exe",
+   "path": "D:/RE：D Cherish!/R：ED Cherish！GPT3.5补丁/red_cherishJF1.0机翻.exe",
+   "family": "Enigma",
+   "md5": "91397f422d056b076f5a64de4ef8df7e",
+   "size": 8686080,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 4,
+   "sample": "SPIRAL_cn.exe",
+   "path": "D:/SPIRAL！！/SPIRAL_cn.exe",
+   "family": "Enigma",
+   "md5": "69242bf0f98b8b31d75ce2ecca11168a",
+   "size": 1609728,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 5,
+   "sample": "月彼SSR汉化补丁.exe",
+   "path": "D:/SiglusEngine/月彼SSR汉化补丁.exe",
+   "family": "Enigma（新变体）",
+   "md5": "c53aaa8807fc025cd19e76c5200d36f1",
+   "size": 74818240,
+   "grade": "blocked",
+   "grade_zh": "阻塞中文 / 未解（待定）",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector(新变体/TAGGANT)",
+    "evidence": [
+     "taggant:Enigma Protector @.jdc83ns; blank-named sections=8(entropy>=7.5: 5) loader=.jdc83ns"
+    ],
+    "taggant": {
+     "present": true,
+     "enigma": true,
+     "section": ".jdc83ns"
+    }
+   }
+  },
+  {
+   "id": 6,
+   "sample": "月彼SSR汉化补丁.exe",
+   "path": "D:/SiglusEngine/补丁/月の彼方で逢いましょうSSR（免认证汉化补丁）/月彼SSR汉化补丁.exe",
+   "family": "Enigma（新变体）",
+   "md5": "c53aaa8807fc025cd19e76c5200d36f1",
+   "size": 74818240,
+   "grade": "blocked",
+   "grade_zh": "阻塞中文 / 未解（待定）",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector(新变体/TAGGANT)",
+    "evidence": [
+     "taggant:Enigma Protector @.jdc83ns; blank-named sections=8(entropy>=7.5: 5) loader=.jdc83ns"
+    ],
+    "taggant": {
+     "present": true,
+     "enigma": true,
+     "section": ".jdc83ns"
+    }
+   }
+  },
+  {
+   "id": 7,
+   "sample": "近月少女的礼仪2.1_v1.1.exe",
+   "path": "D:/jy/jy2.1/2.1/近月少女的礼仪2.1_v1.1.exe",
+   "family": "adata",
+   "md5": "6e79aa1937964ed6c4a858c2ca176b7a",
+   "size": 6819840,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 8,
+   "sample": "近月少女的礼仪2.2_v1.1.exe",
+   "path": "D:/jy/jy2.2/2.2/近月少女的礼仪2.2_v1.1.exe",
+   "family": "adata",
+   "md5": "3262da6237c04126d45b95fa489431b9",
+   "size": 107632329,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 9,
+   "sample": "乙女理論とその後の周辺_chs.exe",
+   "path": "D:/jy/少女1/少女理论及其之后的周边/乙女理論とその後の周辺_chs.exe",
+   "family": "Enigma",
+   "md5": "22532998efbb76742e5dcbab8eef3c03",
+   "size": 56730624,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 10,
+   "sample": "少女理论及其之后的周边_FV_v1.0.exe",
+   "path": "D:/jy/少女1/少女理论及其之后的周边/少女理论及其之后的周边_FV_v1.0.exe",
+   "family": "adata",
+   "md5": "43b17d9890df6c7924ca38009d9fbccb",
+   "size": 51579735,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 11,
+   "sample": "少女理论及其周边_v1.0.exe",
+   "path": "D:/jy/少女2/少女理论及其周边 -Ecole de Paris-/少女理论及其周边_v1.0.exe",
+   "family": "adata",
+   "md5": "30c81fcc225252f94d1a50fcec6713b9",
+   "size": 93339414,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 12,
+   "sample": "近月少女的礼仪_v1.21.exe",
+   "path": "D:/jy/近月1/近月少女的礼仪/近月少女的礼仪_v1.21.exe",
+   "family": "adata",
+   "md5": "a689a815aab2516d221bdd4e4b8e50ce",
+   "size": 7522619,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 13,
+   "sample": "近月少女的礼仪2_FV_v1.0.exe",
+   "path": "D:/jy/近月2/近月少女的礼仪2/近月少女的礼仪2_FV_v1.0.exe",
+   "family": "adata",
+   "md5": "38755e8235735847376b8cfbd8050537",
+   "size": 96115645,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 14,
+   "sample": "近月少女的礼仪2_FV_v1.0.exe",
+   "path": "D:/jy/近月2/近月少女的礼仪2/补丁/tsuk2FV_cn_1.0/近月少女的礼仪2_FV_v1.0.exe",
+   "family": "adata",
+   "md5": "38755e8235735847376b8cfbd8050537",
+   "size": 96115645,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 15,
+   "sample": "RANCE4CN.EXE",
+   "path": "D:/ls/兰斯全集/Rance4　－教团的遗产－/RANCE4CN.EXE",
+   "family": "Enigma",
+   "md5": "592091f179ed18c465bd291affd07ac5",
+   "size": 13302004,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 16,
+   "sample": "protect.exe",
+   "path": "D:/xilie1/[Guilty] 虜ノ姉妹 対応豪華版/protect.exe",
+   "family": "UPX",
+   "md5": "33681f77f0ba9bad810a0d6f9fd1e1d5",
+   "size": 629368,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "UPX",
+    "confidence": "high",
+    "label": "UPX",
+    "evidence": [
+     "sections:upx0,upx1",
+     "UPX! magic in header/tail"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 17,
+   "sample": "protect.exe",
+   "path": "D:/xilie1/[Guilty] 虜ノ翼 対応豪華版/[Guilty] 虜ノ翼 対応豪華版/protect.exe",
+   "family": "UPX",
+   "md5": "89b5b17695d5dbbe521a99b6b0548f28",
+   "size": 629376,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "UPX",
+    "confidence": "high",
+    "label": "UPX",
+    "evidence": [
+     "sections:upx0,upx1",
+     "UPX! magic in header/tail"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 18,
+   "sample": "protect.exe",
+   "path": "D:/xilie1/xx/protect.exe",
+   "family": "UPX",
+   "md5": "b4e9572c5372976c30a2d02aa279015d",
+   "size": 632320,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "UPX",
+    "confidence": "high",
+    "label": "UPX",
+    "evidence": [
+     "sections:upx0,upx1",
+     "UPX! magic in header/tail"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 19,
+   "sample": "protect.exe",
+   "path": "D:/xilie1/虏之焰/protect.exe",
+   "family": "UPX",
+   "md5": "f6ee059534355d4b1af289d367408353",
+   "size": 632344,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "UPX",
+    "confidence": "high",
+    "label": "UPX",
+    "evidence": [
+     "sections:upx0,upx1",
+     "UPX! magic in header/tail"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 20,
+   "sample": "protect.exe",
+   "path": "D:/xilie1/虜ノ旋律The Motion/protect.exe",
+   "family": "UPX",
+   "md5": "9d7d8a0ae95ae43266f85a7c41738c26",
+   "size": 637728,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "UPX",
+    "confidence": "high",
+    "label": "UPX",
+    "evidence": [
+     "sections:upx0,upx1",
+     "UPX! magic in header/tail"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 21,
+   "sample": "AdvHD.exe",
+   "path": "D:/xilie1/虜ノ雫/AdvHD.exe",
+   "family": "MPRESS",
+   "md5": "568c37ed25456e765273b40409c7dc25",
+   "size": 552448,
+   "grade": "ignore",
+   "grade_zh": "可忽略（对 VGEmu）；MPRESS 脱壳 PARTIAL",
+   "compat_scan_v1_1": {
+    "primary": "MPRESS",
+    "confidence": "medium",
+    "label": "MPRESS",
+    "evidence": [
+     "sections:.mpress1,.mpress2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 22,
+   "sample": "protect.exe",
+   "path": "D:/xilie1/虜ノ雫/protect.exe",
+   "family": "UPX",
+   "md5": "b45c088597f35133ed7b11fcfae38ceb",
+   "size": 637400,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "UPX",
+    "confidence": "high",
+    "label": "UPX",
+    "evidence": [
+     "sections:upx0,upx1",
+     "UPX! magic in header/tail"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 23,
+   "sample": "银色遥远V5（简体中文大陆专用）.exe",
+   "path": "D:/ysyy/银色遥远/银色遥远V5（简体中文大陆专用）.exe",
+   "family": "VMProtect",
+   "md5": "4dd5127ad2209f034cc534a158de3274",
+   "size": 54674944,
+   "grade": "blocked",
+   "grade_zh": "阻塞中文 / 未解（BLOCKED）",
+   "compat_scan_v1_1": {
+    "primary": "VMProtect",
+    "confidence": "high",
+    "label": "VMProtect",
+    "evidence": [
+     "sections:.vmp0,.vmp1"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 24,
+   "sample": "银色遥远V5（简体中文大陆专用）.exe",
+   "path": "D:/ysyy/银色遥远/补丁/银色遥远V5（简体中文大陆专用）/银色遥远V5（简体中文大陆专用）.exe",
+   "family": "VMProtect",
+   "md5": "4dd5127ad2209f034cc534a158de3274",
+   "size": 54674944,
+   "grade": "blocked",
+   "grade_zh": "阻塞中文 / 未解（BLOCKED）",
+   "compat_scan_v1_1": {
+    "primary": "VMProtect",
+    "confidence": "high",
+    "label": "VMProtect",
+    "evidence": [
+     "sections:.vmp0,.vmp1"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 25,
+   "sample": "kamikimi_ex_chs.exe",
+   "path": "D:/【PC】献给神明般的你EX/献给神明般的你/kamikimi_ex_chs.exe",
+   "family": "Enigma(+adata)",
+   "md5": "1da60a3f18f9402f82605182ee5221fd",
+   "size": 5072896,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2",
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 26,
+   "sample": "神様のような君へ Extended Edition.exe",
+   "path": "D:/【PC】献给神明般的你EX/献给神明般的你/补丁/[220325][1167196][CUBE] 神様のような君へ EXTENDED EDITION パッケージ版 Crack by 2DJGAME/神様のような君へ Extended Edition.exe",
+   "family": "adata",
+   "md5": "b9111c710756b6e0f0b1d14c0bf985a8",
+   "size": 4671488,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 27,
+   "sample": "kamikimi_ex_chs.exe",
+   "path": "D:/【PC】献给神明般的你EX/献给神明般的你/补丁/kamikimi_ex_chs/kamikimi_ex_chs.exe",
+   "family": "Enigma(+adata)",
+   "md5": "1da60a3f18f9402f82605182ee5221fd",
+   "size": 5072896,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2",
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 28,
+   "sample": "kakehana_CrackGPT3.5机翻1.3.exe",
+   "path": "D:/刹那にかける恋はな/刹那にかける恋はなび/kakehana_CrackGPT3.5机翻1.3.exe",
+   "family": "Enigma",
+   "md5": "4090cd625df7249fc7c31a63c4b553f3",
+   "size": 9421312,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 29,
+   "sample": "kakehana_CrackGPT3.5机翻1.3.exe",
+   "path": "D:/刹那にかける恋はな/刹那にかける恋はなび/dll/kakehana_CrackGPT3.5机翻1.3.exe",
+   "family": "Enigma",
+   "md5": "4090cd625df7249fc7c31a63c4b553f3",
+   "size": 9421312,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 30,
+   "sample": "在月之彼岸邂逅.exe",
+   "path": "D:/在月之彼岸邂逅/在月之彼岸邂逅.exe",
+   "family": "Enigma",
+   "md5": "b480325de1e6b9217cea6916ba93ad84",
+   "size": 95618560,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 31,
+   "sample": "在月之彼岸邂逅.exe",
+   "path": "D:/在月之彼岸邂逅/补丁/月の彼方で逢いましょう（免认证汉化补丁）(1)/在月之彼岸邂逅.exe",
+   "family": "Enigma",
+   "md5": "b480325de1e6b9217cea6916ba93ad84",
+   "size": 95618560,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 32,
+   "sample": "EnvSetting.exe",
+   "path": "D:/少女波子汽水汉化版/EnvSetting.exe",
+   "family": "adata",
+   "md5": "2cf3596f787d6e30e4a910a4c9f37169",
+   "size": 3874304,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 33,
+   "sample": "幼女汽水.exe",
+   "path": "D:/少女波子汽水汉化版/幼女汽水.exe",
+   "family": "Enigma(+adata)",
+   "md5": "f7083c656c6d12d876aae5d22277c640",
+   "size": 7016448,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2",
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 34,
+   "sample": "幼女汽水.exe",
+   "path": "D:/少女波子汽水汉化版/补丁/汉化补丁/幼女汽水.exe",
+   "family": "Enigma(+adata)",
+   "md5": "dc188d1d7cf8f0b1c8e86fd57c401029",
+   "size": 7016448,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2",
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 35,
+   "sample": "haison2_ai.exe",
+   "path": "D:/廃村少女 弐DL版/haison2_ai.exe",
+   "family": "Enigma",
+   "md5": "39d90b8a6fcb9cc3b61119c01c712a7e",
+   "size": 1801728,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 36,
+   "sample": "haison2_ai.exe",
+   "path": "D:/廃村少女 弐DL版/廃村少女［弐］ ～陰り誘う秘姫の匣～AI翻译补丁/haison2_ai.exe",
+   "family": "Enigma",
+   "md5": "39d90b8a6fcb9cc3b61119c01c712a7e",
+   "size": 1801728,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 37,
+   "sample": "amakatsu.exe",
+   "path": "D:/星相町观光科/amakatsu.exe",
+   "family": "adata",
+   "md5": "f7a3ce68115462fa3820ad3e6e426d34",
+   "size": 4816896,
+   "grade": "ignore",
+   "grade_zh": "可忽略",
+   "compat_scan_v1_1": {
+    "primary": "adata",
+    "confidence": "low",
+    "label": ".adata (未识别/非标准节；常见于 ASPack 系或自研保护，未断言)",
+    "evidence": [
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 38,
+   "sample": "星相町观光科.exe",
+   "path": "D:/星相町观光科/星相町观光科.exe",
+   "family": "Enigma",
+   "md5": "4a73815358330a0c864f64716f368c48",
+   "size": 21815296,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2",
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 39,
+   "sample": "星相町观光科.exe",
+   "path": "D:/星相町观光科/补丁/汉化补丁/星相町观光科.exe",
+   "family": "Enigma",
+   "md5": "4a73815358330a0c864f64716f368c48",
+   "size": 21815296,
+   "grade": "pass",
+   "grade_zh": "阻塞中文 → 已解 PASS",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector",
+    "evidence": [
+     "sections:.enigma1,.enigma2",
+     "sections:.adata"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 40,
+   "sample": "SaDisticBlooD_chs.0110.exe",
+   "path": "D:/狂之血/SaDistic BlooD/SaDisticBlooD_chs.0110.exe",
+   "family": "VMProtect",
+   "md5": "06eb01f61844cb64af4ff7a988e948ee",
+   "size": 13355520,
+   "grade": "pending",
+   "grade_zh": "待定 / 阻塞中文（未解）",
+   "compat_scan_v1_1": {
+    "primary": "VMProtect",
+    "confidence": "high",
+    "label": "VMProtect",
+    "evidence": [
+     "sections:.vmp0,.vmp1,.vmp2"
+    ],
+    "taggant": null
+   }
+  },
+  {
+   "id": 41,
+   "sample": "SaDisticBlooD_chs.0110.exe",
+   "path": "D:/狂之血/SaDistic BlooD/补丁/汉化补丁/SaDisticBlooD_chs.0110.exe",
+   "family": "VMProtect",
+   "md5": "06eb01f61844cb64af4ff7a988e948ee",
+   "size": 13355520,
+   "grade": "pending",
+   "grade_zh": "待定 / 阻塞中文（未解）",
+   "compat_scan_v1_1": {
+    "primary": "VMProtect",
+    "confidence": "high",
+    "label": "VMProtect",
+    "evidence": [
+     "sections:.vmp0,.vmp1,.vmp2"
+    ],
+    "taggant": null
+   }
+  }
+ ],
+ "extra_new_variant_samples": [
+  {
+   "sample": "秋色恋華.exe",
+   "path": "E:/新建文件夹 (16)/【PC】色恋華/翻译补丁/秋色恋華.exe",
+   "family": "Enigma Protector 新变体",
+   "md5": "ae0f7369542d089cf8a5403b938ac7fa",
+   "size": 59658240,
+   "grade_zh": "阻塞中文 / 未解（BLOCKED）",
+   "result": "① evbunpack：EVB filesystem magic not found（非 EVB）② 受控运行副本：直接运行缺 DLL（0xC0000135）→ 用 work/ep_aki_game（目录联接原 data，只读使用）运行成功存活；8s 后用自研 work/memdump_run.py 读进程内存 dump 330 区域/94.6MB（work/ep_aki/dump2/）→ 语义评分扫描未发现明文中文句（最高分命中均为随机错配/系统 UI 字符串“折叠所有组”/用户名）；③ 结论：新变体 EP(7.x) 运行期数据未在 8s 内明文驻留或已加密；需 OEP 级脱壳/更长运行+交互。原版 game/cvns.exe（495,616B）可正常作为 CMVS 对照；VGEmu cmvs probe=85 start=OK（已有）",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector(新变体/TAGGANT)",
+    "evidence": [
+     "taggant:Enigma Protector @.data; blank-named sections=5(entropy>=7.5: 4) loader=-"
+    ],
+    "taggant": {
+     "present": true,
+     "enigma": true,
+     "section": ".data"
+    }
+   }
+  },
+  {
+   "sample": "AdvHD_虜ノ雫gpt.exe",
+   "path": "D:/xilie1/虜ノ雫/AdvHD_虜ノ雫gpt.exe",
+   "family": "Enigma Protector 新变体",
+   "md5": "c33ba1b2e93a560502a7a9147facec5f",
+   "size": 3693056,
+   "grade_zh": "阻塞中文 / 未解（BLOCKED）",
+   "result": "compat_scan 原清单未命中（随机节名 .???），本轮 prot_probe 新指纹识别；这是虜ノ雫的 GPT 汉化版 exe（旁有 lua5.1.dll、*.arc）；未做进一步动态；下一步同月彼SSR",
+   "compat_scan_v1_1": {
+    "primary": "Enigma",
+    "confidence": "high",
+    "label": "Enigma Protector(新变体/TAGGANT)",
+    "evidence": [
+     "taggant:Enigma Protector @.???; blank-named sections=12(entropy>=7.5: 4) loader=.???"
+    ],
+    "taggant": {
+     "present": true,
+     "enigma": true,
+     "section": ".???"
+    }
+   }
+  }
+ ],
+ "compat_route_samples_r9": [
+  {
+   "sample": "SHIROKURO.exe",
+   "game": "シロ.クロ",
+   "pe": "PE32+ x86-64 (0x8664), 672,256 B, 7 sections",
+   "route": "BLOCKED_UNITY_IL2CPP (priority 3)",
+   "route_detail": "Unity IL2CPP x64 + D3D12: out of scope; asset/text tooling only",
+   "reality": "超范围；只做资产/文本离线工具",
+   "priority": "不做",
+   "r10_status": "unsupported"
+  },
+  {
+   "sample": "Aokana.exe",
+   "game": "苍之彼方的四重奏",
+   "pe": "PE32 x86 (0x014c), 637,952 B, 6 sections",
+   "route": "COMPAT_X86_32 (priority 1)",
+   "route_detail": "32-bit x86 GUI (GDI/User32): interpreter + GDI->Metal bridge",
+   "reality": "PARTIAL：Unity Mono/D3D11 未实现；仅理论路径",
+   "priority": "P3 备用",
+   "r10_status": "partial"
+  },
+  {
+   "sample": "AokanaEXTRA2.exe",
+   "game": "苍之彼方的四重奏 EXTRA2",
+   "pe": "PE32 x86 (0x014c)",
+   "route": "COMPAT_X86_32 (priority 1)",
+   "route_detail": "同 Aokana.exe",
+   "reality": "PARTIAL：同 Aokana.exe",
+   "priority": "P3 备用",
+   "r10_status": "partial"
+  },
+  {
+   "sample": "Sakura Gamer.exe",
+   "game": "Sakura Gamer",
+   "pe": "PE32 x86 (0x014c), 386,048 B, 8 sections",
+   "route": "COMPAT_X86_32 (priority 1); --engine renpy -> NATIVE_ENGINE (priority 0)",
+   "route_detail": "native engine available -> native path preferred",
+   "reality": "原生 renpy 引擎优先；兼容层仅备用",
+   "priority": "P0 原生",
+   "r10_status": "native"
+  },
+  {
+   "sample": "cmvs64.exe",
+   "game": "ハピメア",
+   "pe": "PE32+ x86-64 (0x8664), 1,192,448 B, 7 sections",
+   "route": "COMPAT_X64_LATER (priority 2); --engine cmvs -> NATIVE_ENGINE (priority 0)",
+   "route_detail": "64-bit PE: native cmvs engine covers it; not for 32-bit interpreter",
+   "reality": "原生 cmvs 引擎已覆盖（无需兼容层）",
+   "priority": "P0 原生",
+   "r10_status": "native"
+  },
+  {
+   "sample": "cmvs32.exe",
+   "game": "ハピメア",
+   "pe": "PE32 x86 (0x014c), 1,737,216 B, 5 sections",
+   "route": "COMPAT_X86_32 (priority 1); --engine cmvs -> NATIVE_ENGINE (priority 0)",
+   "route_detail": "32-bit x86 GUI (DirectDraw/D3D7-9): interpreter + legacy 2D/3D bridge",
+   "reality": "原生 cmvs 引擎覆盖；兼容层备用",
+   "priority": "P0 原生",
+   "r10_status": "native"
+  },
+  {
+   "sample": "zsyncmake.exe",
+   "game": "Sakura Gamer/lib/windows-i686（真实 32 位老工具）",
+   "pe": "PE32 x86, 2011, 119 imports / 4 DLLs; sha256 bb9c90f996a54a6c697f41a7897eb924e90e18a07746b612bcb5e034892f260f",
+   "route": "COMPAT_X86_32 (priority 1)",
+   "route_detail": "32-bit x86 console/CRT tool: interpreter + kernel32/msvcrt shims",
+   "reality": "PASS 实跑：-V / 空输入 / .zsync 生成 byte-identical；11,839,282 insns，~30-37 M insn/s；x86_selftest 22/0",
+   "priority": "P1 已验证",
+   "r10_status": "compat_pass"
+  },
+  {
+   "sample": "SPIRAL_cn.exe",
+   "game": "SPIRAL！！",
+   "pe": "PE32 x86 protected (Enigma)",
+   "route": "BLOCKED_PROTECTED / run_pe32 NOT_RUNNABLE_CLASS",
+   "route_detail": "protected samples are not executed by the interpreter",
+   "reality": "不经解释器执行；走原生 QLIE 引擎数据路径 / 离线 EVB 解包",
+   "priority": "阻断",
+   "r10_status": "blocked"
+  },
+  {
+   "sample": "kamikimi_ex_chs.exe",
+   "game": "献给神明般的你 EX",
+   "pe": "PE32 x86 protected (Enigma + .adata)",
+   "route": "BLOCKED_PROTECTED / run_pe32 NOT_RUNNABLE_CLASS",
+   "route_detail": "protected samples are not executed by the interpreter",
+   "reality": "不经解释器执行；走原生 krkr 引擎数据路径",
+   "priority": "阻断",
+   "r10_status": "blocked"
+  }
+ ],
+ "engine_detect_selftest": {
+  "families_total": 98,
+  "tested": 97,
+  "passed": 97,
+  "failed": 0,
+  "markerless": 1,
+  "markers": 342,
+  "negative_empty_ok": true,
+  "rc": 0
+ },
+ "compat_scan_selftest": {
+  "fixtures_total": 18,
+  "passed": 18,
+  "failed": 0,
+  "real_ok": 3,
+  "real_skip": 0,
+  "rc": 0
+ },
+ "license": "仅元数据/哈希/结构摘要；不含游戏数据、EXE/DLL 二进制或第三方源码。自研工具，无第三方代码拷贝。"
+}

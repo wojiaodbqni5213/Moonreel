@@ -132,6 +132,7 @@ struct ClassDef {
     std::shared_ptr<Object> class_obj;
     std::vector<std::shared_ptr<Object>> bases;  // 基类（类对象）
     std::map<std::string, ExprPtr> var_inits;    // 实例变量初始化表达式
+    std::vector<std::string> var_order;          // 实例变量声明顺序（TJS2 按声明顺序求值初始化表达式）
     std::map<std::string, Property> accessors;   // 实例属性访问器
     std::map<std::string, bool> statics;         // 静态成员名集合
     std::vector<ExprPtr> pending_bases;          // 类定义时基类尚未定义（延迟到首次需要继承链时再解析）

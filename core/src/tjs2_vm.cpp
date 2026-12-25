@@ -2085,29 +2085,46 @@ std::shared_ptr<Object> Vm::make_instance(const std::shared_ptr<Object>& cls_obj
     auto inst = make_object(cls_obj->cls_name);
     inst->cls = cls_obj->cls;
     auto chain = class_chain(cls_obj);
-    // 成员变量：基类先、派生后
+    // 成员变量：基类先、派生后；同一类内按声明顺序初始化（TJS2 语义：后面的初始化表达式可引用前面已初始化的成员，
+    // 如 MessageFrame.tjs 的 `var BASE_Y = 498; var NAME_MSG_Y = BASE_Y - 16;`；按 map 字典序遍历会得到 void）。
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
         auto& c = *it;
         if (!c->cls) continue;
-        for (auto& kv : c->props) {
-            if (c->cls->statics.count(kv.first)) continue;
-            if (kv.second.kind == Property::Kind::Accessor) continue;
-            if (kv.second.value.isObj() && kv.second.value.o->type_tag == "Function") continue;
+        for (const auto& name : c->cls->var_order) {
+            auto pv = c->props.find(name);
+            if (pv == c->props.end()) continue;
+            const Property& src = pv->second;
+            if (c->cls->statics.count(name)) continue;
+            if (src.kind == Property::Kind::Accessor) continue;
+            if (src.value.isObj() && src.value.o->type_tag == "Function") continue;
             Property np;
             np.kind = Property::Kind::Data;
-            auto vi = c->cls->var_inits.find(kv.first);
+            auto vi = c->cls->var_inits.find(name);
             if (vi != c->cls->var_inits.end() && vi->second) {
                 if (std::getenv("VG_TRACE_NEW")) {
                     std::fprintf(stderr, "[newinit] %s.%s kind=%d line=%d\n", cls_obj->cls_name.c_str(),
-                                 kv.first.c_str(), (int)vi->second->kind, vi->second->line);
+                                 name.c_str(), (int)vi->second->kind, vi->second->line);
                     std::fflush(stderr);
                 }
                 // Instance member initializer: evaluated per instance with `this` = inst.
                 np.value = eval_with_this(vi->second, inst);
             } else {
-                np.value = kv.second.value;
+                np.value = src.value;
             }
-            inst->props[kv.first] = np;
+            inst->props[name] = np;
+        }
+        // 兼容：未经 var_order 登记的变量（如脚本层动态往类对象上挂的数据成员）仍按原逻辑复制。
+        if (c->cls->var_order.empty()) {
+            for (auto& kv : c->props) {
+                if (c->cls->statics.count(kv.first)) continue;
+                if (kv.second.kind == Property::Kind::Accessor) continue;
+                if (kv.second.value.isObj() && kv.second.value.o->type_tag == "Function") continue;
+                if (inst->props.count(kv.first)) continue;
+                Property np;
+                np.kind = Property::Kind::Data;
+                np.value = kv.second.value;
+                inst->props[kv.first] = np;
+            }
         }
     }
     // 构造函数：与类同名的方法（沿继承链查找；找不到则用基类同名构造函数）
@@ -2191,8 +2208,9 @@ void Vm::exec_class(const StmtPtr& s) {
             cls_obj->props[m.name] = p;
             if (m.is_static) {
                 cd->statics[m.name] = true;
-            } else if (m.init) {
-                cd->var_inits[m.name] = m.init;
+            } else {
+                cd->var_order.push_back(m.name);
+                if (m.init) cd->var_inits[m.name] = m.init;
             }
         } else if (m.kind == ClassMember::Kind::Function) {
             auto fn = std::make_shared<Function>();

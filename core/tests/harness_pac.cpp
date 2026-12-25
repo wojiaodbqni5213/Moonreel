@@ -483,7 +483,12 @@ int run_harness(int argc, char** argv) {
                   << " bgm_failed=" << vs.bgm_decode_failed << " voice_failed=" << vs.voice_decode_failed << " se_failed=" << vs.se_decode_failed
                   << " bgm_frames=" << vs.bgm_pcm_frames << " voice_frames=" << vs.voice_pcm_frames
                   << " mixed_frames=" << vs.audio_mixed_frames << " peak=" << vs.audio_peak << " clipped=" << vs.audio_clipped << "\n";
+        std::cout << "VM_FONT pal_ready=" << vs.pal_font_ready << " pal_glyphs=" << vs.pal_font_glyphs << " pal_texts=" << vs.pal_font_texts << "\n";
         if (!vm.cur_name.empty() || !vm.cur_text.empty()) std::cout << "VM_CURRENT name=" << vm.cur_name << " | text=" << vm.cur_text << "\n";
+        if (vm_lines > 0) {
+            const auto& dl = vm.dialogue_log;
+            for (size_t i = 0; i < dl.size() && i < (size_t)vm_lines; ++i) std::cout << "VM_LINE[" << i << "] " << dl[i] << "\n";
+        }
         const auto& rn = vm.resource_names;
         for (size_t i = 0; i < rn.size() && i < 80; ++i) std::cout << "VM_RESOURCE " << rn[i] << "\n";
         const auto& ae = vm.audio_events;
