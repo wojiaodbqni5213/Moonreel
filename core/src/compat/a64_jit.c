@@ -24,6 +24,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <libkern/OSCacheControl.h>
 #if TARGET_OS_OSX && !TARGET_OS_SIMULATOR
 #include <pthread.h>
 #define VG_HAVE_APPLE_JIT 1
@@ -42,6 +43,15 @@ extern void pthread_jit_write_protect_np(int enabled);
 #endif
 
 static int g_last_exec_mode = VG_A64_MODE_EMULATED;
+
+static void vg_clear_cache(void *p, size_t n) {
+#if defined(__APPLE__)
+    sys_icache_invalidate(p, n);
+#else
+    __builtin___clear_cache((char *)p, (char *)p + n);
+#endif
+}
+
 
 static int is_arm64(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -95,19 +105,19 @@ static int native_call(const uint32_t *words, int nwords, uint32_t gpr[8]) {
         mem = mmap(NULL, bytes ? bytes : 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) return -1;
         memcpy(mem, words, bytes);
-        __builtin___clear_cache((char *)mem, (char *)mem + bytes);
+        vg_clear_cache(mem, bytes);
         if (mprotect(mem, bytes ? bytes : 16, PROT_READ | PROT_EXEC) != 0) { munmap(mem, bytes ? bytes : 16); return -2; }
         jit_ok = 0;
     } else {
         memcpy(mem, words, bytes);
         pthread_jit_write_protect_np(1);
-        __builtin___clear_cache((char *)mem, (char *)mem + bytes);
+        vg_clear_cache(mem, bytes);
     }
 #else
     mem = mmap(NULL, bytes ? bytes : 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) return -1;
     memcpy(mem, words, bytes);
-    __builtin___clear_cache((char *)mem, (char *)mem + bytes);
+    vg_clear_cache(mem, bytes);
     if (mprotect(mem, bytes ? bytes : 16, PROT_READ | PROT_EXEC) != 0) { munmap(mem, bytes ? bytes : 16); return -2; }
     jit_ok = 1;
 #endif
