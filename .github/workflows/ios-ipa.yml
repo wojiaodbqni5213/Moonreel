@@ -67,7 +67,7 @@ jobs:
 
       - name: Audit IPA (release gate, R11-06)
         # 发布审计：Info.plist/Mach-O/rpath/多余资源 + R10 符号期望表（latest = r9b 21 项 + R10 新增 9 项）+
-        # 禁止符号 lua53/advhd_lua/pl_mpeg.c。输出 audit_<label>.json/.txt + release_ledger.json/.md。
+        # 禁止符号 lua53/advhd_lua。输出 audit_<label>.json/.txt + release_ledger.json/.md。
         run: |
           python3 tools/release_ipa.py \
             --ipa ios/build/Moonreel-unsigned.ipa \

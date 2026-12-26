@@ -23,7 +23,7 @@
 R10 新增：MoonstoneEngine, System3Engine, vg_compat, vg_a64, CompatRuntimeBridge,
           SaveSync, MetadataSources, ArtCNN, CuNNy
 （SilkyPlusEngine / BlackCycEngine 已在 r9b 基线内）
-禁止（出现即 FAIL，桌面专用/已排除源）：luaL_newstate, luaL_openlibs, lua53, advhd_lua, pl_mpeg.c
+禁止（出现即 FAIL，桌面专用/已排除源）：luaL_newstate, luaL_openlibs, lua53, advhd_lua（R11-13 起 pl_mpeg 为 iOS MPEG-1 软解依赖，不再禁止）
 ```
 
 - 复核旧基线：`py -3 tools/audit_ipa.py <r9b.ipa> --symbol-profile r9b` → PASS；用 `latest` 审 r9b IPA 会因缺 R10 新符号 FAIL（预期）。

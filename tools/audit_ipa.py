@@ -115,10 +115,11 @@ R10_BASELINE_COUNTS = {
     "ArtCNN": 3, "CuNNy": 3,
 }
 
-# 桌面专用、iOS target 已排除的符号：不应出现在设备二进制里（Lua 5.3 宿主 loslib.c 用了 iOS 不可用的 system()；
-# pl_mpeg 为桌面视频解码源文件，iOS 不编译）。
+# 桌面专用、iOS target 已排除的符号：不应出现在设备二进制里（Lua 5.3 宿主 loslib.c 用了 iOS 不可用的 system()）。
+# R11-13 起 pl_mpeg（MPEG-1 软解，MIT，跨平台）经 core/src/mpeg_video.cpp 编入 iOS（VGSoftwareVideo），
+# 不再是禁止符号；调试路径里的 "pl_mpeg.c" 属于正常产物。
 DEFAULT_FORBIDDEN_SYMBOLS = [
-    "luaL_newstate", "luaL_openlibs", "lua53", "advhd_lua", "pl_mpeg.c",
+    "luaL_newstate", "luaL_openlibs", "lua53", "advhd_lua",
 ]
 
 # 包内不应出现的多余资源扩展名（XcodeGen 未知扩展名会被拷进 .app；project.yml 已 excludes）。
@@ -873,7 +874,7 @@ def _selftest() -> int:
         run("full_r10_default", blob_all)
         run("only_r9b_default", ("\0".join(r9b_syms)).encode())            # 应 FAIL：缺 9 个 R10 新符号
         run("only_r9b_profile_r9b", ("\0".join(r9b_syms)).encode(), symbol_profile="r9b")  # 应 PASS
-        run("forbidden_hit", blob_all + b"\0lua53\0pl_mpeg.c\0advhd_lua\0")  # 应 FAIL
+        run("forbidden_hit", blob_all + b"\0lua53\0advhd_lua\0")  # 应 FAIL
         run("extra_symbols", blob_all + b"\0FooEngineExtra\0", required_symbols=list(all_syms) + ["FooEngineExtra"])
         run("bad_manifest", blob_all + b"\0", required_symbols=list(all_syms) + ["NoSuchSymbol"], strict=False)
 
@@ -893,7 +894,7 @@ def _selftest() -> int:
         ("only_r9b_profile_r9b PASS", verdict(res["only_r9b_profile_r9b"]) == "PASS",
          "verdict=%s" % verdict(res["only_r9b_profile_r9b"])),
         ("forbidden_hit FAIL symbols_forbidden", verdict(res["forbidden_hit"]) == "FAIL" and check_by_id(res["forbidden_hit"], "symbols_forbidden") == ["FAIL"]
-         and set(res["forbidden_hit"]["symbols"]["forbidden_hit"]) == {"lua53", "pl_mpeg.c", "advhd_lua"},
+         and set(res["forbidden_hit"]["symbols"]["forbidden_hit"]) == {"lua53", "advhd_lua"},
          "forbidden_hit=%s" % res["forbidden_hit"]["symbols"]["forbidden_hit"]),
         ("extra_symbols PASS", verdict(res["extra_symbols"]) == "PASS", "verdict=%s" % verdict(res["extra_symbols"])),
         ("missing_extra_symbol FAIL", verdict(res["bad_manifest"]) == "FAIL"
