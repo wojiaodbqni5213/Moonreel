@@ -99,12 +99,19 @@ void VGSetEngineLogSink(void (^ _Nullable sink)(NSString *line));
 //      （48000Hz，OpusHead pre-skip/DiscardPadding 已处理）；在后台线程独立打开一份 demuxer，不与主线程播放竞争。
 // 说明：以上仅 ObjC++ 桥接 + core 逻辑（Windows 侧 core 由 harness_media 实测）；Swift/VideoToolbox 侧未 Xcode 实编。
 // ---------------------------------------------------------------------------
+// R12 修复：这两个 C 函数供 Swift 直接调用，必须按 C 链接导出（否则 .mm 按 C++ 改名，Swift 链接报 Undefined symbols）。
+#ifdef __cplusplus
+extern "C" {
+#endif
 NSData *_Nullable VGDecodeAudioFileAtPath(NSString *path, int *_Nullable sampleRateOut, int *_Nullable channelsOut,
                                           NSString *_Nullable *_Nullable errorOut);
 // R12：WebM/Matroska 的 A_OPUS 音轨 → 交错 int16 PCM（48000Hz，声道数按 OpusHead，通常 2）。
 //   无 A_OPUS 轨/非 OpusHead CodecPrivate/解码失败返回 nil 并置中文 errorOut。线程安全（每次独立 WebmDemuxer）。
 NSData *_Nullable VGDecodeWebMAudioAtPath(NSString *path, int *_Nullable sampleRateOut, int *_Nullable channelsOut,
                                           NSString *_Nullable *_Nullable errorOut);
+#ifdef __cplusplus
+}
+#endif
 
 @interface VGSoftwareVideo : NSObject
 - (nullable instancetype)initWithPath:(NSString *)path error:(NSString *_Nullable *_Nullable)errorOut;
