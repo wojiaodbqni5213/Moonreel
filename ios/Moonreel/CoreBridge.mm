@@ -980,7 +980,9 @@ BOOL VGRunCatchingExceptions(void (^block)(void), NSString * _Nullable * _Nullab
 
 // ============================ R11-IOS-BRIDGE：媒体接线（R11-13） ============================
 
-NSData * _Nullable VGDecodeAudioFileAtPath(NSString *path, int * _Nullable sampleRateOut, int * _Nullable channelsOut,
+// R12 修复：这两个 C 函数在 CoreBridge.h 中位于 extern "C" 块之外；.mm 里若按 C++ 链接定义会被改名（__Z25VGDecode…），
+// Swift 按 C 名引用 → 链接期 Undefined symbols _VGDecodeWebMAudioAtPath。显式 extern "C" 导出（与头文件注释约定一致）。
+extern "C" NSData * _Nullable VGDecodeAudioFileAtPath(NSString *path, int * _Nullable sampleRateOut, int * _Nullable channelsOut,
                                            NSString * _Nullable * _Nullable errorOut) {
     if (!path || path.length == 0) {
         if (errorOut) *errorOut = @"音频解码失败：路径为空";
@@ -1006,7 +1008,7 @@ NSData * _Nullable VGDecodeAudioFileAtPath(NSString *path, int * _Nullable sampl
 
 // R12：WebM/Matroska A_OPUS 音轨 → libopus 解码 → 交错 int16 PCM（48000Hz）。
 // 独立打开一份流式 WebmDemuxer（不触碰主线程播放中的 VGWebMDemuxer），供后台线程调用。
-NSData * _Nullable VGDecodeWebMAudioAtPath(NSString *path, int * _Nullable sampleRateOut, int * _Nullable channelsOut,
+extern "C" NSData * _Nullable VGDecodeWebMAudioAtPath(NSString *path, int * _Nullable sampleRateOut, int * _Nullable channelsOut,
                                            NSString * _Nullable * _Nullable errorOut) {
     if (!path || path.length == 0) {
         if (errorOut) *errorOut = @"WebM 音频解码失败：路径为空";
