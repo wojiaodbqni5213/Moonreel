@@ -229,9 +229,11 @@ final class VGWebMHardwarePlayer {
     }
 
     private static func makeSession(fd: CMVideoFormatDescription) -> VTDecompressionSession? {
-        let decoderSpec: [CFString: Any] = [
-            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true,
-        ]
+        // kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder 仅 iOS 17+；低版本用默认解码器选择。
+        var decoderSpec: [CFString: Any] = [:]
+        if #available(iOS 17.0, *) {
+            decoderSpec[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder] = true
+        }
         let imageAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
             kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any](),

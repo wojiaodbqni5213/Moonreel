@@ -247,7 +247,7 @@ enum VGSyncHTTP {
         request.timeoutInterval = timeout
         request.httpShouldHandleCookies = false
         for (key, value) in headers {
-            request.setValue(value, forKey: key)
+            request.setValue(value, forHTTPHeaderField: key)
         }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout

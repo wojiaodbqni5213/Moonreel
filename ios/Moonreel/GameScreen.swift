@@ -296,7 +296,7 @@ final class GameController: NSObject, ObservableObject {
         var budget = 2
         while now >= framePumpDue && budget > 0 {
             var errOut: NSString?
-            guard let p = sv.decodeNextFrame(withError: &errOut) else {
+            guard let p = sv.decodeNextFrameWithError(&errOut) else {
                 if let e = errOut as String?, !e.isEmpty {
                     VGLog.write("video.frames: mpeg1 decode error: " + e)
                     stopFramePump()
