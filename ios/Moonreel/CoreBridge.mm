@@ -38,6 +38,14 @@
 #include "vgemu/haison_engine.h"
 #include "vgemu/qlie_engine.h"
 #include "vgemu/blackcyc_engine.h"
+// R11-05：R10 新增四引擎（tanuki / leaf / silkyplus / moonstone）补 iOS 桥接（R11-04 静态发现 F1）
+#include "vgemu/tanuki_engine.h"
+#include "vgemu/leaf_engine.h"
+#include "vgemu/silkyplus_engine.h"
+#include "vgemu/moonstone_engine.h"
+#include "vgemu/audio_codecs.h"
+#include "vgemu/mpeg_video.h"
+#include "vgemu/webm_demux.h"
 
 using namespace vgemu;
 
@@ -229,6 +237,33 @@ static void VGEnsureRound7EnginesRegistered(void) {
     if (!has("blackcyc")) {
         reg.add("blackcyc", "Black Cyc (SaDistic BlooD)", []() -> std::unique_ptr<IEngine> { return std::make_unique<BlackCycEngine>(); });
     }
+    // R11-05：R10 四引擎兜底登记（正常情况下已由各自 REGISTER_ENGINE 静态登记，此处仅防御）
+    if (!has("tanuki")) {
+        reg.add("tanuki", "TanukiSoft TArc1.10", []() -> std::unique_ptr<IEngine> { return std::make_unique<TanukiEngine>(); });
+    }
+    if (!has("leaf")) {
+        reg.add("leaf", "Leaf / AQUAPLUS (WHITE ALBUM)", []() -> std::unique_ptr<IEngine> { return std::make_unique<LeafEngine>(); });
+    }
+    if (!has("silkyplus")) {
+        reg.add("silkyplus", "Silky's PLUS (FileInfo.xml/ARC/AKB)", []() -> std::unique_ptr<IEngine> { return std::make_unique<SilkyPlusEngine>(); });
+    }
+    if (!has("moonstone")) {
+        reg.add("moonstone", "Moonstone (DATA$TOP)", []() -> std::unique_ptr<IEngine> { return std::make_unique<MoonstoneEngine>(); });
+    }
+}
+
+// R11-05：平台 action 码 → 文本页引擎的原始按键码。
+//   平台约定（与 krkr / siglus / advhd 等一致）：0=左键/确认，1|6=右键/取消，2=上一页，3=下一页，8=自动。
+//   tanuki / leaf / silkyplus / moonstone 的 input() 只认原始键码：13/10=Enter，32=Space，27=Esc，38=上，40=下。
+//   其余 action 原样透传（这些引擎对未知键码直接忽略，不会误推进对白）。
+static int VGTextKeyForAction(int action) {
+    switch (action) {
+        case 0: return 13;            // 左键 / 确认 → Enter
+        case 1: case 6: return 27;    // 右键 / 取消 → Esc（回标题 / 退出信息页）
+        case 2: return 38;            // 滚轮上 / 上一页 → Up
+        case 3: return 40;            // 滚轮下 / 下一页 → Down
+        default: return action;
+    }
 }
 
 extern "C" void VGApplyFontSettings(void) {
@@ -263,6 +298,11 @@ extern "C" void VGApplyFontSettings(void) {
     HaisonEngine *_haison;
     QlieEngine *_qlie;
     BlackCycEngine *_blackcyc;
+    // R11-05：R10 四引擎（Tanuki / Leaf / Silky's PLUS / Moonstone）
+    TanukiEngine *_tanuki;
+    LeafEngine *_leaf;
+    SilkyPlusEngine *_silkyplus;
+    MoonstoneEngine *_moonstone;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -351,6 +391,10 @@ extern "C" void VGApplyFontSettings(void) {
     _haison = dynamic_cast<HaisonEngine *>(_holder.get());
     _qlie = dynamic_cast<QlieEngine *>(_holder.get());
     _blackcyc = dynamic_cast<BlackCycEngine *>(_holder.get());
+    _tanuki = dynamic_cast<TanukiEngine *>(_holder.get());
+    _leaf = dynamic_cast<LeafEngine *>(_holder.get());
+    _silkyplus = dynamic_cast<SilkyPlusEngine *>(_holder.get());
+    _moonstone = dynamic_cast<MoonstoneEngine *>(_holder.get());
     if (_cmvs) {
         _cmvs->set_cn_patch(useCnPatch != NO);
         _cmvs->set_glyph_raster(make_ios_glyph_raster());
@@ -374,6 +418,11 @@ extern "C" void VGApplyFontSettings(void) {
     if (_haison) _haison->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_qlie) _qlie->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_blackcyc) _blackcyc->set_glyph_raster(make_ios_soft_glyph_raster());
+    // R11-05：R10 四引擎注入 CoreText 软光栅（中文/日文字形由 iOS 字体渲染；不注入则正文无字）
+    if (_tanuki) _tanuki->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_leaf) _leaf->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_silkyplus) _silkyplus->set_glyph_raster(make_ios_soft_glyph_raster());
+    if (_moonstone) _moonstone->set_glyph_raster(make_ios_soft_glyph_raster());
     if (_krkrz) {
         SoftGlyphRaster base = make_ios_soft_glyph_raster();
         _krkrz->set_glyph_raster([base](uint32_t cp, int size, KrkrzEngine::Glyph &g) -> bool {
@@ -519,7 +568,9 @@ extern "C" void VGApplyFontSettings(void) {
            (_krkrz && _krkrz->exited()) || (_artemis && _artemis->exited()) ||
            (_bgi && _bgi->exited()) || (_pac && _pac->exited()) || (_advhd && _advhd->exited()) ||
            (_yuris && _yuris->exited()) || (_renpy && _renpy->exited()) || (_haison && _haison->exited()) ||
-           (_blackcyc && _blackcyc->exited());
+           (_blackcyc && _blackcyc->exited()) ||
+           // R11-05：R10 四引擎中 tanuki / leaf / silkyplus 提供 exited()；MoonstoneEngine 无此接口（不走退出判定）
+           (_tanuki && _tanuki->exited()) || (_leaf && _leaf->exited()) || (_silkyplus && _silkyplus->exited());
 }
 - (int)cursorId { return (_cmvs && _cmvs->vm()) ? _cmvs->vm()->cursor_id : 0; }
 - (const void *)audioPcm { return _audio.pcm.empty() ? NULL : _audio.pcm.data(); }
@@ -606,6 +657,11 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_haison) _haison->set_pointer(x, y);
     else if (_qlie) _qlie->set_pointer(x, y);
     else if (_blackcyc) _blackcyc->set_pointer(x, y);
+    // R11-05：R10 四引擎（Moonstone 会按 800x600 菜单矩形更新 hover）
+    else if (_tanuki) _tanuki->set_pointer(x, y);
+    else if (_leaf) _leaf->set_pointer(x, y);
+    else if (_silkyplus) _silkyplus->set_pointer(x, y);
+    else if (_moonstone) _moonstone->set_pointer(x, y);
 }
 - (void)pressAction:(int)action down:(BOOL)down {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press(action, down);
@@ -627,6 +683,12 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_haison) _haison->input(action, down);
     else if (_qlie) _qlie->input(action, down);
     else if (_blackcyc) _blackcyc->input(action, down);
+    // R11-05：R10 四引擎接受原始键码（Enter/Space/Esc/Up/Down），平台 action 码先经 VGTextKeyForAction 转换。
+    // 触摸点按（action 0）→ Enter：tanuki/leaf 切标题↔正文；silkyplus 标题→正文→信息页循环；moonstone 标题激活高亮菜单/正文翻页。
+    else if (_tanuki) _tanuki->input(VGTextKeyForAction(action), down);
+    else if (_leaf) _leaf->input(VGTextKeyForAction(action), down);
+    else if (_silkyplus) _silkyplus->input(VGTextKeyForAction(action), down);
+    else if (_moonstone) _moonstone->input(VGTextKeyForAction(action), down);
 }
 - (void)pressFunctionKey:(int)key {
     if (_cmvs && _cmvs->vm()) _cmvs->vm()->press_function_key(key);
@@ -649,7 +711,8 @@ extern "C" void VGApplyFontSettings(void) {
     else if (_artemis) {
         (void)key;
     }
-    else if (_bgi || _pac || _advhd || _yuris || _renpy || _haison || _qlie || _blackcyc) {
+    else if (_bgi || _pac || _advhd || _yuris || _renpy || _haison || _qlie || _blackcyc ||
+             _tanuki || _leaf || _silkyplus || _moonstone) {
         (void)key;
     }
 }
@@ -818,3 +881,201 @@ BOOL VGRunCatchingExceptions(void (^block)(void), NSString * _Nullable * _Nullab
         return NO;
     }
 }
+
+// ============================ R11-IOS-BRIDGE：媒体接线（R11-13） ============================
+
+NSData * _Nullable VGDecodeAudioFileAtPath(NSString *path, int * _Nullable sampleRateOut, int * _Nullable channelsOut,
+                                           NSString * _Nullable * _Nullable errorOut) {
+    if (!path || path.length == 0) {
+        if (errorOut) *errorOut = @"音频解码失败：路径为空";
+        return nil;
+    }
+    @autoreleasepool {
+        vgemu::OggPcm pcm;
+        std::string err;
+        const std::string p(path.UTF8String ?: "");
+        const bool ok = vgemu::decode_audio_file_auto(p, pcm, &err);
+        if (!ok || pcm.pcm.empty() || pcm.sample_rate <= 0 || pcm.channels <= 0) {
+            if (errorOut)
+                *errorOut = err.empty() ? @"音频解码失败（格式不支持或解码器不可用）" : VGStringFromUTF8(err);
+            return nil;
+        }
+        if (sampleRateOut) *sampleRateOut = pcm.sample_rate;
+        if (channelsOut) *channelsOut = pcm.channels;
+        NSLog(@"[vgemu.audio] decode path=%@ sr=%d ch=%d frames=%zu", path.lastPathComponent, pcm.sample_rate,
+              pcm.channels, pcm.frames());
+        return [NSData dataWithBytes:pcm.pcm.data() length:pcm.pcm.size() * sizeof(int16_t)];
+    }
+}
+
+@implementation VGSoftwareVideo {
+    std::unique_ptr<vgemu::MpegVideoFile> _mpeg;
+    int _decoded;
+}
+
+- (nullable instancetype)initWithPath:(NSString *)path error:(NSString *_Nullable *_Nullable)errorOut {
+    self = [super init];
+    if (!self) return nil;
+    _mpeg.reset(new vgemu::MpegVideoFile());
+    std::string err;
+    if (!path || path.length == 0 || !_mpeg->open_file(std::string(path.UTF8String ?: ""), &err)) {
+        if (errorOut) *errorOut = err.empty() ? @"MPEG-1 打开失败" : VGStringFromUTF8(err);
+        _mpeg.reset();
+        return nil;
+    }
+    _decoded = 0;
+    return self;
+}
+
+- (int)width { return _mpeg ? _mpeg->width() : 0; }
+- (int)height { return _mpeg ? _mpeg->height() : 0; }
+- (double)frameRate { return _mpeg ? _mpeg->fps() : 0.0; }
+- (double)durationMs { return _mpeg ? _mpeg->duration_ms() : 0.0; }
+- (int)audioSampleRate { return _mpeg ? _mpeg->audio_sample_rate() : 0; }
+- (int)decodedFrames { return _decoded; }
+
+- (const void * _Nullable)decodeNextFrameWithError:(NSString *_Nullable *_Nullable)errorOut {
+    if (!_mpeg) return NULL;
+    std::string err;
+    if (!_mpeg->decode_next(&err)) {
+        if (errorOut && !err.empty()) *errorOut = VGStringFromUTF8(err);
+        return NULL;
+    }
+    ++_decoded;
+    return _mpeg->frame_bgra();
+}
+
+- (void)rewind {
+    if (_mpeg) {
+        _mpeg->rewind();
+        _decoded = 0;
+    }
+}
+
+- (NSData * _Nullable)decodeAllAudioPCM:(int *_Nullable)sampleRateOut
+                               channels:(int *_Nullable)channelsOut
+                                  error:(NSString *_Nullable *_Nullable)errorOut {
+    if (!_mpeg) return nil;
+    vgemu::OggPcm pcm;
+    std::string err;
+    if (!_mpeg->decode_all_audio(pcm, &err) || pcm.pcm.empty() || pcm.sample_rate <= 0 || pcm.channels <= 0) {
+        if (errorOut) *errorOut = err.empty() ? @"无 MP2 音轨或音频解码失败" : VGStringFromUTF8(err);
+        return nil;
+    }
+    if (sampleRateOut) *sampleRateOut = pcm.sample_rate;
+    if (channelsOut) *channelsOut = pcm.channels;
+    return [NSData dataWithBytes:pcm.pcm.data() length:pcm.pcm.size() * sizeof(int16_t)];
+}
+@end
+
+static const vgemu::WebmTrackInfo *VGWebmTrackOf(const std::unique_ptr<vgemu::WebmDemuxer> &dm, int num) {
+    if (!dm || num == 0) return nullptr;
+    return dm->find_track((uint32_t)num);
+}
+
+@implementation VGWebMDemuxer {
+    std::unique_ptr<vgemu::WebmDemuxer> _dm;
+    int _vnum;
+    int _anum;
+}
+
+- (nullable instancetype)initWithPath:(NSString *)path error:(NSString *_Nullable *_Nullable)errorOut {
+    self = [super init];
+    if (!self) return nil;
+    _dm.reset(new vgemu::WebmDemuxer());
+    std::string err;
+    if (!path || path.length == 0 || !_dm->open_file(std::string(path.UTF8String ?: ""), &err)) {
+        if (errorOut) *errorOut = err.empty() ? @"WebM 打开失败" : VGStringFromUTF8(err);
+        _dm.reset();
+        return nil;
+    }
+    _vnum = _dm->video_track_number();
+    _anum = _dm->audio_track_number();
+    return self;
+}
+
+- (int)videoTrackNumber { return _vnum; }
+- (int)audioTrackNumber { return _anum; }
+
+- (NSString *)videoCodec {
+    const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _vnum);
+    return t ? VGStringFromUTF8(t->codec_id) : @"";
+}
+
+- (NSString *)videoFourcc {
+    const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _vnum);
+    return t ? VGStringFromUTF8(vgemu::webm_codec_fourcc(t->codec_id)) : @"";
+}
+
+- (int)videoWidth {
+    const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _vnum);
+    return t ? t->width : 0;
+}
+
+- (int)videoHeight {
+    const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _vnum);
+    return t ? t->height : 0;
+}
+
+- (double)videoDefaultDurationMs {
+    const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _vnum);
+    return t ? (double)t->default_duration_ns / 1e6 : 0.0;
+}
+
+- (NSUInteger)videoPacketCount { return (_dm && _vnum) ? (NSUInteger)_dm->packet_count((uint32_t)_vnum) : 0; }
+- (NSUInteger)videoKeyframeCount { return (_dm && _vnum) ? (NSUInteger)_dm->keyframe_count((uint32_t)_vnum) : 0; }
+
+- (NSData * _Nullable)videoCodecConfig {
+    const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _vnum);
+    if (!t) return nil;
+    std::vector<uint8_t> cfg;
+    bool ok = false;
+    if (t->codec_id == "V_VP9") ok = vgemu::webm_build_vpcC(*t, cfg);
+    else if (t->codec_id == "V_AV1") ok = vgemu::webm_build_av1C(*t, cfg);
+    if (!ok || cfg.empty()) return nil;
+    return [NSData dataWithBytes:cfg.data() length:cfg.size()];
+}
+
+- (int)audioSampleRate {
+    const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _anum);
+    return t ? (int)(t->sample_rate + 0.5) : 0;
+}
+
+- (int)audioChannels {
+    const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _anum);
+    return t ? t->channels : 0;
+}
+
+- (NSString *)audioCodec {
+    const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _anum);
+    return t ? VGStringFromUTF8(t->codec_id) : @"";
+}
+
+- (const void * _Nullable)readNextVideoPacket:(int64_t *_Nullable)ptsOut
+                                    keyframe:(BOOL *_Nullable)keyOut
+                                        size:(size_t *_Nullable)sizeOut
+                                       error:(NSString *_Nullable *_Nullable)errorOut {
+    if (!_dm || _vnum == 0) return NULL;
+    vgemu::WebmPacket p;
+    if (!_dm->read_next_track((uint32_t)_vnum, p)) return NULL;
+    if (ptsOut) *ptsOut = p.pts_ns;
+    if (keyOut) *keyOut = p.keyframe ? YES : NO;
+    if (sizeOut) *sizeOut = p.size;
+    return p.data;
+}
+
+- (const void * _Nullable)readNextAudioPacket:(int64_t *_Nullable)ptsOut
+                                        size:(size_t *_Nullable)sizeOut
+                                       error:(NSString *_Nullable *_Nullable)errorOut {
+    if (!_dm || _anum == 0) return NULL;
+    vgemu::WebmPacket p;
+    if (!_dm->read_next_track((uint32_t)_anum, p)) return NULL;
+    if (ptsOut) *ptsOut = p.pts_ns;
+    if (sizeOut) *sizeOut = p.size;
+    return p.data;
+}
+
+- (void)rewindVideo {
+    if (_dm && _vnum) _dm->rewind_track((uint32_t)_vnum);
+}
+@end

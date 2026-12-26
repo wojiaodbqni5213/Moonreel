@@ -314,6 +314,12 @@ int run_cli(int argc, char** argv) {
 
     std::printf("R10 lzss_script=%d/%d fail=%d decoded_bytes=%llu data_ok=%d text_lines=%d text_chars=%llu akb_decoded=%d akb_failed=%d title_bg=%dx%d logo=%dx%d title_p=%dx%d layers=%d has_title=%d\n\n", st.script_lzss_ok, st.script_entries, st.script_lzss_failed, (unsigned long long)st.script_decoded_bytes, st.data_lzss_ok, st.text_lines, (unsigned long long)st.text_chars, st.akb_decoded, st.akb_failed, st.title_bg_w, st.title_bg_h, st.logo_w, st.logo_h, st.title_p_w, st.title_p_h, st.title_layers, (int)st.has_title);
 
+    std::printf("R11 data.arc entries=%d bin=%d/%d area=%d/%d recs=%d/%d shape=%s hlg=%d/%d vo=%d/%d | layer.arc AKB=%d AKB+=%d\n",
+                st.data_entries, st.data_bin_ok, st.data_bin, st.data_area_ok, st.data_area, st.area_records_valid, st.area_records, st.area_shape.c_str(),
+                st.data_hlg_ok, st.data_hlg, st.data_vo_ok, st.data_vo, st.layer_akb_plain, st.akb_plus_entries);
+    std::printf("R11 VO named=%d hlg_offsets=%d\n", st.vo_named, st.hlg_offsets);
+    for (size_t i = 0; i < st.vo_names.size() && i < 6; ++i) std::printf("R11VO [%s]\n", st.vo_names[i].c_str());
+    for (size_t i = 0; i < st.data_sample_names.size() && i < 8; ++i) std::printf("R11DATA [%s]\n", st.data_sample_names[i].c_str());
     for (const auto& bl : eng.debug_body_lines()) if (&bl - &eng.debug_body_lines()[0] < 8) std::printf("BODY [%s]\n\n", bl.c_str());
 
     for (const auto& a : st.arcs) std::printf("ARC %s entries=%d key=%d encode=%d index_size=%u ascii=%d first=%s\n\n", a.file.c_str(), a.entries, a.name_key, a.encode, a.index_size, a.ascii_names, a.first_magic.c_str());
@@ -379,6 +385,14 @@ int run_cli(int argc, char** argv) {
         auto dl = eng.debug_body_lines();
 
         check(dl.size() >= 5, "body lines available");
+        // ================= R11 additions =================
+        check(st.data_entries == 214 && st.data_bin == 9 && st.data_area == 15 && st.data_hlg == 8 && st.data_vo == 182, "R11 data.arc semantics inventory BIN/AREA/HLG/VO");
+        check(st.data_bin_ok == 9, "R11 all 9 BIN are 1280x720 8-bit maps");
+        check(st.data_area_ok == 15 && st.area_records > 0 && st.area_records_valid == st.area_records, "R11 AREA count+5-word records geometry-valid");
+        check(st.data_hlg_ok == 8 && st.hlg_offsets >= 100, "R11 HLG increasing u32 offset lists + text tail");
+        check(st.data_vo_ok >= 180 && st.vo_named >= 180 && st.data_vo == 182 && st.vo_names.size() >= 4 && st.vo_names[0].find(".akb") != std::string::npos, "R11 VO ~800B descriptors (hdr sane + name -> <name>.akb, 180/182; 2 special)");
+        check(st.layer_akb_plain == 1573 && st.akb_plus_entries == 0, "R11 layer.arc census: AKB=1573, AKB+=0 observed (no overclaim)");
+        std::printf("R11 RUN data_semantics=%d vo_sample=[%s] area_shape=%s\n", st.data_entries, st.vo_names.empty() ? "" : st.vo_names[0].c_str(), st.area_shape.c_str());
 
 
         std::printf("SELFTEST pass=%d fail=%d\n\n", pass, fail);

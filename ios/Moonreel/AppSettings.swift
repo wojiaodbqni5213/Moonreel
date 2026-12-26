@@ -54,6 +54,8 @@ enum VGSettingsKey {
     static let xbrzLevel = "vgemu.setting.xbrzLevel"                   // 2 或 4，默认 2
     static let animeStrength = "vgemu.setting.animeStrength"           // 0...100（%），默认 50
     static let videoNativePlayback = "vgemu.setting.videoNativePlayback" // 默认 true：MP4 优先 AVPlayer 原生硬解
+    // R11-18 神经超分性能保护（MetalNeuralGuard 读取；此处仅登记供 UI @AppStorage）
+    static let neuralDegradeMode = "vgemu.setting.neuralDegradeMode"   // 0 自动(60 帧预算) / 1 宽松(30 帧预算) / 2 关闭按帧时回落
 }
 
 /// 外置文字速度（仅用于外置自动推进辅助的点击节奏）

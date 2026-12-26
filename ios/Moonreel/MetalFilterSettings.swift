@@ -8,6 +8,7 @@ import CoreGraphics
 // 注：`VGScaleFilter`（0 自动 / 1 最近邻 / 2 双线性 / 3 双三次 / 4 Lanczos3 / 5 锐利双线性 / 6 FSR1 /
 //     7 xBRZ 风格 / 8 Anime4K 风格）由 ios-assist-dev 在 AppSettings.swift（R8 约定）中定义，本文件直接复用同模块类型，不重复声明。
 // R9（F-04）：新增 Deband 去色带、xBRZ 风格 2x/4x 像素平滑等级、Anime4K 风格边缘推采样强度；缺省值保持旧行为。
+// R11-18：新增神经超分性能保护档位 neuralDegradeMode（帧时/过热/内存超限 → 回落双三次；见 MetalNeuralGuard.swift）；缺省 = 自动。
 
 /// 滤镜 / 缩放 / 外置后处理设置快照（纯值类型；与 MSL uniform 一一对应）
 struct VGFilterSettings: Equatable {
@@ -30,6 +31,8 @@ struct VGFilterSettings: Equatable {
     var xbrzLevel: Int = 2
     /// R9：Anime4K 风格梯度推采样强度 0...100（%，默认 50；0 = 仅双线性，100 = 最强边缘推挤）
     var animeStrength: Double = 50.0
+    /// R11-18：神经超分性能保护档位（默认 .auto：帧时/过热/内存超限 → 回落双三次，冷却后探测恢复）
+    var neuralDegradeMode: VGNeuralDegradeMode = .auto
 
     // MARK: - UserDefaults 键（与 SettingsView / ios-assist-dev 约定；全部 vgemu.setting.*）
     enum Key {
@@ -43,6 +46,7 @@ struct VGFilterSettings: Equatable {
         static let deband = "vgemu.setting.deband"
         static let xbrzLevel = "vgemu.setting.xbrzLevel"
         static let animeStrength = "vgemu.setting.animeStrength"
+        static let neuralDegradeMode = "vgemu.setting.neuralDegradeMode"
     }
 
     static let fsrSharpnessRange: ClosedRange<Double> = 0.0...200.0
@@ -67,6 +71,9 @@ struct VGFilterSettings: Equatable {
         let rawLevel = defaults.object(forKey: Key.xbrzLevel) == nil ? 2 : defaults.integer(forKey: Key.xbrzLevel)
         s.xbrzLevel = rawLevel == 4 ? 4 : 2
         s.animeStrength = clampDouble(defaults, Key.animeStrength, fallback: 50.0, range: percentRange)
+        // R11-18：神经超分性能保护档位仅接受 0/1/2，其他值（含缺键）回落 0 = 自动
+        let rawDegrade = defaults.object(forKey: Key.neuralDegradeMode) == nil ? 0 : defaults.integer(forKey: Key.neuralDegradeMode)
+        s.neuralDegradeMode = VGNeuralDegradeMode(rawValue: rawDegrade) ?? .auto
         return s
     }
 
@@ -110,5 +117,6 @@ struct VGFilterSettings: Equatable {
             + " fsrSharp=\(fmt(fsrSharpness)) sharpen=\(fmt(sharpen)) scanline=\(fmt(scanline))"
             + " vignette=\(fmt(vignette)) gamma=\(fmt(gamma)) dither=\(dither ? 1 : 0)"
             + " deband=\(fmt(deband)) xbrz=\(xbrzLevel)x anime=\(fmt(animeStrength))"
+            + " neuralDegrade=\(neuralDegradeMode.rawValue)"
     }
 }

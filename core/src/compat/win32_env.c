@@ -139,6 +139,7 @@ void winenv_shutdown(WinEnv *e) {
         else fclose(e->fds[i]);
         e->fds[i] = NULL;
     }
+    if (e->ext) { free(e->ext); e->ext = NULL; }
 }
 
 int winenv_resolve(void *ctx, const char *dll, const char *name, uint32_t ordinal, uint32_t *out_addr, uint32_t *out_size) {

@@ -53,6 +53,12 @@ typedef struct VgCompatProbe {
     int write_protect_np;      /* pthread_jit_write_protect_np supported (Apple) */
     int runtime_enabled, jit_enabled, tier;
     int jit_ready;             /* jit switch on and a native executable-memory path exists */
+    /* R11: real exec-memory self-test: emit `movz w0,#0x1234; ret` and run it through a64_jit_exec_words */
+    int native_exec_ok;        /* 1 when the snippet returned 0x1234 */
+    int native_exec_eax;       /* value returned by the snippet (0x1234 on success) */
+    int native_exec_mode;      /* 1=jit-native, 0=jit-emulated (A64 subset executor), -1=failed */
+    uint64_t native_exec_steps;
+    int selftest_cases;        /* number of embedded guest cases in vg_compat_selftest (R11: 10) */
     char notes[192];
 } VgCompatProbe;
 

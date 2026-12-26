@@ -42,6 +42,16 @@ final class GameController: NSObject, ObservableObject {
     var videoURLProvider: (() -> URL?)?
     /// 正在播放的过场请求所属会话（播放结束/失败时回调 videoPlaybackDidFinish）
     private weak var activeVideoSession: VGGameSession?
+    // R11（R11-13）：core 软解帧泵（MPEG-1 → VGSoftwareVideo；WebM VP9/AV1 → VGWebMHardwarePlayer → VideoToolbox）
+    private var softwareVideo: VGSoftwareVideo?
+    private var webmPlayer: VGWebMHardwarePlayer?
+    private var framePumpToken = 0
+    private var framePumpLoop = false
+    private var framePumpDue: CFTimeInterval = 0
+    private var mp1AudioData: Data?
+    private var mp1AudioRate = 0
+    private var mp1AudioChannels = 0
+    private var mp1AudioCursor = 0
 
     @Published var failed = false
     @Published var errorText = ""
@@ -121,6 +131,12 @@ final class GameController: NSObject, ObservableObject {
         metrics.throttle.noteVisualActivity()
         let route = videos.play(url: url, loop: loop, muted: muted)
         VGLog.write("video.play route=" + route.rawValue + " name=" + url.lastPathComponent)
+        // R11：帧注入路线按容器/编码启动帧泵（MPEG-1 软解 / WebM VP9·AV1 硬解）；其他编码保持原状
+        if route == .coreSoftwareFrames {
+            startFramePump(url: url, loop: loop, muted: muted)
+        } else {
+            stopFramePump()
+        }
         return route
     }
 
@@ -132,12 +148,13 @@ final class GameController: NSObject, ObservableObject {
     }
 
     func stopVideo() {
+        stopFramePump()
         videos.stop()
     }
 
     /// 每 tick 轮询过场视频请求：无视频在播时取队首（pendingVideoURL 读后出队）并按探测路线播放
     private func pollSessionVideo(_ s: VGGameSession) {
-        guard videos.mode == .idle else { return }
+        guard videos.mode == .idle, softwareVideo == nil, webmPlayer == nil else { return }
         if let provider = videoURLProvider, let url = provider() {
             _ = playVideo(url: url)
             return
@@ -155,6 +172,169 @@ final class GameController: NSObject, ObservableObject {
         activeVideoSession = nil
         s.videoPlaybackDidFinish()
         VGLog.write("video.finish root=\(root) finished=\(s.videoFinishedCount)")
+    }
+
+    // MARK: - R11 帧泵：MPEG-1 软解（VGSoftwareVideo → pushVideoFrame）/ WebM 硬解（VGWebMHardwarePlayer）
+
+    /// 启动帧泵：MPEG-1 PS → core pl_mpeg 逐帧取帧；WebM VP9/AV1 → core 解复用 + VideoToolbox 硬解。
+    /// 其他帧注入路线（OGV/OMV/MP4 软解）保持既有行为（不在此接帧，仅记录日志）。
+    private func startFramePump(url: URL, loop: Bool, muted: Bool) {
+        stopFramePump()
+        framePumpLoop = loop
+        framePumpDue = 0
+        framePumpToken += 1
+        let token = framePumpToken
+        let probe = VGVideoSupport.probe(url: url)
+        if probe.container == .mkv && (probe.codec.hasPrefix("VP9") || probe.codec.hasPrefix("AV1")) {
+            guard let player = VGWebMHardwarePlayer(url: url) else {
+                VGLog.write("video.frames: WebM 硬解初始化失败（VideoToolbox 解码器/格式描述） name=" + url.lastPathComponent)
+                videos.stop()
+                finishActiveVideo()
+                return
+            }
+            player.onPixelBuffer = { [weak self] pb in
+                _ = self?.videos.pushPixelBuffer(pb)
+            }
+            player.onEnded = { [weak self] in self?.handleFrameVideoEnded() }
+            player.onError = { [weak self] reason in
+                VGLog.write("video.frames: webm error " + reason)
+                self?.stopFramePump()
+                self?.videos.stop()
+                self?.finishActiveVideo()
+            }
+            webmPlayer = player
+            VGLog.write("video.frames: webm/vt codec=\(player.codecName) \(player.width)x\(player.height) fps=\(player.frameRate) name=\(url.lastPathComponent)")
+            return
+        }
+        if probe.container == .mpegPS && probe.codec == "MPEG-1" {
+            var errOut: NSString?
+            guard let sv = VGSoftwareVideo(path: url.path, error: &errOut) else {
+                VGLog.write("video.frames: mpeg1 open failed: " + ((errOut as String?) ?? ""))
+                videos.stop()
+                finishActiveVideo()
+                return
+            }
+            softwareVideo = sv
+            VGLog.write("video.frames: mpeg1 \(sv.width)x\(sv.height) fps=\(sv.frameRate) durMs=\(Int(sv.durationMs)) audio=\(sv.audioSampleRate) name=\(url.lastPathComponent)")
+            // 可选 MP2 音轨：后台整段解码（pl_mpeg 一次性解 MP2），完成后再按视频帧节拍喂 AudioOutput；静音请求跳过
+            if !muted && sv.audioSampleRate > 0 {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    var rate: Int32 = 0
+                    var ch: Int32 = 0
+                    var aerr: NSString?
+                    let data = sv.decodeAllAudioPCM(&rate, channels: &ch, error: &aerr)
+                    DispatchQueue.main.async {
+                        guard let self = self, self.framePumpToken == token, self.softwareVideo === sv else { return }
+                        if let d = data, rate > 0, ch > 0 {
+                            self.mp1AudioData = d as Data
+                            self.mp1AudioRate = Int(rate)
+                            self.mp1AudioChannels = Int(ch)
+                            self.mp1AudioCursor = 0
+                            VGLog.write("video.audio: mpeg1 mp2 ready sr=\(rate) ch=\(ch) bytes=\(d.count)")
+                        } else {
+                            VGLog.write("video.audio: mpeg1 mp2 decode failed: " + ((aerr as String?) ?? ""))
+                        }
+                    }
+                }
+            }
+            return
+        }
+        VGLog.write("video.frames: no frame pump for container=\(probe.container.rawValue) codec=\(probe.codec) name=\(url.lastPathComponent)")
+    }
+
+    /// 停止帧泵并释放一切帧源（可重复调用）
+    private func stopFramePump() {
+        framePumpToken += 1
+        if let wp = webmPlayer {
+            wp.onPixelBuffer = nil
+            wp.onEnded = nil
+            wp.onError = nil
+            wp.stop()
+        }
+        webmPlayer = nil
+        softwareVideo = nil
+        mp1AudioData = nil
+        mp1AudioRate = 0
+        mp1AudioChannels = 0
+        mp1AudioCursor = 0
+        framePumpDue = 0
+    }
+
+    /// 帧视频自然结束：循环模式回卷重播；否则停止并通知桥接
+    private func handleFrameVideoEnded() {
+        if framePumpLoop {
+            if let wp = webmPlayer {
+                wp.rewind()
+                VGLog.write("video.frames: webm loop")
+                return
+            }
+            if let sv = softwareVideo {
+                sv.rewind()
+                mp1AudioCursor = 0
+                framePumpDue = 0
+                VGLog.write("video.frames: mpeg1 loop")
+                return
+            }
+        }
+        stopFramePump()
+        videos.stop()
+        finishActiveVideo()
+    }
+
+    /// 每 tick 推进帧泵（主线程）
+    private func pumpFrameVideo(now: CFTimeInterval) {
+        if let wp = webmPlayer {
+            metrics.throttle.noteVisualActivity()
+            wp.pump(now: now, maxSubmits: 2)
+            return
+        }
+        guard let sv = softwareVideo else { return }
+        metrics.throttle.noteVisualActivity()
+        let fps = sv.frameRate > 1.0 ? sv.frameRate : 25.0
+        let period = 1.0 / fps
+        if framePumpDue == 0 { framePumpDue = now }
+        var budget = 2
+        while now >= framePumpDue && budget > 0 {
+            var errOut: NSString?
+            guard let p = sv.decodeNextFrame(withError: &errOut) else {
+                if let e = errOut as String?, !e.isEmpty {
+                    VGLog.write("video.frames: mpeg1 decode error: " + e)
+                    stopFramePump()
+                    videos.stop()
+                    finishActiveVideo()
+                    return
+                }
+                handleFrameVideoEnded()
+                return
+            }
+            let w = Int(sv.width)
+            let h = Int(sv.height)
+            _ = pushVideoFrame(p, width: w, height: h, bytesPerRow: w * 4)
+            framePumpDue += period
+            budget -= 1
+            pushMpeg1AudioForFrame(fps: fps)
+        }
+        // 落后超过 0.5s（丢帧/切后台）则重置节拍基准，避免一 tick 内突发追帧
+        if now - framePumpDue > 0.5 { framePumpDue = now }
+    }
+
+    /// MPEG-1 音轨：按视频帧节拍把 1/fps 秒的 MP2 PCM 推入 AudioOutput（后台解码尚未就绪时跳过）
+    private func pushMpeg1AudioForFrame(fps: Double) {
+        guard let data = mp1AudioData, mp1AudioRate > 0, mp1AudioChannels > 0 else { return }
+        let totalSamples = data.count / 2
+        guard mp1AudioCursor < totalSamples else { return }
+        let framesPerTick = max(1, Int(Double(mp1AudioRate) / (fps > 1.0 ? fps : 25.0)))
+        var count = min(framesPerTick * mp1AudioChannels, totalSamples - mp1AudioCursor)
+        count = (count / mp1AudioChannels) * mp1AudioChannels
+        if count <= 0 { return }
+        let cursor = mp1AudioCursor
+        let rate = mp1AudioRate
+        let ch = mp1AudioChannels
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.bindMemory(to: Int16.self).baseAddress else { return }
+            audio.push(pcm: base + cursor, count: count, sampleRate: rate, channels: ch)
+        }
+        mp1AudioCursor += count
     }
 
     /// @internal GameMTKView.layoutSubviews / didMoveToWindow 回传：同步覆盖层尺寸（全屏视图 bounds）
@@ -176,6 +356,8 @@ final class GameController: NSObject, ObservableObject {
         assistEnvPrepared = true
         // R9（F-06 / F-08）：独立存档目录（VGEMU_SAVEDIR，未启用时 unset）与手柄映射回调，均在创建会话前准备好
         VGSaveSetManager.prepareEnvironment(for: root)
+        // R11-19：每游戏补丁清单（VGEMU_PATCH_PLAN，无清单文件时 unset）；核心 KrkrEngine 读取，其余引擎忽略
+        VGPatchManager.prepareEnvironment(for: root)
         attachGamepad()
         guard let s = VGGameSession(root: root, useCnPatch: useCn) else {
             VGLog.write("controller.start: session init failed")
@@ -226,6 +408,7 @@ final class GameController: NSObject, ObservableObject {
         videos.onError = { [weak self] reason in
             VGLog.write("video.error " + reason)
             // 失败后复位覆盖层（mode → idle），避免后续过场请求被卡住
+            self?.stopFramePump()
             self?.videos.stop()
             self?.finishActiveVideo()
         }
@@ -269,6 +452,7 @@ final class GameController: NSObject, ObservableObject {
         suspended = false
         metrics.maybeWritePeriodicLog(force: true)
         activeVideoSession = nil
+        stopFramePump()
         videos.detach()
         audio.stop()
         session = nil
@@ -348,6 +532,8 @@ final class GameController: NSObject, ObservableObject {
         perfOverlay.refresh(now: now)
         // 过场视频请求：轮询 CoreBridge 队列（VGGameSession.pendingVideoURL，读后出队）
         pollSessionVideo(s)
+        // R11：帧泵推进（MPEG-1 软解 / WebM VideoToolbox 硬解）
+        pumpFrameVideo(now: now)
         var dt = now - lastTime
         lastTime = now
         if dt > 0.25 { dt = 0.25 }
@@ -451,6 +637,7 @@ final class GameController: NSObject, ObservableObject {
     private func clearAssistEnvironmentIfNeeded() {
         // R9（F-06 / F-08）：同时清理独立存档目录 env 并卸载手柄回调（可重复调用）
         VGSaveSetManager.clearEnvironment()
+        VGPatchManager.clearEnvironment()
         detachGamepad()
         guard assistEnvPrepared else { return }
         assistEnvPrepared = false

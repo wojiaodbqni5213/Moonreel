@@ -1796,7 +1796,9 @@ std::string TyranoEngine::serialize_state() const {
     auto i32 = [&](int32_t v) { o.append((const char*)&v, 4); };
     auto u64 = [&](uint64_t v) { o.append((const char*)&v, 8); };
     auto str = [&](const std::string& x) { u32((uint32_t)x.size()); o.append(x); };
-    o += "TYR9";
+    // R11-15: TYR10 = TYR9 + 宏定义表（tokens 序列化），宏帧内跨进程读档可恢复 [macro] 定义。
+    //        TYR9 旧档仍可读（不含宏定义，行为与 R10 相同）。
+    o += "TYR10";
     str(cur_script_);
     i32(pc_);
     u32((uint32_t)call_stack_.size());
@@ -1860,6 +1862,27 @@ std::string TyranoEngine::serialize_state() const {
     u8(menu_visible_ ? 1 : 0);
     u8(message_visible_default_ ? 1 : 0);
     str(bgm_.storage); u64((uint64_t)bgm_.pos); u8(bgm_.playing ? 1 : 0);
+    // R11-15: 宏定义表（按 key 排序；key = lower(mname)，script->name = "__macro_" + 原始名）
+    // 目前运行期注册过的全部宏都写入，恢复后即使宏调用点位于存档点之前/之后均可继续执行。
+    u32((uint32_t)macros_.size());
+    for (const auto& kv : macros_) {
+        const Macro& m = kv.second;
+        str(kv.first);
+        const Script* ms = m.script.get();
+        str(ms ? ms->name : std::string());
+        u32((uint32_t)m.params.size());
+        for (const auto& p : m.params) str(p);
+        u32(ms ? (uint32_t)ms->tokens.size() : 0u);
+        if (!ms) continue;
+        for (const auto& t : ms->tokens) {
+            u8((uint8_t)t.kind);
+            str(t.text);
+            str(t.tag);
+            u32((uint32_t)t.params.size());
+            for (const auto& tp : t.params) { str(tp.first); str(tp.second); }
+            i32(t.line);
+        }
+    }
     return o;
 }
 
@@ -1875,14 +1898,26 @@ bool TyranoEngine::restore_state(const std::string& blob, std::string* err) {
         bool u64(uint64_t& v) { if (!need(8)) return false; std::memcpy(&v, b.data() + pos, 8); pos += 8; return true; }
         bool str(std::string& x) { uint32_t n; if (!u32(n) || n > 16u * 1024 * 1024 || !need(n)) return false; x.assign(b.data() + pos, n); pos += n; return true; }
     };
-    if (blob.size() < 4 || blob.compare(0, 4, "TYR9") != 0) return fail("bad state magic");
-    Reader r{blob, 4};
-    auto find_script = [&](const std::string& nm) -> const Script* {
+    // R11-15: TYR10 = TYR9 + 尾部宏定义表；TYR9 旧档仍按原逻辑读（宏需已在内存注册）。
+    // lead 修复：TYR10 魔数是 5 字节（原 compare(0,4,"TYR10") 实比 "TYR1" 恒不等 → 跨进程读档 bad state magic）。
+    const bool has_macro_tab = blob.size() >= 5 && blob.compare(0, 5, "TYR10") == 0;
+    if (!has_macro_tab && !(blob.size() >= 4 && blob.compare(0, 4, "TYR9") == 0)) return fail("bad state magic");
+    Reader r{blob, has_macro_tab ? 5u : 4u};
+    std::map<std::string, Macro> saved_macros;  // TYR10：blob 内的宏定义（commit 时整体替换 macros_）
+    // 脚本指针在宏定义表解析完成后再解析（见下方 resolve_script），此处只校验名字/参数结构。
+    auto resolve_script = [&](const std::string& nm) -> const Script* {
         if (starts_with(nm, "__macro_")) {
-            auto it = macros_.find(lower(nm.substr(8)));
+            const std::string key = lower(nm.substr(8));
+            if (has_macro_tab) {
+                auto it = saved_macros.find(key);
+                if (it != saved_macros.end() && it->second.script) return it->second.script.get();
+                return nullptr;
+            }
+            auto it = macros_.find(key);
             if (it != macros_.end() && it->second.script) return it->second.script.get();
             return nullptr;
         }
+        if (nm.empty()) return nullptr;
         auto it = scripts_.find(lower(nm));
         if (it != scripts_.end()) return it->second.get();
         Script* raw = nullptr;
@@ -1893,9 +1928,6 @@ bool TyranoEngine::restore_state(const std::string& blob, std::string* err) {
     std::string cur_script;
     int32_t pc = 0;
     if (!r.str(cur_script) || !r.i32(pc)) return fail("state truncated (head)");
-    const Script* cur_sc = find_script(cur_script);
-    if (!cur_sc) return fail("state script missing");
-    if (pc < 0 || pc > (int)cur_sc->tokens.size()) return fail("state pc outside script");
     uint32_t ncs = 0;
     if (!r.u32(ncs) || ncs > 10000) return fail("state call stack bad");
     std::vector<CallFrame> cstack(ncs);
@@ -1910,8 +1942,6 @@ bool TyranoEngine::restore_state(const std::string& blob, std::string* err) {
             if (!r.str(a) || !r.str(v)) return fail("state call args bad");
             f.args[a] = v;
         }
-        f.script = find_script(f.script_name);
-        if (!f.script) return fail("state call frame script missing");
     }
     uint32_t macro_depth = 0;
     if (!r.u32(macro_depth)) return fail("state macro depth bad");
@@ -2004,9 +2034,63 @@ bool TyranoEngine::restore_state(const std::string& blob, std::string* err) {
         b.x = sx; b.y = sy; b.w = sw; b.h = sh;
     }
     if (!r.u8(menu_vis) || !r.u8(msg_vis) || !r.str(bgm_storage) || !r.u64(bgm_pos) || !r.u8(bgm_playing)) return fail("state tail bad");
-    if (r.pos != blob.size()) return fail("state trailing bytes");
+    if (!has_macro_tab && r.pos != blob.size()) return fail("state trailing bytes");
+
+    // ---- R11-15: 宏定义表（TYR10）----
+    if (has_macro_tab) {
+        uint32_t nmac = 0;
+        if (!r.u32(nmac) || nmac > 100000) return fail("state macro table bad");
+        for (uint32_t i = 0; i < nmac; ++i) {
+            std::string key, sname;
+            uint32_t npar = 0, ntoks = 0;
+            if (!r.str(key) || !r.str(sname) || !r.u32(npar) || npar > 10000) return fail("state macro head bad");
+            Macro m;
+            m.params.reserve(npar);
+            for (uint32_t k = 0; k < npar; ++k) {
+                std::string p;
+                if (!r.str(p)) return fail("state macro params bad");
+                m.params.push_back(std::move(p));
+            }
+            if (!r.u32(ntoks) || ntoks > 4000000) return fail("state macro tokens bad");
+            if (!sname.empty()) {
+                auto ms = std::make_shared<Script>();
+                ms->name = sname;
+                ms->tokens.reserve(ntoks);
+                for (uint32_t k = 0; k < ntoks; ++k) {
+                    Token t;
+                    uint8_t kind = 0;
+                    uint32_t ntp = 0;
+                    if (!r.u8(kind) || kind > 2 || !r.str(t.text) || !r.str(t.tag) || !r.u32(ntp) || ntp > 10000)
+                        return fail("state macro token bad");
+                    t.kind = (Token::Kind)kind;
+                    for (uint32_t j = 0; j < ntp; ++j) {
+                        std::string pk, pv;
+                        if (!r.str(pk) || !r.str(pv)) return fail("state macro token param bad");
+                        t.params[pk] = pv;
+                    }
+                    if (!r.i32(t.line)) return fail("state macro token line bad");
+                    int idx = (int)ms->tokens.size();
+                    if (t.kind == Token::Label && !t.text.empty()) ms->labels[t.text] = idx;
+                    ms->tokens.push_back(std::move(t));
+                }
+                m.script = std::move(ms);
+            } else if (ntoks != 0) {
+                return fail("state macro tokens bad");
+            }
+            saved_macros[key] = std::move(m);
+        }
+        if (r.pos != blob.size()) return fail("state trailing bytes");
+    }
+    const Script* cur_sc = resolve_script(cur_script);
+    if (!cur_sc) return fail("state script missing");
+    if (pc < 0 || pc > (int)cur_sc->tokens.size()) return fail("state pc outside script");
+    for (auto& f : cstack) {
+        f.script = resolve_script(f.script_name);
+        if (!f.script) return fail("state call frame script missing");
+    }
 
     // ---- commit ----
+    if (has_macro_tab) macros_ = std::move(saved_macros);
     cur_script_ = cur_script;
     script_ = cur_sc;
     pc_ = pc;

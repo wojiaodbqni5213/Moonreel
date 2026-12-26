@@ -1,7 +1,6 @@
-// Moonreel iOS — R10-15 存档跨设备同步（端到端加密）接口骨架
-// 本文件只做两件事：
-//   1) 已实现：口令派生密钥（PBKDF2-HMAC-SHA256）+ AES-256-GCM 加密信封（.mrsync）+ 本机镜像文件夹传输；
-//   2) 骨架：WebDAV / S3 / 局域网三种远程传输只给出配置模型、错误提示与协议计划，不发起网络请求。
+// Moonreel iOS — 存档跨设备同步（端到端加密）：加密信封（.mrsync）+ 传输后端
+// 本文件：口令派生密钥（PBKDF2-HMAC-SHA256）+ AES-256-GCM 加密信封 + 配置/钥匙串 + 引擎编排 + 镜像文件夹/LAN 提供方。
+// R11-17 起 WebDAV 与 S3 兼容存储的真实网络实现位于 SaveSyncBackends.swift（URLSession + 系统 TLS，无第三方库、无 GPL）。
 // 设计原则：上传前在本机加密，服务器 / 网盘 / 对端只看到密文；口令与云密钥只存钥匙串（可选），不上传、不写日志。
 import Foundation
 import CryptoKit
@@ -141,22 +140,23 @@ enum VGSyncProviderKind: String, CaseIterable, Codable {
     var title: String {
         switch self {
         case .localFolder: return "镜像文件夹（本机 · 可用）"
-        case .webdav: return "WebDAV（骨架）"
-        case .s3: return "S3 兼容存储（骨架）"
-        case .lan: return "局域网直连（骨架）"
+        case .webdav: return "WebDAV（可用）"
+        case .s3: return "S3 兼容存储（可用）"
+        case .lan: return "局域网直连（未实现）"
         }
     }
 
     var detail: String {
         switch self {
         case .localFolder: return "把加密后的 .mrsync 写到 Moonreel 的 Documents/SyncMirror/；可交给「文件」或 iCloud 网盘同步到其他设备。只写出密文。"
-        case .webdav: return "阶段 2：PROPFIND 列表 / PUT 上传 / GET 下载 / DELETE 删除，Basic 认证走系统 TLS。当前只保存配置，不发起请求。"
-        case .s3: return "阶段 2：AWS SigV4 签名的 PUT/GET/LIST/DELETE（兼容 MinIO、R2、B2 等）。当前只保存配置，不发起请求。"
-        case .lan: return "阶段 2：Bonjour 发现同网段设备后直接收发 .mrsync 密文，口令只在两台设备输入。当前只保存配置，不发起请求。"
+        case .webdav: return "PROPFIND 列目录 / PUT 上传 / GET 下载 / DELETE 删除（必要时 MKCOL 建目录），Basic 认证走系统 TLS。服务器只看到 .mrsync 密文。仅支持 https 地址。"
+        case .s3: return "AWS SigV4 签名的 ListObjectsV2 / PUT / GET / DELETE（路径风格，兼容 AWS S3、MinIO、R2、B2 等 S3 兼容服务）。仅支持 https 地址。"
+        case .lan: return "本轮未实现：局域网直连（Bonjour 发现 + 点对点收发密文）仍是阶段 2 计划，不发起网络请求；同网无云请先用镜像文件夹。"
         }
     }
 
-    var isTransportReady: Bool { self == .localFolder }
+    /// 真正的网络/文件传输是否已实现：localFolder、WebDAV、S3 可用；LAN 仍是如实标注的骨架
+    var isTransportReady: Bool { self != .lan }
 }
 
 struct VGSyncConfig: Codable, Equatable {
@@ -186,11 +186,41 @@ enum VGSyncConfigStore {
     }
 }
 
-/// 同步机密只放钥匙串：远程密钥（sync.secret）与可选记住的同步口令（sync.passphrase）
+/// 同步机密只放钥匙串：远程密钥（sync.secret.<提供方>）与可选记住的同步口令（sync.passphrase）
+/// R11-17：WebDAV 与 S3 的远程密钥分账户保存（sync.secret.webdav / sync.secret.s3），切换提供方不会串用；
+/// 读取时若分账户不存在则回退到 R10 旧账户 sync.secret（升级兼容）。
 enum VGSyncKeychain {
     static let service = "com.moonreel.app.savesync"
     static let secretAccount = "sync.secret"
     static let passphraseAccount = "sync.passphrase"
+
+    /// 某传输方式用到的远程密钥账户；镜像文件夹与局域网不使用远程密钥
+    static func secretAccount(for kind: VGSyncProviderKind) -> String? {
+        switch kind {
+        case .webdav: return "sync.secret.webdav"
+        case .s3: return "sync.secret.s3"
+        case .localFolder, .lan: return nil
+        }
+    }
+
+    /// 某传输方式当前生效的远程密钥（分账户优先，旧账户兜底）
+    static func secret(for kind: VGSyncProviderKind) -> String? {
+        guard let account = secretAccount(for: kind) else { return nil }
+        if let value = secret(account: account), !value.isEmpty { return value }
+        if let legacy = secret(account: secretAccount), !legacy.isEmpty { return legacy }
+        return nil
+    }
+
+    /// 写入某传输方式的远程密钥；空串表示删除分账户（不回退删除旧账户）
+    @discardableResult
+    static func setSecret(_ value: String, for kind: VGSyncProviderKind) -> Bool {
+        guard let account = secretAccount(for: kind) else { return true }
+        return setSecret(value, account: account)
+    }
+
+    static func hasStoredSecret(for kind: VGSyncProviderKind) -> Bool {
+        return secret(for: kind) != nil
+    }
 
     private static func baseQuery(account: String) -> [String: Any] {
         return [kSecClass as String: kSecClassGenericPassword,
@@ -329,58 +359,10 @@ struct VGSyncLocalFolderProvider: VGSyncProvider {
     }
 }
 
-/// WebDAV 传输骨架（阶段 2）：只保留配置校验与协议计划，不发起网络请求
-struct VGSWebDAVProvider: VGSyncProvider {
-    let config: VGSyncConfig
+// WebDAV 与 S3 兼容存储的真实网络实现见 SaveSyncBackends.swift（VGSWebDAVProvider / VGS3Provider）。
+// 局域网直连（阶段 2）仍是如实标注的骨架：只保留协议计划，不发起网络监听或连接。
 
-    var kind: VGSyncProviderKind { .webdav }
-
-    static func plannedRequests(endpoint: String, remotePath: String, name: String) -> [String] {
-        let base = endpoint.hasSuffix("/") ? endpoint : endpoint + "/"
-        let dir = base + remotePath + "/"
-        return ["PROPFIND " + dir + "（Depth: 1，列目录）",
-                "PUT " + dir + name + "（上传密文）",
-                "GET " + dir + name + "（下载密文）",
-                "DELETE " + dir + name + "（删除密文）"]
-    }
-
-    private func pending(_ op: String) -> VGSyncError {
-        let tail = config.endpoint.isEmpty ? "（尚未填写服务地址）" : ""
-        return VGSyncError.message("WebDAV " + op + " 尚未实现：当前为阶段 2 传输骨架" + tail + "。计划：PROPFIND / PUT / GET / DELETE，认证用钥匙串中的远程密钥。")
-    }
-
-    func list(remotePath: String) throws -> [VGSyncRemoteItem] { throw pending("列表") }
-    func upload(name: String, data: Data, remotePath: String) throws { throw pending("上传") }
-    func download(name: String, remotePath: String) throws -> Data { throw pending("下载") }
-    func delete(name: String, remotePath: String) throws { throw pending("删除") }
-}
-
-/// S3 兼容存储传输骨架（阶段 2）：只保留配置校验与协议计划，不发起网络请求
-struct VGS3Provider: VGSyncProvider {
-    let config: VGSyncConfig
-
-    var kind: VGSyncProviderKind { .s3 }
-
-    static func plannedRequests(endpoint: String, bucket: String, remotePath: String, name: String) -> [String] {
-        let host = endpoint.isEmpty ? "s3." + "REGION" + ".amazonaws.com" : endpoint
-        let key = remotePath + "/" + name
-        return ["GET https://" + host + "/" + bucket + "?list-type=2&prefix=" + remotePath + "/（列表，SigV4 签名）",
-                "PUT https://" + host + "/" + bucket + "/" + key + "（上传密文，x-amz-content-sha256）",
-                "GET https://" + host + "/" + bucket + "/" + key + "（下载密文）",
-                "DELETE https://" + host + "/" + bucket + "/" + key + "（删除密文）"]
-    }
-
-    private func pending(_ op: String) -> VGSyncError {
-        return VGSyncError.message("S3 " + op + " 尚未实现：当前为阶段 2 传输骨架。计划：AWS SigV4 签名 + LIST/PUT/GET/DELETE，兼容 MinIO / R2 / B2。")
-    }
-
-    func list(remotePath: String) throws -> [VGSyncRemoteItem] { throw pending("列表") }
-    func upload(name: String, data: Data, remotePath: String) throws { throw pending("上传") }
-    func download(name: String, remotePath: String) throws -> Data { throw pending("下载") }
-    func delete(name: String, remotePath: String) throws { throw pending("删除") }
-}
-
-/// 局域网直连传输骨架（阶段 2）：只保留协议计划，不发起网络请求
+/// 局域网直连传输骨架（阶段 2，未实现）：只保留协议计划，不发起网络请求
 struct VGLANProvider: VGSyncProvider {
     let config: VGSyncConfig
 
@@ -395,7 +377,7 @@ struct VGLANProvider: VGSyncProvider {
     }
 
     private func pending(_ op: String) -> VGSyncError {
-        return VGSyncError.message("局域网" + op + "尚未实现：当前为阶段 2 传输骨架（Bonjour 发现 + 会话确认 + 密文信封收发）。")
+        return VGSyncError.message("局域网" + op + "尚未实现：本轮只落地了 WebDAV 与 S3 兼容存储；局域网直连仍是阶段 2 计划（Bonjour 发现 + 会话确认 + 密文信封收发），当前不发起任何网络请求。")
     }
 
     func list(remotePath: String) throws -> [VGSyncRemoteItem] { throw pending("列表") }
@@ -409,12 +391,34 @@ struct VGLANProvider: VGSyncProvider {
 enum VGSyncEngine {
     static let fileExtension = "mrsync"
 
-    static func makeProvider(config: VGSyncConfig) -> VGSyncProvider {
+    /// 构造提供方；WebDAV/S3 需要从钥匙串取远程密钥，缺少时抛出中文错误（不发起请求）
+    static func makeProvider(config: VGSyncConfig) throws -> VGSyncProvider {
         switch config.kind {
         case .localFolder: return VGSyncLocalFolderProvider(root: VGSyncLocalFolderProvider.defaultMirrorRoot)
-        case .webdav: return VGSWebDAVProvider(config: config)
-        case .s3: return VGS3Provider(config: config)
+        case .webdav: return try VGSWebDAVProvider(config: config)
+        case .s3: return try VGS3Provider(config: config)
         case .lan: return VGLANProvider(config: config)
+        }
+    }
+
+    /// 测试连接：不搬运存档，只做最轻量的认证/可达性探测
+    static func probe(config: VGSyncConfig) throws -> String {
+        switch config.kind {
+        case .localFolder:
+            let fm = FileManager.default
+            let root = VGSyncLocalFolderProvider.defaultMirrorRoot
+            do {
+                try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            } catch {
+                throw VGSyncError.message("无法创建镜像目录：" + error.localizedDescription)
+            }
+            return "镜像目录可用：" + root.path
+        case .webdav:
+            return try VGSWebDAVProvider(config: config).probe()
+        case .s3:
+            return try VGS3Provider(config: config).probe()
+        case .lan:
+            throw VGSyncError.message("局域网直连尚未实现（本轮未落地），无法测试连接。")
         }
     }
 
@@ -520,14 +524,14 @@ enum VGSyncEngine {
         }
     }
 
-    /// 加密并上传一套备份（localFolder 可用；其余传输会抛出「尚未实现」）
+    /// 加密并上传一套备份（镜像文件夹 / WebDAV / S3 可用；局域网会抛出「尚未实现」）
     @discardableResult
     static func upload(set: VGSaveSet, gameKey: String, config: VGSyncConfig, password: String) throws -> VGSyncRemoteItem {
         let plain = try zipData(of: set)
         let envelope = try encrypt(plain: plain, password: password, gameKey: gameKey, setName: set.name)
         let data = try encodeEnvelope(envelope)
         let name = remoteName(gameKey: gameKey, setName: set.name)
-        let provider = makeProvider(config: config)
+        let provider = try makeProvider(config: config)
         try provider.upload(name: name, data: data, remotePath: config.remotePath)
         VGLog.write("save.sync.upload kind=\(config.kind.rawValue) game=\(gameKey) set=\(set.name) bytes=\(data.count) plain=\(plain.count)")
         return VGSyncRemoteItem(name: name, byteCount: data.count, modified: Date().timeIntervalSince1970)
@@ -539,7 +543,7 @@ enum VGSyncEngine {
 
     /// 下载密文 → 本机解密 → 校验 → 以新备份存档集导入（不直接写游戏目录，与导入 zip 一样需要再点「恢复到游戏」）
     static func downloadAndImport(name: String, game: VGToolGame, config: VGSyncConfig, password: String) throws -> VGSaveImportOutcome {
-        let provider = makeProvider(config: config)
+        let provider = try makeProvider(config: config)
         let data = try provider.download(name: name, remotePath: config.remotePath)
         let envelope = try decodeEnvelope(data)
         let plain = try decrypt(envelope, password: password)

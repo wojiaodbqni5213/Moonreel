@@ -20,14 +20,17 @@ struct VGMetaSourceInfo: Identifiable, Hashable {
 }
 
 enum VGMetaSourceCatalog {
-    /// 评估日期 2026-12-23。shinki-metadata 的 README/LICENSE 经 GitHub API 拉取核对；VNDB 站对爬虫返回 503，条款未在本轮重新核对。
+    /// 评估日期 2026-12-23。shinki-metadata 的 README/LICENSE 经 GitHub API 拉取核对。
+    /// 2026-12-26 复核 VNDB：d14 数据库条款 / d17 数据许可 / api.vndb.org/kana API 文档——数据库 ODbL-1.0 + DbCL-1.0（非 CC0）；
+    /// 图片与作品/角色简介可能有单独条件（图片集合 ODbL、单图 fair use；动画数据 CC BY-NC-SA）；API 数据受 Data License 约束，
+    /// 免费非商业使用，限流 200 次/5 分钟、单请求 >3 秒中止。详见 G:/VGEmuTmp/r11/R11-19/vndb_terms_review.md。
     static let all: [VGMetaSourceInfo] = [
         VGMetaSourceInfo(id: "vndb", name: "VNDB（现有基线）",
-                         license: "VNDB 数据与服务条款（非 CC0；本轮未能重新核对条款原文）",
+                         license: "ODbL-1.0 + DbCL-1.0（数据库/内容，非 CC0）；图片与简介可能有单独条件；API 数据受 Data License 约束（2026-12-26 核对）",
                          licenseKind: "条件",
                          coverage: "作品 / 发行 / 标签 / 评分 / 简介 / 开发商；galgame 覆盖最广，社区维护",
-                         access: "HTTPS API api.vndb.org/kana（只读；仅在用户点按搜索时发送搜索词）",
-                         verdict: "继续作为书目元数据主源；不把其数据打包内置，只做手动联网查询与本机备注。",
+                         access: "HTTPS API api.vndb.org/kana（公开只读、无需账号；仅在用户点按搜索时发送搜索词；官方限流 200 次/5 分钟；免费非商业使用）",
+                         verdict: "继续作为书目元数据主源；不打包、不转存其数据库；只做手动联网查询与本机个人记录，界面标注来源 VNDB（ODbL/DbCL）。若未来打包 dumps 需遵守 ODbL 署名与相同方式共享；商业发布需另行评估 API 非商业前提。",
                          urlString: "https://vndb.org"),
         VGMetaSourceInfo(id: "shinki-metadata", name: "shinki-metadata（Project-Shinkirou）",
                          license: "元数据条目 CC0-1.0；Luau 补丁配方 MIT OR Apache-2.0（LICENSE 原文已核对）",

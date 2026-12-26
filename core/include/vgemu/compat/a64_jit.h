@@ -47,6 +47,10 @@ int a64_jit_exec_words(const uint32_t *words, int nwords, uint32_t gpr[8], uint6
  * mode: VG_A64_MAP_RW_RX (mmap RW → mprotect RX) or VG_A64_MAP_JIT (Apple MAP_JIT RWX).
  * Returns 1 ok / 0 fail; *errno_out gets errno on failure (0 on non-Apple MAP_JIT unsupported). */
 int vg_a64_probe_exec_map(int mode, int *errno_out);
+/* R11: real executable-memory self-test — emits `movz w0,#0x1234; ret` (2 A64 words) and executes them through the
+ * same a64_jit_exec_words path the JIT uses (native AArch64 call when available, A64 subset executor otherwise).
+ * Returns 1 when the snippet returned 0x1234; *mode_out = VG_A64_MODE_NATIVE / VG_A64_MODE_EMULATED (or -1 on failure). */
+int vg_a64_native_selftest(uint32_t *eax_out, int *mode_out, uint64_t *steps_out);
 
 #ifdef __cplusplus
 }

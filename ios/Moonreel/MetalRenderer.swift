@@ -39,6 +39,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private var neuralTextureDims: [String: (w: Int, h: Int)] = [:]
     private var neuralModelInUse: MetalNeuralModel?
     private var neuralLogged = Set<String>()
+    // R11-18：动态降级守护（帧时 / 温度 / 内存 → 回落 bicubic + 释放中间纹理；冷却后探测恢复）
+    private let neuralGuard = MetalNeuralGuard.shared
     private var linearSampler: MTLSamplerState?
     private var nearestSampler: MTLSamplerState?
     private var useSuperResolution = false
@@ -742,6 +744,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     func reloadFilterSettings() {
         useSuperResolution = VGSettings.superResolution
         filterSettings = VGFilterSettings.load()
+        neuralGuard.reloadSettings(mode: filterSettings.neuralDegradeMode)   // R11-18：性能保护档位即时生效
         // R9（F-05）：帧差检测模式运行时可切换；模式变化时 setter 自动丢弃基线（下一帧整帧重建）
         let wantedDiffMode = VGRenderMetricsSettings.frameDiffMode
         if frameDiff.mode != wantedDiffMode { frameDiff.mode = wantedDiffMode }
@@ -1187,6 +1190,10 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         }
 
         // R10：神经网络超分（ArtCNN / k7_modernAnime / CuNNy 风格）多 pass CNN；不可用/超预算/倍率不足 → 回落主 pass 双三次
+        var neuralRan = false
+        if !resolved.isNeural {
+            neuralGuard.noteInactive()   // R11-18：离开神经滤镜，清空帧时窗口/退避状态
+        }
         if !resolved.isNeural, neuralModelInUse != nil {
             // 切回非神经滤镜：释放 CNN 中间纹理（720p 时每套约 50~92MB）
             neuralTextures.removeAll()
@@ -1194,12 +1201,32 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             neuralModelInUse = nil
         }
         if !handled, resolved.isNeural, rect.width >= 1, rect.height >= 1 {
-            switch resolved {
-            case .artcnn: handled = drawNeuralPath(cmd: cmd, rpd: rpd, model: .artCNN, tex: tex, w: w, h: h, rect: rect)
-            case .k7: handled = drawNeuralPath(cmd: cmd, rpd: rpd, model: .k7ModernAnime, tex: tex, w: w, h: h, rect: rect)
-            case .cunny: handled = drawNeuralPath(cmd: cmd, rpd: rpd, model: .cunnyStyle, tex: tex, w: w, h: h, rect: rect)
-            default: break
+            // R11-18：动态降级守护（帧时中位数超预算 / 过热 / 内存不足 / 内存警告 / 分配失败 → 本帧回落 bicubic）
+            let model: MetalNeuralModel = resolved == .artcnn ? .artCNN : (resolved == .k7 ? .k7ModernAnime : .cunnyStyle)
+            if neuralGuard.shouldUseNeural(model: model, frameWidth: w, frameHeight: h) {
+                switch resolved {
+                case .artcnn: handled = drawNeuralPath(cmd: cmd, rpd: rpd, model: .artCNN, tex: tex, w: w, h: h, rect: rect)
+                case .k7: handled = drawNeuralPath(cmd: cmd, rpd: rpd, model: .k7ModernAnime, tex: tex, w: w, h: h, rect: rect)
+                case .cunny: handled = drawNeuralPath(cmd: cmd, rpd: rpd, model: .cunnyStyle, tex: tex, w: w, h: h, rect: rect)
+                default: break
+                }
+                // drawNeuralPath 在预算/倍率/管线/纹理/编码任一不满足时返回 false；预算内且非管线不可用 → 视为分配/编码失败，
+                // 让守护冷却 20 s 后重试（避免每帧重试造成卡顿）；本帧已回落主 pass 双三次。
+                if !handled {
+                    let withinBudget = w * h <= MetalRenderer.neuralMaxPixels
+                        && Double(rect.width) >= Double(w) * MetalRenderer.neuralMinScale
+                        && Double(rect.height) >= Double(h) * MetalRenderer.neuralMinScale
+                    if withinBudget && !neuralUnavailable.contains(model.rawValue) {
+                        neuralGuard.noteAllocationFailure()
+                    }
+                }
             }
+            neuralRan = handled && resolved.isNeural
+        }
+        if !neuralRan, neuralModelInUse != nil, !neuralTextures.isEmpty {
+            // R11-18：动态降级/回落时释放 CNN 中间纹理（保留已编译管线，恢复时只需重新分配纹理）
+            neuralTextures.removeAll()
+            neuralTextureDims.removeAll()
         }
 
         // FSR1（EASU）与 Anime4K 风格（梯度推采样）共用中间纹理 + RCAS pass B；
@@ -1268,9 +1295,13 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                          filterCode: MetalRenderer.mainFilterCode(resolved))
         }
         cmd.present(drawable)
-        cmd.addCompletedHandler { cb in
+        cmd.addCompletedHandler { [weak self] cb in
             let gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0
-            if gpuMs.isFinite && gpuMs > 0 { VGRenderMetrics.shared.recordGPUFrame(durationMs: gpuMs) }
+            if gpuMs.isFinite && gpuMs > 0 {
+                VGRenderMetrics.shared.recordGPUFrame(durationMs: gpuMs)
+                // R11-18：仅把神经超分帧的 GPU 耗时喂给降级守护（任意线程，内部加锁）
+                if neuralRan { self?.neuralGuard.noteGPUFrame(durationMs: gpuMs) }
+            }
         }
         cmd.commit()
         metrics.recordPresent(now: presentT0, durationMs: (CACurrentMediaTime() - presentT0) * 1000.0)

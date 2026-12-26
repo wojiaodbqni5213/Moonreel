@@ -234,6 +234,10 @@ private enum VGDiagnosticsProbe {
         lines.append("去色带（Deband）：" + (filter.deband > 0.001 ? String(format: "%.0f%%", filter.deband) : "关闭")
             + " · xBRZ 倍率：" + String(filter.xbrzLevel) + "x"
             + " · Anime4K 强度：" + String(format: "%.0f%%", filter.animeStrength))
+        if resolved.isNeural {
+            // R11-18：神经超分动态降级守护实时状态（档位 / 正常·探测·回落原因 / 帧时预算）
+            lines.append("神经超分保护：" + MetalNeuralGuard.shared.statusText())
+        }
         lines.append("原生视频硬解优先：" + (VGVideoSettings.prefersNativePlayback ? "开" : "关"))
         let preset = VGSettings.fontPreset
         var fontText = preset.title
@@ -264,7 +268,8 @@ private enum VGDiagnosticsProbe {
             VGSettingsKey.defaultEncoding, VGSettingsKey.defaultFontFile,
             VGSettingsKey.scaleFilter, VGSettingsKey.fsrSharpness, VGSettingsKey.sharpen,
             VGSettingsKey.scanline, VGSettingsKey.vignette, VGSettingsKey.gamma, VGSettingsKey.dither,
-            VGSettingsKey.deband, VGSettingsKey.xbrzLevel, VGSettingsKey.animeStrength, VGSettingsKey.videoNativePlayback
+            VGSettingsKey.deband, VGSettingsKey.xbrzLevel, VGSettingsKey.animeStrength, VGSettingsKey.videoNativePlayback,
+            VGSettingsKey.neuralDegradeMode
         ]
         let prefixes = ["vgemu.setting.", "vgemu.render.", "vgemu.metal.", "vgemu.audio.", "vgemu.video.", "vgemu.media.", "vgemu.filter."]
         let dict = UserDefaults.standard.dictionaryRepresentation()

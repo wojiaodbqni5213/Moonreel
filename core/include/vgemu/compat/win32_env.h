@@ -71,6 +71,7 @@ typedef struct WinEnv {
     uint32_t last_hmodule;          /* fake module handle from GetModuleHandle */
     uint32_t last_errno_ptr;
     int stdout_is_tty;
+    void *ext;              /* R11: lazy per-env extension state (GDI soft surfaces, registry, events, find/map handles) */
 } WinEnv;
 
 const X86Api *vg_api_lookup(const char *family, const char *name);

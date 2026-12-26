@@ -823,6 +823,7 @@ void PacEngine::step_vm_runtime() {
         vm_release_pending_ = true;
     }
     if (vm_release_pending_) { vm.mouse_release(); vm_release_pending_ = false; }
+    vm.thread_slice();   // R11-08: native script thread runs before the main script in each frame
     const int budget = 600000;
     for (int n = 0; n < budget; ++n) {
         if (vm.blocked()) break;
@@ -1070,9 +1071,29 @@ struct Sv20Vm::Impl {
     std::vector<uint32_t> frames;
     uint32_t tick = 0;
     uint32_t keys_on = 0, keys_push = 0, keys_pull = 0;
+    // R11-08: asynchronous virtual-key state for get_async_key(vk) (bit = Windows VK code, 0..31).
+    uint32_t async_on = 0, async_push = 0;
     uint32_t wait_sync_begin_ms = 0, wait_sync_release_ms = 0;
     std::vector<uint32_t> wait_time_stack;
     std::vector<uint32_t> pending_callbacks;
+    // ---- R11-08 native script thread (category 0x15: create_thread/exit_thread/suspend_thread/get_thread) ----
+    // One lightweight scheduler slot with its own vars/stack/arg-stack/MBASE/call frames; user_mem,
+    // system_mem, temp memory, buttons and the clock are shared with the main script.
+    struct ThreadCtx {
+        bool running = false;
+        int last_id = 0, target_point = 0;
+        uint32_t pc = 0;
+        std::vector<uint32_t> vars, stk, argstk, frames;
+        uint32_t mbase = 0, param = 0;
+        int wait_kind = 0;        // 0 none, 1 frame, 2 time, 3 click, 4 click-or-time
+        int wait_frames = 0;
+        uint32_t wait_until = 0;
+    };
+    ThreadCtx th;
+    bool in_thread = false;
+    int thread_wait_req = 0;      // requested by an extcall while in_thread: 1 frame, 2 time, 3 click, 4 click-or-time
+    uint32_t thread_wait_arg = 0;
+    int thread_slices = 0, thread_steps = 0, thread_exits = 0;
     // ---- R7-06 native runtime state ----
     bool interactive = false;
     bool blocked = false;
@@ -1101,6 +1122,11 @@ struct Sv20Vm::Impl {
     std::map<int, uint32_t> group_push_index;
     std::vector<int> locked_groups;
     uint64_t btn_seq = 0;
+    // ---- R11-08 keyboard/mouse shortcut slots (category 0x0c system_btn_set/release/enable) ----
+    // Slot -> script point id queued as an interrupt when the slot's input edge arrives (softpal-rs system_buttons).
+    struct SysBtn { uint32_t image = 0, state = 0; bool enabled = true; };
+    std::map<int, SysBtn> sys_buttons;
+    int n_sys_shortcuts = 0;
     struct SpriteState {
         std::shared_ptr<Image> img;
         std::string name;
@@ -1654,7 +1680,7 @@ struct Sv20Vm::Impl {
             case 0x90000000u: return mbase;
             case 0x80000000u: { if (lo == 0 || lo > argstk.size()) return 0; return argstk[argstk.size() - lo]; }
             case 0x50000000u: { const uint32_t k = vars[lo] + (bank ? bank + mbase : 0u); return temp_read(k); }
-            case 0x10000000u: { const uint32_t k = vars[lo]; return k < a1.size() ? a1[k] : 0; }
+            case 0x10000000u: { const uint32_t k = vars[lo]; if (k == 85u || k == 87u) { static const bool dbg = std::getenv("VG_PAC_DBG_X87") != nullptr; if (dbg) std::fprintf(stderr, "[x1] get X1[%u] pc=%x thread=%d vars0=%u\n", k, pc, in_thread ? 1 : 0, vars[0]); } return k < a1.size() ? a1[k] : 0; }
             case 0x20000000u: { const uint32_t k = vars[lo]; return k < a2.size() ? a2[k] : 0; }
             case 0x60000000u: return memd_read(vars[lo] + bank);
             case 0x70000000u: { const uint32_t inner = (memd_read(bank + 4) >> 16) & 0xfffu; return memd_read(vars[lo] + inner); }
@@ -1669,8 +1695,8 @@ struct Sv20Vm::Impl {
             case 0x90000000u: mbase = v; break;
             case 0x80000000u: { if (lo != 0 && lo <= argstk.size()) argstk[argstk.size() - lo] = v; break; }
             case 0x50000000u: { const uint32_t k = vars[lo] + (bank ? bank + mbase : 0u); temp_write(k, v); break; }
-            case 0x10000000u: { const uint32_t k = vars[lo]; if (k < a1.size()) a1[k] = v; break; }
-            case 0x20000000u: { const uint32_t k = vars[lo]; if (k < a2.size()) a2[k] = v; break; }
+            case 0x10000000u: { const uint32_t k = vars[lo]; if (k < a1.size()) a1[k] = v; if (k == 85u || k == 87u) { static const bool dbg = std::getenv("VG_PAC_DBG_X87") != nullptr; if (dbg) std::fprintf(stderr, "[x1] set X1[%u]=%u pc=%x thread=%d\n", k, v, pc, in_thread ? 1 : 0); } break; }
+            case 0x20000000u: { const uint32_t k = vars[lo]; if (k < a2.size()) a2[k] = v; if (k == 250u || k == 251u) { static const bool dbg = std::getenv("VG_PAC_DBG_X87") != nullptr; if (dbg) std::fprintf(stderr, "[x2] set X2[%u]=%u pc=%x thread=%d\n", k, v, pc, in_thread ? 1 : 0); } break; }
             case 0x60000000u: memd_write(vars[lo] + bank, v); break;
             case 0x70000000u: { const uint32_t inner = (memd_read(bank + 4) >> 16) & 0xfffu; memd_write(vars[lo] + inner, v); break; }
             default: temp = v; break;
@@ -1748,7 +1774,9 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             uint32_t a[8]; for (int i = 0; i < 8; ++i) a[i] = pop();
             char buf[96]; std::snprintf(buf, sizeof buf, "debug_print fmt=%u val=%u", a[6], a[7]); logf(buf); return;
         }
-        case 0x0f0005: { uint32_t ms = pop(); if (ms > 60000) ms = 1; tick += ms ? ms : 1; vars[param] = tick; return; }   // sleep(ms) + GetTickCount
+        case 0x0f0005: { uint32_t ms = pop(); if (ms > 60000) ms = 1;
+            if (in_thread) { thread_wait_req = 2; thread_wait_arg = ms ? ms : 1; vars[param] = tick + thread_wait_arg; return; }  // R11-08: sleep blocks only the script thread
+            tick += ms ? ms : 1; vars[param] = tick; return; }   // sleep(ms) + GetTickCount
         case 0x0f0006: vars[param] = tick; return;                                                                    // GetTickCount
         case 0x0f0007: vars[param] = (uint32_t)stk.size(); return;
         case 0x0f0008: { vars[param] = 0; return; }
@@ -1800,6 +1828,12 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             vars[param] = 1; return;
         }
         // ---- text pipeline (behavior facts only; independently written) ----
+        case 0x020000: {  // text_init(mode, ...8 args): native sets initialized + visible (softpal-rs dispatch text index 0)
+            for (int i = 0; i < 8; ++i) (void)pop();
+            if (text_visible_) *text_visible_ = true;
+            if (std::getenv("VG_PAC_DBG_TEXT")) std::fprintf(stderr, "[text] init thread=%d\n", in_thread ? 1 : 0);
+            vars[param] = 1; return;
+        }
         // text(mode, text_value, name_value, voice_value): 4 args pushed in source order.
         case 0x020002: {
             const uint32_t a3 = pop(); const uint32_t a2 = pop(); const uint32_t a1 = pop(); const uint32_t a0 = pop();
@@ -1809,40 +1843,56 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             if (cur_text_) *cur_text_ = resolve_text_value(a1);
             if (cur_name_) *cur_name_ = resolve_text_value(a2);
             if (text_visible_) *text_visible_ = true;
+            if (std::getenv("VG_PAC_DBG_TEXT")) std::fprintf(stderr, "[text] text val=%u name=%u thread=%d\n", a1, a2, in_thread ? 1 : 0);
             if (event_log_) { char b[96]; std::snprintf(b, sizeof b, "text value=0x%x(%u) name=0x%x(%u)", a1, a1, a2, a2); event_log_->push_back(b); }
             if (scene_lines_ && cur_text_ && !cur_text_->empty()) scene_lines_->push_back((cur_name_ ? *cur_name_ : std::string()) + "\t" + *cur_text_);
             if (interactive && cur_text_ && !cur_text_->empty()) {
                 // Linear ADV body parks on each line in a click wait (native text task).
-                if (dialogue_log_) dialogue_log_->push_back((cur_name_ ? *cur_name_ : std::string()) + "\t" + *cur_text_);
-                ++n_dialogue_lines;
-                if (wait_click_pending_) *wait_click_pending_ = true;
-                blocked = true; block_reason = "text";
+                if (!in_thread) {
+                    if (dialogue_log_) dialogue_log_->push_back((cur_name_ ? *cur_name_ : std::string()) + "\t" + *cur_text_);
+                    ++n_dialogue_lines;
+                    if (wait_click_pending_) *wait_click_pending_ = true;
+                    blocked = true; block_reason = "text";
+                } else {
+                    thread_wait_req = 1;   // R11-08: a text submitted from the script thread yields that thread only
+                }
             }
             return;
         }
-        case 0x020003: { (void)pop(); if (text_visible_) *text_visible_ = false; return; }                               // text_hide
+        case 0x020003: { const uint32_t a = pop(); if (text_visible_) *text_visible_ = false; if (std::getenv("VG_PAC_DBG_TEXT")) std::fprintf(stderr, "[text] hide arg=%u thread=%d\n", a, in_thread ? 1 : 0); return; }  // text_hide
         case 0x020004: {                                                                                              // text_show
             const uint32_t a = pop();
             if (event_log_) { char buf[64]; std::snprintf(buf, sizeof buf, "text_show arg=%u", a); event_log_->push_back(buf); }
+            // R11-08: native text_show sets the visible flag unconditionally (softpal-rs dispatch text index 4).
+            if (text_visible_) *text_visible_ = true;
+            if (std::getenv("VG_PAC_DBG_TEXT")) std::fprintf(stderr, "[text] show arg=%u thread=%d last_text=%u\n", a, in_thread ? 1 : 0, last_text_value);
             if (last_text_value != 0 && cur_text_ && !cur_text_->empty()) {
-                if (text_visible_) *text_visible_ = true;
                 ++n_text_shown; ++n_dialogue_lines;
                 if (text_shown_ids_) text_shown_ids_->push_back(last_text_value);
                 if (dialogue_log_) dialogue_log_->push_back((cur_name_ ? *cur_name_ : std::string()) + "\t" + *cur_text_);
             }
             return;
         }
+        case 0x020015: { vars[param] = (text_visible_ && *text_visible_) ? 1u : 0u; if (std::getenv("VG_PAC_DBG_TEXT")) std::fprintf(stderr, "[text] is_text_visible -> %u thread=%d\n", vars[param], in_thread ? 1 : 0); return; }  // is_text_visible (R11-08)
         case 0x020008: { last_text_value = 0; last_name_value = 0; if (cur_text_) cur_text_->clear(); if (cur_name_) cur_name_->clear(); return; }  // text_clear
         // ---- wait family (auto-advance preview mode: time passes, never blocks) ----
         case 0x070000: {                                                                                              // wait(duration_ms, skip_cancel)
             const uint32_t d = pop(); (void)pop();
             const int32_t sd = (int32_t)d;
+            if (in_thread) { thread_wait_req = 2; thread_wait_arg = (sd > 0 && sd < 3600000) ? (uint32_t)sd : 1u; return; }
             tick += (sd > 0 && sd < 3600000) ? (uint32_t)sd : 1u;
             return;
         }
         case 0x070001: {                                                                                              // wait_click(duration_ms)
             const uint32_t d = pop(); ++n_wait_clicks;
             const int32_t sd = (int32_t)d;
+            if (in_thread) {   // R11-08: thread-level wait request (click, or click-or-time for timed variants)
+                vars[param] = 1;
+                if (sd > 0 && sd < 3600000) { thread_wait_req = 4; thread_wait_arg = (uint32_t)sd; }
+                else if (sd == 0) { thread_wait_req = 1; }
+                else { thread_wait_req = 3; }
+                return;
+            }
             if (sd == -1) {
                 if (wait_click_pending_ && text_visible_ && *text_visible_ && cur_text_ && !cur_text_->empty()) {
                     *wait_click_pending_ = true;
@@ -1856,8 +1906,10 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             vars[param] = 1;
             return;
         }
-        case 0x070005: { vars[param] = 1; if (interactive) { blocked = true; block_reason = "sync_step"; } return; }  // wait_sync_step (pops 0; yields one frame)
-        case 0x070007: { (void)pop(); ++n_wait_clicks; if (wait_click_pending_) *wait_click_pending_ = true; tick += 16u; vars[param] = 1; return; }  // wait_click_no_anim
+        case 0x070005: { vars[param] = 1; if (interactive) { if (in_thread) thread_wait_req = 1; else { blocked = true; block_reason = "sync_step"; } } return; }  // wait_sync_step (pops 0; yields one frame)
+        case 0x070007: { (void)pop(); ++n_wait_clicks;
+            if (in_thread) { thread_wait_req = 3; vars[param] = 1; return; }
+            if (wait_click_pending_) *wait_click_pending_ = true; tick += 16u; vars[param] = 1; return; }  // wait_click_no_anim
         case 0x070008: { vars[param] = wait_sync_begin_ms ? (int32_t)(tick - wait_sync_begin_ms) : (int32_t)tick; return; }  // wait_sync_get_time
         case 0x070009: { wait_time_stack.push_back(tick); vars[param] = 1; return; }                                  // wait_time_push
         case 0x07000a: { uint32_t t0 = wait_time_stack.empty() ? tick : wait_time_stack.back(); if (!wait_time_stack.empty()) wait_time_stack.pop_back(); vars[param] = tick - t0; return; }  // wait_time_pop
@@ -1865,6 +1917,31 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
         case 0x070003: { if (wait_sync_release_ms) { if (tick < wait_sync_release_ms) tick = wait_sync_release_ms; wait_sync_release_ms = 0; vars[param] = 1; } else { uint32_t d = pop(); if (d > 3600000) d = 3600000; wait_sync_release_ms = tick + (d ? d : 1); vars[param] = 1; } return; }  // wait_sync_release
         case 0x070004: { wait_sync_begin_ms = 0; wait_sync_release_ms = 0; vars[param] = 1; return; }                 // wait_sync_end
         case 0x070006: { wait_sync_begin_ms = 0; wait_sync_release_ms = 0; wait_time_stack.clear(); vars[param] = 1; return; }  // wait_clear
+        // ---- R11-08 native script thread extcalls (category 0x15; behavior facts from softpal-rs ext sigs, independently written) ----
+        case 0x150000: {  // create_thread(point_id): start the lightweight thread slot at point_id
+            const uint32_t pid = pop();
+            ThreadCtx nt;
+            const bool ok = pid > 0 && pid < point_count;
+            if (ok) { nt.pc = 12u + pt(pid); nt.running = true; }
+            nt.last_id = (int)pid; nt.target_point = (int)pid;
+            nt.vars.assign(65536, 0);
+            th = std::move(nt);
+            if (std::getenv("VG_PAC_DBG_THREAD")) std::fprintf(stderr, "[thread] create_thread point=%u target=0x%x running=%d\n", pid, th.pc, th.running ? 1 : 0);
+            vars[param] = 1; return;
+        }
+        case 0x150001: {  // exit_thread(): clear the thread slot
+            if (in_thread) th.running = false;
+            th.running = false; th.wait_kind = 0; th.vars.clear(); th.stk.clear(); th.argstk.clear(); th.frames.clear();
+            th.pc = 0; th.mbase = 0; th.param = 0; th.last_id = 0; th.target_point = 0;
+            vars[param] = 1; return;
+        }
+        case 0x150002: {  // suspend_thread(running): set the run flag, return previous
+            const uint32_t run = pop();
+            const uint32_t old = th.running ? 1u : 0u;
+            if (run && th.pc >= 12u) th.running = true; else th.running = false;
+            vars[param] = old; return;
+        }
+        case 0x150003: { vars[param] = (uint32_t)th.last_id; return; }  // get_thread()
         case 0x090020: { vars[param] = keys_pull; return; }                                                          // get_pull_key
         case 0x090021: { vars[param] = keys_on; return; }                                                            // get_on_key
         case 0x090022: { vars[param] = keys_push; return; }                                                          // get_push_key
@@ -1876,6 +1953,12 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
         case 0x090013: { (void)pop(); (void)pop(); vars[param] = 1; return; }                                        // set_font_color
         case 0x09000e: { vars[param] = 1; return; }                                                                  // legacy table (pops 0)
         case 0x090034: { vars[param] = 1; return; }                                                                  // cancel_scene_skip
+        case 0x090036: {  // get_async_key(vk): 1 while the virtual key is held or was pressed this frame (softpal-rs input_control 54)
+            const uint32_t vk = pop();
+            const uint32_t bits = async_on | async_push;
+            vars[param] = (vk < 32 && ((bits >> vk) & 1u)) ? 1u : 0u;
+            return;
+        }
         // ---- R7-06 sprite extcalls (best effort: load PGD, track pos/alpha/visibility) ----
         case 0x030002: case 0x030003: {
             const bool ex = c == 0x030003;
@@ -2043,6 +2126,28 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
                 group_push_index[(int)a[0]] = a[1];
                 ++n_buttons_clicked; ++n_callbacks;
             }
+            vars[param] = 1; return;
+        }
+        // ---- R11-08 system button / shortcut slots (category 0x0c; behavior facts from softpal-rs system_buttons) ----
+        case 0x0c0000: {  // system_btn_set(slot, point_id, state)
+            const auto a = take(3);
+            SysBtn b; b.image = a[1]; b.state = a[2]; b.enabled = true;
+            sys_buttons[(int)a[0]] = b;
+            if (std::getenv("VG_PAC_DBG_SYSBTN")) std::fprintf(stderr, "[sysbtn] set slot=%d point=%u state=%u\n", (int)a[0], a[1], a[2]);
+            vars[param] = 1; return;
+        }
+        case 0x0c0001: {  // system_btn_release(slot) — 0xFFFF / -1 releases every slot
+            const int slot = (int)pop();
+            if (slot == 0xffff || slot == -1) sys_buttons.clear(); else sys_buttons.erase(slot);
+            if (std::getenv("VG_PAC_DBG_SYSBTN")) std::fprintf(stderr, "[sysbtn] release slot=%d\n", slot);
+            vars[param] = 1; return;
+        }
+        case 0x0c0002: {  // system_btn_enable(slot, enabled)
+            const auto a = take(2);
+            const int slot = (int)a[0]; const bool en = a[1] != 0;
+            if (slot == 0xffff || slot == -1) { for (auto& kv : sys_buttons) kv.second.enabled = en; }
+            else sys_buttons[slot].enabled = en;
+            if (std::getenv("VG_PAC_DBG_SYSBTN")) std::fprintf(stderr, "[sysbtn] enable slot=%d en=%d\n", slot, en ? 1 : 0);
             vars[param] = 1; return;
         }
         case 0x08001d: {  // btn_set_state(group,index,ctrl,state)
@@ -2571,7 +2676,10 @@ void Sv20Vm::reset(uint32_t entry_pc) {
     std::fill(impl_->a2.begin(), impl_->a2.end(), 0);
     impl_->halted = false; impl_->halt_reason.clear(); impl_->tick = 0; impl_->invokes.clear();
     impl_->keys_on = impl_->keys_push = impl_->keys_pull = 0;
+    impl_->async_on = impl_->async_push = 0;
     impl_->wait_sync_begin_ms = impl_->wait_sync_release_ms = 0; impl_->wait_time_stack.clear(); impl_->pending_callbacks.clear();
+    impl_->th = Impl::ThreadCtx{}; impl_->in_thread = false; impl_->thread_wait_req = 0; impl_->thread_wait_arg = 0;
+    impl_->thread_slices = impl_->thread_steps = impl_->thread_exits = 0;
     impl_->blocked = false; impl_->block_reason.clear();
     impl_->buttons.clear(); impl_->sprites.clear(); impl_->locked_groups.clear(); impl_->group_push_index.clear();
     impl_->dyn_strings.clear(); impl_->dyn_cursor = 0; impl_->btn_seq = 0; impl_->spr_seq = 0;
@@ -2714,6 +2822,65 @@ bool Sv20Vm::step() {
     if (m.halted) { stats_.halted = true; stats_.halt_reason = m.halt_reason; }
     (void)pc0;
     return !m.halted;
+}
+
+// R11-08: run one per-frame slice of the native script thread (softpal-rs: run_thread_slice, budget
+// min(instructions_per_frame, 64)). The thread owns vars/stack/arg-stack/MBASE/frames; shared memory
+// banks, buttons, sprites and the clock stay live. Waits yield only the thread.
+void Sv20Vm::thread_slice() {
+    Impl& m = *impl_;
+    Impl::ThreadCtx& t = m.th;
+    if (!t.running || t.pc < 12u || (size_t)t.pc + 4 > m.S.size()) return;
+    const bool dbg = std::getenv("VG_PAC_DBG_THREAD") != nullptr;
+    if (t.wait_kind == 1) {
+        if (t.wait_frames > 0) { --t.wait_frames; return; }
+        t.wait_kind = 0;
+    } else if (t.wait_kind == 2) {
+        if (m.tick < t.wait_until) return;
+        t.wait_kind = 0;
+    } else if (t.wait_kind == 3) {
+        if (!(m.keys_push & (1u << 23))) return;
+        t.wait_kind = 0;
+    } else if (t.wait_kind == 4) {
+        if (!(m.keys_push & (1u << 23)) && m.tick < t.wait_until) return;
+        t.wait_kind = 0;
+    }
+    if (m.in_thread) return;
+    const uint32_t main_pc = m.pc, main_mbase = m.mbase, main_param = m.param;
+    const bool main_halted = m.halted, main_blocked = m.blocked;
+    const std::string main_halt_reason = m.halt_reason, main_block_reason = m.block_reason;
+    std::swap(m.vars, t.vars); std::swap(m.stk, t.stk); std::swap(m.argstk, t.argstk); std::swap(m.frames, t.frames);
+    m.pc = t.pc; m.mbase = t.mbase; m.param = t.param;
+    m.halted = false; m.halt_reason.clear(); m.blocked = false; m.block_reason.clear();
+    m.in_thread = true; m.thread_wait_req = 0; m.thread_wait_arg = 0;
+    ++m.thread_slices;
+    const int budget = 64;
+    int n = 0;
+    for (; n < budget; ++n) {
+        if (!m.th.running) break;
+        const uint32_t pc_before = m.pc;
+        const bool cont = step();
+        ++m.thread_steps;
+        if (dbg) std::fprintf(stderr, "[thread] pc=0x%x -> 0x%x wait=%d halted=%d\n", pc_before, m.pc, m.thread_wait_req, m.halted ? 1 : 0);
+        (void)pc_before;
+        if (m.thread_wait_req) break;
+        if (!cont || m.halted) { m.th.running = false; ++m.thread_exits; break; }
+    }
+    if (m.th.running && m.thread_wait_req) {
+        if (m.thread_wait_req == 1) { t.wait_kind = 1; t.wait_frames = 1; }
+        else if (m.thread_wait_req == 2) { t.wait_kind = 2; t.wait_until = m.tick + (m.thread_wait_arg ? m.thread_wait_arg : 1u); }
+        else if (m.thread_wait_req == 3) { t.wait_kind = 3; }
+        else if (m.thread_wait_req == 4) { t.wait_kind = 4; t.wait_until = m.tick + (m.thread_wait_arg ? m.thread_wait_arg : 1u); }
+    }
+    t.pc = m.pc; t.mbase = m.mbase; t.param = m.param;
+    std::swap(m.vars, t.vars); std::swap(m.stk, t.stk); std::swap(m.argstk, t.argstk); std::swap(m.frames, t.frames);
+    m.pc = main_pc; m.mbase = main_mbase; m.param = main_param;
+    m.halted = main_halted; m.halt_reason = main_halt_reason; m.blocked = main_blocked; m.block_reason = main_block_reason;
+    m.in_thread = false; m.thread_wait_req = 0; m.thread_wait_arg = 0;
+    if (!m.th.running) {
+        if (dbg) std::fprintf(stderr, "[thread] stopped (point=%d)\n", m.th.last_id);
+        m.th.wait_kind = 0; m.th.vars.clear(); m.th.stk.clear(); m.th.argstk.clear(); m.th.frames.clear();
+    }
 }
 
 void Sv20Vm::run(int max_steps) {
@@ -2884,15 +3051,45 @@ void Sv20Vm::mouse_move(int x, int y) { impl_->mouse_x = x; impl_->mouse_y = y; 
 void Sv20Vm::key_push(uint32_t bits) { impl_->keys_on |= bits; impl_->keys_push |= bits; impl_->keys_pull &= ~bits; }
 void Sv20Vm::clear_input_edges() { impl_->keys_push = 0; impl_->keys_pull = 0; }
 void Sv20Vm::begin_frame() {
-    impl_->keys_push = 0; impl_->keys_pull = 0;
-    if (impl_->blocked && impl_->block_reason != "wait_click" && impl_->block_reason != "text") { impl_->blocked = false; impl_->block_reason.clear(); }
+    Impl& m = *impl_;
+    m.keys_push = 0; m.keys_pull = 0; m.async_push = 0;
+    // R11-08: system shortcut slots (category 0x0c) polled once per frame in ascending slot order;
+    // the first matching enabled slot queues its script point as an interrupt (softpal-rs poll_button_input_state).
+    if (!m.sys_buttons.empty()) {
+        const uint32_t edges = m.keys_push | m.keys_on;
+        for (int slot = 0; slot < 32; ++slot) {
+            auto it = m.sys_buttons.find(slot);
+            if (it == m.sys_buttons.end()) continue;
+            const Impl::SysBtn& b = it->second;
+            if (!b.enabled || b.image == 0) continue;
+            bool match = false;
+            switch (slot) {
+                case 0: match = (edges & (1u << 24)) != 0; break;
+                case 1: case 2: match = false; break;                      // wheel
+                case 3: match = (edges & (1u << 23)) != 0; break;
+                case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15:
+                    match = (edges & (1u << (slot + 7))) != 0; break;
+                case 16: match = (edges & 1u) != 0; break;
+                case 17: case 18: case 19: case 20: match = (edges & (1u << (slot - 10))) != 0; break;
+                default: match = true; break;
+            }
+            if (!match) continue;
+            if (b.image > 0) {
+                m.pending_callbacks.push_back(b.image);
+                if (std::getenv("VG_PAC_DBG_SYSBTN")) std::fprintf(stderr, "[sysbtn] shortcut slot=%d -> point %u\n", slot, b.image);
+            }
+            break;
+        }
+    }
+    if (m.blocked && m.block_reason != "wait_click" && m.block_reason != "text") { m.blocked = false; m.block_reason.clear(); }
 }
 bool Sv20Vm::blocked() const { return impl_->blocked; }
-void Sv20Vm::mouse_release() { impl_->keys_on &= ~(1u << 23); impl_->keys_pull |= (1u << 23); }
+void Sv20Vm::mouse_release() { impl_->keys_on &= ~(1u << 23); impl_->keys_pull |= (1u << 23); impl_->async_on &= ~(1u << 1); }
 bool Sv20Vm::mouse_click(int x, int y) {
     Impl& m = *impl_;
     m.mouse_x = x; m.mouse_y = y;
     m.keys_on |= (1u << 23); m.keys_push |= (1u << 23);
+    m.async_on |= (1u << 1); m.async_push |= (1u << 1);   // VK_LBUTTON = 1 (get_async_key)
     if (m.wait_click_pending_ && *m.wait_click_pending_) {
         *m.wait_click_pending_ = false;
         if (m.block_reason == "wait_click" || m.block_reason == "text") { m.blocked = false; m.block_reason.clear(); }

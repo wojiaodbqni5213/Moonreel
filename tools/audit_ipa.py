@@ -13,10 +13,16 @@
 
 用法：
   python tools/audit_ipa.py Moonreel-unsigned.ipa
-  python tools/audit_ipa.py Moonreel-unsigned.ipa --label r9b-cm --json out.json --text out.txt
+  python tools/audit_ipa.py Moonreel-unsigned.ipa --label r10-cm --json out.json --text out.txt
   python tools/audit_ipa.py Moonreel-unsigned.ipa --extra-symbols FooEngine,BarEngine
   python tools/audit_ipa.py Moonreel-unsigned.ipa --symbols FileLeftEngineShell --strict
+  python tools/audit_ipa.py Moonreel-unsigned.ipa --symbol-profile r9b     # 复现 R9b 旧基线期望表
+  python tools/audit_ipa.py --list-symbols                                  # 打印各档期望表
+  python tools/audit_ipa.py --selftest                                      # 离线自测（合成 IPA，正负样例）
 退出码：0 = PASS（允许 WARN，除非 --strict）；1 = FAIL；2 = 文件不可读/损坏/参数错误。
+
+R11-06：新增 R10 符号期望表（SYMBOL_PROFILES：r9b / r10 / latest）；默认档 latest = r10，只增不减。
+发布流程统一入口见 tools/release_ipa.py（审计 + 归档 json/txt + release_ledger.json）。
 """
 from __future__ import annotations
 
@@ -29,10 +35,11 @@ import plistlib
 import posixpath
 import struct
 import sys
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 
-AUDIT_VERSION = 1
+AUDIT_VERSION = 2
 
 # ---------------------------------------------------------------------------
 # 发布期望值（Moonreel；如需临时发布其它 bundle 可用 --expect key=value 覆盖）
@@ -68,8 +75,9 @@ PLIST_REPORT_KEYS = [
 ]
 
 # R9b 发布审计时逐项核对过的符号（引擎注册/桥接/新引擎/新 UI/兼容运行时/媒体）。
-# 后续发布只增不减；可用 --symbols 完全替换、--extra-symbols 追加。
-DEFAULT_REQUIRED_SYMBOLS = [
+# 期望表「只增不减」：新档位 = 旧档位 + 本轮新增；可用 --symbols 完全替换、--extra-symbols 追加、
+# --symbol-profile 选档（r9b / r10 / latest）。
+R9B_REQUIRED_SYMBOLS = [
     "MoonreelApp",
     "QlieEngine", "BlackCycEngine", "TanukiEngine", "LeafEngine", "SilkyPlusEngine",
     "GameStore", "MPEG", "opus_multistream_decode", "decode_ogg_opus",
@@ -78,7 +86,37 @@ DEFAULT_REQUIRED_SYMBOLS = [
     "VNDBMetadataView", "VGRP1", "VGInspectGameConfig",
 ]
 
-# 桌面专用、iOS target 已排除的符号：不应出现在设备二进制里（Lua 5.3 宿主 loslib.c 用了 iOS 不可用的 system()）。
+# R10 新增（R10 IPA `Moonreel-unsigned.r10-cm.ipa` md5 c170ae160cf43dc213f60a30d9e10286 实测全部命中；
+# SilkyPlusEngine / BlackCycEngine 已在 R9b 基线内，不重复列）。
+R10_REQUIRED_SYMBOLS = [
+    "MoonstoneEngine",        # R10-11 Moonstone DATA$TOP 引擎
+    "System3Engine",          # R10-14 probe-only system3
+    "vg_compat",              # R10-01/02 兼容运行时（vg_compat_apply/vg_compat_probe）
+    "vg_a64",                 # R10-01 A64 JIT/执行器
+    "CompatRuntimeBridge",    # R10-02 iOS 兼容运行时桥
+    "SaveSync",               # R10-15 多存档集/同步（.mrsync）
+    "MetadataSources",        # R10-18 元数据/补丁源
+    "ArtCNN",                 # R10-16 神经超分 ArtCNN C4F16
+    "CuNNy",                  # R10-16 CuNNy（自训练风格版）
+]
+
+SYMBOL_PROFILES = {
+    "r9b": list(R9B_REQUIRED_SYMBOLS),
+    "r10": list(R9B_REQUIRED_SYMBOLS) + list(R10_REQUIRED_SYMBOLS),
+}
+SYMBOL_PROFILES["latest"] = list(SYMBOL_PROFILES["r10"])
+DEFAULT_SYMBOL_PROFILE = "latest"
+DEFAULT_REQUIRED_SYMBOLS = list(SYMBOL_PROFILES[DEFAULT_SYMBOL_PROFILE])
+
+# R10 IPA 实测的 strings 子串计数（仅作基线留档/对比，不单独判 FAIL；命中数降为 0 由 symbols_required 判定）。
+R10_BASELINE_COUNTS = {
+    "MoonstoneEngine": 19, "System3Engine": 13, "SilkyPlusEngine": 17, "BlackCycEngine": 28,
+    "vg_compat": 7, "vg_a64": 1, "CompatRuntimeBridge": 5, "SaveSync": 226, "MetadataSources": 262,
+    "ArtCNN": 3, "CuNNy": 3,
+}
+
+# 桌面专用、iOS target 已排除的符号：不应出现在设备二进制里（Lua 5.3 宿主 loslib.c 用了 iOS 不可用的 system()；
+# pl_mpeg 为桌面视频解码源文件，iOS 不编译）。
 DEFAULT_FORBIDDEN_SYMBOLS = [
     "luaL_newstate", "luaL_openlibs", "lua53", "advhd_lua", "pl_mpeg.c",
 ]
@@ -378,8 +416,12 @@ def _deps_audit(report: Report, prefix: str, label: str, macho: dict, loader_rel
 # 主审计
 # ---------------------------------------------------------------------------
 def audit_ipa(path: str, label=None, expect_overrides=None, expect_version=None,
-              required_symbols=None, forbidden_symbols=None, strict=False) -> dict:
+              required_symbols=None, forbidden_symbols=None, strict=False,
+              symbol_profile=None) -> dict:
     report = Report(label)
+    profile = symbol_profile or DEFAULT_SYMBOL_PROFILE
+    if required_symbols is None and profile not in SYMBOL_PROFILES:
+        raise ValueError("unknown symbol profile: %r (expected one of %s)" % (profile, sorted(SYMBOL_PROFILES)))
     expect = dict(DEFAULT_EXPECT_INFO)
     if expect_overrides:
         for k, v in expect_overrides.items():
@@ -404,7 +446,8 @@ def audit_ipa(path: str, label=None, expect_overrides=None, expect_version=None,
             "md5": md5_bytes(raw), "sha256": sha256_bytes(raw),
         },
         "zip": {}, "bundle": {}, "info_plist": {}, "binary": None, "frameworks": [],
-        "entries": [], "symbols": {}, "checks": report.checks, "summary": {},
+        "entries": [], "symbols": {}, "symbol_profile": profile,
+        "checks": report.checks, "summary": {},
     }
 
     # ---- zip ---------------------------------------------------------------
@@ -651,7 +694,10 @@ def audit_ipa(path: str, label=None, expect_overrides=None, expect_version=None,
         report.add("frameworks_embedded", "PASS", "无内嵌 framework（主程序不依赖 @rpath framework）")
 
     # ---- 符号审计 -----------------------------------------------------------
-    required = list(DEFAULT_REQUIRED_SYMBOLS if required_symbols is None else required_symbols)
+    if required_symbols is None:
+        required = list(SYMBOL_PROFILES[profile])
+    else:
+        required = list(required_symbols)
     forbidden = list(DEFAULT_FORBIDDEN_SYMBOLS if forbidden_symbols is None else forbidden_symbols)
     req_counts = {}
     missing = []
@@ -662,15 +708,20 @@ def audit_ipa(path: str, label=None, expect_overrides=None, expect_version=None,
             missing.append(sym)
     forb_counts = {sym: exe_bytes.count(sym.encode("utf-8")) for sym in forbidden}
     forb_hit = [sym for sym, c in forb_counts.items() if c > 0]
+    baseline = {sym: R10_BASELINE_COUNTS[sym] for sym in required if sym in R10_BASELINE_COUNTS}
+    below = [sym for sym, c in req_counts.items() if sym in baseline and c < baseline[sym]]
     result["symbols"] = {
+        "profile": profile,
         "required": req_counts, "required_total": len(required), "required_present": len(required) - len(missing),
         "missing": missing,
         "forbidden": forb_counts, "forbidden_hit": forb_hit,
+        "baseline_r10": baseline, "below_r10_baseline": below,
     }
     if missing:
         report.add("symbols_required", "FAIL", "缺少发布符号 %d/%d: %s" % (len(missing), len(required), missing))
     else:
-        report.add("symbols_required", "PASS", "发布符号 %d/%d 全部命中（strings 子串计数）" % (len(required), len(required)))
+        report.add("symbols_required", "PASS", "发布符号 %d/%d 全部命中（strings 子串计数，profile=%s）" % (
+            len(required), len(required), profile))
     if forb_hit:
         report.add("symbols_forbidden", "FAIL", "出现桌面专用/已排除符号: %s" % ["%s x%d" % (s, forb_counts[s]) for s in forb_hit])
     else:
@@ -753,9 +804,11 @@ def render_text(r: dict) -> str:
             L.append("   %10d  %s" % (e["size"], e["name"]))
     sy = r.get("symbols") or {}
     if sy:
-        L.append("symbols req : %d/%d present" % (sy.get("required_present", 0), sy.get("required_total", 0)))
+        L.append("symbols req : %d/%d present (profile=%s)" % (sy.get("required_present", 0), sy.get("required_total", 0), sy.get("profile")))
+        base = sy.get("baseline_r10") or {}
         for sym, c in (sy.get("required") or {}).items():
-            L.append("   [%s] %-28s x%d" % ("ok" if c else "MISSING", sym, c))
+            extra = (" (R10 baseline x%d)" % base[sym]) if sym in base and c < base[sym] else ""
+            L.append("   [%s] %-28s x%d%s" % ("ok" if c else "MISSING", sym, c, extra))
         L.append("symbols forbidden: %s" % (["%s x%d" % (s, c) for s, c in (sy.get("forbidden") or {}).items()]))
     L.append("--- checks ---")
     for c in r.get("checks", []):
@@ -787,10 +840,83 @@ def _parse_expect(items):
     return out
 
 
+def make_synthetic_ipa(path, blob: bytes):
+    """离线自测用：合成最小 arm64 Mach-O IPA（Info.plist 满足 DEFAULT_EXPECT_INFO；blob 作为 strings 段追加）。"""
+    # 64-bit little-endian Mach-O: MH_MAGIC_64 + cputype arm64 + filetype execute + 1 条 LC_BUILD_VERSION(iOS 16.0)
+    hdr = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0)
+    lc = struct.pack("<IIIIII", 0x32, 24, 2, 0x00100000, 0x00110000, 0)
+    exe = hdr + lc + b"\0\0\0\0" + blob
+    pl = dict(DEFAULT_EXPECT_INFO)
+    pl.update({"CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "1"})
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("Payload/Moonreel.app/Info.plist", plistlib.dumps(pl))
+        z.writestr("Payload/Moonreel.app/PkgInfo", "APPL????")
+        z.writestr("Payload/Moonreel.app/Moonreel", exe)
+
+
+def _selftest() -> int:
+    """离线自测：在临时目录合成最小 arm64 Mach-O IPA，验证 R10 期望表 / 分档 / 禁止符号逻辑（无网络、无真实 IPA 依赖）。"""
+    make_ipa = make_synthetic_ipa
+
+    all_syms = SYMBOL_PROFILES["r10"]
+    r9b_syms = SYMBOL_PROFILES["r9b"]
+    cases = []
+    with tempfile.TemporaryDirectory(prefix="audit_ipa_selftest_") as td:
+        def run(name, blob, **kw):
+            p = os.path.join(td, name + ".ipa")
+            make_ipa(p, blob)
+            r = audit_ipa(p, label=name, **kw)
+            cases.append((name, r))
+            return r
+
+        blob_all = ("\0".join(all_syms)).encode()
+        run("full_r10_default", blob_all)
+        run("only_r9b_default", ("\0".join(r9b_syms)).encode())            # 应 FAIL：缺 9 个 R10 新符号
+        run("only_r9b_profile_r9b", ("\0".join(r9b_syms)).encode(), symbol_profile="r9b")  # 应 PASS
+        run("forbidden_hit", blob_all + b"\0lua53\0pl_mpeg.c\0advhd_lua\0")  # 应 FAIL
+        run("extra_symbols", blob_all + b"\0FooEngineExtra\0", required_symbols=list(all_syms) + ["FooEngineExtra"])
+        run("bad_manifest", blob_all + b"\0", required_symbols=list(all_syms) + ["NoSuchSymbol"], strict=False)
+
+    def verdict(r):
+        return r["summary"]["verdict"]
+
+    def check_by_id(r, cid):
+        return [c["status"] for c in r["checks"] if c["id"] == cid]
+
+    res = {n: r for n, r in cases}
+    tests = [
+        ("full_r10_default PASS", verdict(res["full_r10_default"]) == "PASS" and res["full_r10_default"]["symbols"]["required_total"] == len(all_syms),
+         "verdict=%s required=%d/%d" % (verdict(res["full_r10_default"]), res["full_r10_default"]["symbols"]["required_present"], res["full_r10_default"]["symbols"]["required_total"])),
+        ("only_r9b_default FAIL symbols_required", verdict(res["only_r9b_default"]) == "FAIL" and check_by_id(res["only_r9b_default"], "symbols_required") == ["FAIL"]
+         and set(res["only_r9b_default"]["symbols"]["missing"]) == set(R10_REQUIRED_SYMBOLS),
+         "missing=%s" % res["only_r9b_default"]["symbols"]["missing"]),
+        ("only_r9b_profile_r9b PASS", verdict(res["only_r9b_profile_r9b"]) == "PASS",
+         "verdict=%s" % verdict(res["only_r9b_profile_r9b"])),
+        ("forbidden_hit FAIL symbols_forbidden", verdict(res["forbidden_hit"]) == "FAIL" and check_by_id(res["forbidden_hit"], "symbols_forbidden") == ["FAIL"]
+         and set(res["forbidden_hit"]["symbols"]["forbidden_hit"]) == {"lua53", "pl_mpeg.c", "advhd_lua"},
+         "forbidden_hit=%s" % res["forbidden_hit"]["symbols"]["forbidden_hit"]),
+        ("extra_symbols PASS", verdict(res["extra_symbols"]) == "PASS", "verdict=%s" % verdict(res["extra_symbols"])),
+        ("missing_extra_symbol FAIL", verdict(res["bad_manifest"]) == "FAIL"
+         and res["bad_manifest"]["symbols"]["missing"] == ["NoSuchSymbol"], "missing=%s" % res["bad_manifest"]["symbols"]["missing"]),
+    ]
+    fails = 0
+    print("audit_ipa selftest (v%d, profile=%s, required=%d: r9b %d + r10 %d)" % (
+        AUDIT_VERSION, DEFAULT_SYMBOL_PROFILE, len(all_syms), len(r9b_syms), len(R10_REQUIRED_SYMBOLS)))
+    for name, ok, detail in tests:
+        print("  [%s] %-42s %s" % ("PASS" if ok else "FAIL", name, detail))
+        fails += 0 if ok else 1
+    print("SELFTEST %s (%d/%d)" % ("PASS" if fails == 0 else "FAIL", len(tests) - fails, len(tests)))
+    return 0 if fails == 0 else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Moonreel unsigned IPA release audit (size/md5/Info.plist/Mach-O/symbols)")
-    ap.add_argument("ipa", help="IPA file path")
+    ap.add_argument("ipa", nargs="?", help="IPA file path")
     ap.add_argument("--label", default=None, help="release label stored in report, e.g. r10-cm")
+    ap.add_argument("--symbol-profile", default=DEFAULT_SYMBOL_PROFILE, choices=sorted(SYMBOL_PROFILES.keys()),
+                    help="required-symbol expectation table (default: %s = r9b + R10 new symbols)" % DEFAULT_SYMBOL_PROFILE)
+    ap.add_argument("--list-symbols", action="store_true", help="print symbol profiles and exit")
+    ap.add_argument("--selftest", action="store_true", help="run offline synthetic-IPA selftest and exit")
     ap.add_argument("--json", dest="json_out", default=None, help="write full JSON report to this path")
     ap.add_argument("--text", dest="text_out", default=None, help="write text report to this path (default: stdout)")
     ap.add_argument("--quiet", action="store_true", help="do not print text report to stdout if --text is given")
@@ -803,6 +929,20 @@ def main(argv=None):
     ap.add_argument("--no-text", action="store_true", help="skip text rendering")
     args = ap.parse_args(argv)
 
+    if args.list_symbols:
+        for prof in ("r9b", "r10", "latest"):
+            syms = SYMBOL_PROFILES[prof]
+            print("profile %-6s: %d symbols" % (prof, len(syms)))
+            for s in syms:
+                b = R10_BASELINE_COUNTS.get(s)
+                print("   %-28s%s" % (s, ("  (R10 baseline x%d)" % b) if b is not None else ""))
+        print("forbidden: %s" % ", ".join(DEFAULT_FORBIDDEN_SYMBOLS))
+        return 0
+    if args.selftest:
+        return _selftest()
+    if not args.ipa:
+        ap.error("the following arguments are required: ipa")
+
     required = None
     if args.symbols is not None:
         if args.symbols.startswith("@"):
@@ -811,13 +951,14 @@ def main(argv=None):
         else:
             required = _split_list(args.symbols)
     if args.extra_symbols:
-        required = list(DEFAULT_REQUIRED_SYMBOLS if required is None else required) + _split_list(args.extra_symbols)
+        required = list(SYMBOL_PROFILES[args.symbol_profile] if required is None else required) + _split_list(args.extra_symbols)
     forbidden = _split_list(args.forbidden_symbols) if args.forbidden_symbols is not None else None
     expect_overrides = _parse_expect(args.expect)
 
     try:
         report = audit_ipa(args.ipa, label=args.label, expect_overrides=expect_overrides, expect_version=args.expect_version,
-                           required_symbols=required, forbidden_symbols=forbidden, strict=args.strict)
+                           required_symbols=required, forbidden_symbols=forbidden, strict=args.strict,
+                           symbol_profile=args.symbol_profile)
     except RuntimeError as e:
         sys.stderr.write("audit_ipa: ERROR: %s\n" % e)
         return 2

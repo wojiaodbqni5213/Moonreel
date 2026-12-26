@@ -25,4 +25,5 @@ static void _vg_tzinit(void) { _tzset(); _vg_host_timezone = _timezone; }
 #include "win32_crt_b.inc"
 #include "win32_crt_c.inc"
 #include "win32_crt_d.inc"
+#include "win32_crt_e.inc"
 #include "win32_crt_table.inc"

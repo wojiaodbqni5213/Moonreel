@@ -1,5 +1,7 @@
-# Codemagic 备用构建配置（GitHub Actions 不可用时的免费 macOS 构建方案）
+# Codemagic 备用构建配置（GitHub Actions 不可用 / macos-15 容量不足时的免费 macOS 构建方案）
 # 用法：注册 codemagic.io → Add application → 选择本仓库 → 选 iOS App / codemagic.yaml 工作流 → 运行 ios-unsigned
+# 自动回退：本地 `py -3 tools/ci_release_watch.py --label <tag> --out-dir <dir>` 轮询 GHA；排队超时或 job 全 cancelled
+# 时自动触发本工作流（Codemagic API），下载 IPA 后调用 tools/release_ipa.py 审计并归档（见 RELEASE.md）。
 workflows:
   ios-unsigned:
     name: iOS unsigned IPA
@@ -11,6 +13,11 @@ workflows:
         XCODE_PROJECT: "Moonreel.xcodeproj"
         XCODE_SCHEME: "Moonreel"
     scripts:
+      - name: iOS preflight (R10 compile pitfalls)
+        # R11-24：Swift 非 Optional 绑定 / TARGET_OS_OSX 限制 pthread_jit / #if 块内声明块外使用 /
+        # Apple sys_icache_invalidate / 链接框架 AudioToolbox·CoreFoundation·iconv / project.yml excludes / CI 接线。
+        script: |
+          python3 tools/ios_preflight.py --root . --json ios-preflight.json --text ios-preflight.txt --quiet
       - name: Install XcodeGen
         script: |
           brew install xcodegen
@@ -41,6 +48,22 @@ workflows:
           cd build
           zip -qry Moonreel-unsigned.ipa Payload
           ls -lh Moonreel-unsigned.ipa
+      - name: Audit IPA (release gate, R11-06)
+        # 发布审计：Info.plist/Mach-O/rpath/多余资源 + R10 符号期望表（latest = r9b 21 项 + R10 新增 9 项）+
+        # 禁止符号 lua53/advhd_lua/pl_mpeg.c。输出 audit_<label>.json/.txt + release_ledger.json/.md。
+        script: |
+          python3 tools/release_ipa.py \
+            --ipa ios/build/Moonreel-unsigned.ipa \
+            --label "cm-${CM_COMMIT_SHORT_SHA:-local}" \
+            --source cm \
+            --out-dir ios/build/release \
+            --quiet
     artifacts:
       - ios/build/Moonreel-unsigned.ipa
       - ios/build/dd/Build/Products/Release-iphoneos/Moonreel.app
+      - ios/build/release/audit_*.json
+      - ios/build/release/audit_*.txt
+      - ios/build/release/release_ledger.json
+      - ios/build/release/release_ledger.md
+      - ios-preflight.json
+      - ios-preflight.txt

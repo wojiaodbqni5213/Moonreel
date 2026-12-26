@@ -80,6 +80,64 @@ NSString *_Nullable VGResolveOverlayPath(NSString *gameRoot, NSString *relativeP
 - (void)pressFunctionKey:(int)key;
 @end
 
+// ---------------------------------------------------------------------------
+// R11-IOS-BRIDGE：媒体接线（R11-13）
+//   1) VGDecodeAudioFileAtPath：core decode_audio_file_auto（WAV / Ogg Vorbis / MIDI / AAC(.m4a/.aac/.alac)；
+//      Apple 走系统 AudioToolbox ExtAudioFile，Windows 走 Media Foundation）→ 交错 int16 PCM。
+//   2) VGSoftwareVideo：core 软解帧源（MPEG-1 PS → pl_mpeg，MIT，跨平台）；BGRA8 紧凑帧，零拷贝指针；
+//      由 GameController 在 tick 内按 frameRate 节拍取帧 → GameScreen.pushVideoFrame。
+//   3) VGWebMDemuxer：core WebM/Matroska 解复用（EBML，零第三方）；输出视频压缩包 + 编解码配置
+//      （vpcC / av1C），供 WebMVideoPlayer（VideoToolbox VTDecompressionSession VP9/AV1）构造 format description。
+// 说明：以上仅 ObjC++ 桥接 + core 逻辑（Windows 侧 core 由 harness_media 实测）；Swift/VideoToolbox 侧未 Xcode 实编。
+// ---------------------------------------------------------------------------
+NSData *_Nullable VGDecodeAudioFileAtPath(NSString *path, int *_Nullable sampleRateOut, int *_Nullable channelsOut,
+                                          NSString *_Nullable *_Nullable errorOut);
+
+@interface VGSoftwareVideo : NSObject
+- (nullable instancetype)initWithPath:(NSString *)path error:(NSString *_Nullable *_Nullable)errorOut;
+@property (nonatomic, readonly) int width;
+@property (nonatomic, readonly) int height;
+@property (nonatomic, readonly) double frameRate;          // fps（如 29.97）
+@property (nonatomic, readonly) double durationMs;
+@property (nonatomic, readonly) int audioSampleRate;       // 0 = 无 MP2 音轨
+@property (nonatomic, readonly) int decodedFrames;
+// 解下一帧：成功返回 BGRA8 帧首地址（width*height*4 紧凑，有效至下次调用/对象释放）；结束返回 NULL（errorOut 不置错）
+- (const void *_Nullable)decodeNextFrameWithError:(NSString *_Nullable *_Nullable)errorOut;
+- (void)rewind;
+// 整段 MP2 音轨（可选，阻塞）：交错 int16 PCM；无音轨/失败返回 nil
+- (NSData *_Nullable)decodeAllAudioPCM:(int *_Nullable)sampleRateOut
+                               channels:(int *_Nullable)channelsOut
+                                  error:(NSString *_Nullable *_Nullable)errorOut;
+@end
+
+@interface VGWebMDemuxer : NSObject
+- (nullable instancetype)initWithPath:(NSString *)path error:(NSString *_Nullable *_Nullable)errorOut;
+@property (nonatomic, readonly) int videoTrackNumber;        // 0 = 无视频轨
+@property (nonatomic, readonly) int audioTrackNumber;
+@property (nonatomic, copy, readonly) NSString *videoCodec;  // "V_VP9" / "V_AV1" / ...
+@property (nonatomic, copy, readonly) NSString *videoFourcc; // "vp09" / "av01" / ""
+@property (nonatomic, readonly) int videoWidth;
+@property (nonatomic, readonly) int videoHeight;
+@property (nonatomic, readonly) double videoDefaultDurationMs;   // 0 = 未知
+@property (nonatomic, readonly) NSUInteger videoPacketCount;
+@property (nonatomic, readonly) NSUInteger videoKeyframeCount;
+// 视频编解码配置记录：VP9 = vpcC 负载（version/flags + record，12B+）；AV1 = av1C 负载；其他编码 / 无视频轨为 nil
+@property (nonatomic, copy, readonly) NSData *_Nullable videoCodecConfig;
+@property (nonatomic, readonly) int audioSampleRate;
+@property (nonatomic, readonly) int audioChannels;
+@property (nonatomic, copy, readonly) NSString *audioCodec;
+// 下一视频包：成功返回压缩帧首地址（零拷贝，有效至下次调用/对象释放），*ptsOut 纳秒；
+// 返回 NULL：*errorOut 被置错为失败，否则为视频包结束。
+- (const void *_Nullable)readNextVideoPacket:(int64_t *_Nullable)ptsOut
+                                    keyframe:(BOOL *_Nullable)keyOut
+                                        size:(size_t *_Nullable)sizeOut
+                                       error:(NSString *_Nullable *_Nullable)errorOut;
+- (const void *_Nullable)readNextAudioPacket:(int64_t *_Nullable)ptsOut
+                                        size:(size_t *_Nullable)sizeOut
+                                       error:(NSString *_Nullable *_Nullable)errorOut;
+- (void)rewindVideo;
+@end
+
 // 游戏库：扫描 / 导入压缩包（zip / rar / 7z / tar / gz / xz，调用 core library）
 // 注意：必须用 extern "C"，否则 ObjC++ 下按 C++ 名字修饰导出，Swift 找不到符号
 #ifdef __cplusplus

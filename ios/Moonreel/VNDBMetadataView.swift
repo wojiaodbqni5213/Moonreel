@@ -142,7 +142,10 @@ enum VGVNDBClient {
             }
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 let code = http.statusCode
-                DispatchQueue.main.async { completion(.failure(VGVNDBError(message: "VNDB 返回状态码 " + String(code) + "；稍后再试或改用搜索页链接"))) }
+                let text = (code == 429)
+                    ? "VNDB 限流（HTTP 429）：官方限制约 200 次/5 分钟，请稍等几分钟再试，或改用搜索页链接。"
+                    : "VNDB 返回状态码 " + String(code) + "；稍后再试或改用搜索页链接"
+                DispatchQueue.main.async { completion(.failure(VGVNDBError(message: text))) }
                 return
             }
             guard let data else {
@@ -400,7 +403,7 @@ struct VNDBMetadataView: View {
         } header: {
             Text("搜索 VNDB（可选联网）")
         } footer: {
-            Text("只有你点「联网搜索 VNDB」时才会通过 HTTPS 向 api.vndb.org 发送上面的搜索词（公开只读接口，无需账号）；不会发送本机文件、日志或游戏目录。不联网时可直接用浏览器搜索页查找，再把作品编号填到下方手动关联。")
+            Text("只有你点「联网搜索 VNDB」时才会通过 HTTPS 向 api.vndb.org 发送上面的搜索词（公开只读接口，无需账号；每次点按只发 1 次请求）；不会发送本机文件、日志或游戏目录。数据来自 VNDB，受其 Data License（ODbL / DbCL）约束；图片与简介可能有单独条件；仅显示本次查询结果，不缓存、不打包、不批量抓取；官方限流约 200 次/5 分钟。不联网时可直接用浏览器搜索页查找，再把作品编号填到下方手动关联。")
         }
     }
 

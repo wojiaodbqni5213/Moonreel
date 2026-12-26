@@ -44,11 +44,19 @@ import struct
 import sys
 import tempfile
 
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.2.0"
 # 1.1.0 (R10-20): align implemented_in_vgemu metadata with the runtime
 # REGISTER_ENGINE engines (qlie/leaf/tanuki/silkyplus/system-nnn->blackcyc);
 # moonstone implemented in R10-11 (probe/archive; sample detected by
 # this tool at D:/那一天，去往何方). Detection rules unchanged: 98/342, 97/97.
+# 1.2.0 (R11-16): no-sample families criteria hardening (98 families / 346 markers, 97/97):
+#   * system3: family-level structural markers from real R10-14 Rance 4.1/4.2 samples
+#     (ACG.DAT+ADISK.DAT+BCG/CCG.DAT set, system3.ini [config]+game=, ASLEEP_*.DAT signature);
+#   * entisgls: ERI container structure check (ShinkiEMU public_formats.rs facts; doc-derived,
+#     no real sample on disk yet);
+#   * nexas: .tpf low marker now ignores Tencent UiTPF XML files (A:/I: 37 *.tpf were UTF-8 BOM
+#     '<?xml', R11-16 scan); only non-XML .tpf counts as a weak NeXAS candidate.
+#   All other facts from R11-16 full-disk read-only scan (see G:/VGEmuTmp/r11/R11-16/SUMMARY.md).
 SCHEMA = "vgemu.engine_detect/1"
 DEFAULT_MAX_DEPTH = 4
 MAX_DIRS_PER_TOP = 600
@@ -174,9 +182,128 @@ def custom_adv32_mes(d, lnames, ld, files, caches):
     return "adv32 MES start.mes ok: entries=%d version=0x%04x" % (count, ver)
 
 
+def custom_system3_dat(d, lnames, ld, files, caches):
+    """AliceSoft System 3.0 DAT set: ACG.DAT + ADISK.DAT + (BCG.DAT or CCG.DAT).
+    R10-14 verified on D:/ls/兰斯全集/兰斯 4.1/4.2 (each 0.7-2.1 MB); R11-16 scan v2 re-confirmed."""
+    sizes = {n.lower(): sz for n, sz in files}
+    if not all(sizes.get(n, 0) >= 1024 for n in ("acg.dat", "adisk.dat")):
+        return None
+    gfx = [n for n in ("bcg.dat", "ccg.dat") if sizes.get(n, 0) >= 1024]
+    if not gfx:
+        return None
+    return "System3 DAT set: ACG.DAT(%d)+ADISK.DAT(%d)+%s(%d)" % (
+        sizes["acg.dat"], sizes["adisk.dat"], gfx[0].upper(), sizes[gfx[0]])
+
+
+def custom_system3_ini(d, lnames, ld, files, caches):
+    """system3-sdl2 port config: system3.ini with [config] and a game= key (mirrors system3_engine.cpp)."""
+    name = next((n for n, _ in files if n.lower() == "system3.ini"), None)
+    if name is None:
+        return None
+    p = os.path.join(d, name)
+    try:
+        if os.path.getsize(p) > 16384:
+            return None
+    except OSError:
+        return None
+    low = caches.range(p, 0, 16384).lower()
+    if b"[config]" not in low:
+        return None
+    for line in low.split(b"\n"):
+        s = line.strip()
+        if s.startswith(b"game") and b"=" in s and s.split(b"=", 1)[1].strip():
+            return "system3.ini [config]+game= (%s)" % name
+    return None
+
+
+def custom_system3_sleep(d, lnames, ld, files, caches):
+    """ASLEEP_*.DAT save file: first 96 bytes carry the 'This is save data for System3' signature."""
+    for name, size in files:
+        low = name.lower()
+        if low.startswith("asleep_") and low.endswith(".dat") and size >= 32:
+            h = caches.range(os.path.join(d, name), 0, 96)
+            if b"This is save data for System3" in h:
+                return "ASLEEP System3 signature (%s)" % name
+    return None
+
+
+def custom_entis_container(d, lnames, ld, files, caches):
+    """EntisGLS/Cotopha 'Enti' container (ShinkiEMU public_formats.rs facts; doc-derived,
+    no real sample on disk yet): bytes[4:8]=='s\\x1a\\0\\0' (i.e. 'Entis\\x1a\\0\\0' @0),
+    'Cotopha Image file' @0x10, 'image   ' @0x40, le32(0x38)+0x40 == file size,
+    le32(0x38) > 0x60, region(0x50, le64(0x48)) inside the file."""
+    for name, size in files:
+        if os.path.splitext(name)[1].lower() not in (".csx", ".noa", ".eri") or size < 0x58:
+            continue
+        h = caches.range(os.path.join(d, name), 0, 0x58)
+        if len(h) < 0x58 or h[:8] != b"Entis\x1a\0\0":
+            continue
+        if b"Cotopha Image file" not in h[0x10:0x30] or h[0x40:0x48] != b"image   ":
+            continue
+        seg = _u32(h, 0x38)
+        if seg <= 0x60 or seg + 0x40 != size:
+            continue
+        reg_len = struct.unpack_from("<Q", h, 0x48)[0]
+        if reg_len == 0 or 0x50 + reg_len > size:
+            continue
+        return "Entis/Cotopha container structure: %s (size=%d, seg=%d)" % (name, size, seg)
+    return None
+
+
+def custom_nexas_pac(d, lnames, ld, files, caches):
+    """NeXAS PAC archive (ShinkiEMU public_formats.rs facts; doc-derived, no real sample
+    on disk yet): 'PAC\\0' @0, len>=12, le32(8)<=4, count=le32(4) in 1..0xfffff, table at
+    12 with record size 0x20 or 0x40 (12+count*(rec+12) <= size), bytes[12]>=0x21,
+    le32(16+rec)>0, payload at le32(12+rec)>=table_end with le32(20+rec)>0 inside file."""
+    for name, size in files:
+        if os.path.splitext(name)[1].lower() != ".pac" or size < 12:
+            continue
+        h = caches.range(os.path.join(d, name), 0, 0x60)
+        if len(h) < 0x13 or h[:4] != b"PAC\0":
+            continue
+        count = _u32(h, 4)
+        if not (1 <= count <= 0xFFFFF) or _u32(h, 8) > 4 or h[12] < 0x21:
+            continue
+        for rec in (0x20, 0x40):
+            if 24 + rec > len(h):
+                continue
+            end = 12 + count * (rec + 12)
+            if end > size:
+                continue
+            marker = _u32(h, 16 + rec)
+            off = _u32(h, 12 + rec)
+            plen = _u32(h, 20 + rec)
+            if marker > 0 and off >= end and plen > 0 and off + plen <= size:
+                return "NeXAS PAC structure: %s (count=%d, rec=0x%x, payload=%d+%d)" % (
+                    name, count, rec, off, plen)
+    return None
+
+
+def custom_nexas_tpf(d, lnames, ld, files, caches):
+    """NeXAS TPF candidate: .tpf that is NOT the Tencent UiTPF XML layout.
+    R11-16 scan: all 37 *.tpf on A:/I: are Tencent UiTPF (UTF-8 BOM + '<?xml'); NeXAS
+    archives are binary, so XML .tpf must not count as NeXAS evidence."""
+    for name, size in files:
+        if os.path.splitext(name)[1].lower() != ".tpf" or size < 8:
+            continue
+        h = caches.head(os.path.join(d, name), 16)
+        if not h:
+            continue
+        if h[:1] == b"<" or (h[:3] == b"\xef\xbb\xbf" and h[3:4] == b"<"):
+            continue
+        return "non-XML .tpf: %s (head=%s)" % (name, h[:8].hex())
+    return None
+
+
 CUSTOM_CHECKS = {
     "fvp_hcb": custom_fvp_hcb,
     "adv32_mes": custom_adv32_mes,
+    "system3_dat": custom_system3_dat,
+    "system3_ini": custom_system3_ini,
+    "system3_sleep": custom_system3_sleep,
+    "entis_container": custom_entis_container,
+    "nexas_pac": custom_nexas_pac,
+    "nexas_tpf": custom_nexas_tpf,
 }
 # --- capped read-only file cache --------------------------------------------
 class ReadCaches:
@@ -705,11 +832,13 @@ add(
     fam("entisgls", "EntisGLS / Cotopha", [
         m_magic(exts=[".csx", ".noa", ".eri"], offset=0, magic=b"Enti", w="high"),
         m_magic(exts=[".csx"], offset=0, magic=b"Entis\x1a\0\0", w="high"),
+        m_custom("entis_container", "high", why="Entis/Cotopha container structure (Cotopha Image file)"),
         m_ext([".noa"], "medium"),
         m_ext([".csx"], "medium"),
         m_ext([".eri"], "low"),
         m_exe([b"Entis", b"Cotopha", b"ERISA"], "low"),
-    ], aliases=["cotopha", "entis"], source="ShinkiEMU public_formats.rs (Entis CSX) + GARbro Entis/ArcNOA.cs"),
+    ], aliases=["cotopha", "entis"], source="ShinkiEMU public_formats.rs (Entis CSX/ERI) + GARbro Entis/ArcNOA.cs",
+       note="R11-16: added Entis container structure check (ShinkiEMU public_formats.rs facts; doc-derived, no real sample on disk yet)."),
     fam("escude-acpx", "Escu:de / ACPX", [
         m_custom("escude_arc", "high", why="Escu:de ESC-ARC archive (non-Haison layout)"),
         m_magic(exts=[".bin"], offset=0, magic=b"ACPXPK01", w="high"),
@@ -733,15 +862,19 @@ add(
         m_file("AISYS.EXE", "medium"),
         m_file("AISYS.COM", "medium"),
         m_exe([b"System3.exe", b"System3.0", b"System 3", b"AISYS"], "low"),
+        m_custom("system3_dat", "high", why="System3 DAT set ACG.DAT+ADISK.DAT+BCG/CCG.DAT"),
+        m_custom("system3_ini", "medium", why="system3.ini [config]+game= (system3-sdl2 port)"),
+        m_custom("system3_sleep", "medium", why="ASLEEP_*.DAT System3 save signature"),
     ], aliases=["system1", "system2", "alicesoft-system3"], implemented=True, vgemu_engine="system3",
-       source="public AliceSoft System1-3 facts (exe AISYS/System3) + GARbro AliceSoft",
-       note="Legacy AliceSoft engines; low public format coverage. R10-14: probe-only system3 engine (start FAIL; playable path via sys35)."),
+       source="public AliceSoft System1-3 facts (exe AISYS/System3) + GARbro AliceSoft + R10-14 Rance 4.1/4.2 samples",
+       note="Legacy AliceSoft engines. R10-14: probe-only system3 engine (start FAIL; playable path via sys35). R11-16: family-level DAT/ini/ASLEEP markers so real System 3.0 dirs (Rance 4.1/4.2) are detected as system3 as well."),
     fam("nexas", "NeXAS", [
-        m_magic(exts=[".pac"], offset=0, magic=b"PAC\0", w="high"),
+        m_custom("nexas_pac", "high", why="NeXAS PAC structure (PAC\\0 + 0x20/0x40 record table, payload bounds)"),
         m_ext([".pac"], "low"),
-        m_ext([".tpf"], "low"),
+        m_custom("nexas_tpf", "low", why="non-XML .tpf (NeXAS TPF candidate; Tencent UiTPF is XML)"),
         m_exe([b"NeXAS", b"NEXAS", b"NeXAS.exe"], "medium"),
-    ], aliases=["nexas"], source="ShinkiEMU public_formats.rs nexas.pac + GARbro Nexas/ArcPAC.cs"),
+    ], aliases=["nexas"], source="ShinkiEMU public_formats.rs nexas.pac + GARbro Nexas/ArcPAC.cs",
+       note="R11-16: PAC\\0 high marker now validates the 0x20/0x40 record table + payload bounds (doc-derived, no real sample on disk yet); .tpf low marker skips Tencent UiTPF XML files (A:/I: 37 *.tpf were UTF-8 BOM '<?xml'); only non-XML .tpf counts as weak NeXAS evidence."),
     fam("musica", "Musica / minori (PAZ/SC)", [
         m_pair(["key.toml", "scr.paz"], "medium", why="Musica key.toml + scr.paz layout"),
         m_file("sys.paz", "medium"),
@@ -1339,6 +1472,39 @@ def _synth_custom(root, fn):
         _write(root, "AdvData/MES/start.mes", data)
     elif fn == "escude_arc":
         _write(root, "fixture_escude_0.bin", b"ESC-ARC1" + b"\0" * 32)
+    elif fn == "system3_dat":
+        _write(root, "ACG.dat", bytes(1024))
+        _write(root, "ADISK.dat", bytes(1024))
+        _write(root, "BCG.dat", bytes(1024))
+    elif fn == "system3_ini":
+        _write(root, "system3.ini", b"[config]\r\ngame = fixture\r\n")
+    elif fn == "system3_sleep":
+        _write(root, "ASLEEP_A.DAT",
+               b"This is save data for System3  Union [Win9x/NT40/2000/XP/CE] For NACT/ADV system\0\0")
+    elif fn == "entis_container":
+        # mirrors the documented minimal valid 'Enti' container (size 0x100, seg 0xC0, region 0x40)
+        size = 0x100
+        data = bytearray(size)
+        data[0:8] = b"Entis\x1a\0\0"
+        tag = b"Cotopha Image file"
+        data[0x10:0x10 + len(tag)] = tag
+        data[0x40:0x48] = b"image   "
+        struct.pack_into("<I", data, 0x38, size - 0x40)
+        struct.pack_into("<Q", data, 0x48, 0x40)
+        _write(root, "fixture_entisgls.csx", bytes(data))
+    elif fn == "nexas_pac":
+        # mirrors the documented minimal valid PAC (len 80, count 1, rec 0x20, payload 56+4)
+        data = bytearray(80)
+        data[0:4] = b"PAC\0"
+        struct.pack_into("<I", data, 4, 1)
+        struct.pack_into("<I", data, 8, 0)
+        data[12:18] = b"script"
+        struct.pack_into("<I", data, 44, 56)
+        struct.pack_into("<I", data, 48, 4)
+        struct.pack_into("<I", data, 52, 4)
+        _write(root, "fixture_nexas.pac", bytes(data))
+    elif fn == "nexas_tpf":
+        _write(root, "fixture_nexas_tpf.tpf", b"TPF\x00" + bytes(60))
 
 
 def synth_marker(root, m, fid, idx):

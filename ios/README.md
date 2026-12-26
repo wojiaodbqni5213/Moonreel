@@ -123,3 +123,25 @@ XcodeGen 按扩展名决定构建阶段（`FileType.defaultFileTypes` / `SourceG
 - 第八轮（iOS-only）同样只在 Windows 上做了 Python 静态检查（`py -3 G:/VGEmuTmp/ios8/static_check.py`）与打包模型验证（`py -3 G:/VGEmuTmp/ios8/validate_packaging.py`），**未本地编译、未真机验证**；新增 Swift 文件由 `sources: - path: Moonreel` 自动收录，无需改 `project.yml`。
 - 出包后（macOS/CI）核对 `Moonreel.app` 根目录：应只有 `Moonreel`、`Info.plist`、`PkgInfo`、`Frameworks/PLzmaSDK-Dynamic.framework/` 与 `PLzmaSDK_PLzmaSDK.bundle/`，不应再有 `.inc` / `.md` / `.txt`。
 - 首次进入游戏时会加载 `start.ps3` 并打开 CPZ 包，1.8G 游戏数据放在沙盒内需要几秒；如遇卡顿可观察控制台日志。
+
+## R11-24 iOS 编译预检（tools/ios_preflight.py）
+
+R10 首次在真实 macOS 工具链（Codemagic）上编译时暴露了 5 个「Windows 桌面构建发现不了」的错误（`accff24`/`646fd1f`/`ebdeab6`/`b27964d` + audio 链接框架）。本地 `G:/VGEmuTmp/ios8/static_check.py` 只查词法/符号，挡不住这些；R11 起居中到 `tools/ios_preflight.py`（纯 Python 标准库，Windows/macOS/Linux 均可跑，<2s），已作为 `.github/workflows/ios-ipa.yml` 与 `codemagic.yaml` 在 `xcodegen generate` **之前**的必跑步骤（失败即中止，不浪费 macOS 分钟数）：
+
+| 检查 | 拦截的 R10 编译坑 |
+|---|---|
+| `swift_optional_binding` | `if let s = localizedString(...)`：函数已声明返回非 Optional `String`（`accff24` MetadataSources.swift）→ 改为先 `let s = ...` 再判断 |
+| `osx_only_pthread_jit` | `pthread_jit_write_protect[_supported]_np` 在 iOS 不可用；`(TARGET_OS_IPHONE \|\| TARGET_OS_OSX)` 在 iOS 也为真（`646fd1f`）→ 必须 `#if TARGET_OS_OSX && !TARGET_OS_SIMULATOR` 或仅在其内定义的宏（`VG_HAVE_APPLE_JIT`）内使用 |
+| `condition_scope` | 在 `#if/#ifdef` 块内（或某个分支内）声明的局部变量在 `#endif` 之后 / 兄弟分支被使用但未在外层声明（`ebdeab6` `jit_ok`；同型：`#if` 分支里声明的 `ok` 在 `#else` 分支使用）→ 声明移到 `#if` 之前，或各分支都声明 |
+| `apple_icache` | `__builtin___clear_cache`/`__clear_cache` 在 Apple/非 Windows 分支会编入 iOS（`b27964d`）→ `#if defined(__APPLE__)` 用 `sys_icache_invalidate` + `#include <libkern/OSCacheControl.h>`，仅 `#else` 非 Apple 保留 clear_cache；`sys_icache_invalidate` 缺 `libkern/OSCacheControl.h` 也报 FAIL |
+| `link_frameworks` | core C/C++ 使用 ExtAudioFile/AudioConverter（AudioToolbox）、CF*（CoreFoundation）、iconv → `ios/project.yml` 的 `OTHER_LDFLAGS` 必须有 `-framework AudioToolbox -framework CoreFoundation` / `-liconv`（仅 `_WIN32` 等非 iOS 分支里的调用不计） |
+| `project_ios_excludes` | `project.yml` 必须保留 `advhd_lua.cpp`、`lua53/**`、`unrar/*.cpp`、`**/*.inc` / `**/*.md` / `**/*.txt` / `**/*.am`、`edge264/src/*.c` 等 excludes |
+| `ci_wiring` | `ios-ipa.yml` 与 `codemagic.yaml` 必须在 `xcodegen generate` 前调用 `tools/ios_preflight.py`、打包后调用 `tools/release_ipa.py` |
+| `swift_silgen_pthread_jit`（WARN） | Swift `@_silgen_name("pthread_jit_write_protect_...")` 会把 `_pthread_jit_write_protect_supported_np` 写进 N_UNDF 导入表（设备不导出即 dyld 闪退）→ 改用 `dlsym(RTLD_DEFAULT, ...)`（R11-05 已修 `CompatRuntimeView.swift`）；命中只 WARN 不阻塞 |
+
+```bash
+py -3 tools/ios_preflight.py                    # 仓库扫描（退出码 0=PASS，1=FAIL，--strict 把 WARN 也当失败）
+py -3 tools/ios_preflight.py --selftest         # 14 项离线正/负 fixture（R10 的 5 个错 + 2 个变体 + 缺 include + 错误链接/ excludes / CI 接线 / swizzle WARN）
+```
+
+复核（证据 `G:/VGEmuTmp/r11/R11-24/`）：`--selftest` **14/14 PASS**；`r10_replay.log` 用 `git show <commit>^/<commit>` 把 R10 的历史错误版本（`accff24^`、`646fd1f^`、`ebdeab6^`、`b27964d^`、无 AudioToolbox 的 `project.yml`）喂给预检，全部 `rc=1` 并命中对应规则；R10 IPA 实编成功的最终写法（a64_jit.c / compat_runtime.c / MetadataSources.swift / project.yml）作为正样例全部 PASS。当前工作树扫描 **PASS=8 FAIL=0 WARN=0 → VERDICT=PASS**（R11-05 改为 `dlsym` 后 `swift_silgen_pthread_jit` 也已是 PASS；只有把旧版 `@_silgen_name` 写法放回去才会 WARN）。发布流程（GHA → 排队自动回退 Codemagic → `tools/release_ipa.py` 审计归档）见仓库根 `RELEASE.md`。

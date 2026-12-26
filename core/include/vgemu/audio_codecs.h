@@ -27,6 +27,10 @@ bool decode_aac_file(const std::string& path, OggPcm& out, std::string* err = nu
 bool decode_midi(const uint8_t* data, size_t size, OggPcm& out, double max_seconds = 0.0);
 bool decode_midi_file(const std::string& path, OggPcm& out, double max_seconds = 0.0);
 
+// R11：按扩展名 + 魔数自动选解码器（WAV / Ogg Vorbis / MIDI / AAC(.m4a/.aac/.alac) / MP3 / WMA(仅 Win MF)）。
+//   供 CoreBridge.decodeAudioFileAtPath 与引擎 BGM/语音按路径加载使用；返回交错 int16 PCM。
+bool decode_audio_file_auto(const std::string& path, OggPcm& out, std::string* err = nullptr);
+
 // PCM 统计（peak 绝对最大 int16、clipped 触顶样本数）
 struct PcmStats {
     double peak = 0.0;

@@ -68,6 +68,8 @@ enum VGMotionDetector {
 
     static let statusLine = "仅资产识别（占位）：不渲染动态立绘"
     static let honestyNote = "识别到这些文件只说明游戏可能使用动态立绘。Moonreel 目前不解析、不渲染 Live2D / E-mote 模型，也没有链接 Live2D Cubism SDK 或引入 E-mote SDK；游戏画面仍以引擎现有能力为准，不会因为这里列出文件而变成可播放。"
+    /// R11-20 评估结论（详见 G:/VGEmuTmp/r11/R11-20/emote_live2d_r11_addendum.md）：宽松许可社区替代存在但尚未集成
+    static let alternativesNote = "R11 评估：社区出现了宽松许可（MIT）的 Live2D Cubism 兼容运行时——PurismCore（C99，仅 Core 层：加载/求值，不含渲染与动作框架）、Mochi2D-Native（C++，含 Metal 后端，仍为开发中），但都是 2026 年的新项目：尚未接入 Moonreel，未在真机验证，Mochi2D-Native 的 README 还提示部分模型技术可能涉及第三方专利。本轮不引入、不链接任何运行时；E-mote 未找到宽松许可的开源渲染实现（FreeMote 为 CC BY-NC-SA 非商业许可）。识别结果仅供参考。"
 
     /// 判据表（界面与评估文档共用；高/中/低表示证据强度，不是支持程度）
     static let rules: [(ext: String, format: VGMotionFormat, confidence: VGMotionConfidence, evidence: String)] = [
@@ -324,7 +326,7 @@ struct MotionAssetGameView: View {
             } header: {
                 Text("扫描结果")
             } footer: {
-                Text(VGMotionDetector.honestyNote)
+                Text(VGMotionDetector.honestyNote + "\n" + VGMotionDetector.alternativesNote)
             }
 
             if let result, result.hits.isEmpty {

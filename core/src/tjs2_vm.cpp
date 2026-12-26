@@ -15,11 +15,117 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "vgemu/fsutil.h"
 
 namespace vgemu {
 namespace tjs2 {
+
+// ============================================================ R11-07 执行热点采样器（诊断；env VG_TRACE_PROF 开启）
+// 按函数（脚本函数/原生函数）累计 self/incl 纳秒与调用次数；宿主在慢 tick 后调用 prof_report(true) 取报告并清零。
+// 未设 env 时仅一次 getenv 判断，无其他开销。
+namespace {
+struct ProfEntry {
+    double self_ns = 0, incl_ns = 0;
+    uint64_t calls = 0;
+};
+struct ProfFrame {
+    const void* key = nullptr;
+    double t0 = 0, child_ns = 0;
+};
+struct ProfState {
+    bool init = false, enabled = false, reported = false;
+    std::unordered_map<const void*, ProfEntry> entries;
+    std::unordered_map<const void*, std::string> names;
+    std::vector<ProfFrame> stack;
+    void ensure_init() {
+        if (!init) {
+            init = true;
+            enabled = std::getenv("VG_TRACE_PROF") != nullptr;
+        }
+    }
+};
+ProfState& prof_state() {
+    static ProfState s;
+    return s;
+}
+inline double prof_now_ns() {
+    return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+struct ProfScope {
+    ProfState* st = nullptr;
+    const void* key = nullptr;
+    double t0 = 0;
+    // 名字延迟到采样开启时才构造（未设 VG_TRACE_PROF 时零字符串分配，不拖慢正常路径）；
+    // 采样名带所属类：脚本函数 "Class.fn"，原生方法 "native:Class.fn"。
+    ProfScope(const void* k, const Function* fn, bool native) {
+        ProfState& s = prof_state();
+        s.ensure_init();
+        if (!s.enabled) return;
+        st = &s;
+        key = k;
+        t0 = prof_now_ns();
+        std::string name = native ? "native:" : "";
+        if (fn->owner_class) {
+            name += fn->owner_class->cls_name;
+            name += ".";
+        }
+        name += fn->name.empty() ? std::string("<anonymous>") : fn->name;
+        s.names.emplace(k, std::move(name));
+        s.stack.push_back({k, t0, 0.0});
+    }
+    ~ProfScope() {
+        if (!st) return;
+        const double t1 = prof_now_ns();
+        const double dt = t1 - t0;
+        if (st->stack.empty()) return;
+        const double child = st->stack.back().child_ns;
+        st->stack.pop_back();
+        if (!st->stack.empty()) st->stack.back().child_ns += dt;
+        ProfEntry& e = st->entries[key];
+        e.calls++;
+        e.incl_ns += dt;
+        e.self_ns += dt - child > 0 ? dt - child : 0;
+    }
+    ProfScope(const ProfScope&) = delete;
+    ProfScope& operator=(const ProfScope&) = delete;
+};
+}  // namespace
+
+std::string prof_report(bool reset) {
+    ProfState& s = prof_state();
+    std::string out;
+    if (!s.enabled) return out;
+    const int top = std::getenv("VG_TRACE_PROF_TOP") ? std::atoi(std::getenv("VG_TRACE_PROF_TOP")) : 25;
+    std::vector<std::pair<const void*, ProfEntry>> v(s.entries.begin(), s.entries.end());
+    std::sort(v.begin(), v.end(), [](const std::pair<const void*, ProfEntry>& a, const std::pair<const void*, ProfEntry>& b) {
+        if (a.second.self_ns != b.second.self_ns) return a.second.self_ns > b.second.self_ns;
+        return a.second.incl_ns > b.second.incl_ns;
+    });
+    char buf[320];
+    int n = 0;
+    for (auto& kv : v) {
+        if (n >= top) break;
+        const ProfEntry& e = kv.second;
+        auto ni = s.names.find(kv.first);
+        const std::string& nm = ni != s.names.end() ? ni->second : std::string("?");
+        std::snprintf(buf, sizeof buf, "[prof.rank] #%d self=%.1fms incl=%.1fms calls=%llu fn=%s", n + 1, e.self_ns / 1e6,
+                      e.incl_ns / 1e6, (unsigned long long)e.calls, nm.c_str());
+        out += buf;
+        out += "\n";
+        ++n;
+    }
+    if (reset) {
+        s.entries.clear();
+        s.stack.clear();
+    }
+    return out;
+}
 
 // ============================================================ 工具函数
 
@@ -260,6 +366,8 @@ void Vm::define_native_method(const std::shared_ptr<Object>& obj, const std::str
     Property p;
     p.kind = Property::Kind::Data;
     p.value = make_native_value(name, std::move(fn));
+    // R11-07：原生方法记录所属类（用于 VG_TRACE_PROF 采样名 native:Class.method 定位热点）
+    if (obj && obj->is_class && p.value.isObj() && p.value.o->func) p.value.o->func->owner_class = obj;
     obj->props[name] = p;
 }
 
@@ -609,6 +717,11 @@ bool Vm::instance_get(const std::shared_ptr<Object>& inst, const std::string& na
 }
 
 bool Vm::instance_set(const std::shared_ptr<Object>& inst, const std::string& name, Value v) {
+    // R11-07：方法体内经隐式 this 赋值（`visible = true` / `_x = 1`）走 instance_set 而非 set_member，
+    // 同样通知成员写入钩子——否则 KrkrHost 的 explicit_visible 漏记 KAGEX 模板/菜单/标题层的显式可见（Button.create、
+    // SubMenu.show、SavedataHeader 等），模板层过滤就无从判断。
+    static const bool r11_no_inst_hook = std::getenv("VG_NO_INST_HOOK") != nullptr;  // 诊断开关：A/B 对照
+    if (prop_write_hook && inst && !r11_no_inst_hook) prop_write_hook(inst.get(), name);
     if (const char* ts = std::getenv("VG_TRACE_ASSIGN"))
         if (!inst || name == ts)
             std::fprintf(stderr, "[assign] %s type=%d cls=%s\n", name.c_str(), (int)v.t,
@@ -852,6 +965,9 @@ void Vm::set_member(const Value& base, const std::string& name, Value v) {
     if (base.t != VT::Object || !base.o) return;
     auto& o = base.o;
     if (prop_write_hook) prop_write_hook(o.get(), name);
+    // R11-07：经 super 代理写入（`super.visible = true` / accessor 内 super.x=v）时实际改的是 ref2 实例，
+    // 一并通知成员写入钩子，否则 KrkrHost 的 explicit_visible 跟踪漏记（献神 Logo/ADVObject 等 KAGEX 层）。
+    if (o->type_tag == "Super" && o->ref2 && prop_write_hook) prop_write_hook(o->ref2.get(), name);
     if (const char* ts = std::getenv("VG_TRACE_ASSIGN"))
         if (name == ts)
             std::fprintf(stderr, "[set_member] %s type=%d cls=%s tag=%s isclass=%d\n", name.c_str(), (int)v.t,
@@ -992,6 +1108,7 @@ Value Vm::call(const std::shared_ptr<Function>& fn, const Value& thisval, std::v
         }
         // incontextof 绑定的原生函数：thisval 使用 bound_this（如 (Dictionary.assign incontextof waitUntil)(...)）
         Value tv = fn->bound_this ? Value::object(fn->bound_this) : thisval;
+        ProfScope ps(fn.get(), fn.get(), true);
         return fn->native(*this, tv, args);
     }
     if (call_depth > 380) throw_error("call stack overflow");
@@ -1004,6 +1121,7 @@ Value Vm::call(const std::shared_ptr<Function>& fn, const Value& thisval, std::v
             std::fflush(stderr);
         }
     }
+    ProfScope ps(fn.get(), fn.get(), false);
     Frame f;
     f.fn_name = fn->name.empty() ? "<anonymous>" : fn->name;
     f.scope = std::make_shared<Scope>();

@@ -435,12 +435,83 @@ bool SilkyPlusEngine::start(const GameSource& src, std::string* err) {
                 if (e.name == "FK001.MES" || (p_->body_lines.empty() && lines.size() > 20)) {
                     for (const auto& s : lines) { if (p_->body_lines.size() < 24) p_->body_lines.push_back(s); else break; }
                 }
+            } else {
+                // R11: data.arc member semantics (BIN / AREA / HLG / VO)
+                std::string nm = e.name; size_t dot = nm.find_last_of('.');
+                std::string ext = dot == std::string::npos ? std::string() : lower_ascii(nm.substr(dot));
+                ++p_->stats.data_entries;
+                if (p_->stats.data_sample_names.size() < 16) p_->stats.data_sample_names.push_back(nm);
+                if (ext == ".bin") {
+                    ++p_->stats.data_bin;
+                    if (dec.size() == 1280u * 720u) ++p_->stats.data_bin_ok;
+                } else if (ext == ".area") {
+                    ++p_->stats.data_area;
+                    if (dec.size() >= 4) {
+                        uint32_t n = rd32le(dec.data());
+                        if ((uint64_t)dec.size() == 4 + (uint64_t)n * 20) {
+                            ++p_->stats.data_area_ok;
+                            for (uint32_t k = 0; k < n; ++k) {
+                                const uint8_t* q = dec.data() + 4 + (size_t)k * 20;
+                                int a = (int)rd32le(q), b = (int)rd32le(q + 4), c = (int)rd32le(q + 8), d = (int)rd32le(q + 12), f5 = (int)rd32le(q + 16);
+                                ++p_->stats.area_records;
+                                // A: (id, x1, y1, x2, y2)
+                                if (b < d && c < f5 && d <= 1280 && f5 <= 1280 && b >= 0 && c >= 0) ++p_->stats.area_records_valid;  // scrollable pages reach y<=1280
+                                // B: (x1, y1, x2, y2, id)
+                                if (a < c && b < d && c <= 1280 && d <= 720 && a >= 0 && b >= 0) ++p_->stats.area_alt_valid;
+                            }
+                        }
+                    }
+                } else if (ext == ".hlg") {
+                    ++p_->stats.data_hlg;
+                    // u32[0] = base ; strictly increasing u32 offset list follows, then help text bytes
+                    size_t words = dec.size() / 4;
+                    size_t k = 2;
+                    while (k < words && rd32le(dec.data() + k * 4) > rd32le(dec.data() + (k - 1) * 4)) ++k;
+                    if (k >= 8) { ++p_->stats.data_hlg_ok; p_->stats.hlg_offsets += (int)(k - 1); }
+                } else if (ext == ".vo") {
+                    ++p_->stats.data_vo;
+                    if (dec.size() >= 0x80 && dec.size() <= 2048) {
+                        uint32_t h0 = rd32le(dec.data()), h1 = rd32le(dec.data() + 4), h2 = rd32le(dec.data() + 8), h3 = rd32le(dec.data() + 12);
+                        bool hdr_ok = h0 >= 1 && h0 <= 3 && h1 <= 1 && h2 == 1 && (h3 == 0xffffffffu || h3 == 1);
+                        // name offset: 0x14 for group h1==0, 0x1c (2 extra u32 words) for h1==1 (observed 182/182)
+                        size_t name_off = (h1 == 1) ? 0x1c : 0x14;
+                        const uint8_t* nm2 = dec.data() + name_off;
+                        size_t nl = 0; while (name_off + nl + 1 < dec.size() && nm2[nl] != 0) ++nl;
+                        bool name_ok = nl >= 8 && name_off + nl + 1 < dec.size();
+                        for (size_t k = 0; k < nl && name_ok; ++k) if (nm2[k] < 0x20 || nm2[k] >= 0x7f) name_ok = false;
+                        std::string sv((const char*)nm2, nl);
+                        if (hdr_ok) ++p_->stats.data_vo_ok;   // header sane (all descriptors)
+                        if (name_ok && sv.size() > 4 && lower_ascii(sv.substr(sv.size() - 4)) == ".akb") {
+                            ++p_->stats.vo_named;
+                            if (p_->stats.vo_names.size() < 8) p_->stats.vo_names.push_back(sv);
+                        }
+                    }
+                }
             }
         }
         fclose(f);
         if (is_script) { p_->stats.script_lzss_ok = ok; p_->stats.script_lzss_failed = failc; }
-        else { p_->stats.data_lzss_ok = ok; p_->stats.data_lzss_failed = failc; }
+        else {
+            p_->stats.data_lzss_ok = ok; p_->stats.data_lzss_failed = failc;
+            p_->stats.area_shape = p_->stats.area_records_valid >= p_->stats.area_alt_valid ? "id,x1,y1,x2,y2" : "x1,y1,x2,y2,id";
+            if (p_->stats.area_shape == "x1,y1,x2,y2,id") p_->stats.area_records_valid = p_->stats.area_alt_valid;
+        }
         p_->log += std::string(is_script ? "script LZSS ok=" : "data LZSS ok=") + std::to_string(ok) + " failed=" + std::to_string(failc) + "\n";
+    }
+
+    // ---- R11: AKB / AKB+ magic census in layer.arc (this sample: all plain "AKB ") ----
+    for (const auto& arc : p_->arcs) {
+        if (lower_ascii(arc.file) != "layer.arc") continue;
+        FILE* f = open_file_utf8(arc.path, "rb");
+        if (!f) break;
+        for (const auto& e : arc.entries) {
+            uint8_t m4[4] = {0, 0, 0, 0};
+            if (seek64(f, (int64_t)e.offset) == 0 && fread(m4, 1, 4, f) == 4) {
+                if (memcmp(m4, "AKB+", 4) == 0) ++p_->stats.akb_plus_entries;
+                else if (memcmp(m4, "AKB ", 4) == 0) ++p_->stats.layer_akb_plain;
+            }
+        }
+        fclose(f);
     }
 
     // ---- AKB title layers ----
@@ -634,6 +705,10 @@ bool SilkyPlusEngine::step(Frame& frame, AudioChunk& audio) {
         for (const auto& a : p_->stats.arcs) {
             os << a.file << "  entries=" << a.entries << "  encode=" << a.encode << "  first=" << a.first_magic << "\n";
         }
+        os << "data.arc: BIN " << p_->stats.data_bin_ok << "/" << p_->stats.data_bin << " (1280x720 8-bit maps)  AREA " << p_->stats.data_area_ok << "/" << p_->stats.data_area
+           << " (recs " << p_->stats.area_records_valid << "/" << p_->stats.area_records << " " << p_->stats.area_shape << ")  HLG " << p_->stats.data_hlg_ok << "/" << p_->stats.data_hlg
+           << "  VO " << p_->stats.data_vo_ok << "/" << p_->stats.data_vo << "\n";
+        os << "layer.arc AKB=" << p_->stats.layer_akb_plain << "  AKB+=" << p_->stats.akb_plus_entries << " (AKB+ not observed in sample)\n";
         os << "\n" << p_->stats.note << "\n[Enter] title  [Esc] title";
         soft_draw_text(s, p_->glyph, os.str(), 72, 128, kScreenW - 144, sty, 16);
     }

@@ -43,7 +43,8 @@ static int k_IsProcessorFeaturePresent(X86Cpu *c, X86Thunk *t) { (void)t; uint32
 static int k_GetSystemInfo(X86Cpu *c, X86Thunk *t) { (void)t; uint32_t vals[9] = { 0, 0x1000, 0x10000, 0x7FFEFFFF, 0xF, 4, 586, 0x10000, 6 }; x86mem_write(c->mem, ARG(0), vals, 36); RET(0); }
 static int k_GetSystemDirectoryA(X86Cpu *c, X86Thunk *t) { (void)t; const char *s = "C:\\Windows\\System32"; uint32_t n = ARG(1); if (n < 20) RET(0); x86mem_write(c->mem, ARG(0), s, (uint32_t)strlen(s) + 1); RET((uint32_t)strlen(s)); }
 static int k_GetWindowsDirectoryA(X86Cpu *c, X86Thunk *t) { (void)t; const char *s = "C:\\Windows"; uint32_t n = ARG(1); if (n < 11) RET(0); x86mem_write(c->mem, ARG(0), s, (uint32_t)strlen(s) + 1); RET((uint32_t)strlen(s)); }
-static int k_GetEnvironmentVariableA(X86Cpu *c, X86Thunk *t) { (void)t; char name[128]; x86_rd_cstr(c, ARG(0), name, sizeof(name)); if (strcasecmp(name, "PATH") == 0) { const char *v = "."; uint32_t n = ARG(2); if (n) x86mem_write(c->mem, ARG(1), v, (uint32_t)strlen(v) + 1); RET((uint32_t)strlen(v)); } RET(0); }
+static uint32_t k_ext_getenv(X86Cpu *c, uint32_t namep, uint32_t buf, uint32_t n); /* R11 (win32_kernel_e.inc): PATH + in-env store */
+static int k_GetEnvironmentVariableA(X86Cpu *c, X86Thunk *t) { (void)t; RET(k_ext_getenv(c, ARG(0), ARG(1), ARG(2))); }
 static int k_GetEnvironmentStringsA(X86Cpu *c, X86Thunk *t) { (void)t; WinEnv *e = kenv(c); uint32_t p = wmalloc(e, 16); x86mem_write(c->mem, p, "PATH=.\0\0", 9); RET(p); }
 static int k_FreeEnvironmentStringsA(X86Cpu *c, X86Thunk *t) { (void)t; RET(1); }
 static int k_GetEnvironmentStringsW(X86Cpu *c, X86Thunk *t) { (void)t; WinEnv *e = kenv(c); uint32_t p = wmalloc(e, 32); const uint16_t v[16] = {'P','A','T','H','=','.',0,0}; x86mem_write(c->mem, p, v, 16); RET(p); }

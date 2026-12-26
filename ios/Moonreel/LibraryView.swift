@@ -39,6 +39,12 @@ struct LibraryItem: Identifiable, Hashable {
         case "haison": return "Haison"
         case "qlie": return "QLIE"
         case "blackcyc": return "Black Cyc"
+        // R11-05：与 core EngineRegistry 的 24 引擎对齐（R11-04 静态发现 F3）
+        case "tanuki": return "TanukiSoft"
+        case "leaf": return "Leaf / AQUAPLUS"
+        case "silkyplus": return "Silky's PLUS"
+        case "moonstone": return "Moonstone"
+        case "system3": return "AliceSoft System3"
         case "": return "未识别引擎"
         default: return engine.uppercased()
         }
@@ -65,6 +71,12 @@ struct LibraryItem: Identifiable, Hashable {
         case "haison": return Color(red: 0.62, green: 0.36, blue: 0.46)
         case "qlie": return Color(red: 0.42, green: 0.58, blue: 0.78)
         case "blackcyc": return Color(red: 0.42, green: 0.22, blue: 0.24)
+        // R11-05：R10 四引擎 + system3（probe-only）配色
+        case "tanuki": return Color(red: 0.72, green: 0.52, blue: 0.36)
+        case "leaf": return Color(red: 0.30, green: 0.58, blue: 0.86)
+        case "silkyplus": return Color(red: 0.50, green: 0.44, blue: 0.82)
+        case "moonstone": return Color(red: 0.36, green: 0.60, blue: 0.62)
+        case "system3": return Color(red: 0.70, green: 0.44, blue: 0.40)
         default: return Color(red: 0.55, green: 0.55, blue: 0.60)
         }
     }
@@ -72,7 +84,9 @@ struct LibraryItem: Identifiable, Hashable {
     /// 已内置的引擎标识（与 core EngineRegistry 的 id 对应；新增引擎时在此登记中文品牌名与配色）
     static let supportedEngineIDs: [String] = [
         "cmvs", "krkr", "ons", "tyrano", "generic", "siglus", "cs2", "krkrz", "sys4",
-        "sys35", "artemis", "bgi", "pac", "advhd", "yuris", "renpy", "haison", "qlie", "blackcyc"
+        "sys35", "artemis", "bgi", "pac", "advhd", "yuris", "renpy", "haison", "qlie", "blackcyc",
+        // R11-05：补齐 R10 四引擎（桥接已在 CoreBridge.mm）与 system3（probe-only，start() 恒报阻塞）；与 core 24 对齐
+        "tanuki", "leaf", "silkyplus", "moonstone", "system3"
     ]
 
     /// 引擎 id → 显示名称（诊断页 / 统计页 / 空库提示共用）

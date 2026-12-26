@@ -18,7 +18,11 @@
 #define RET(v) do { c->r[0] = (uint32_t)(v); return 0; } while (0)
 static WinEnv *kenv(X86Cpu *c) { return ENV(c); }
 
+#include "vgemu/compat/gfx_bridge.h"
+#include "vgemu/compat/media_bridge.h"
 #include "win32_kernel_a.inc"
 #include "win32_kernel_b.inc"
 #include "win32_kernel_c.inc"
+#include "win32_kernel_d.inc"
+#include "win32_kernel_e.inc"
 #include "win32_kernel_table.inc"

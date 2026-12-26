@@ -19,6 +19,7 @@ extern int pthread_jit_write_protect_supported_np(void);
 #endif
 
 static VgCompatLogFn g_log = NULL;
+#define VG_SELFTEST_CASES 10 /* R11: 5 (R10) + 5 (mem store / stack / call-ret / unsigned cmp loop / bitwise ops); keep in sync with g_guest_cases */
 static void *g_log_user = NULL;
 static int g_enabled = 0, g_jit = 0, g_tier = VG_COMPAT_TIER_AUTO;
 
@@ -64,7 +65,10 @@ void vg_compat_probe(VgCompatProbe *out) {
     out->write_protect_np = 0;
 #endif
     out->runtime_enabled = g_enabled; out->jit_enabled = g_jit; out->tier = g_tier;
-    out->jit_ready = (g_jit && out->jit_native_compiled && (out->exec_rw_rx_ok || out->exec_map_jit_ok || out->write_protect_np)) ? 1 : 0;
+    /* R11: real executable-memory self-test (emit movz w0,#0x1234; ret and run it through a64_jit_exec_words) */
+    { int nm = -1; uint64_t nsteps = 0; out->native_exec_ok = vg_a64_native_selftest((uint32_t *)&out->native_exec_eax, &nm, &nsteps); out->native_exec_mode = nm; out->native_exec_steps = nsteps; }
+    out->selftest_cases = VG_SELFTEST_CASES;
+    out->jit_ready = (g_jit && out->jit_native_compiled && out->native_exec_ok && out->native_exec_mode == VG_A64_MODE_NATIVE && (out->exec_rw_rx_ok || out->exec_map_jit_ok || out->write_protect_np)) ? 1 : 0;
     if (out->jit_ready) snprintf(out->notes, sizeof(out->notes), "native AArch64 JIT execution path available");
     else if (!out->jit_native_compiled) snprintf(out->notes, sizeof(out->notes), "non-ARM64 host: emits A64 and executes via instruction-exact A64 subset executor");
     else if (!g_jit) snprintf(out->notes, sizeof(out->notes), "JIT switch off: interpreter only");
@@ -75,10 +79,11 @@ int vg_compat_probe_text(char *out, size_t cap) {
     if (!out || cap == 0) return 0;
     VgCompatProbe p; vg_compat_probe(&p);
     int n = snprintf(out, cap,
-        "compat.jit.probe abi=0x%x arch=%s arm64=%d jit_native_compiled=%d mmap_rw_rx=%d(errno=%d) mmap_jit=%d(errno=%d) jit_write_protect=%d jit_ready=%d\n"
+        "compat.jit.probe abi=0x%x arch=%s arm64=%d jit_native_compiled=%d mmap_rw_rx=%d(errno=%d) mmap_jit=%d(errno=%d) jit_write_protect=%d jit_ready=%d native_exec=%d native_exec_eax=0x%x native_exec_mode=%s native_exec_steps=%llu selftest_cases=%d\n"
         "compat.runtime.state enabled=%d jit_enabled=%d tier=%s jit_active=%d notes=%s",
         p.abi_version, p.arch, p.arm64_host, p.jit_native_compiled,
         p.exec_rw_rx_ok, p.exec_rw_rx_errno, p.exec_map_jit_ok, p.exec_map_jit_errno, p.write_protect_np, p.jit_ready,
+        p.native_exec_ok, (unsigned)p.native_exec_eax, p.native_exec_mode == VG_A64_MODE_NATIVE ? "native" : (p.native_exec_mode == VG_A64_MODE_EMULATED ? "emulated" : "failed"), (unsigned long long)p.native_exec_steps, p.selftest_cases,
         p.runtime_enabled, p.jit_enabled, vg_compat_tier_name(p.tier), vg_compat_jit_active(), p.notes);
     return n;
 }
@@ -150,7 +155,7 @@ void vg_compat_jit_detach(X86Cpu *c) {
 #define VG_SELFTEST_EXIT 0x6FFFFF00u
 #define VG_SELFTEST_STOP 0x6FFFFF04u
 
-typedef struct { const char *name; const uint8_t *code; size_t len; uint32_t expect_eax, expect_ebx; int expects_jit; } VgGuestCase;
+typedef struct { const char *name; const uint8_t *code; size_t len; uint32_t expect_eax, expect_ebx; int expects_jit; int uses_data_ptr; } VgGuestCase;
 
 /* xor eax,eax; mov ecx,100; L: add eax,ecx; dec ecx; jnz L; ret  -> eax=5050 (hot loop, JIT-compiled) */
 static const uint8_t g_case_loop[] = { 0x31,0xC0, 0xB9,0x64,0x00,0x00,0x00, 0x01,0xC8, 0x49, 0x75,0xFB, 0xC3 };
@@ -162,13 +167,29 @@ static const uint8_t g_case_div[] = { 0xB8,0xE8,0x03,0x00,0x00, 0xB9,0x07,0x00,0
 static const uint8_t g_case_mem[] = { 0x8B,0x00, 0xC3 };
 /* loop with signed compare: mov eax,0; mov ecx,5; L: add eax,ecx; dec ecx; jg L; ret -> 5+4+3+2+1=15? jg at ecx=1 -> dec to 0 -> ZF=1 -> exit = 15 */
 static const uint8_t g_case_signed[] = { 0xB8,0x00,0x00,0x00,0x00, 0xB9,0x05,0x00,0x00,0x00, 0x01,0xC8, 0x49, 0x7F,0xFB, 0xC3 };
+/* R11 additions ---------------------------------------------------------------------------------------------------- */
+/* R11 mem_store_load: mov ecx,0xCAFEBABE; mov [eax],ecx; mov ebx,[eax]; mov eax,ebx; ret -> eax=ebx=0xCAFEBABE (store path; JIT rejects memory operands -> interpreter fallback) */
+static const uint8_t g_case_mem_store[] = { 0xB9,0xBE,0xBA,0xFE,0xCA, 0x89,0x08, 0x8B,0x18, 0x89,0xD8, 0xC3 };
+/* R11 stack_push_pop: push 0x1234; pop ebx; mov eax,ebx; ret -> eax=ebx=0x1234 (stack path; JIT rejects PUSH/POP -> fallback) */
+static const uint8_t g_case_stack[] = { 0x68,0x34,0x12,0x00,0x00, 0x5B, 0x89,0xD8, 0xC3 };
+/* R11 call_ret_nested: mov eax,5; call helper(+6 -> offset 16); ret; helper: add eax,7; ret -> eax=12 (CALL/RET path; JIT rejects CALL -> fallback) */
+static const uint8_t g_case_call[] = { 0xB8,0x05,0x00,0x00,0x00, 0xE8,0x06,0x00,0x00,0x00, 0xC3, 0x90,0x90,0x90,0x90,0x90, 0x83,0xC0,0x07, 0xC3 };
+/* R11 unsigned_cmp_loop: mov eax,0; mov ecx,10; L: add eax,ecx; dec ecx; cmp ecx,3; jae L; ret -> 10+9+...+3=52, ecx=2 (unsigned JAE from CMP -> JIT-compiled) */
+static const uint8_t g_case_ucmp[] = { 0xB8,0x00,0x00,0x00,0x00, 0xB9,0x0A,0x00,0x00,0x00, 0x01,0xC8, 0x49, 0x83,0xF9,0x03, 0x73,0xF8, 0xC3 };
+/* R11 bitwise_ops: mov eax,0xF0F0; mov ecx,0x0FF0; and eax,ecx; or eax,3; xor eax,0x55; mov ebx,eax; ret -> 0xF0F0&0x0FF0=0xF0 |3=0xF3 ^0x55=0xA6 */
+static const uint8_t g_case_bits[] = { 0xB8,0xF0,0xF0,0x00,0x00, 0xB9,0xF0,0x0F,0x00,0x00, 0x21,0xC8, 0x83,0xC8,0x03, 0x35,0x55,0x00,0x00,0x00, 0x89,0xC3, 0xC3 };
 
 static const VgGuestCase g_guest_cases[] = {
-    { "loop_sum_1_100", g_case_loop, sizeof(g_case_loop), 5050u, 0u, 1 },
-    { "linear_constfold", g_case_linear, sizeof(g_case_linear), 7u, 0u, 1 },
-    { "div_fallback", g_case_div, sizeof(g_case_div), 148u, 0u, 0 },
-    { "mem_operand_fallback", g_case_mem, sizeof(g_case_mem), 0x11223344u, 0u, 0 },
-    { "signed_loop_jg", g_case_signed, sizeof(g_case_signed), 15u, 0u, 1 },
+    { "loop_sum_1_100", g_case_loop, sizeof(g_case_loop), 5050u, 0u, 1, 0 },
+    { "linear_constfold", g_case_linear, sizeof(g_case_linear), 7u, 0u, 1, 0 },
+    { "div_fallback", g_case_div, sizeof(g_case_div), 148u, 0u, 0, 0 },
+    { "mem_operand_fallback", g_case_mem, sizeof(g_case_mem), 0x11223344u, 0u, 0, 1 },
+    { "signed_loop_jg", g_case_signed, sizeof(g_case_signed), 15u, 0u, 1, 0 },
+    { "mem_store_load_fallback", g_case_mem_store, sizeof(g_case_mem_store), 0xCAFEBABEu, 0xCAFEBABEu, 0, 1 },
+    { "stack_push_pop_fallback", g_case_stack, sizeof(g_case_stack), 0x1234u, 0x1234u, 0, 0 },
+    { "call_ret_nested_fallback", g_case_call, sizeof(g_case_call), 12u, 0u, 0, 0 },
+    { "unsigned_cmp_jae_loop", g_case_ucmp, sizeof(g_case_ucmp), 52u, 0u, 1, 0 },
+    { "bitwise_and_or_xor", g_case_bits, sizeof(g_case_bits), 0xA6u, 0xA6u, 1, 0 },
 };
 
 static int run_guest_case(const VgGuestCase *tc, int with_jit, uint32_t *eax_out, uint32_t *ebx_out, uint64_t *insns, uint64_t *blocks, uint64_t *steps, uint64_t *fb, int *mode_out, char *detail, size_t dcap) {
@@ -176,9 +197,9 @@ static int run_guest_case(const VgGuestCase *tc, int with_jit, uint32_t *eax_out
     if (!mem) return -1;
     X86Cpu cpu; x86_init(&cpu, mem);
     if (x86mem_map(mem, VG_SELFTEST_CODE, 0x4000, X86_PROT_RWX) != 0 || x86mem_map(mem, VG_SELFTEST_STK, VG_SELFTEST_STKSZ, X86_PROT_RW) != 0) { x86_destroy(&cpu); x86mem_destroy(mem); return -2; }
-    if (strcmp(tc->name, "mem_operand_fallback") == 0) { uint32_t v = 0x11223344u; x86mem_write(mem, VG_SELFTEST_CODE + 0x1000, &v, 4); }
+    if (tc->uses_data_ptr) { uint32_t v = 0x11223344u; x86mem_write(mem, VG_SELFTEST_CODE + 0x1000, &v, 4); }
     x86mem_write(mem, VG_SELFTEST_CODE, tc->code, (uint32_t)tc->len);
-    cpu.r[0] = (strcmp(tc->name, "mem_operand_fallback") == 0) ? (VG_SELFTEST_CODE + 0x1000u) : 0u;
+    cpu.r[0] = tc->uses_data_ptr ? (VG_SELFTEST_CODE + 0x1000u) : 0u;
     uint32_t esp = VG_SELFTEST_STK + VG_SELFTEST_STKSZ - 0x20u;
     cpu.r[4] = esp; cpu.r[5] = esp;
     uint32_t ret = VG_SELFTEST_EXIT;

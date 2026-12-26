@@ -135,7 +135,7 @@ int run_cli(int argc, char** argv) {
     using namespace vgemu;
     std::string root, out_dir, prefix = "shot";
     int frames = 30, click_at = -1;
-    bool selftest = false, quiet = false;
+    bool selftest = false, quiet = false, cg_view = false;
     std::vector<int> shot_frames;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -146,6 +146,7 @@ int run_cli(int argc, char** argv) {
         else if (a == "--dump-prefix") prefix = next();
         else if (a == "--out-dir") out_dir = next();
         else if (a == "--selftest") selftest = true;
+        else if (a == "--cg") cg_view = true;
         else if (a == "--quiet-log") quiet = true;
         else if (root.empty() && !a.empty() && a[0] != '-') root = a;
     }
@@ -167,6 +168,14 @@ int run_cli(int argc, char** argv) {
     if (!quiet) std::printf("%s\n", eng.log_text().c_str());
     std::printf("R10 spt_files=%d spt_bytes=%llu story_lines=%d story_chars=%llu story_src=%s\n", st.spt_files_decoded, (unsigned long long)st.spt_bytes_decoded, st.story_lines, (unsigned long long)st.story_chars, st.story_source.c_str());
     { const auto& sl = eng.story_lines(); for (size_t i = 0; i < sl.size() && i < 6; ++i) std::printf("STORY [%s]\n", sl[i].c_str()); }
+    std::printf("R11 SPT header=%d entries=%d words=%llu tags=[%llu,%llu,%llu,%llu,%llu,%llu] strrefs=%d vars=%d cmds=%d funcs=%d\n",
+                st.spt_header_ok, st.spt_entry_words, (unsigned long long)st.spt_u32_words, (unsigned long long)st.spt_tag_6666,
+                (unsigned long long)st.spt_tag_5555, (unsigned long long)st.spt_tag_4444, (unsigned long long)st.spt_tag_3333,
+                (unsigned long long)st.spt_tag_5556, (unsigned long long)st.spt_tag_2222, st.spt_string_refs, st.var_names, st.command_defs, st.function_defs);
+    std::printf("R11 GPK ev0=%d sc0=%d sm0=%d bg0=%d ta0=%d cg_decoded=%d cg_failed=%d first=[%s] %dx%d\n", st.ev0_members, st.sc0_members,
+                st.sm0_members, st.bg0_members, st.ta0_members, st.cg_decoded, st.cg_failed, st.cg_first_name.c_str(), st.cg_w, st.cg_h);
+    for (size_t i = 0; i < st.var_sample.size() && i < 12; ++i) std::printf("R11VAR [%s]\n", st.var_sample[i].c_str());
+    for (int i = 0; i < 4 && i < eng.debug_cg_count(); ++i) std::printf("R11CG %d [%s]\n", i, eng.debug_cg_name(i).c_str());
     if (!selftest && !quiet) std::printf("%s", eng.debug_index_report().c_str());
 
     if (selftest) {
@@ -202,6 +211,45 @@ int run_cli(int argc, char** argv) {
         Frame fr4; AudioChunk ac4; bool got4 = eng.step(fr4, ac4);
         bool page_changed = got4 && !ac4.pcm.empty() && fr4.rgba != fr3.rgba;
         check(page_changed, "space advances story page");
+        // ================= R11 additions =================
+        check(st.spt_header_ok == 3, "R11 SPTHEADER0 present in 3 decoded images");
+        check(st.spt_entry_words > 0 && st.spt_u32_words > 100000, "R11 SPT entry table + word scan");
+        check(st.spt_tag_6666 > 1000 && st.spt_tag_3333 > 1000 && st.spt_tag_2222 > 100 && st.spt_tag_4444 >= 1 && st.spt_string_refs > 1000, "R11 SPT tagged-word markers + string-heap refs");
+        check(st.var_names >= 80 && st.var_sample.size() >= 10, "R11 var2.fxf variable table decoded (XOR 0xFF)");
+        check(st.command_defs == 2 && st.function_defs >= 5, "R11 command.xtx/function.xtx tables");
+        check(st.ev0_members == 354 && st.sc0_members == 21 && st.sm0_members == 13 && st.bg0_members == 94 && st.ta0_members == 384, "R11 GPK member inventory");
+        check(st.cg_decoded >= 5 && st.cg_failed == 0 && st.cg_w > 0 && st.cg_h > 0, "R11 event CG PNG decoded from ev0.gpk");
+        check(eng.debug_cg_count() == 354 && !eng.debug_cg_name(0).empty(), "R11 CG name list");
+        int dw = 0, dh = 0;
+        check(eng.debug_decode_cg(1, dw, dh) && dw > 0 && dh > 0, "R11 debug_decode_cg(1) by index");
+        eng.input(67, true); eng.input(67, false);  // C: CG viewer page
+        Frame fgc; AudioChunk agc; bool ggc = eng.step(fgc, agc);
+        int cgcolors = 0; { bool seen[4096] = {false}; for (size_t k = 0; k + 3 < fgc.rgba.size(); k += 4) { int key = ((int)(fgc.rgba[k] >> 4) << 8) | ((int)(fgc.rgba[k + 1] >> 4) << 4) | (int)(fgc.rgba[k + 2] >> 4); if (!seen[key]) { seen[key] = true; ++cgcolors; } } }
+        check(ggc && eng.phase() == 3 && cgcolors > 100, "R11 CG viewer page rendered (real ev0 CG)");
+        eng.input(67, true); eng.input(67, false);
+        check(eng.phase() == 0, "R11 C returns to title");
+        std::vector<uint8_t> blob;
+        check(eng.r11_save_state(blob) && blob.size() > 32, "R11 r11_save_state blob (BCYC1)");
+        Frame fsave; AudioChunk asave; bool gsv = eng.step(fsave, asave);
+        uint32_t hash_before = frame_hash(fsave);
+        (void)gsv;
+        eng.input(13, true); eng.input(13, false);
+        check(eng.phase() != 0, "R11 state moved away from save point");
+        check(eng.r11_load_state(blob) && eng.phase() == 0, "R11 r11_load_state restores phase");
+        Frame fload; AudioChunk aload; bool gld = eng.step(fload, aload);
+        check(gld && eng.phase() == 0 && frame_hash(fload) == hash_before, "R11 frame after load == saved frame");
+        std::string sdir = out_dir.empty() ? std::string("G:/VGEmuTmp/r11/R11-11/work/save") : out_dir + "/save";
+        ensure_dir_utf8(sdir);
+        eng.set_save_dir(sdir);
+        std::vector<uint8_t> b2;
+        bool saved = eng.save_to_slot(2);
+        eng.r11_save_state(b2);
+        eng.input(13, true); eng.input(13, false); eng.input(13, true); eng.input(13, false);
+        bool loaded = saved && eng.load_from_slot(2) && eng.has_slot(2);
+        std::vector<uint8_t> b3;
+        eng.r11_save_state(b3);
+        check(loaded && b2 == b3, "R11 slot save/load (GameStore file) round-trip");
+        std::printf("R11 RUN vars=%d cg_decoded=%d cg=%dx%d first=%s roundtrips=%d\n", st.var_names, st.cg_decoded, st.cg_w, st.cg_h, st.cg_first_name.c_str(), st.save_roundtrips);
         std::printf("SELFTEST pass=%d fail=%d\n", pass, fail);
         return fail == 0 ? 0 : 1;
     }
@@ -209,6 +257,7 @@ int run_cli(int argc, char** argv) {
     int distinct = 0; uint32_t last_h = 0; int audio_steps = 0; int peak = 0;
     for (int f = 0; f < frames; ++f) {
         if (click_at == f) { eng.input(13, true); eng.input(13, false); }
+        if (cg_view && f == 0) { eng.input(67, true); eng.input(67, false); }
         Frame fr; AudioChunk ac;
         bool got = eng.step(fr, ac);
         if (!ac.pcm.empty()) { ++audio_steps; for (int16_t s : ac.pcm) peak = std::max(peak, abs((int)s)); }

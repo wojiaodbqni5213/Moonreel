@@ -53,9 +53,9 @@ int main(int argc, char **argv) {
     VgCompatProbe p; vg_compat_probe(&p);
     OK(p.abi_version == VG_COMPAT_ABI_VERSION && strcmp(p.arch, a64_host_arch_name()) == 0 && p.jit_native_compiled == host_native, "probe: abi/arch/native flag");
     char text[1024]; int tn = vg_compat_probe_text(text, sizeof(text));
-    OK(tn > 64 && strstr(text, "compat.jit.probe abi=0x101 arch=") && strstr(text, "compat.runtime.state enabled=") && strstr(text, "jit_ready="), "probe text: compat.jit.probe + compat.runtime.state lines");
+    OK(tn > 64 && strstr(text, "compat.jit.probe abi=0x101 arch=") && strstr(text, "compat.runtime.state enabled=") && strstr(text, "jit_ready=") && strstr(text, "native_exec=1 native_exec_eax=0x1234") && strstr(text, "selftest_cases=10"), "probe text: compat.jit.probe + compat.runtime.state lines + R11 native_exec self-test (0x1234) + selftest_cases=10");
     OK(p.exec_rw_rx_ok == 1, "probe: RW -> RX executable mapping probe ok on host");
-    OK(strstr(text, "jit_write_protect=") != NULL, "probe text: jit_write_protect field present");
+    OK(strstr(text, "jit_write_protect=") != NULL && p.native_exec_ok == 1 && p.native_exec_eax == 0x1234 && p.native_exec_mode == (host_native ? 1 : 0) && p.native_exec_steps >= 2, "probe: jit_write_protect field + native_exec_mode matches host (native/emulated) with >=2 A64 steps");
 
     /* --- switches --- */
     g_nlines = 0;
@@ -75,15 +75,15 @@ int main(int argc, char **argv) {
     int src = vg_compat_selftest(&res);
     printf("  selftest summary: %s\n", res.summary);
     for (int i = 0; i < g_nlines; i++) printf("  log: %s\n", g_lines[i]);
-    OK(src == 0 && res.pass == 10 && res.fail == 0, "selftest: 5 guests x 2 passes = 10 pass / 0 fail");
-    OK(res.jit_blocks >= 3 && res.jit_steps > 0, "selftest: >=3 blocks executed through JIT tier with non-zero A64 steps");
-    OK(res.jit_fallbacks >= 2, "selftest: div + memory-operand cases fall back to interpreter");
-    OK(count_lines("compat.exec.selftest pass=interp") == 5 && count_lines("compat.exec.selftest pass=jit") == 5, "selftest: 5 interp + 5 jit log lines");
+    OK(src == 0 && res.pass == 20 && res.fail == 0, "selftest: 10 guests (R10 x5 + R11 x5) x 2 passes = 20 pass / 0 fail");
+    OK(res.jit_blocks >= 5 && res.jit_steps > 0, "selftest: >=5 blocks executed through JIT tier with non-zero A64 steps");
+    OK(res.jit_fallbacks >= 5, "selftest: DIV + memory load + memory store + push/pop + call/ret cases fall back to interpreter");
+    OK(count_lines("compat.exec.selftest pass=interp") == 10 && count_lines("compat.exec.selftest pass=jit") == 10, "selftest: 10 interp + 10 jit log lines");
     OK(has_line("pass=jit case=loop_sum_1_100 ok=1 mode=") && has_line("eax=5050 expect=5050"), "selftest: hot loop sum 1..100 = 5050 via JIT tier");
     OK(has_line("pass=jit case=linear_constfold ok=1") && has_line("eax=7 expect=7"), "selftest: const-folded straight line eax=7");
     OK(has_line("pass=jit case=signed_loop_jg ok=1") && has_line("eax=15 expect=15"), "selftest: signed loop jg 5..1 = 15 via JIT tier");
-    OK(has_line("pass=jit case=div_fallback ok=1") && has_line("pass=jit case=mem_operand_fallback ok=1") && has_line("fallbacks="), "selftest: JIT-unsupported DIV/memory cases stay correct after interpreter fallback");
-    OK(has_line("pass=summary ok=1 pass=10 fail=0"), "selftest: summary line ok=1 pass=10 fail=0");
+    OK(has_line("pass=jit case=div_fallback ok=1") && has_line("pass=jit case=mem_operand_fallback ok=1") && has_line("fallbacks=") && has_line("pass=jit case=mem_store_load_fallback ok=1") && has_line("pass=jit case=stack_push_pop_fallback ok=1") && has_line("pass=jit case=call_ret_nested_fallback ok=1") && has_line("pass=jit case=unsigned_cmp_jae_loop ok=1") && has_line("pass=jit case=bitwise_and_or_xor ok=1"), "selftest: R10 fallback cases + R11 store/stack/call fallbacks + unsigned jae loop + bitwise ops all correct");
+    OK(has_line("pass=summary ok=1 pass=20 fail=0") && has_line("case=unsigned_cmp_jae_loop ok=1 mode=jit") && has_line("case=bitwise_and_or_xor ok=1 mode=jit"), "selftest: summary line ok=1 pass=20 fail=0; R11 unsigned-cmp loop and bitwise cases run in JIT mode");
     char mode_needle[64]; snprintf(mode_needle, sizeof(mode_needle), "mode=%s", host_mode);
     OK(has_line(mode_needle), "selftest: jit mode matches host (native on arm64 / emulated A64 executor elsewhere)");
 

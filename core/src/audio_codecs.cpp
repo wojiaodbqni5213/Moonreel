@@ -507,4 +507,59 @@ bool decode_midi_file(const std::string& path, OggPcm& out, double max_seconds) 
     return decode_midi(buf.data(), buf.size(), out, max_seconds);
 }
 
+// ------------------------------- R11：按路径自动选解码器 -------------------------------
+namespace {
+
+std::string lower_ext_of(const std::string& path) {
+    size_t slash = path.find_last_of("/\\");
+    size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return std::string();
+    std::string e = path.substr(dot + 1);
+    for (char& c : e)
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return e;
+}
+
+size_t read_head_bytes(const std::string& path, uint8_t* out, size_t maxn) {
+    FILE* f = nullptr;
+#ifdef _WIN32
+    int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (n > 0) {
+        std::wstring w((size_t)n, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &w[0], n);
+        f = _wfopen(w.c_str(), L"rb");
+    }
+#endif
+    if (!f) f = std::fopen(path.c_str(), "rb");
+    if (!f) return 0;
+    size_t got = std::fread(out, 1, maxn, f);
+    std::fclose(f);
+    return got;
+}
+
+}  // namespace
+
+bool decode_audio_file_auto(const std::string& path, OggPcm& out, std::string* err) {
+    out = OggPcm{};
+    if (path.empty()) {
+        if (err) *err = "auto: empty path";
+        return false;
+    }
+    const std::string e = lower_ext_of(path);
+    if (e == "wav" || e == "wave") return decode_wav_file(path, out);
+    if (e == "ogg" || e == "oga") return decode_ogg_file(path, out);
+    if (e == "mid" || e == "midi" || e == "rmi") return decode_midi_file(path, out);
+    if (e == "m4a" || e == "aac" || e == "alac" || e == "mp4" || e == "wma" || e == "caf" || e == "mp3")
+        return decode_aac_file(path, out, err);
+    // 扩展名未知/缺失：按文件头魔数判断
+    uint8_t h[16] = {0};
+    const size_t hn = read_head_bytes(path, h, sizeof(h));
+    if (hn >= 12 && std::memcmp(h, "RIFF", 4) == 0 && std::memcmp(h + 8, "WAVE", 4) == 0) return decode_wav_file(path, out);
+    if (hn >= 4 && std::memcmp(h, "OggS", 4) == 0) return decode_ogg_file(path, out);
+    if (hn >= 4 && std::memcmp(h, "MThd", 4) == 0) return decode_midi_file(path, out);
+    if (hn >= 12 && std::memcmp(h + 4, "ftyp", 4) == 0) return decode_aac_file(path, out, err);
+    if (err) *err = "auto: unrecognized audio file: " + path;
+    return false;
+}
+
 }  // namespace vgemu

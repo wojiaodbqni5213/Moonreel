@@ -73,6 +73,19 @@ struct SilkyPlusStats {
     int frames = 0;
     std::string title_bg_name, logo_name, title_p_name;
     // --- end R10 ---
+    // --- R11 additions: data.arc member semantics + AKB variant census ---
+    int akb_plus_entries = 0;      // "AKB+" magic entries across archives (0 observed in this sample)
+    int layer_akb_plain = 0;       // "AKB " magic entries in layer.arc
+    int data_entries = 0;          // data.arc LZSS entries inspected
+    int data_bin = 0, data_bin_ok = 0;        // 1280x720 8-bit full-screen maps
+    int data_area = 0, data_area_ok = 0;      // u32 n + n*(id,x1,y1,x2,y2)
+    int area_records = 0, area_records_valid = 0, area_alt_valid = 0;
+    int data_hlg = 0, data_hlg_ok = 0;        // monotonic u32 offset list (help/line index)
+    int data_vo = 0, data_vo_ok = 0, vo_named = 0;  // 800-byte voice descriptors (header sane; subset names "<name>.akb")
+    int hlg_offsets = 0;                      // total monotonic offset entries across .HLG files
+    std::vector<std::string> vo_names;        // sample target AKB names from .VO
+    std::vector<std::string> data_sample_names;
+    std::string area_shape;                   // chosen record interpretation
     std::vector<SilkyPlusArchiveStat> arcs;
     std::vector<std::string> sample_names;
     std::string note;

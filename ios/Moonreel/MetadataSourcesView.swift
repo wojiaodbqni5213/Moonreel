@@ -78,7 +78,7 @@ struct MetadataSourcesHomeView: View {
                 .padding(.vertical, 2)
             }
         } header: {
-            Text("数据源评估（2026-12-23）")
+            Text("数据源评估（2026-12-23；VNDB 条款 2026-12-26 复核）")
         } footer: {
             Text("结论摘要：VNDB 继续做书目元数据主源；shinki-metadata 是唯一确认 CC0 的 galgame 相关源，但内容是兼容性报告 / 核心目录 / 预设 / 补丁目录（按 VNDB 编号绑定），不是书名封面类元数据；其余源许可均非 CC0。本页只展示评估结论，不会自动抓取任何站点。")
         }

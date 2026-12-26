@@ -55,18 +55,35 @@ void blit_copy(KrkrBitmap& dst, KrkrBitmap& src, int dx, int dy, int sx, int sy,
 }
 
 // fillRect：直接替换像素（color = 0xAARRGGBB，不混合；alpha 原样写入，fillRect(...,0) 即清成透明）
+// R11-07 性能：按行/32 位批量写（color==0 时整块 memset），替代逐像素字节循环。
+// 献神 ADVScreen 标题构造单帧有 10000x10000 的 KAGEX 离屏 Layer 反复 clear()（每层 400MB），
+// 旧实现逐字节写 ~0.4s/次 → 单 tick 8.1s；批量写后降到内存带宽级（~20-40ms/次）。
 void fill_rect_replace(KrkrBitmap& bmp, int x, int y, int w, int h, uint32_t color) {
-    uint8_t a = (uint8_t)((color >> 24) & 0xFF), r = (uint8_t)((color >> 16) & 0xFF),
-            g = (uint8_t)((color >> 8) & 0xFF), b = (uint8_t)(color & 0xFF);
     int x0 = std::max(0, x), y0 = std::max(0, y);
     int x1 = std::min(bmp.w, x + w), y1 = std::min(bmp.h, y + h);
+    if (x0 >= x1 || y0 >= y1) return;
+    const int n = x1 - x0;
+    if (color == 0u && x0 == 0 && n == bmp.w) {  // Layer.clear()/fillRect 全层清透明
+        std::memset(bmp.bgra.data() + (size_t)y0 * bmp.w * 4, 0, (size_t)n * (size_t)(y1 - y0) * 4);
+        return;
+    }
+    const uint8_t b = (uint8_t)(color & 0xFF), g = (uint8_t)((color >> 8) & 0xFF), r = (uint8_t)((color >> 16) & 0xFF),
+                  a = (uint8_t)((color >> 24) & 0xFF);
+    const uint8_t px[4] = {b, g, r, a};
     for (int py = y0; py < y1; ++py) {
-        for (int px = x0; px < x1; ++px) {
-            uint8_t* dp = &bmp.bgra[((size_t)py * bmp.w + px) * 4];
-            dp[0] = b;
-            dp[1] = g;
-            dp[2] = r;
-            dp[3] = a;
+        uint8_t* dp = bmp.bgra.data() + ((size_t)py * bmp.w + x0) * 4;
+        if (n >= 4) {
+            for (int i = 0; i < 4; ++i) { dp[i * 4 + 0] = px[0]; dp[i * 4 + 1] = px[1]; dp[i * 4 + 2] = px[2]; dp[i * 4 + 3] = px[3]; }
+            int filled = 4;  // 倍增拷贝：已填充前缀 4→8→16→… 像素，O(log n) 次 memcpy
+            while (filled < n) {
+                const int c = std::min(filled, n - filled);
+                std::memcpy(dp + (size_t)filled * 4, dp, (size_t)c * 4);
+                filled += c;
+            }
+        } else {
+            for (int i = 0; i < n; ++i) {
+                dp[i * 4 + 0] = px[0]; dp[i * 4 + 1] = px[1]; dp[i * 4 + 2] = px[2]; dp[i * 4 + 3] = px[3];
+            }
         }
     }
 }
@@ -211,7 +228,9 @@ void dilate_mask(const KrkrGlyph& g, int radius, int level, std::vector<uint8_t>
 }
 
 // 确保 Layer 的位图与 imageWidth/imageHeight（或 width/height）一致；尺寸变化时保留重叠区域
-std::shared_ptr<KrkrBitmap> ensure_layer_bmp(Vm& v, const Value& tv, const std::shared_ptr<KrkrLayer>& l) {
+std::shared_ptr<KrkrBitmap> ensure_layer_bmp(Vm& v, const Value& tv, const std::shared_ptr<KrkrLayer>& l,
+                                            bool* freshly_zeroed = nullptr) {
+    if (freshly_zeroed) *freshly_zeroed = false;
     if (!l) return nullptr;
     int iw = (int)prop_num(tv.o, "imageWidth", 0);
     int ih = (int)prop_num(tv.o, "imageHeight", 0);
@@ -224,12 +243,14 @@ std::shared_ptr<KrkrBitmap> ensure_layer_bmp(Vm& v, const Value& tv, const std::
     if (!l->bmp) {
         l->bmp = std::make_shared<KrkrBitmap>();
         l->bmp->resize(iw, ih);
+        if (freshly_zeroed) *freshly_zeroed = true;  // 新分配（bgra.assign 已全 0）
     } else if (l->bmp->w != iw || l->bmp->h != ih) {
         auto nb = std::make_shared<KrkrBitmap>();
         nb->resize(iw, ih);
         int cw = std::min(iw, l->bmp->w), ch = std::min(ih, l->bmp->h);
         for (int y = 0; y < ch; ++y)
             std::memcpy(&nb->bgra[(size_t)y * iw * 4], &l->bmp->bgra[(size_t)y * l->bmp->w * 4], (size_t)cw * 4);
+        if (freshly_zeroed) *freshly_zeroed = (cw <= 0 || ch <= 0);
         l->bmp = nb;
     }
     return l->bmp;
@@ -593,10 +614,12 @@ void KrkrHost::register_graphics_natives() {
         int face = (int)prop_num(tv.o, "face", 0);
         if (face == 2 || face == 3) return Value::void_();
         auto l = layer_of(v, tv);
-        auto bmp = ensure_layer_bmp(v, tv, l);
+        bool freshly_zeroed = false;
+        auto bmp = ensure_layer_bmp(v, tv, l, &freshly_zeroed);
         if (!bmp || bmp->w <= 0 || bmp->h <= 0) return Value::void_();
         const uint32_t color = a.empty() || a[0].isVoid() ? 0u : (uint32_t)arg_i(a, 0);
-        fill_rect_replace(*bmp, 0, 0, bmp->w, bmp->h, color);
+        // 刚 resize 出的新位图已是全 0（transparent black），clear(0) 不必再写一遍
+        if (!(color == 0u && freshly_zeroed)) fill_rect_replace(*bmp, 0, 0, bmp->w, bmp->h, color);
         if (std::getenv("VG_TRACE_LAYER"))
             std::fprintf(stderr, "[clear] id=%d %dx%d color=%08x\n", l ? l->id : -1, bmp->w, bmp->h, color);
         return Value::void_();
@@ -1804,6 +1827,10 @@ bool KrkrHost::run_startup(std::string* err) {
     return true;
 }
 
+namespace tjs2 {
+std::string prof_report(bool reset);  // R11-07 诊断：tjs2_vm.cpp 热点采样报告（env VG_TRACE_PROF）
+}
+
 void KrkrHost::tick(uint64_t now_ms) {
     const auto perf_t0 = std::chrono::steady_clock::now();
     now_ms_ = now_ms;
@@ -2025,6 +2052,18 @@ void KrkrHost::tick(uint64_t now_ms) {
                      " handlers=" + std::to_string(continuous_handlers_.size()) + " timers=" + std::to_string(timers_.size()) +
                      " pending=" + std::to_string(pending_calls_.size()) + " transitions=" + std::to_string(pending_transitions_.size()));
     }
+    if (std::getenv("VG_TRACE_PROF")) {
+        // R11-07 诊断：慢 tick（>=150ms）输出该 tick 的 TJS 函数 self/incl 排行并清零；快 tick 直接丢弃采样。
+        const long long tick_ms_p = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - perf_t0)
+                                        .count();
+        if (tick_ms_p >= 150) {
+            std::string rep = tjs2::prof_report(true);
+            log_line("[prof] f=" + std::to_string((unsigned long long)frame_no_) + " tick_ms=" + std::to_string(tick_ms_p) + "\n" + rep);
+        } else {
+            tjs2::prof_report(true);
+        }
+    }
     {
         const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - perf_t0)
@@ -2076,6 +2115,16 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
     }
     const bool is_primary = layer->is_primary || prop_num(o, "isPrimary", 0) != 0;
     if (!is_primary && prop_num(o, "visible", 1) == 0) return;
+    // R11-07：krkr2 的 Layer 构造默认 Visible=false。本实现全局保留 visible 属性默认=1（R9/R10 兼容：脚本从不显式置
+    // visible 的层属性读出来仍是 1）；渲染时对“从未被脚本显式赋过 visible”的非主层按 krkr2 语义视为隐藏（连同子树）：
+    //   · 献神：SystemMenu 下的 QuickSaveMenu / JumpMenu / ConfigSubMenu / SubMenu×8 及 ConfigSliderH/ToggleButton/SliderTrim
+    //     模板（左上 CONFIG 滑块面板 + NEW 面板）——它们以 o!=null 构造，SubMenu 不调用 show()，krkr2 中不可见；
+    //     而底部系统栏 SystemMenu 自身（SubMenu.show() → visible=true）与按钮（Button.create() → visible=true）已显式可见。
+    //   · 甘神：主层直接子层 IMG_SAVEDATA_* 模板（id 4..24）、SavedataHeader 模板链、被注释掉 `.visible = true` 的 _sprLogo。
+    // explicit_visible 由 TJS 成员写入钩子维护（set_member / instance_set(隐式 this) / super 代理 / Layer.setVisible），
+    // 与 find_front_layer 命中过滤同口径。VG_LEGACY_IMPLICIT_VISIBLE=1 可回到 R10 的“隐式层照画”行为做对照。
+    static const bool r11_legacy_implicit_visible = std::getenv("VG_LEGACY_IMPLICIT_VISIBLE") != nullptr;
+    if (!is_primary && !layer->explicit_visible && !r11_legacy_implicit_visible) return;
     int opacity = (int)prop_num(o, "opacity", 255);
     if (is_primary) opacity = 255;  // 主图层不允许透明/不可见（KiriKiri 约束）
     opacity = opacity * parent_opacity / 255;
@@ -2161,6 +2210,14 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
             }
         }
     }
+    if (std::getenv("VG_TRACE_DRAWN") && layer->bmp && layer->bmp->w > 0 && layer->bmp->h > 0) {
+        // R11-07 诊断：列出实际进入绘制的带位图层（id/cls/显式可见/位置/尺寸/透明度/纹理）。
+        std::fprintf(stderr, "[drawn] f=%llu id=%d parent=%d cls=%s exp=%d vis=%d op=%d l=%d t=%d w=%d h=%d bmp=%dx%d\n",
+                     (unsigned long long)frame_no_, layer->id, layer->parent ? layer->parent->id : -1,
+                     layer->tjs->cls_name.c_str(), (int)layer->explicit_visible, (int)prop_num(o, "visible", 1),
+                     (int)prop_num(o, "opacity", 255), lx, ly, (int)prop_num(o, "width", 0),
+                     (int)prop_num(o, "height", 0), layer->bmp->w, layer->bmp->h);
+    }
     // AffineLayer/Sprite 的内部暂存子层 `_image`：其内容已由 onPaint 拷贝到父层自身，不再单独渲染（否则双绘/偏移翻倍）。
     std::shared_ptr<tjs2::Object> scratch_child;
     {
@@ -2182,14 +2239,14 @@ void KrkrHost::render(Frame& frame) {
                 std::string cls = l->tjs->cls_name, nm = prop_str(l->tjs, "name", "");
                 std::fprintf(stderr,
                              "[layers] d=%d id=%d parent=%d cls=%s name='%s' vis=%.0f op=%.0f abs=%.0f l=%.0f t=%.0f w=%.0f h=%.0f "
-                             "iw=%.0f ih=%.0f il=%.0f it=%.0f hitType=%.0f hitThr=%.0f type=%.0f bmp=%dx%d kids=%zu\n",
+                             "iw=%.0f ih=%.0f il=%.0f it=%.0f hitType=%.0f hitThr=%.0f type=%.0f bmp=%dx%d kids=%zu exp=%d\n",
                              depth, l->id, l->parent ? l->parent->id : -1, cls.c_str(), nm.c_str(),
                              prop_num(l->tjs, "visible", 1), prop_num(l->tjs, "opacity", 255), prop_num(l->tjs, "absolute", 0),
                              prop_num(l->tjs, "left", 0), prop_num(l->tjs, "top", 0), prop_num(l->tjs, "width", 0),
                              prop_num(l->tjs, "height", 0), prop_num(l->tjs, "imageWidth", 0), prop_num(l->tjs, "imageHeight", 0),
                              prop_num(l->tjs, "imageLeft", 0), prop_num(l->tjs, "imageTop", 0), prop_num(l->tjs, "hitType", 0),
                              prop_num(l->tjs, "hitThreshold", 0), prop_num(l->tjs, "type", 0),
-                             l->bmp ? l->bmp->w : 0, l->bmp ? l->bmp->h : 0, l->children.size());
+                             l->bmp ? l->bmp->w : 0, l->bmp ? l->bmp->h : 0, l->children.size(), (int)l->explicit_visible);
                 for (auto& c : ordered_children(l)) dump(c, depth + 1);
             };
             auto roots = root_layers_;

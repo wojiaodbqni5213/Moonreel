@@ -72,8 +72,7 @@ static int k_GetFullPathNameA(X86Cpu *c, X86Thunk *t) { (void)t; char p[512]; x8
 static int k_MoveFileA(X86Cpu *c, X86Thunk *t) { (void)t; char a[512], b[512]; x86_rd_cstr(c, ARG(0), a, sizeof(a)); x86_rd_cstr(c, ARG(1), b, sizeof(b)); RET(rename(a, b) == 0 ? 1u : 0u); }
 static int k_MoveFileW(X86Cpu *c, X86Thunk *t) { (void)t; uint16_t wa[512], wb[512]; x86_rd_wstr(c, ARG(0), wa, 512); x86_rd_wstr(c, ARG(1), wb, 512); char a[512], b[512];
     for (int i = 0; i < 511; i++) { a[i] = (char)(wa[i] & 0xff); if (!wa[i]) break; } for (int i = 0; i < 511; i++) { b[i] = (char)(wb[i] & 0xff); if (!wb[i]) break; } RET(rename(a, b) == 0 ? 1u : 0u); }
-static int k_FindFirstFileA(X86Cpu *c, X86Thunk *t) { (void)t; kenv(c)->last_error = 2; RET(0xFFFFFFFFu); }
-static int k_FindClose(X86Cpu *c, X86Thunk *t) { (void)t; RET(1); }
+/* R11: FindFirstFileA / FindClose are implemented for real in win32_kernel_e.inc */
 static int k_CreateDirectoryA(X86Cpu *c, X86Thunk *t) { (void)t; RET(1); }
 static int k_SetErrorMode(X86Cpu *c, X86Thunk *t) { (void)t; RET(0); }
 static int k_SetDllDirectoryA(X86Cpu *c, X86Thunk *t) { (void)t; RET(1); }
@@ -95,10 +94,9 @@ static int k_MessageBoxW(X86Cpu *c, X86Thunk *t) { (void)t; RET(1); }
 static int k_GetDesktopWindow(X86Cpu *c, X86Thunk *t) { (void)t; RET(0); }
 static int k_GetActiveWindow(X86Cpu *c, X86Thunk *t) { (void)t; RET(0); }
 static int k_GetForegroundWindow(X86Cpu *c, X86Thunk *t) { (void)t; RET(0); }
-static int k_GetDC(X86Cpu *c, X86Thunk *t) { (void)t; RET(0); }
+static int k_ext_get_dc(X86Cpu *c); /* R11 (win32_kernel_d.inc): screen/back-buffer DC handle 0x8D000000 */
+static int k_GetDC(X86Cpu *c, X86Thunk *t) { (void)t; return k_ext_get_dc(c); }
 static int k_ReleaseDC(X86Cpu *c, X86Thunk *t) { (void)t; RET(1); }
 static int k_GetSystemMetrics(X86Cpu *c, X86Thunk *t) { (void)t; uint32_t i = ARG(0); RET(i == 0 ? 1920u : i == 1 ? 1080u : 0u); }
-static int k_RegOpenKeyExA(X86Cpu *c, X86Thunk *t) { (void)t; RET(2); }
-static int k_RegQueryValueExA(X86Cpu *c, X86Thunk *t) { (void)t; RET(2); }
-static int k_RegCloseKey(X86Cpu *c, X86Thunk *t) { (void)t; RET(0); }
+/* R11: registry shims moved to win32_kernel_d.inc (in-env store) */
 static int k_generic_stub(X86Cpu *c, X86Thunk *t) { (void)t; RET(0); }

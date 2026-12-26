@@ -40,6 +40,8 @@ struct SettingsView: View {
     @AppStorage(VGSettingsKey.xbrzLevel) private var xbrzLevel: Int = 2
     @AppStorage(VGSettingsKey.animeStrength) private var animeStrength: Double = 50
     @AppStorage(VGSettingsKey.videoNativePlayback) private var videoNativePlayback: Bool = true
+    // R11-18 神经超分性能保护（0 自动 / 1 宽松 / 2 关闭按帧时回落；MetalNeuralGuard 读取）
+    @AppStorage(VGSettingsKey.neuralDegradeMode) private var neuralDegradeMode: Int = VGNeuralDegradeMode.auto.rawValue
 
     @State private var showGlobalFontImporter = false
     @State private var globalFontError: String?
@@ -173,6 +175,12 @@ struct SettingsView: View {
             VGSettings.notifyChange()
         }
         .onChange(of: videoNativePlayback) { _ in VGSettings.notifyChange() }
+        .onChange(of: neuralDegradeMode) { value in
+            if VGNeuralDegradeMode(rawValue: value) == nil {
+                neuralDegradeMode = VGNeuralDegradeMode.auto.rawValue
+            }
+            VGSettings.notifyChange()
+        }
         .fileImporter(isPresented: $showGlobalFontImporter, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             handleGlobalFontImport(result)
         }
@@ -309,6 +317,21 @@ struct SettingsView: View {
             sliderRow(title: "Anime4K 边缘强度", value: $animeStrength, range: 0...100, step: 5,
                       valueText: String(Int(animeStrength.rounded())) + "%", accessibility: "Anime4K 边缘强度")
             Text("50 为默认；0 近似普通双线性，越高沿亮度梯度推采样越强（再经 RCAS 锐化）。非完整 CNN 版，适合动画风立绘与文字。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+
+        if selectedFilter.isNeural {
+            Picker("神经超分性能保护", selection: $neuralDegradeMode) {
+                ForEach(VGNeuralDegradeMode.allCases) { item in
+                    Text(item.title).tag(item.rawValue)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(minHeight: 36)
+            .accessibilityLabel("神经超分性能保护")
+            Text((VGNeuralDegradeMode(rawValue: neuralDegradeMode) ?? .auto).detail)
+                .font(.footnote).foregroundStyle(.secondary)
+            Text("仅对 ArtCNN / k7 / CuNNy 风格生效：画面未变化时不重算 CNN；变化帧的 GPU 耗时超过预算、系统过热或可用内存不足时临时回落双三次并释放中间纹理，冷却后自动探测恢复。来源：ArtCNN 与 k7_modernAnime 为 MIT 移植并保留声明；CuNNy 风格为自写网络与自训练权重（上游 CuNNy 为 LGPL-3.0，未拷贝）。")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }

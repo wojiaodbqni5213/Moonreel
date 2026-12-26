@@ -12,6 +12,8 @@
 #include <sstream>
 
 #include "vgemu/audio.h"
+#include "vgemu/fsutil.h"
+#include "vgemu/game_store.h"
 #include "vgemu/jpeg.h"
 #include "vgemu/png.h"
 
@@ -32,6 +34,17 @@ uint32_t rd32le(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 int32_t rdi32le(const uint8_t* p) { return (int32_t)rd32le(p); }
+int seek64b(FILE* f, int64_t off) {
+#ifdef _WIN32
+    return _fseeki64(f, off, SEEK_SET);
+#else
+    return fseeko(f, (off_t)off, SEEK_SET);
+#endif
+}
+bool str_ends_with(const std::string& s, const char* suf) {
+    size_t n = strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+}
 
 std::string lower_ascii(std::string s) {
     for (char& c : s)
@@ -251,9 +264,88 @@ struct BlackCycEngine::Impl {
     int fade = 0;
     std::vector<std::string> story;
     size_t story_page = 0;
+    // --- R11 additions: variable table, CG viewer, save/load ---
+    std::vector<std::string> var_names;
+    std::map<std::string, int> vars;
+    Image cg_image;
+    bool have_cg = false;
+    std::string cg_name;
+    std::vector<Image> cg_small;   // sc0 / sm0 samples for the CG page thumbnail strip
+    std::vector<std::string> cg_small_names;
+    GameStore store;
+    std::string save_dir;
 
     void addlog(const std::string& s) { log += s; log += "\n"; }
 };
+
+// ---------------------------------------------------------------------------
+// R11: SPT image structure analysis (no opcode execution; see header).
+//   decoded image: +0x00 u32 0x20 (code word offset *4 = 0x80)
+//                  +0x04.. tagged words, +0x14/0x18/0x1c/0x20/0x24/0x28 entry pairs
+//                  +0x30 "SPTHEADER0     \0"
+//                  +0x40 16 x u32 table (word offsets, *4 -> records / string heap)
+//   records use tagged u32 words: (u16 value, u16 tag) with tags 0x6666 / 0x5555 /
+//   0x4444 / 0x3333 / 0x5655 / 0x2222 ; u32 values v with v*4 landing on a NUL-preceded
+//   string are string-heap references.
+// ---------------------------------------------------------------------------
+void analyze_spt_image(const std::vector<uint8_t>& raw, BlackCycStats& st) {
+    std::vector<uint8_t> dec(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) dec[i] = (uint8_t)(raw[i] ^ 0xff);
+    if (dec.size() >= 0x40 && memcmp(dec.data() + 0x30, "SPTHEADER0", 10) == 0) ++st.spt_header_ok;
+    if (dec.size() < 0x80) return;
+    for (int i = 0; i < 16; ++i) {
+        uint32_t v = rd32le(dec.data() + 0x40 + (size_t)i * 4);
+        if (v != 0) ++st.spt_entry_words;
+    }
+    // tagged-word marker histogram over aligned u32 words from 0x80
+    for (size_t o = 0x80; o + 4 <= dec.size(); o += 4) {
+        ++st.spt_u32_words;
+        uint16_t hi = (uint16_t)(dec[o + 2] | (dec[o + 3] << 8));
+        switch (hi) {
+            case 0x6666: ++st.spt_tag_6666; break;
+            case 0x5555: ++st.spt_tag_5555; break;
+            case 0x4444: ++st.spt_tag_4444; break;
+            case 0x3333: ++st.spt_tag_3333; break;
+            case 0x5655: ++st.spt_tag_5556; break;
+            case 0x2222: ++st.spt_tag_2222; break;
+            default: break;
+        }
+        // string-heap reference: u32 word offset v where v*4 points at a printable string
+        // that is preceded by a NUL byte.
+        if (o >= 0x40) {
+            uint32_t v = rd32le(dec.data() + o);
+            uint64_t at = (uint64_t)v * 4;
+            if (v >= 0x10 && at + 4 < dec.size() && dec[(size_t)at - 1] == 0) {
+                uint8_t c0 = dec[(size_t)at];
+                bool printable = (c0 >= 0x20 && c0 < 0x7f) || (c0 >= 0x81 && c0 <= 0x9f) || (c0 >= 0xe0 && c0 <= 0xef);
+                uint8_t c1 = dec[(size_t)at + 1];
+                bool nz = (c1 >= 0x20 && c1 < 0x7f) || (c1 >= 0x81 && c1 <= 0xfc);
+                if (printable && nz) ++st.spt_string_refs;
+            }
+        }
+    }
+}
+
+// Decode one member of a GPK pack by index, reading only the needed byte range.
+bool gpk_read_member(const std::string& dir, const std::string& stem, size_t index, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> gtb;
+    std::string gtb_path = dir + "/dwq/" + stem + ".gtb";
+    std::string gpk_path = dir + "/dwq/" + stem + ".gpk";
+    if (!read_file_utf8(gtb_path, gtb)) return false;
+    GtbIndex idx;
+    if (!parse_gtb(gtb, idx)) return false;
+    if (index >= idx.data_offsets.size()) return false;
+    uint32_t a = idx.data_offsets[index];
+    uint32_t b = (index + 1 < idx.data_offsets.size()) ? idx.data_offsets[index + 1] : 0;
+    FILE* f = open_file_utf8(gpk_path, "rb");
+    if (!f) return false;
+    if (b == 0) { seek64b(f, 0); fseek(f, 0, SEEK_END); b = (uint32_t)ftell(f); }
+    if (b <= a || b - a > 64u * 1024 * 1024) { fclose(f); return false; }
+    out.resize(b - a);
+    bool ok = seek64b(f, (int64_t)a) == 0 && fread(out.data(), 1, out.size(), f) == out.size();
+    fclose(f);
+    return ok;
+}
 
 BlackCycEngine::BlackCycEngine() : p_(new Impl()) {}
 BlackCycEngine::~BlackCycEngine() = default;
@@ -514,6 +606,74 @@ bool BlackCycEngine::start(const GameSource& src, std::string* err) {
         }
     }
 
+    // ---- R11: variable table (spt/var2.fxf XOR 0xFF CSV grid) + command/function tables ----
+    p_->var_names.clear(); p_->vars.clear(); p_->cg_small.clear(); p_->cg_small_names.clear(); p_->have_cg = false; p_->cg_image = Image();
+    {
+        std::vector<uint8_t> fxf;
+        if (src.read_file("spt/var2.fxf", fxf) && !fxf.empty()) {
+            std::string txt;
+            txt.reserve(fxf.size());
+            for (uint8_t c : fxf) txt.push_back((char)(c ^ 0xff));
+            txt = cp932_to_utf8((const uint8_t*)txt.data(), txt.size());
+            std::string tok;
+            auto flush = [&]() { std::string t = trim(tok); if (!t.empty()) { p_->var_names.push_back(t); p_->vars[t] = 0; } tok.clear(); };
+            for (char c : txt) { if (c == ',' || c == '\r' || c == '\n') flush(); else tok.push_back(c); }
+            flush();
+        }
+        p_->stats.var_names = (int)p_->var_names.size();
+        p_->stats.var_sample.clear();
+        for (size_t i = 0; i < p_->var_names.size() && i < 12; ++i) p_->stats.var_sample.push_back(p_->var_names[i]);
+        std::vector<uint8_t> t;
+        auto count_nonempty_lines = [](const std::vector<uint8_t>& b) { int n = 0; bool line = false; for (uint8_t c : b) { if (c == '\r' || c == '\n') { if (line) ++n; line = false; } else if (c > ' ') line = true; } if (line) ++n; return n; };
+        if (src.read_file("spt/command.xtx", t)) p_->stats.command_defs = count_nonempty_lines(t);
+        if (src.read_file("spt/function.xtx", t)) p_->stats.function_defs = count_nonempty_lines(t);
+        p_->addlog("r11 vars=" + std::to_string(p_->stats.var_names) + " commands=" + std::to_string(p_->stats.command_defs) + " functions=" + std::to_string(p_->stats.function_defs));
+    }
+
+    // ---- R11: GPK member counts + CG decode (ev0 event CG, sc0 / sm0 samples) ----
+    p_->stats.cg_names.clear();
+    p_->stats.bg0_members = (int)bg0_idx.names.size();
+    p_->stats.ta0_members = (int)ta0_idx.names.size();
+    {
+        std::vector<uint8_t> gtb;
+        auto count_pack = [&](const char* stem, int& dst, std::vector<std::string>* names) -> bool {
+            if (!src.read_file(std::string("dwq/") + stem + ".gtb", gtb)) return false;
+            GtbIndex idx;
+            if (!parse_gtb(gtb, idx)) return false;
+            dst = (int)idx.names.size();
+            if (names) *names = idx.names;
+            return true;
+        };
+        bool ev_ok = count_pack("ev0", p_->stats.ev0_members, &p_->stats.cg_names);
+        int sc_n = 0, sm_n = 0;
+        count_pack("sc0", sc_n, nullptr);
+        count_pack("sm0", sm_n, nullptr);
+        p_->stats.sc0_members = sc_n; p_->stats.sm0_members = sm_n;
+        if (ev_ok && p_->stats.ev0_members > 0) {
+            for (int i = 0; i < 3 && i < p_->stats.ev0_members; ++i) {
+                std::vector<uint8_t> raw;
+                Image img;
+                std::string e;
+                if (gpk_read_member(src.root, "ev0", (size_t)i, raw) && decode_dwq_payload(raw.data(), raw.size(), img, nullptr, &e)) {
+                    ++p_->stats.cg_decoded;
+                    if (!p_->have_cg) { p_->cg_image = img; p_->have_cg = true; p_->cg_name = p_->stats.cg_names[(size_t)i]; p_->stats.cg_w = img.width; p_->stats.cg_h = img.height; p_->stats.cg_first_name = p_->cg_name; }
+                } else { ++p_->stats.cg_failed; p_->addlog("r11 cg decode failed idx=" + std::to_string(i) + ": " + e); }
+            }
+        }
+        for (const char* stem : {"sc0", "sm0"}) {
+            std::vector<uint8_t> raw; Image img; std::string e;
+            if (gpk_read_member(src.root, stem, 0, raw) && decode_dwq_payload(raw.data(), raw.size(), img, nullptr, &e)) {
+                ++p_->stats.cg_decoded;
+                p_->cg_small.push_back(img);
+                p_->cg_small_names.push_back(std::string(stem) + "#0 " + std::to_string(img.width) + "x" + std::to_string(img.height));
+            } else { ++p_->stats.cg_failed; }
+        }
+        p_->addlog("r11 gpk ev0=" + std::to_string(p_->stats.ev0_members) + " sc0=" + std::to_string(sc_n) + " sm0=" + std::to_string(sm_n) +
+                   " bg0=" + std::to_string(p_->stats.bg0_members) + " ta0=" + std::to_string(p_->stats.ta0_members) +
+                   " cg_decoded=" + std::to_string(p_->stats.cg_decoded) + " failed=" + std::to_string(p_->stats.cg_failed) +
+                   " first=" + p_->stats.cg_first_name + " " + std::to_string(p_->stats.cg_w) + "x" + std::to_string(p_->stats.cg_h));
+    }
+
     // ---- R10: .spt obfuscation = XOR 0xFF; harvest the string heap as story text ----
     p_->story.clear();
     p_->story_page = 0;
@@ -523,6 +683,7 @@ bool BlackCycEngine::start(const GameSource& src, std::string* err) {
             if (!p_->src.read_file(rel, buf) || buf.empty()) continue;
             ++p_->stats.spt_files_decoded;
             p_->stats.spt_bytes_decoded += buf.size();
+            analyze_spt_image(buf, p_->stats);
             std::vector<std::string> got;
             harvest_spt_strings(buf, got);
             p_->addlog(std::string("spt ") + rel + " xorff ok bytes=" + std::to_string(buf.size()) + " strings=" + std::to_string(got.size()));
@@ -590,9 +751,99 @@ std::string BlackCycEngine::debug_index_report() const {
     return os.str();
 }
 
+// ===========================================================================
+// R11: CG viewer / variable table / save-load
+// ===========================================================================
+int BlackCycEngine::debug_cg_count() const { return p_->stats.ev0_members; }
+std::string BlackCycEngine::debug_cg_name(int index) const {
+    if (index < 0 || index >= (int)p_->stats.cg_names.size()) return {};
+    return p_->stats.cg_names[(size_t)index];
+}
+bool BlackCycEngine::debug_decode_cg(int index, int& w, int& h) {
+    std::vector<uint8_t> raw;
+    Image img;
+    std::string e;
+    if (!gpk_read_member(p_->src.root, "ev0", (size_t)index, raw)) return false;
+    if (!decode_dwq_payload(raw.data(), raw.size(), img, nullptr, &e)) return false;
+    p_->cg_image = img; p_->have_cg = true;
+    if (index >= 0 && index < (int)p_->stats.cg_names.size()) p_->cg_name = p_->stats.cg_names[(size_t)index];
+    w = img.width; h = img.height;
+    return true;
+}
+const std::vector<std::string>& BlackCycEngine::debug_var_names() const { return p_->var_names; }
+
+bool BlackCycEngine::r11_save_state(std::vector<uint8_t>& out) const {
+    out.clear();
+    auto u32 = [&](uint32_t v) { out.push_back((uint8_t)v); out.push_back((uint8_t)(v >> 8)); out.push_back((uint8_t)(v >> 16)); out.push_back((uint8_t)(v >> 24)); };
+    auto str = [&](const std::string& s) { u32((uint32_t)s.size()); out.insert(out.end(), s.begin(), s.end()); };
+    const char* magic = "BCYC1";
+    out.insert(out.end(), magic, magic + 5);
+    u32(1);
+    u32((uint32_t)p_->phase);
+    u32((uint32_t)p_->frames);
+    u32((uint32_t)p_->story_page);
+    u32((uint32_t)p_->bgm_pos);
+    u32((uint32_t)p_->fade);
+    str(p_->title);
+    str(p_->cg_name);
+    u32((uint32_t)p_->vars.size());
+    for (const auto& kv : p_->vars) { str(kv.first); u32((uint32_t)kv.second); }
+    str(p_->story.empty() ? std::string() : p_->story[std::min(p_->story_page * 12, p_->story.size() - 1)]);
+    uint32_t h = 2166136261u;
+    for (uint8_t c : out) { h ^= c; h *= 16777619u; }
+    u32(h);
+    return true;
+}
+
+bool BlackCycEngine::r11_load_state(const std::vector<uint8_t>& in) {
+    if (in.size() < 12 || memcmp(in.data(), "BCYC1", 5) != 0) return false;
+    uint32_t want = rd32le(&in[in.size() - 4]);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i + 4 < in.size(); ++i) { h ^= in[i]; h *= 16777619u; }
+    if (h != want) return false;
+    size_t pos = 5;
+    auto u32 = [&](uint32_t& v) -> bool { if (pos + 4 > in.size() - 4) return false; v = rd32le(&in[pos]); pos += 4; return true; };
+    auto gstr = [&](std::string& s) -> bool { uint32_t n = 0; if (!u32(n) || pos + n > in.size() - 4) return false; s.assign((const char*)&in[pos], n); pos += n; return true; };
+    uint32_t ver = 0, ph = 0, fr = 0, sp = 0, bp = 0, fd = 0;
+    std::string title, cgname, pagetext;
+    if (!u32(ver) || ver != 1 || !u32(ph) || !u32(fr) || !u32(sp) || !u32(bp) || !u32(fd) || !gstr(title) || !gstr(cgname)) return false;
+    uint32_t nv = 0;
+    if (!u32(nv) || nv > 100000) return false;
+    std::map<std::string, int> vs;
+    for (uint32_t i = 0; i < nv; ++i) { std::string k; uint32_t v = 0; if (!gstr(k) || !u32(v)) return false; vs[k] = (int)v; }
+    if (!gstr(pagetext)) return false;
+    p_->phase = (int)ph; p_->frames = (int)fr; p_->story_page = sp; p_->bgm_pos = bp; p_->fade = (int)fd;
+    p_->title = title; p_->cg_name = cgname; p_->vars = std::move(vs);
+    ++p_->stats.save_roundtrips;
+    return true;
+}
+
+void BlackCycEngine::set_save_dir(const std::string& dir) { p_->save_dir = dir; p_->store.set_dir(dir); }
+bool BlackCycEngine::save_to_slot(int slot) {
+    std::vector<uint8_t> blob;
+    r11_save_state(blob);
+    std::ostringstream meta;
+    meta << "title=" << p_->title << " phase=" << p_->phase << " story_page=" << p_->story_page << " frames=" << p_->frames;
+    std::string e;
+    return p_->store.save_slot("blackcyc", slot, meta.str(), std::string((const char*)blob.data(), blob.size()), &e);
+}
+bool BlackCycEngine::load_from_slot(int slot) {
+    std::string meta, blob, e;
+    if (!p_->store.load_slot("blackcyc", slot, meta, blob, &e)) return false;
+    std::vector<uint8_t> b(blob.begin(), blob.end());
+    return r11_load_state(b);
+}
+bool BlackCycEngine::has_slot(int slot) const { return p_->store.has_slot("blackcyc", slot); }
+
 void BlackCycEngine::input(int key, bool down) {
     if (!down) return;
-    // key codes follow harness: 13/0x0d Enter, 27 Esc, 32 Space
+    // key codes follow harness: 13/0x0d Enter, 27 Esc, 32 Space, 67/'C' CG viewer
+    if (key == 67 || key == 99) {
+        if (p_->phase == 3) { p_->phase = 0; p_->story_page = 0; if (p_->vars.count("cg_index")) ++p_->vars["cg_index"]; }
+        else { p_->phase = 3; }
+        return;
+    }
+    if (p_->phase == 3 && (key == 27 || key == 13 || key == 10 || key == 32)) { p_->phase = 0; return; }
     if (key == 13 || key == 10) {
         if (p_->phase == 0) p_->phase = 2;        // title -> story text page
         else if (p_->phase == 2) p_->phase = 1;   // story -> info
@@ -678,6 +929,37 @@ bool BlackCycEngine::step(Frame& frame, AudioChunk& audio) {
             SoftTextStyle f; f.size = 18; f.r = 210; f.g = 190; f.b = 190;
             soft_draw_text(s, p_->glyph, fs.str(), 56, kScreenH - 32, kScreenW - 112, f, 1);
         }
+    } else if (p_->phase == 3) {
+        // ---- R11: CG viewer: real event CG (ev0.gpk, PACKTYPE=8A PNG) + sc0/sm0 thumbnails ----
+        s.clear(4, 4, 4, 255);
+        if (p_->have_cg && p_->cg_image.width > 0 && !p_->cg_image.bgra.empty()) {
+            int dw = p_->cg_image.width, dh = p_->cg_image.height;
+            int tw = dw, th = dh;
+            if ((int64_t)dw * kScreenH >= (int64_t)dh * kScreenW) th = (int)((int64_t)dh * kScreenW / dw);
+            else tw = (int)((int64_t)dw * kScreenH / dh);
+            if (tw > kScreenW) { tw = kScreenW; }
+            if (th > kScreenH) { th = kScreenH; }
+            s.blit_bgra_scaled(p_->cg_image, (kScreenW - tw) / 2, (kScreenH - th) / 2 - 12, tw, th, 255);
+        } else {
+            for (int y = 0; y < kScreenH; ++y) s.fill_rect(0, y, kScreenW, 1, 40, 8, 12, 255);
+        }
+        // thumbnail strip: decoded sc0/sm0 samples
+        for (size_t i = 0; i < p_->cg_small.size() && i < 2; ++i) {
+            const Image& im = p_->cg_small[i];
+            int tw = 160, th = 120;
+            int dx = kScreenW - (int)(i + 1) * (tw + 8) - 8, dy = 8;
+            s.fill_rect(dx - 2, dy - 2, tw + 4, th + 4, 230, 230, 230, 255);
+            s.blit_bgra_scaled(im, dx, dy, tw, th, 255);
+        }
+        if (p_->glyph) {
+            std::ostringstream cs;
+            cs << "CG " << p_->cg_name << "  " << p_->stats.cg_w << "x" << p_->stats.cg_h << "   ev0=" << p_->stats.ev0_members
+               << " sc0=" << p_->stats.sc0_members << " sm0=" << p_->stats.sm0_members << "   decoded=" << p_->stats.cg_decoded << " failed=" << p_->stats.cg_failed;
+            SoftTextStyle st; st.size = 22; st.r = 255; st.g = 236; st.b = 220; st.shadow = true;
+            soft_draw_text(s, p_->glyph, cs.str(), 24, kScreenH - 42, kScreenW - 48, st, 1);
+            SoftTextStyle h2; h2.size = 18; h2.r = 210; h2.g = 190; h2.b = 190;
+            soft_draw_text(s, p_->glyph, "[C] back to title  (real ev0.gpk CG via DWQ PACKTYPE=8A/PNG)", 24, kScreenH - 20, kScreenW - 48, h2, 1);
+        }
     } else {
         s.clear(22, 14, 16, 255);
         s.fill_rect(60, 60, kScreenW - 120, 3, 190, 60, 60, 255);
@@ -692,7 +974,13 @@ bool BlackCycEngine::step(Frame& frame, AudioChunk& audio) {
             os << "Xtx configs: " << p_->stats.xtx_files << " files, " << p_->stats.xtx_lines << " lines\n";
             os << "SPT: xorFF decoded " << p_->stats.spt_files_decoded << " files/" << p_->stats.spt_bytes_decoded
                << " B, story strings " << p_->stats.story_lines << " chars " << p_->stats.story_chars << " (VM not executed)\n";
-            os << "Esc: back to title";
+            os << "SPT image: header=" << p_->stats.spt_header_ok << "/" << p_->stats.spt_files_decoded << " entries=" << p_->stats.spt_entry_words
+               << " tags[6666,5555,4444,3333,5556,2222]=" << p_->stats.spt_tag_6666 << "," << p_->stats.spt_tag_5555 << "," << p_->stats.spt_tag_4444 << ","
+               << p_->stats.spt_tag_3333 << "," << p_->stats.spt_tag_5556 << "," << p_->stats.spt_tag_2222 << " strrefs=" << p_->stats.spt_string_refs << "\n";
+            os << "R11 vars=" << p_->stats.var_names << " cmds=" << p_->stats.command_defs << " funcs=" << p_->stats.function_defs
+               << " | GPK ev0=" << p_->stats.ev0_members << " sc0=" << p_->stats.sc0_members << " sm0=" << p_->stats.sm0_members
+               << " bg0=" << p_->stats.bg0_members << " ta0=" << p_->stats.ta0_members << " cg_decoded=" << p_->stats.cg_decoded << "\n";
+            os << "[C] CG viewer  Esc: back to title";
             soft_draw_text(s, p_->glyph, os.str(), 84, 150, kScreenW - 180, st, 12);
         }
     }

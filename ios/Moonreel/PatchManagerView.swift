@@ -1,6 +1,8 @@
-// Moonreel iOS — R10-18 汉化补丁发现 / 管理 UI 原型（发现复用 PatchInventory.scan；管理清单只存本机）
+// Moonreel iOS — 汉化补丁发现 / 管理（发现复用 PatchInventory.scan；管理清单存本机，R11-19 起导出给 core 消费）
 // 发现 = 只读扫描游戏目录里的汉化/字体/修正/升级补丁与覆盖文件；管理 = 本机记录「启用标记 + 顺序」。
-// 如实说明：核心目前不读取这份管理清单，实际加载仍由引擎按目录/优先级规则决定；krkr 的 patch*.xp3 / chs*.xp3 自动挂载不受此处开关影响。
+// R11-19：清单导出为 Documents/PatchPlans/<gameKey>.json，启动前通过 VGEMU_PATCH_PLAN 交给核心；
+// 核心当前只有 KrkrEngine 消费（禁用不挂载；重排后按本页顺序定覆盖优先级），其余引擎/松散文件仍按默认规则加载。
+import Foundation
 import SwiftUI
 
 // MARK: - 模型与存储
@@ -16,6 +18,7 @@ struct VGPatchPlan: Codable {
     var root: String
     var updatedAt: Double
     var entries: [VGPatchOverride]
+    var reordered: Bool?      // 可选：旧（R10）记录无此字段 → false；true 表示玩家调整过顺序
 }
 
 struct VGPatchManagedEntry: Identifiable, Hashable {
@@ -33,7 +36,9 @@ struct VGPatchManagedEntry: Identifiable, Hashable {
 
 enum VGPatchManager {
     static let prefix = "vgemu.patch.manager."
-    static let honestyNote = "本页只管理 Moonreel 自己的补丁清单（启用标记与顺序），记录保存在本机 UserDefaults；核心目前不会读取这份清单来禁用或排序补丁，实际加载仍由引擎按目录与优先级规则决定（以 VGLog 的 patch-scan 记录为准）。krkr 的 patch*.xp3 / chs*.xp3 由核心自动挂载，不受此处开关影响。"
+    static let envKey = "VGEMU_PATCH_PLAN"
+    static let corePlanVersion = 1
+    static let honestyNote = "本页只管理 Moonreel 自己的补丁清单（启用标记与顺序）：记录保存在本机 UserDefaults，并把清单导出为 Documents/PatchPlans/<游戏键>.json，启动游戏前通过环境变量 VGEMU_PATCH_PLAN 交给核心。核心目前只有 KrkrEngine 读取这份清单——krkr 的 patch*.xp3 / chs*.xp3（含一级子目录里的 patch*/chs* 包）被禁用时不挂载；调整过顺序后按本页顺序决定覆盖优先级（第 1 位最优先）。未改动过清单时行为与默认完全一致；其余引擎与松散覆盖文件仍按各自默认规则加载。本页不会移动、删除或改写游戏目录里的文件。"
 
     private static var defaults: UserDefaults { UserDefaults.standard }
 
@@ -57,7 +62,106 @@ enum VGPatchManager {
     static func clear(for root: String) {
         guard !root.isEmpty else { return }
         defaults.removeObject(forKey: prefix + root)
+        removeCorePlan(for: root)
         VGLog.write("patch.mgr.reset root=\(root)")
+    }
+
+    // MARK: - 核心消费（R11-19）：Documents/PatchPlans/<gameKey>.json + VGEMU_PATCH_PLAN
+
+    /// 核心读取的补丁清单目录（App 自己的 Documents，不写游戏目录）
+    static var plansDirectory: URL {
+        return VGToolbox.docs.appendingPathComponent("PatchPlans", isDirectory: true)
+    }
+
+    static func corePlanURL(for root: String) -> URL {
+        return plansDirectory.appendingPathComponent(VGToolbox.gameKey(for: root) + ".json")
+    }
+
+    /// 与 core vgemu/patch_plan.h 约定的 JSON 外形（键按字母序）：{"entries":[{"enabled","order","path"}],"reorder":bool,"root":...,"version":1}
+    private struct CorePatchPlanFile: Codable {
+        var version: Int
+        var root: String
+        var reorder: Bool
+        var entries: [CorePatchPlanEntry]
+    }
+
+    private struct CorePatchPlanEntry: Codable {
+        var path: String
+        var enabled: Bool
+        var order: Int
+    }
+
+    /// PatchInventory.scan 的默认发现顺序（未改动清单时核心按默认优先级挂载）
+    static func discoveryOrder(for root: String) -> [String] {
+        return PatchInventory.scan(root: root).entries.map { $0.path }
+    }
+
+    /// 删除核心计划文件（清单回到默认时）
+    static func removeCorePlan(for root: String) {
+        guard !root.isEmpty else { return }
+        let url = corePlanURL(for: root)
+        if FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+            VGLog.write("patch.mgr.export.removed root=\(root)")
+        }
+    }
+
+    /// 把当前清单导出为核心可读 JSON；全部启用且未调整顺序时删除文件（核心走默认行为）。只写 App 自己的 Documents/PatchPlans/。
+    static func exportCorePlan(for root: String) {
+        guard !root.isEmpty else { return }
+        guard let plan = storedPlan(for: root), !plan.entries.isEmpty else {
+            removeCorePlan(for: root)
+            return
+        }
+        let reordered = plan.reordered ?? false
+        let disabled = plan.entries.filter { !$0.enabled }.count
+        if disabled == 0 && !reordered {
+            removeCorePlan(for: root)
+            return
+        }
+        let ordered = plan.entries.sorted { lhs, rhs in
+            if lhs.order != rhs.order { return lhs.order < rhs.order }
+            return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
+        }
+        let mapped: [CorePatchPlanEntry] = ordered.enumerated().map { pair in
+            CorePatchPlanEntry(path: pair.element.path, enabled: pair.element.enabled, order: pair.offset)
+        }
+        let payload = CorePatchPlanFile(version: corePlanVersion, root: root, reorder: reordered, entries: mapped)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        guard let data = try? enc.encode(payload) else {
+            VGLog.write("patch.mgr.export.fail root=\(root) reason=encode")
+            return
+        }
+        let fm = FileManager.default
+        let url = corePlanURL(for: root)
+        do {
+            try fm.createDirectory(at: plansDirectory, withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            VGLog.write("patch.mgr.export root=\(root) entries=\(mapped.count) disabled=\(disabled) reorder=\(reordered ? 1 : 0) bytes=\(data.count) file=\(url.lastPathComponent)")
+        } catch {
+            VGLog.write("patch.mgr.export.fail root=\(root) reason=io")
+        }
+    }
+
+    /// 启动游戏前设置 VGEMU_PATCH_PLAN（GameController.start 在创建会话前调用）；没有清单文件时 unset
+    static func prepareEnvironment(for root: String) {
+        guard !root.isEmpty else {
+            _ = unsetenv(envKey)
+            return
+        }
+        let url = corePlanURL(for: root)
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = setenv(envKey, url.path, 1)
+            VGLog.write("patch.mgr.env root=\(root) active=1")
+        } else {
+            _ = unsetenv(envKey)
+        }
+    }
+
+    /// 游戏结束后清理，避免影响其他游戏
+    static func clearEnvironment() {
+        _ = unsetenv(envKey)
     }
 
     /// 发现（PatchInventory.scan）+ 已保存的管理清单合并；清单里已不存在的路径标为「未找到」
@@ -100,8 +204,12 @@ enum VGPatchManager {
         let overrides: [VGPatchOverride] = entries.enumerated().map { pair in
             VGPatchOverride(path: pair.element.path, enabled: pair.element.enabled, order: pair.offset, note: pair.element.note)
         }
-        savePlan(VGPatchPlan(root: root, updatedAt: Date().timeIntervalSince1970, entries: overrides), for: root)
-        VGLog.write("patch.mgr.save root=\(root) entries=\(entries.count) disabled=\(entries.filter { !$0.enabled }.count)")
+        // 「重排」判定：已发现条目的相对顺序是否偏离 PatchInventory.scan 的默认顺序（仅切换启用标记不算重排）
+        let discoveredOrder = entries.filter { $0.discovered }.map { $0.path }
+        let reordered = discoveredOrder != discoveryOrder(for: root)
+        savePlan(VGPatchPlan(root: root, updatedAt: Date().timeIntervalSince1970, entries: overrides, reordered: reordered), for: root)
+        exportCorePlan(for: root)
+        VGLog.write("patch.mgr.save root=\(root) entries=\(entries.count) disabled=\(entries.filter { !$0.enabled }.count) reordered=\(reordered ? 1 : 0)")
     }
 
     static func setEnabled(_ enabled: Bool, path: String, in entries: [VGPatchManagedEntry], root: String) -> [VGPatchManagedEntry] {
@@ -142,10 +250,10 @@ struct PatchManagerHomeView: View {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "puzzlepiece.extension.fill").foregroundStyle(VGToolPalette.accent)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("汉化补丁发现与管理（原型）")
+                        Text("汉化补丁发现与管理")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(VGToolPalette.ink)
-                        Text("发现：只读扫描游戏目录里的汉化 / 字体 / 修正 / 升级补丁与覆盖文件（与游戏卡片上的补丁统计同一套规则）。管理：为每个补丁记启用标记、调整顺序，清单保存在本机并导出日志。")
+                        Text("发现：只读扫描游戏目录里的汉化 / 字体 / 修正 / 升级补丁与覆盖文件（与游戏卡片上的补丁统计同一套规则）。管理：为每个补丁记启用标记、调整顺序；清单保存在本机并导出给核心（krkr 的 patch*.xp3 / chs*.xp3 从下次启动起按清单禁用或重排）。")
                             .font(.caption)
                             .foregroundStyle(VGToolPalette.ink)
                             .fixedSize(horizontal: false, vertical: true)
@@ -335,7 +443,7 @@ struct PatchManagerGameView: View {
         } header: {
             Text("补丁与覆盖文件（启用标记 / 顺序）")
         } footer: {
-            Text("顺序越靠前表示你期望它优先被读取；点击上移/下移调整，切换开关标记启用/禁用。任何改动只写入本机补丁清单并记录 patch.mgr.save 日志，不会移动、删除或改写游戏目录里的文件。")
+            Text("顺序越靠前表示你期望它优先被读取；点击上移/下移调整，切换开关标记启用/禁用。改动只写入本机补丁清单（patch.mgr.save 日志）并导出到 Documents/PatchPlans/ 供核心读取（patch.mgr.export 日志），不会移动、删除或改写游戏目录里的文件。全部恢复启用且顺序与默认一致时，导出文件会被删除，核心回到默认行为。")
         }
     }
 
@@ -386,7 +494,7 @@ struct PatchManagerGameView: View {
         } header: {
             Text("操作")
         } footer: {
-            Text("提示：汉化补丁是否真正生效取决于引擎实现与打包方式；若怀疑补丁导致问题，可在诊断日志里查看 patch-scan 记录，或先把补丁任务禁用记入清单并反馈。")
+            Text("提示：汉化补丁是否真正生效取决于引擎实现与打包方式；若怀疑补丁导致问题，可先把对应的 krkr 补丁包在此禁用（下次启动生效），或把补丁任务记入清单并反馈。核心日志里会输出 [vgemu_config] patch-plan: … 说明清单是否生效。")
         }
     }
 
@@ -410,7 +518,7 @@ struct PatchManagerGameView: View {
         notice = nil
         errorText = nil
         entries = VGPatchManager.setEnabled(value, path: entry.path, in: entries, root: game.root)
-        notice = (value ? "已标记启用「" : "已标记禁用「") + entry.name + "」（仅记录在本机清单）。"
+        notice = (value ? "已标记启用「" : "已标记禁用「") + entry.name + "」：清单已保存并导出，下次启动游戏生效。"
     }
 
     private func move(_ entry: VGPatchManagedEntry, _ delta: Int) {

@@ -109,6 +109,8 @@ public:
     void set_interactive(bool on);                       // block on wait_click(-1)/wait_sync_step
     void set_resource_loader(std::function<bool(const std::string&, std::vector<uint8_t>&)> loader);
     void tick_advance(uint32_t ms);
+    // R11-08: run one per-frame slice of the native script thread (create_thread/exit_thread/suspend_thread).
+    void thread_slice();
     void mouse_move(int x, int y);
     bool mouse_click(int x, int y);                      // returns true if a button callback was queued
     void mouse_release();

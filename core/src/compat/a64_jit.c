@@ -232,3 +232,18 @@ int a64_jit_run_x86(const uint8_t *code, size_t len, uint32_t base_va, uint32_t 
     if (out) *out = r;
     return rc;
 }
+
+/* R11: emit the smallest possible AArch64 program (movz w0,#0x1234; ret) and execute it through the real JIT
+ * execution path. On AArch64 this proves executable memory + native call; elsewhere it exercises the A64 subset
+ * executor. Does not depend on the x86 front-end. */
+int vg_a64_native_selftest(uint32_t *eax_out, int *mode_out, uint64_t *steps_out) {
+    uint32_t words[2]; words[0] = e_movz(0, 0x1234u, 0); words[1] = e_ret();
+    uint32_t gpr[8]; memset(gpr, 0, sizeof(gpr));
+    A64JitResult jr; memset(&jr, 0, sizeof(jr));
+    int rc = a64_jit_exec_words(words, 2, gpr, 1000ull, &jr);
+    /* jr.eax: emulated path = W0 at RET; native path = gpr[0] after the native call */
+    if (eax_out) *eax_out = (rc == 0) ? jr.eax : 0u;
+    if (mode_out) *mode_out = (rc == 0) ? (jr.mode == VG_A64_MODE_NATIVE ? VG_A64_MODE_NATIVE : VG_A64_MODE_EMULATED) : -1;
+    if (steps_out) *steps_out = jr.steps;
+    return (rc == 0 && jr.eax == 0x1234u) ? 1 : 0;
+}

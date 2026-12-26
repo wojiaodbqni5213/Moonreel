@@ -7,17 +7,28 @@ on:
       - "ios/**"
       - "core/**"
       - ".github/workflows/ios-ipa.yml"
+      - "tools/ios_preflight.py"
+      - "tools/release_ipa.py"
+      - "tools/audit_ipa.py"
 
 permissions:
   contents: read
 
 jobs:
   build:
+    # 注意：macos-15 免费额度经常容量不足（run 长时间 queued 后被取消）。
+    # 本地用 tools/ci_release_watch.py 观察本 workflow：排队超时/取消自动回退 Codemagic，IPA 审计归档。
     runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: iOS preflight (R10 compile pitfalls)
+        # R11-24：Swift 非 Optional 绑定 / TARGET_OS_OSX 限制 pthread_jit / #if 块内声明块外使用 /
+        # Apple sys_icache_invalidate / 链接框架 AudioToolbox·CoreFoundation·iconv / project.yml excludes / CI 接线。
+        # 纯 Python 标准库，<2s；失败即中止，避免把 R10 那类 iOS-only 编译错误带到 xcodebuild。
+        run: python3 tools/ios_preflight.py --root . --json ios-preflight.json --text ios-preflight.txt --quiet
 
       - name: Show Xcode version
         run: xcodebuild -version
@@ -54,8 +65,32 @@ jobs:
           zip -qry Moonreel-unsigned.ipa Payload
           ls -lh Moonreel-unsigned.ipa
 
+      - name: Audit IPA (release gate, R11-06)
+        # 发布审计：Info.plist/Mach-O/rpath/多余资源 + R10 符号期望表（latest = r9b 21 项 + R10 新增 9 项）+
+        # 禁止符号 lua53/advhd_lua/pl_mpeg.c。输出 audit_<label>.json/.txt + release_ledger.json/.md。
+        run: |
+          python3 tools/release_ipa.py \
+            --ipa ios/build/Moonreel-unsigned.ipa \
+            --label "gha-${GITHUB_SHA::7}" \
+            --source gha \
+            --out-dir ios/build/release \
+            --quiet
+
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: Moonreel-unsigned-ipa
           path: ios/build/Moonreel-unsigned.ipa
+
+      - name: Upload audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-audit-report
+          path: |
+            ios/build/release/audit_*.json
+            ios/build/release/audit_*.txt
+            ios/build/release/release_ledger.*
+            ios-preflight.json
+            ios-preflight.txt
+          if-no-files-found: ignore

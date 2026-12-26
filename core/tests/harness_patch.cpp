@@ -330,7 +330,7 @@ std::vector<WiringScan> scan_all_wiring(const std::string& core_dir) {
         {"krkr", {"src/krkr_engine.cpp", "src/tjs2.cpp"}},
         {"cmvs", {"src/cmvs_engine.cpp", "src/ps2a_vm.cpp"}},
         {"vgplayer", {"tools/player_win32.cpp"}},
-        {"ios_corebridge", {"../ios/VGEmu/CoreBridge.mm"}},
+        {"ios_corebridge", {"../ios/Moonreel/CoreBridge.mm"}},  // R11-21: R10 起 iOS 源码在 ios/Moonreel/（原 ios/VGEmu/ 已不存在）
     };
     std::vector<WiringScan> out;
     for (const auto& d : defs) {

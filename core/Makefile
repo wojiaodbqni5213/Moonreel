@@ -10,7 +10,7 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Ithird_party/libwebp/src -It
 LDFLAGS  ?= -lgdi32 -lpowrprof -municode
 
 BUILD    := build
-SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/hxv4.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp src/image_io.cpp src/soft_surface.cpp src/nsa.cpp src/ons_engine.cpp src/tyrano_engine.cpp src/pfs.cpp src/artemis_engine.cpp src/mp4_video.cpp src/ogv_video.cpp src/generic_engine.cpp src/cs2_format.cpp src/cs2_engine.cpp src/siglus_format.cpp src/siglus_engine.cpp src/sys35_ain.cpp src/sys35_ald.cpp src/sys35_cg.cpp src/sys35_engine.cpp src/sys35_vm.cpp src/sys35_vm2.cpp src/sys35_vm3.cpp src/sys4_ain.cpp src/sys4_archive.cpp src/sys4_vm.cpp src/sys4_hll.cpp src/sys4_engine.cpp src/krkrz_names.cpp src/krkrz_psb.cpp src/krkrz_engine.cpp src/overlay.cpp src/bgi_engine.cpp src/pac_engine.cpp src/evb.cpp src/game_config.cpp src/chihanapack.cpp src/advhd_engine.cpp src/sys35_fm.cpp src/yuris_engine.cpp src/renpy_engine.cpp src/haison_engine.cpp src/qlie_engine.cpp src/blackcyc_engine.cpp src/wmv_mf.cpp src/mpeg_video.cpp src/bmv_video.cpp src/audio_codecs.cpp src/tanuki_engine.cpp src/leaf_engine.cpp src/silkyplus_engine.cpp src/game_store.cpp src/system3_engine.cpp src/moonstone_engine.cpp
+SRC      := src/cpz.cpp src/pb3.cpp src/pb2.cpp src/cvns_scene.cpp src/engine.cpp src/cmvs_engine.cpp src/ps2a_vm.cpp src/vm_save.cpp src/cmv.cpp src/cmvs_render.cpp src/audio.cpp src/zip.cpp src/library.cpp src/fsutil.cpp src/png.cpp src/image_filter.cpp src/archive.cpp src/xp3.cpp src/hxv4.cpp src/krkr_engine.cpp src/tjs2.cpp src/tjs2_vm.cpp src/jpeg.cpp src/webp.cpp src/krkr_host.cpp src/krkr_gdi_glyph.cpp src/kag_parser.cpp src/image_io.cpp src/soft_surface.cpp src/nsa.cpp src/ons_engine.cpp src/tyrano_engine.cpp src/pfs.cpp src/artemis_engine.cpp src/mp4_video.cpp src/ogv_video.cpp src/generic_engine.cpp src/cs2_format.cpp src/cs2_engine.cpp src/siglus_format.cpp src/siglus_engine.cpp src/sys35_ain.cpp src/sys35_ald.cpp src/sys35_cg.cpp src/sys35_engine.cpp src/sys35_vm.cpp src/sys35_vm2.cpp src/sys35_vm3.cpp src/sys4_ain.cpp src/sys4_archive.cpp src/sys4_vm.cpp src/sys4_hll.cpp src/sys4_engine.cpp src/krkrz_names.cpp src/krkrz_psb.cpp src/krkrz_engine.cpp src/overlay.cpp src/bgi_engine.cpp src/pac_engine.cpp src/evb.cpp src/game_config.cpp src/chihanapack.cpp src/advhd_engine.cpp src/sys35_fm.cpp src/yuris_engine.cpp src/renpy_engine.cpp src/haison_engine.cpp src/qlie_engine.cpp src/blackcyc_engine.cpp src/wmv_mf.cpp src/mpeg_video.cpp src/bmv_video.cpp src/audio_codecs.cpp src/webm_demux.cpp src/tanuki_engine.cpp src/leaf_engine.cpp src/silkyplus_engine.cpp src/game_store.cpp src/system3_engine.cpp src/moonstone_engine.cpp src/patch_plan.cpp
 CSRC     := third_party/stb_vorbis.c third_party/miniz.c
 HDR      := $(wildcard include/vgemu/*.h) $(wildcard third_party/ymfm/*.h)
 # 第三方解压库：7-Zip LZMA SDK（7z/xz）与 unrar 7.0.9（rar，RARDLL 接口）
@@ -70,17 +70,44 @@ MOONSTONE_TEST_SRC := tests/harness_moonstone.cpp
 MOONSTONE_TEST_OBJ := $(BUILD)/harness_moonstone.o
 ADVHD_LUA_TEST_SRC := tests/harness_advhd_lua.cpp
 ADVHD_LUA_TEST_OBJ := $(BUILD)/harness_advhd_lua.o
+KRKRPLAY_TEST_SRC := tests/harness_krkrplay.cpp
+KRKRPLAY_TEST_OBJ := $(BUILD)/harness_krkrplay.o
+KRKRZ_TEST_SRC := tests/harness_krkrz.cpp
+KRKRZ_TEST_OBJ := $(BUILD)/harness_krkrz.o
+# R11-21: 其余未入 all 的 harness（pac/bgi/existing/sys4/advhd/cs2/patch/siglus/sys35）
+PAC_TEST_SRC := tests/harness_pac.cpp
+PAC_TEST_OBJ := $(BUILD)/harness_pac.o
+BGI_TEST_SRC := tests/harness_bgi.cpp
+BGI_TEST_OBJ := $(BUILD)/harness_bgi.o
+EXISTING_TEST_SRC := tests/harness_existing.cpp
+EXISTING_TEST_OBJ := $(BUILD)/harness_existing.o
+SYS4_TEST_SRC := tests/harness_sys4.cpp
+SYS4_TEST_OBJ := $(BUILD)/harness_sys4.o
+ADVHD_TEST_SRC := tests/harness_advhd.cpp
+ADVHD_TEST_OBJ := $(BUILD)/harness_advhd.o
+CS2_TEST_SRC := tests/harness_cs2.cpp
+CS2_TEST_OBJ := $(BUILD)/harness_cs2.o
+PATCH_TEST_SRC := tests/harness_patch.cpp
+PATCH_TEST_OBJ := $(BUILD)/harness_patch.o
+SIGLUS_TEST_SRC := tests/harness_siglus.cpp
+SIGLUS_TEST_OBJ := $(BUILD)/harness_siglus.o
+SYS35_TEST_SRC := tests/harness_sys35.cpp
+SYS35_TEST_OBJ := $(BUILD)/harness_sys35.o
 X86SEL_TEST_OBJ := $(BUILD)/x86_selftest.o
 WIN32SEL_TEST_OBJ := $(BUILD)/win32_selftest.o
 COMPAT_JIT_TEST_OBJ := $(BUILD)/harness_compat_jit.o
 COMPAT_BRIDGE_TEST_OBJ := $(BUILD)/harness_compat_bridge.o
 COMPAT_RUNTIME_TEST_OBJ := $(BUILD)/harness_compat_runtime.o
 COMPAT_RUNPE_OBJ := $(BUILD)/compat_run_pe32.o
+# R11-14: C3/C4 executor harness, Win32 API extension harness, arm64 JIT benchmark (own code, C99)
+COMPAT_BRIDGE2_TEST_OBJ := $(BUILD)/harness_compat_bridge2.o
+COMPAT_WIN32_EXT_TEST_OBJ := $(BUILD)/harness_compat_win32_ext.o
+COMPAT_JIT_BENCH_OBJ := $(BUILD)/compat_jit_bench.o
 PLAYER_SRC := tools/player_win32.cpp
 PLAYER_OBJ := $(BUILD)/player_win32.o
 PLAYER_LDFLAGS ?= -lgdi32 -lwinmm -lshell32 -lcomdlg32 -lpowrprof -municode -mwindows
 
-all: $(BUILD)/vgtest.exe $(BUILD)/vgplayer.exe $(BUILD)/harness_tjs2_synth.exe $(BUILD)/harness_yuris.exe $(BUILD)/harness_renpy.exe $(BUILD)/harness_haison.exe $(BUILD)/harness_offs64.exe $(BUILD)/harness_qlie.exe $(BUILD)/harness_blackcyc.exe $(BUILD)/harness_media.exe $(BUILD)/harness_tanuki.exe $(BUILD)/harness_leaf.exe $(BUILD)/harness_silkyplus.exe $(BUILD)/harness_moonstone.exe $(BUILD)/harness_advhd_lua.exe $(BUILD)/win32_selftest.exe $(BUILD)/x86_selftest.exe $(BUILD)/harness_compat_jit.exe $(BUILD)/harness_compat_bridge.exe $(BUILD)/harness_compat_runtime.exe $(BUILD)/compat_run_pe32.exe
+all: $(BUILD)/vgtest.exe $(BUILD)/vgplayer.exe $(BUILD)/harness_tjs2_synth.exe $(BUILD)/harness_yuris.exe $(BUILD)/harness_renpy.exe $(BUILD)/harness_haison.exe $(BUILD)/harness_offs64.exe $(BUILD)/harness_qlie.exe $(BUILD)/harness_blackcyc.exe $(BUILD)/harness_media.exe $(BUILD)/harness_tanuki.exe $(BUILD)/harness_leaf.exe $(BUILD)/harness_silkyplus.exe $(BUILD)/harness_moonstone.exe $(BUILD)/harness_advhd_lua.exe $(BUILD)/harness_krkrplay.exe $(BUILD)/harness_krkrz.exe $(BUILD)/harness_pac.exe $(BUILD)/harness_bgi.exe $(BUILD)/harness_existing.exe $(BUILD)/harness_sys4.exe $(BUILD)/harness_advhd.exe $(BUILD)/harness_cs2.exe $(BUILD)/harness_patch.exe $(BUILD)/harness_siglus.exe $(BUILD)/harness_sys35.exe $(BUILD)/win32_selftest.exe $(BUILD)/x86_selftest.exe $(BUILD)/harness_compat_jit.exe $(BUILD)/harness_compat_bridge.exe $(BUILD)/harness_compat_runtime.exe $(BUILD)/compat_run_pe32.exe $(BUILD)/harness_compat_bridge2.exe $(BUILD)/harness_compat_win32_ext.exe $(BUILD)/compat_jit_bench.exe
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -179,6 +206,39 @@ $(MOONSTONE_TEST_OBJ): $(MOONSTONE_TEST_SRC) $(HDR) | $(BUILD)
 $(ADVHD_LUA_TEST_OBJ): $(ADVHD_LUA_TEST_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(KRKRPLAY_TEST_OBJ): $(KRKRPLAY_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KRKRZ_TEST_OBJ): $(KRKRZ_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(PAC_TEST_OBJ): $(PAC_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BGI_TEST_OBJ): $(BGI_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(EXISTING_TEST_OBJ): $(EXISTING_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(SYS4_TEST_OBJ): $(SYS4_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(ADVHD_TEST_OBJ): $(ADVHD_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(CS2_TEST_OBJ): $(CS2_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(PATCH_TEST_OBJ): $(PATCH_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(SIGLUS_TEST_OBJ): $(SIGLUS_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(SYS35_TEST_OBJ): $(SYS35_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD)/player_win32.o: $(PLAYER_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -224,6 +284,43 @@ $(BUILD)/harness_silkyplus.exe: $(OBJ) $(SILKYPLUS_TEST_OBJ)
 $(BUILD)/harness_moonstone.exe: $(OBJ) $(MOONSTONE_TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
 
+# R11-07: krkr 可玩性 harness（harness_krkrplay 跑游戏目录；harness_krkrz 为 krkrz 引擎 probe/run），均 wmain
+$(BUILD)/harness_krkrplay.exe: $(OBJ) $(KRKRPLAY_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD)/harness_krkrz.exe: $(OBJ) $(KRKRZ_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+# ---- R11-21: 其余 harness 入 all（全量 OBJ 链接；wmain 目标保留 -municode，ANSI main 目标 filter-out）----
+# wmain：pac / bgi / existing / advhd / cs2 / patch
+$(BUILD)/harness_pac.exe: $(OBJ) $(PAC_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD)/harness_bgi.exe: $(OBJ) $(BGI_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD)/harness_existing.exe: $(OBJ) $(EXISTING_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD)/harness_advhd.exe: $(OBJ) $(ADVHD_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD)/harness_cs2.exe: $(OBJ) $(CS2_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD)/harness_patch.exe: $(OBJ) $(PATCH_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+# ANSI main：sys4 / siglus / sys35（sys35 用 CommandLineToArgvW → 需 shell32）
+$(BUILD)/harness_sys4.exe: $(OBJ) $(SYS4_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+$(BUILD)/harness_siglus.exe: $(OBJ) $(SIGLUS_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS)) -lshell32
+
+$(BUILD)/harness_sys35.exe: $(OBJ) $(SYS35_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS)) -lshell32
+
 # ADVHD Lua 宿主探测：只需 advhd 相关子集 + Lua 5.3（不把 Lua 链进公共目标）
 ADVHD_LUA_DEPS := $(BUILD)/advhd_lua.o $(ADVHD_LUA_TEST_OBJ) $(BUILD)/advhd_engine.o $(BUILD)/engine.o $(BUILD)/overlay.o $(BUILD)/fsutil.o $(BUILD)/soft_surface.o $(BUILD)/png.o $(BUILD)/miniz.o $(BUILD)/audio.o $(BUILD)/stb_vorbis.o $(BUILD)/pb3.o $(BUILD)/game_config.o $(LUA53_OBJ)
 $(BUILD)/harness_advhd_lua.exe: $(ADVHD_LUA_DEPS)
@@ -252,6 +349,15 @@ $(BUILD)/harness_compat_runtime.o: tests/harness_compat_runtime.c $(HDR) $(COMPA
 $(BUILD)/compat_run_pe32.o: tools/compat_run_pe32.c $(HDR) $(COMPAT_HDR) | $(BUILD)
 	$(CC) -std=gnu99 -O2 -w -Iinclude -c $< -o $@
 
+$(BUILD)/harness_compat_bridge2.o: tests/harness_compat_bridge2.c $(HDR) $(COMPAT_HDR) | $(BUILD)
+	$(CC) -std=gnu99 -O2 -w -Iinclude -c $< -o $@
+
+$(BUILD)/harness_compat_win32_ext.o: tests/harness_compat_win32_ext.c $(HDR) $(COMPAT_HDR) | $(BUILD)
+	$(CC) -std=gnu99 -O2 -w -Iinclude -c $< -o $@
+
+$(BUILD)/compat_jit_bench.o: tools/compat_jit_bench.c $(HDR) $(COMPAT_HDR) | $(BUILD)
+	$(CC) -std=gnu99 -O2 -w -Iinclude -c $< -o $@
+
 # 这些 harness 用 ANSI main(argc, argv)（非 wmain），链接时去掉 -municode
 $(BUILD)/win32_selftest.exe: $(COMPAT_OBJ) $(WIN32SEL_TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
@@ -269,6 +375,15 @@ $(BUILD)/harness_compat_runtime.exe: $(COMPAT_OBJ) $(COMPAT_RUNTIME_TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
 
 $(BUILD)/compat_run_pe32.exe: $(COMPAT_OBJ) $(COMPAT_RUNPE_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+$(BUILD)/harness_compat_bridge2.exe: $(COMPAT_OBJ) $(COMPAT_BRIDGE2_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+$(BUILD)/harness_compat_win32_ext.exe: $(COMPAT_OBJ) $(COMPAT_WIN32_EXT_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+$(BUILD)/compat_jit_bench.exe: $(COMPAT_OBJ) $(COMPAT_JIT_BENCH_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
 
 clean:

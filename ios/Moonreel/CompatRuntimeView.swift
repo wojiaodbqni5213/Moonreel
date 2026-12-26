@@ -28,8 +28,12 @@ enum VGCompatRuntimeKey {
 @_silgen_name("csops")
 private func vgCompatCSOps(_ pid: Int32, _ ops: UInt32, _ useraddr: UnsafeMutableRawPointer?, _ usersize: Int) -> Int32
 
-@_silgen_name("pthread_jit_write_protect_supported_np")
-private func vgCompatJITWriteProtectSupported() -> Int32
+// R11-05：pthread_jit_write_protect_supported_np 在 iOS SDK 中标注为不可用（R10 的 core/compat 已因 iOS 不可用而限定 macOS），
+// 这里**不能**再用 @_silgen_name 直接声明：那样会把 `_pthread_jit_write_protect_supported_np` 写进主程序未定义导入表
+// （R10 IPA 实测 nlist type=0x01 N_UNDF），一旦设备系统的 libsystem_pthread 不再导出该符号，dyld 装载即报
+// "Symbol not found" 闪退。改为运行时 dlsym(RTLD_DEFAULT, ...) 动态解析：符号在就调用，不在就按「不支持」处理。
+private typealias VGCompatJITWriteProtectSupportedFn = @convention(c) () -> Int32
+private let vgCompatRTLDDefault = UnsafeMutableRawPointer(bitPattern: -2)   // dlfcn.h: RTLD_DEFAULT = (void *)-2
 
 // MARK: - 探测模型
 
@@ -233,8 +237,13 @@ enum VGCompatJITProbe {
         return (true, 0)
     }
 
+    /// R11-05：动态解析可选符号；缺失/为空时返回 false（不崩溃、不影响其余探测）。
     private static func jitWriteProtectSupported() -> Bool {
-        return vgCompatJITWriteProtectSupported() != 0
+        guard let sym = dlsym(vgCompatRTLDDefault, "pthread_jit_write_protect_supported_np") else {
+            return false
+        }
+        let fn = unsafeBitCast(sym, to: VGCompatJITWriteProtectSupportedFn.self)
+        return fn() != 0
     }
 
     private static func jailbreakHints() -> [String] {
@@ -579,6 +588,8 @@ struct CompatRuntimeView: View {
     @State private var probe: VGCompatJITProbeResult?
     @State private var didAutoProbe = false
     @State private var runtimeSelfTestSummary: String? = nil
+    // R11-14：core 探测新增字段摘要（原生执行自检 native_exec / 自检用例数 selftest_cases）
+    @State private var coreProbeSummary: String? = nil
 
     var body: some View {
         Form {
@@ -690,7 +701,7 @@ struct CompatRuntimeView: View {
         let debugColor: Color = current.debugged ? current.verdict.color : vgCompatInk
         let flagsText = current.csFlagsValid ? String(format: "0x%x", current.csFlags) : "未读到"
         let profileText = current.profileFound ? "已读取 entitlements" : "未找到（可能由 TrollStore / LiveContainer 等重签）"
-        let rwxText = current.mapRwxOk ? "通过：RW → mprotect(RWX) 成功" : "未通过：" + current.mapRwxErrnoText
+        let rwxText = current.mapRwxOk ? "通过：mmap(RWX) 探测成功" : "未通过：" + current.mapRwxErrnoText
         let jitText = current.mapJitOk ? "通过：mmap(MAP_JIT, RWX) 成功" : "未通过：" + current.mapJitErrnoText
         let wpText = current.writeProtectSupported ? "支持 pthread_jit_write_protect" : "不支持或未探测到"
         let jbText = current.jailbreakHints.isEmpty ? "未发现常见越狱路径" : current.jailbreakHints.joined(separator: "、")
@@ -780,10 +791,13 @@ struct CompatRuntimeView: View {
             if let s = runtimeSelfTestSummary {
                 Text(s).font(.footnote).foregroundStyle(vgCompatSubInk).fixedSize(horizontal: false, vertical: true)
             }
+            if let cs = coreProbeSummary {
+                Text(cs).font(.caption).foregroundStyle(vgCompatSubInk).fixedSize(horizontal: false, vertical: true)
+            }
         } header: {
             Text("运行时开关与真实执行")
         } footer: {
-            Text("开关同步到 core 兼容运行时并输出 compat.runtime.state 日志；自检把内嵌 IA-32 小程序分别交给解释器与 C2 JIT 层执行（x86→IR→AArch64，非 ARM64 宿主由 A64 子集执行器验证），compat.jit.probe / compat.exec.selftest 日志行写入 vgemu.log。")
+            Text("开关同步到 core 兼容运行时并输出 compat.runtime.state 日志；自检把内嵌 IA-32 小程序分别交给解释器与 C2 JIT 层执行（x86→IR→AArch64，非 ARM64 宿主由 A64 子集执行器验证），compat.jit.probe / compat.exec.selftest 日志行写入 vgemu.log。R11 起 selftest 用例扩到 10 个（原 5 + 内存存/取、栈 push/pop、call/ret、无符号 cmp 循环、按位运算），probe 新增原生执行自检字段 native_exec（执行 movz w0,#0x1234; ret）与 selftest_cases。")
         }
     }
 
@@ -954,18 +968,37 @@ struct CompatRuntimeView: View {
         VGCompatBridge.apply(enabled: compatEnabled, jitEnabled: compatJITEnabled, tier: compatTier)
         for line in VGCompatBridge.drainLogLines() { VGLog.write(line) }
         if logProbe {
-            let lines = VGCompatBridge.probeText().components(separatedBy: "\n").filter { !$0.isEmpty }
+            let text = VGCompatBridge.probeText()
+            let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
             for line in lines { VGLog.write(line) }
+            updateCoreProbeSummary(text)
         }
     }
 
+    /// R11-14：从 core 的 compat.jit.probe 行提取原生执行自检字段（native_exec / native_exec_mode / native_exec_eax / selftest_cases）。
+    private func updateCoreProbeSummary(_ text: String) {
+        var fields: [String: String] = [:]
+        for line in text.components(separatedBy: "\n") where line.hasPrefix("compat.jit.probe ") {
+            for tok in line.split(separator: " ") {
+                let parts = tok.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                if parts.count == 2 { fields[String(parts[0])] = String(parts[1]) }
+            }
+        }
+        guard let ok = fields["native_exec"], let mode = fields["native_exec_mode"],
+              let eax = fields["native_exec_eax"], let cases = fields["selftest_cases"],
+              let ready = fields["jit_ready"] else { return }
+        coreProbeSummary = "core 探测：jit_ready=\(ready) · 原生执行自检 native_exec=\(ok)（eax=\(eax) mode=\(mode)）· compat.exec.selftest 用例=\(cases)（解释器 + JIT 两轮）"
+    }
+
     /// R10-02：真实执行入口自检（内嵌 guest 解释器 pass + C2 JIT tier pass），日志写入 VGLog。
+    /// R11-14：用例 5→10，两轮共 20 项断言；摘要里显示用例数与日志行数（10 interp + 10 jit + 1 summary = 21 行）。
     private func runRuntimeSelfTest() {
         syncRuntimeSwitches(logProbe: false)
         let r = VGCompatBridge.selfTest()
         for line in r.lines { VGLog.write(line) }
         let verdict = (r.rc == 0) ? "通过" : "未通过"
-        runtimeSelfTestSummary = "真实执行自检：\(verdict) · pass=\(r.pass) fail=\(r.fail) · 日志 \(r.lines.count) 行已写入 vgemu.log"
-        VGLog.write("compat.exec.selftest ios_view rc=\(r.rc) pass=\(r.pass) fail=\(r.fail) lines=\(r.lines.count)")
+        let cases = (r.pass + r.fail) / 2
+        runtimeSelfTestSummary = "真实执行自检：\(verdict) · pass=\(r.pass) fail=\(r.fail)（\(cases) 用例 × 解释器/JIT 两轮） · 日志 \(r.lines.count) 行已写入 vgemu.log"
+        VGLog.write("compat.exec.selftest ios_view rc=\(r.rc) pass=\(r.pass) fail=\(r.fail) cases=\(cases) lines=\(r.lines.count)")
     }
 }

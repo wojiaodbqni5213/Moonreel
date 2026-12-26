@@ -12,11 +12,13 @@
 #include <map>
 #include <sstream>
 #include <unordered_set>
+#include <utility>
 
 #include "vgemu/fsutil.h"
 #include "vgemu/game_config.h"
 #include "vgemu/krkr_host.h"
 #include "vgemu/krkr_gdi_glyph.h"
+#include "vgemu/patch_plan.h"
 
 namespace vgemu {
 
@@ -413,6 +415,30 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
             root_packs.push_back({krkr_priority(de.name), low, de.name});
         }
     }
+    // R11-19：每游戏补丁清单（PatchManager → VGEMU_PATCH_PLAN）最小消费（仅 KrkrEngine；未设置清单时行为与之前完全一致）：
+    //   enabled=false 的补丁包不挂载；清单 reorder=true 时，列出的补丁包按 App 顺序重排优先级（第 1 位最后挂载 → 覆盖优先）。
+    {
+        const vgemu::PatchPlan& plan = vgemu::active_patch_plan();
+        if (plan.active || !plan.error.empty()) game_cfg_.notes.push_back("patch-plan: " + vgemu::patch_plan_status_line());
+    }
+    const bool plan_reorder = vgemu::patch_plan_reorder_enabled();
+    {
+        std::vector<RootPack> kept;
+        kept.reserve(root_packs.size());
+        for (const auto& rp : root_packs) {
+            if (!vgemu::patch_plan_allows(rp.actual)) {
+                game_cfg_.notes.push_back("patch-plan: skip disabled pack " + rp.actual);
+                continue;
+            }
+            RootPack adj = rp;
+            if (plan_reorder) {
+                const int ord = vgemu::patch_plan_order(rp.actual);
+                if (ord >= 0) adj.prio = 1000 - std::min(ord, 900);  // order 越小 → 优先级越大 → 越后挂载（覆盖优先）
+            }
+            kept.push_back(std::move(adj));
+        }
+        root_packs.swap(kept);
+    }
     std::stable_sort(root_packs.begin(), root_packs.end(), [](const RootPack& a, const RootPack& b) {
         if (a.prio != b.prio) return a.prio < b.prio;
         return a.low < b.low;
@@ -424,23 +450,39 @@ bool KrkrEngine::start(const GameSource& src, std::string* err) {
         std::snprintf(buf, sizeof(buf), "sys/voice%02d.xp3", i);
         mount(buf);
     }
-    for (const char* sub : {"sys/se.xp3", "sys/bgm.xp3", "sys/patch.xp3", "sys/patch2.xp3", "sys/data.xp3"}) mount(sub);
+    for (const char* sub : {"sys/se.xp3", "sys/bgm.xp3", "sys/patch.xp3", "sys/patch2.xp3", "sys/data.xp3"}) {
+        if (!vgemu::patch_plan_allows(sub)) {
+            game_cfg_.notes.push_back(std::string("patch-plan: skip disabled pack ") + sub);
+            continue;
+        }
+        mount(sub);
+    }
     // 部分重打包把补丁放在一级子目录（如 升级补丁/patch.xp3、patch/chs.xp3）：只挂载 patch*/chs* 的 .xp3，按高优先级追加。
     for (const auto& de : root_entries) {
         if (!de.is_dir) continue;
         std::vector<DirEntry> subs;
         if (!list_dir_utf8(src.root + "/" + de.name, subs)) continue;
-        std::vector<std::string> subpacks;
+        // R11-19：同样的补丁清单规则（禁用跳过；reorder=true 时列出的包按 App 顺序排在后面挂载）。
+        std::vector<std::pair<std::string, int>> subpacks;  // (相对路径, 清单顺序；-1=未列出)
         for (const auto& se : subs) {
             if (se.is_dir) continue;
             std::string low = lower_copy(se.name);
             if (low.size() <= 4 || low.substr(low.size() - 4) != ".xp3") continue;
-            if (low.rfind("patch", 0) == 0 || low.rfind("chs", 0) == 0) subpacks.push_back(se.name);
+            if (low.rfind("patch", 0) != 0 && low.rfind("chs", 0) != 0) continue;
+            std::string rel = de.name + "/" + se.name;
+            if (!vgemu::patch_plan_allows(rel)) {
+                game_cfg_.notes.push_back("patch-plan: skip disabled pack " + rel);
+                continue;
+            }
+            subpacks.emplace_back(rel, plan_reorder ? vgemu::patch_plan_order(rel) : -1);
         }
-        std::sort(subpacks.begin(), subpacks.end(), [](const std::string& a, const std::string& b) {
-            return lower_copy(a) < lower_copy(b);
+        std::sort(subpacks.begin(), subpacks.end(), [](const std::pair<std::string, int>& a, const std::pair<std::string, int>& b) {
+            const bool al = a.second >= 0, bl = b.second >= 0;
+            if (al != bl) return !al;                              // 未列出的先挂载
+            if (al && bl && a.second != b.second) return a.second > b.second;  // 清单顺序大的先挂载 → 第 1 位最后挂载（优先）
+            return lower_copy(a.first) < lower_copy(b.first);
         });
-        for (const auto& sp : subpacks) mount(de.name + "/" + sp);
+        for (const auto& sp : subpacks) mount(sp.first);
     }
     uint64_t loose_size = 0;
     if (packs_.empty() && !file_size_utf8(src.root + "/startup.tjs", loose_size)) {

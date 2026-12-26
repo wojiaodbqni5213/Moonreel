@@ -628,6 +628,12 @@ int32_t Vm::delegate_new(int32_t obj, int32_t fun) {
 int32_t Vm::function_call(int fno, int64_t return_addr) {
     if (fno < 0 || fno >= (int32_t)ain.funcs.size()) return -1;
     const Function& f = ain.funcs[fno];
+    {
+        // Debug: VG_SYS4_FTRACE="fno,fno,..." logs entries of selected AIN functions.
+        static const std::string ft = std::getenv("VG_SYS4_FTRACE") ? (std::string(",") + std::getenv("VG_SYS4_FTRACE") + ",") : std::string();
+        if (!ft.empty() && ft.find("," + std::to_string(fno) + ",") != std::string::npos)
+            std::fprintf(stderr, "[ft %llu] enter #%d %s\n", (unsigned long long)insn_count, fno, f.name.c_str());
+    }
     auto p = std::make_shared<Page>();
     p->kind = 1;
     p->index = fno;
@@ -659,6 +665,16 @@ void Vm::function_return() {
     CallFrame fr = call_stack.back();
     call_stack.pop_back();
     ip = fr.return_addr;
+    {
+        static const char* rdbg = std::getenv("VG_SYS4_RETDBG");
+        if (rdbg && insn_count >= (uint64_t)std::atoll(rdbg)) {
+            int32_t bk = call_stack.empty() ? -1 : call_stack.back().fno;
+            int32_t bsp = call_stack.empty() ? -2 : call_stack.back().struct_page;
+            std::fprintf(stderr, "[ret %llu] #%d %s -> back #%d %s (caller struct_page=%d) stack=%zu\n", (unsigned long long)insn_count, fr.fno,
+                         (fr.fno >= 0 && fr.fno < (int32_t)ain.funcs.size()) ? ain.funcs[fr.fno].name.c_str() : "?",
+                         bk, (bk >= 0 && bk < (int32_t)ain.funcs.size()) ? ain.funcs[bk].name.c_str() : "?", bsp, stack.size());
+        }
+    }
 }
 
 void Vm::vm_call(int fno, int32_t struct_slot_) {
@@ -674,6 +690,18 @@ void Vm::vm_call(int fno, int32_t struct_slot_) {
             call_stack.back().struct_page = sp;
             Page* p = page(slot);
             if (p) p->struct_ptr = sp;
+            {
+                static const std::string ft = std::getenv("VG_SYS4_FTRACE_THIS") ? (std::string(",") + std::getenv("VG_SYS4_FTRACE_THIS") + ",") : std::string();
+                if (!ft.empty() && sp >= 0 && ft.find("," + std::to_string(fno) + ",") != std::string::npos) {
+                    Page* tp = page(sp);
+                    std::fprintf(stderr, "[this %llu] fno=%d sp=%d:", (unsigned long long)insn_count, fno, sp);
+                    if (tp) for (size_t k = 0; k < tp->v.size() && k < 8; k++) {
+                        Page* ep = page(tp->v[k]);
+                        std::fprintf(stderr, " v%zu=%d(kind=%d,sz=%zu)", k, tp->v[k], ep ? ep->kind : -1, ep ? ep->v.size() : 0);
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+            }
         }
     }
     while (!halted && ip >= 0 && call_stack.size() > base) {
@@ -894,6 +922,20 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
     hret_str.clear();
     hret_slot = -1;
 
+    if (lib.name == "PartsEngine" && std::getenv("VG_SYS4_CALLER")) {
+        const CallFrame* fr = call_stack.empty() ? nullptr : &call_stack.back();
+        std::fprintf(stderr, "[pe %llu] %s caller=%s@%lld", (unsigned long long)insn_count, f.name.c_str(), cur_func_name().c_str(),
+                     fr ? (long long)fr->return_addr : -1LL);
+        if (std::getenv("VG_SYS4_CALLER")[0] == '2') {
+            std::fprintf(stderr, " stack:");
+            for (int i = (int)call_stack.size() - 1; i >= 0 && i >= (int)call_stack.size() - 5; i--) {
+                int fn = call_stack[i].fno;
+                std::fprintf(stderr, " <- %s@%lld", (fn >= 0 && fn < (int32_t)ain.funcs.size()) ? ain.funcs[fn].name.c_str() : "?",
+                             (long long)call_stack[i].return_addr);
+            }
+        }
+        std::fprintf(stderr, "\n");
+    }
     bool trace_noise = f.name == "KEY_GetState" || f.name == "Key_IsDown" || f.name == "Joystick_IsKeyDown" ||
                        f.name == "Joystick_ClearCaptureFlag" || f.name == "SYSTEM_SetReadMessageSkipping" ||
                        f.name == "Mouse_GetWheel" || f.name == "TRANS_Update" || f.name == "Update" || f.name == "Mouse_GetPos" ||
@@ -1411,6 +1453,20 @@ void Vm::execute_op(uint16_t opcode) {
                 }
             }
             {
+                static const std::string ftt = std::getenv("VG_SYS4_FTRACE_THIS") ? (std::string(",") + std::getenv("VG_SYS4_FTRACE_THIS") + ",") : std::string();
+                if (!ftt.empty() && fno >= 0 && fno < (int32_t)ain.funcs.size() && ftt.find("," + std::to_string(fno) + ",") != std::string::npos) {
+                    int nargs = ain.funcs[fno].nr_args;
+                    int32_t th = (int)stack.size() > nargs ? stack[stack.size() - 1 - nargs] : 0;
+                    Page* tp = page(th);
+                    std::fprintf(stderr, "[this %llu] fno=%d th=%d:", (unsigned long long)insn_count, fno, th);
+                    if (tp) for (size_t k = 0; k < tp->v.size() && k < 8; k++) {
+                        Page* ep = page(tp->v[k]);
+                        std::fprintf(stderr, " v%zu=%d(kind=%d,sz=%zu)", k, tp->v[k], ep ? ep->kind : -1, ep ? ep->v.size() : 0);
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            {
                 static int calldbg = -1;
                 if (calldbg < 0) calldbg = std::getenv("VG_VM_CALLDBG") ? 1 : 0;
                 if (calldbg && (ain.funcs[fno].name.find("Click@") != std::string::npos || ain.funcs[fno].name.find("GMenuView@") != std::string::npos || ain.funcs[fno].name.find("MouseCursor") != std::string::npos || fno == 114)) {
@@ -1444,6 +1500,10 @@ void Vm::execute_op(uint16_t opcode) {
                 // Do not halt: several titles probe methods on null handles during
                 // startup and recover on their own. Struct member writes guard
                 // themselves separately.
+            }
+            if (struct_pg < 0 || !page(struct_pg)) {
+                static const bool tdbg = std::getenv("VG_SYS4_THISDBG") != nullptr;
+                if (tdbg) std::fprintf(stderr, "[cm-this %llu] fno=%d caller=%s struct_pg=%d top=%d\n", (unsigned long long)insn_count, fno, caller.c_str(), struct_pg, stack.empty() ? -9 : stack.back());
             }
             if (!call_stack.empty()) {
                 call_stack.back().struct_page = struct_pg;
@@ -2042,7 +2102,14 @@ void Vm::execute_op(uint16_t opcode) {
                 int32_t st = -1;
                 int32_t at = variable_type(holder, varno, &st);
                 int32_t aslot = holder->v[varno];
-                if (vs(aslot)) heap[aslot].page = arr_pushback(heap[aslot].page, val, at, st);
+                if (vs(aslot)) {
+                    heap[aslot].page = arr_pushback(heap[aslot].page, val, at, st);
+                    static const bool pdbg2 = std::getenv("VG_SYS4_PUSHDBG") != nullptr;
+                    if (pdbg2) std::fprintf(stderr, "[push %llu] holder=%d var=%d aslot=%d sz=%zu\n", (unsigned long long)insn_count, pageno, varno, aslot, heap[aslot].page ? heap[aslot].page->v.size() : (size_t)0);
+                }
+            } else {
+                static const bool pdbg = std::getenv("VG_SYS4_PUSHDBG") != nullptr;
+                if (pdbg) std::fprintf(stderr, "[push-skip %llu] holder=%d var=%d val=%d\n", (unsigned long long)insn_count, pageno, varno, val);
             }
             break;
         }

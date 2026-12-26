@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/audio_codecs.h"
 #include "vgemu/game_config.h"
 #include "vgemu/image_io.h"
 #include "vgemu/mp4_video.h"
@@ -296,7 +297,9 @@ void GenericEngine::scan_dir(const std::string& root, const std::string& rel, in
             if ((int)out.images.size() < (probe_mode ? 8 : kMaxImages)) out.images.push_back(full_rel);
         } else if (ext == ".txt" || ext == ".md") {
             if ((int)out.texts.size() < (probe_mode ? 4 : kMaxTexts)) out.texts.push_back(full_rel);
-        } else if (ext == ".ogg") {
+        } else if (ext == ".ogg" || ext == ".wav" || ext == ".m4a" || ext == ".aac" || ext == ".alac" || ext == ".mid" ||
+                   ext == ".midi") {
+            // R11：除 Ogg Vorbis 外也收集 WAV / MIDI / AAC(.m4a/.aac/.alac) —— BGM 解码回退 decode_audio_file_auto
             if ((int)out.audios.size() < (probe_mode ? 4 : kMaxAudios)) out.audios.push_back(full_rel);
         } else if (ext == ".mp4" || ext == ".m4v" || ext == ".ogv") {
             if ((int)out.videos.size() < (probe_mode ? 4 : kMaxVideos)) out.videos.push_back(full_rel);
@@ -631,7 +634,11 @@ bool GenericEngine::start(const GameSource& src, std::string* err) {
             }
         }
         std::vector<uint8_t> bytes;
-        if (read_file_utf8(src_.root + "/" + pick, bytes) && decode_ogg(bytes.data(), bytes.size(), bgm_.pcm)) {
+        const std::string audio_path = src_.root + "/" + pick;
+        // R11：Ogg Vorbis 优先（内存）；失败回退 decode_audio_file_auto（WAV/MIDI/AAC .m4a/.aac 等按路径）
+        bool aok = read_file_utf8(audio_path, bytes) && decode_ogg(bytes.data(), bytes.size(), bgm_.pcm);
+        if (!aok) aok = decode_audio_file_auto(audio_path, bgm_.pcm, nullptr);
+        if (aok) {
             bgm_.rel = pick;
             bgm_.pos = 0;
             bgm_.playing = bgm_.pcm.frames() > 0;

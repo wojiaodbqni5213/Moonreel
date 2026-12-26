@@ -1,5 +1,6 @@
-// Moonreel iOS — R10-15 跨设备同步界面（端到端加密）：传输方式选择 / 口令 / 加密自检 / 上传备份 / 拉取并导入
-// 只写 Moonreel 自己的 Documents/SyncMirror 与钥匙串；不发起 WebDAV / S3 / 局域网网络请求（阶段 2 骨架）。
+// Moonreel iOS — 存档同步界面（端到端加密）：传输方式选择 / 配置校验 / 测试连接 / 口令 / 加密自检 / 上传备份 / 拉取并导入
+// R11-17：WebDAV 与 S3 兼容存储为真实网络传输（只在用户点按按钮时发起请求，且只传 .mrsync 密文）；局域网友好标注为未实现。
+// 镜像文件夹只写 Moonreel 自己的 Documents/SyncMirror 与钥匙串。
 import SwiftUI
 
 struct SaveSyncView: View {
@@ -17,6 +18,8 @@ struct SaveSyncView: View {
     @State private var busyText: String?
     @State private var notice: String?
     @State private var errorText: String?
+    @State private var probeText: String?
+    @State private var configErrors: [String] = []
     @State private var selfTestItems: [VGSyncSelfTestItem] = []
     @State private var selfTestRan = false
 
@@ -78,7 +81,7 @@ struct SaveSyncView: View {
 
     @ViewBuilder
     private var statusSection: some View {
-        if busyText != nil || notice != nil || errorText != nil {
+        if busyText != nil || notice != nil || errorText != nil || !configErrors.isEmpty {
             Section {
                 if let text = busyText {
                     HStack(spacing: 10) {
@@ -98,6 +101,14 @@ struct SaveSyncView: View {
                         .foregroundStyle(Color.red.opacity(0.85))
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                ForEach(Array(configErrors.enumerated()), id: \.offset) { pair in
+                    Label(pair.element, systemImage: "exclamationmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(Color.red.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } header: {
+                if !configErrors.isEmpty { Text("配置校验未通过") }
             }
         }
     }
@@ -142,6 +153,10 @@ struct SaveSyncView: View {
             Picker("传输方式", selection: Binding(get: { config.kind }, set: { next in
                 config.kind = next
                 selfTestRan = false
+                probeText = nil
+                configErrors = []
+                secretInput = ""
+                hasStoredSecret = VGSyncKeychain.hasStoredSecret(for: next)
             })) {
                 ForEach(VGSyncProviderKind.allCases, id: \.self) { kind in
                     Text(kind.title).tag(kind)
@@ -154,7 +169,7 @@ struct SaveSyncView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            TextField("远程路径（子目录）", text: $config.remotePath)
+            TextField("远程路径（子目录，如 moonreel-saves）", text: $config.remotePath)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .accessibilityLabel("远程路径")
@@ -164,37 +179,46 @@ struct SaveSyncView: View {
                 LabeledContent("镜像目录", value: mirrorDirectoryText)
                     .font(.caption)
             case .webdav:
-                TextField("WebDAV 服务地址（https://…）", text: $config.endpoint)
+                TextField("WebDAV 服务地址（https://…/dav 根路径/）", text: $config.endpoint)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                TextField("用户名（非机密）", text: $config.accessKeyId)
+                    .accessibilityLabel("WebDAV 服务地址")
+                TextField("用户名（非机密；如 Nextcloud 账号名）", text: $config.accessKeyId)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField(hasStoredSecret ? "远程密钥（已存钥匙串；留空保持不变）" : "远程密钥 / 应用密码（存钥匙串）", text: $secretInput)
+                    .accessibilityLabel("WebDAV 用户名")
+                SecureField(hasStoredSecret ? "远程密钥 / 应用密码（已存钥匙串；留空保持不变）" : "远程密钥 / 应用密码（存钥匙串）", text: $secretInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityLabel("WebDAV 远程密钥")
             case .s3:
-                TextField("S3 端点（如 https://s3.us-east-1.amazonaws.com 或 MinIO 地址）", text: $config.endpoint)
+                TextField("S3 端点（https://s3.<区域>.amazonaws.com 或 R2/MinIO 地址）", text: $config.endpoint)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                TextField("桶名（bucket）", text: $config.bucket)
+                    .accessibilityLabel("S3 端点")
+                TextField("桶名（bucket，小写字母/数字/连字符/点）", text: $config.bucket)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                TextField("区域（region）", text: $config.region)
+                    .accessibilityLabel("S3 桶名")
+                TextField("区域（region，如 us-east-1；R2 填 auto）", text: $config.region)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .accessibilityLabel("S3 区域")
                 TextField("Access Key ID（非机密）", text: $config.accessKeyId)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .accessibilityLabel("Access Key ID")
                 SecureField(hasStoredSecret ? "Secret Access Key（已存钥匙串；留空保持不变）" : "Secret Access Key（存钥匙串）", text: $secretInput)
-            case .lan:
-                TextField("局域网地址（可留空，阶段 2 改为 Bonjour 自动发现）", text: $config.endpoint)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                Text("局域网方案不保存远程密钥：两端各自输入相同同步口令即可，口令本身不传输。")
+                    .accessibilityLabel("Secret Access Key")
+            case .lan:
+                Text("局域网直连本轮未实现（Bonjour 发现 + 点对点收发密文仍为阶段 2 计划）。这里只保存配置，不会发起监听、连接或任何网络请求；同网无云可先把传输方式设为「镜像文件夹」。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Button {
@@ -207,10 +231,30 @@ struct SaveSyncView: View {
             .buttonStyle(.bordered)
             .disabled(busyText != nil)
             .accessibilityLabel("保存同步设置")
+
+            if config.kind != .lan {
+                Button {
+                    probeConnection()
+                } label: {
+                    Label("测试连接", systemImage: "network")
+                        .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 40)
+                }
+                .buttonStyle(.bordered)
+                .disabled(busyText != nil)
+                .accessibilityLabel("测试连接")
+
+                if let text = probeText {
+                    Text(text)
+                        .font(.caption)
+                        .foregroundStyle(VGToolPalette.accentDeep)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         } header: {
             Text("传输方式与地址")
         } footer: {
-            Text("当前只有「镜像文件夹」真正写出密文文件；WebDAV / S3 / 局域网只保存配置并给出协议计划，点上传或刷新时会明确提示尚未实现，不会发起网络请求。")
+            Text("镜像文件夹只写本机 Documents/SyncMirror；WebDAV 与 S3 兼容存储是真实网络传输，只在你点「测试连接 / 刷新远程列表 / 加密上传 / 下载并导入」时用 HTTPS 连接你填写的服务，且只收发 .mrsync 密文。只支持 https 地址；用户名/Access Key ID 不是机密，密钥只存钥匙串。局域网直连本轮未实现，界面会如实提示。")
         }
     }
 
@@ -340,9 +384,10 @@ struct SaveSyncView: View {
             .accessibilityLabel("刷新远程列表")
 
             if remoteItems.isEmpty {
-                Text(config.kind == .localFolder ? "镜像目录里还没有 .mrsync 文件。" : "当前传输方式没有远程列表（骨架尚未实现传输）。")
+                Text(remoteEmptyText)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(remoteItems) { item in
                     HStack(spacing: 8) {
@@ -383,9 +428,17 @@ struct SaveSyncView: View {
         }
     }
 
+    private var remoteEmptyText: String {
+        switch config.kind {
+        case .localFolder: return "镜像目录里还没有 .mrsync 文件。"
+        case .webdav, .s3: return "远程目录里还没有 .mrsync 文件（或尚未刷新 / 配置校验未通过）。"
+        case .lan: return "局域网直连本轮未实现，没有远程列表。"
+        }
+    }
+
     private var honestySection: some View {
         Section {
-            Text("已完成：本地多存档集、命名备份、固定备份与自动清理、导出/导入 zip、加密信封与本机镜像文件夹传输。\n骨架未实现：WebDAV、S3、局域网的真正网络收发（只保存配置与协议计划，界面会如实提示）。")
+            Text("已完成：本地多存档集、命名备份、固定备份与自动清理、导出/导入 zip、加密信封（.mrsync）、本机镜像文件夹传输，以及 WebDAV（PROPFIND/PUT/GET/DELETE+MKCOL）与 S3 兼容存储（AWS SigV4：ListObjectsV2/PUT/GET/DELETE）的真实 HTTPS 传输。\n未实现：局域网直连（Bonjour 发现 + 点对点收发密文，仍是阶段 2 计划；界面会如实提示，不发起请求）。\n未在真机编译验证：本机无 swiftc，协议实现用 Python 参考实现与 AWS 官方测试向量交叉核对。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -405,7 +458,7 @@ struct SaveSyncView: View {
             games = VGToolbox.games()
             if selectedRoot.isEmpty { selectedRoot = games.first?.root ?? "" }
         }
-        hasStoredSecret = VGSyncKeychain.secret(account: VGSyncKeychain.secretAccount) != nil
+        hasStoredSecret = VGSyncKeychain.hasStoredSecret(for: config.kind)
         if let stored = VGSyncKeychain.secret(account: VGSyncKeychain.passphraseAccount) {
             passphrase = stored
             rememberPassphrase = true
@@ -425,28 +478,81 @@ struct SaveSyncView: View {
     private func clearStatus() {
         notice = nil
         errorText = nil
+        probeText = nil
     }
 
     private func saveConfig() {
         clearStatus()
+        let hasSecret = !secretInput.isEmpty || VGSyncKeychain.hasStoredSecret(for: config.kind)
+        let problems = VGSyncValidation.configErrors(config, hasSecret: hasSecret)
+        if !problems.isEmpty {
+            configErrors = problems
+            errorText = "同步设置未保存：请先修正配置校验问题。"
+            VGLog.write("save.sync.config.invalid kind=\(config.kind.rawValue) problems=\(problems.count)")
+            return
+        }
+        configErrors = []
+        if let norm = VGSyncValidation.normalizedRemotePath(config.remotePath) {
+            config.remotePath = norm
+        }
         VGSyncConfigStore.save(config)
         if config.kind != .lan {
             if !secretInput.isEmpty {
-                if VGSyncKeychain.setSecret(secretInput, account: VGSyncKeychain.secretAccount) {
+                if VGSyncKeychain.setSecret(secretInput, for: config.kind) {
                     secretInput = ""
                 } else {
                     errorText = "远程密钥写入钥匙串失败。"
                     return
                 }
             }
-            hasStoredSecret = VGSyncKeychain.secret(account: VGSyncKeychain.secretAccount) != nil
+            hasStoredSecret = VGSyncKeychain.hasStoredSecret(for: config.kind)
         }
         if rememberPassphrase && !passphrase.isEmpty {
             _ = VGSyncKeychain.setSecret(passphrase, account: VGSyncKeychain.passphraseAccount)
         } else if !rememberPassphrase {
             VGSyncKeychain.deleteSecret(account: VGSyncKeychain.passphraseAccount)
         }
-        notice = "已保存同步设置：传输方式「" + config.kind.title + "」，远程路径 " + config.remotePath + "。"
+        if config.kind == .lan {
+            notice = "已保存同步设置：传输方式「局域网直连」。注意：局域网直连本轮未实现，不会发起任何网络请求。"
+        } else {
+            notice = "已保存同步设置：传输方式「" + config.kind.title + "」，远程路径 " + config.remotePath + "。"
+        }
+    }
+
+    private func probeConnection() {
+        clearStatus()
+        let cfg = config
+        let hasSecret = !secretInput.isEmpty || VGSyncKeychain.hasStoredSecret(for: cfg.kind)
+        let problems = VGSyncValidation.configErrors(cfg, hasSecret: hasSecret)
+        if !problems.isEmpty {
+            configErrors = problems
+            errorText = "配置校验未通过，未发起连接。"
+            return
+        }
+        configErrors = []
+        if !secretInput.isEmpty && !VGSyncKeychain.hasStoredSecret(for: cfg.kind) {
+            errorText = "请先点「保存同步设置」把远程密钥写入钥匙串，再测试连接。"
+            return
+        }
+        busyText = "正在测试连接…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let msg = try VGSyncEngine.probe(config: cfg)
+                DispatchQueue.main.async {
+                    busyText = nil
+                    probeText = msg
+                    notice = msg
+                    VGLog.write("save.sync.probe kind=\(cfg.kind.rawValue) ok=1")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    busyText = nil
+                    probeText = nil
+                    errorText = error.localizedDescription
+                    VGLog.write("save.sync.probe kind=\(cfg.kind.rawValue) ok=0")
+                }
+            }
+        }
     }
 
     private func runSelfTest() {
@@ -492,7 +598,7 @@ struct SaveSyncView: View {
             return
         }
         guard config.kind.isTransportReady else {
-            errorText = "「" + config.kind.title + "」传输尚未实现（阶段 2 骨架），当前只能用镜像文件夹上传密文。"
+            errorText = "「" + config.kind.title + "」本轮尚未实现，不会发起网络请求；请改用镜像文件夹、WebDAV 或 S3 兼容存储。"
             return
         }
         let cfg = config
@@ -504,13 +610,15 @@ struct SaveSyncView: View {
                 let item = try VGSyncEngine.upload(set: set, gameKey: key, config: cfg, password: pass)
                 DispatchQueue.main.async {
                     busyText = nil
-                    notice = "已加密上传为 " + item.name + "（密文 " + VGToolbox.bytesText(item.byteCount) + "）；镜像目录里只有密文。"
+                    let whereText = cfg.kind == .localFolder ? "镜像目录里只有密文。" : "远程只保存密文。"
+                    notice = "已加密上传为 " + item.name + "（密文 " + VGToolbox.bytesText(item.byteCount) + "）；" + whereText
                     refreshRemote()
                 }
             } catch {
                 DispatchQueue.main.async {
                     busyText = nil
                     errorText = error.localizedDescription
+                    VGLog.write("save.sync.upload.fail kind=\(cfg.kind.rawValue) set=\(set.name)")
                 }
             }
         }

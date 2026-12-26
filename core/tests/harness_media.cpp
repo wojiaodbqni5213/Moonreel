@@ -6,8 +6,10 @@
 //   harness_media ogv  <file.ogv> [--frames=N] [--down=D] [--shot=F:out.png] [--compare-mem] [--rewind]
 //   harness_media mpeg <file.mpg> [--frames=N] [--down=D] [--shot=F:out.png] [--audio]
 //   harness_media mf   <file.wmv|.mpg|.mp4|.webm> [--frames=N] [--down=D] [--shot=F:out.png]
-//   harness_media audio wav|aac|midi <file> [--max-seconds=N]
+//   harness_media audio wav|aac|midi|auto <file> [--max-seconds=N]
 //   harness_media bmv  <file.bm>
+//   harness_media webm <file.webm> [--packets=N]             （R11：EBML/WebM 解复用：轨道/帧时间戳/关键帧/编码配置）
+//   harness_media webm-selftest                              （R11：合成 WebM 解复用自测，不计入 selftest 11 项）
 // 返回码：0 成功 / 1 失败 / 2 blocked（平台不支持或容器可读但解码未实现）
 #include <algorithm>
 #include <chrono>
@@ -25,6 +27,7 @@
 #include "vgemu/mpeg_video.h"
 #include "vgemu/mp4_video.h"
 #include "vgemu/ogv_video.h"
+#include "vgemu/webm_demux.h"
 #include "vgemu/wmv_mf.h"
 
 #ifdef _WIN32
@@ -675,6 +678,7 @@ int cmd_audio(int argc, char** argv) {
     if (kind == "wav") ok = decode_wav_file(path, pcm);
     else if (kind == "aac" || kind == "m4a" || kind == "wma") ok = decode_aac_file(path, pcm, &err);
     else if (kind == "midi" || kind == "mid") ok = decode_midi_file(path, pcm, max_sec);
+    else if (kind == "auto") ok = decode_audio_file_auto(path, pcm, &err);
     else {
         std::printf("unknown audio kind: %s\n", kind.c_str());
         return 2;
@@ -769,14 +773,438 @@ int cmd_bmv(int argc, char** argv) {
     return 2;  // 容器 PASS，帧解码 blocked
 }
 
+std::string hex_preview(const uint8_t* p, size_t n, size_t maxb = 16) {
+    static const char* hx = "0123456789abcdef";
+    std::string s;
+    const size_t m = std::min(n, maxb);
+    for (size_t i = 0; i < m; ++i) {
+        s.push_back(hx[p[i] >> 4]);
+        s.push_back(hx[p[i] & 15]);
+    }
+    if (n > m) s += "..";
+    return s;
+}
+
+// ------------------------- R11：WebM 解复用 CLI -------------------------
+int cmd_webm(int argc, char** argv) {
+    std::string path = argv[2];
+    int show_packets = 8;
+    for (int i = 3; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a.rfind("--packets=", 0) == 0) show_packets = std::atoi(a.c_str() + 10);
+    }
+    WebmDemuxer dm;
+    std::string err;
+    double t0 = now_ms();
+    if (!dm.open_file(path, &err)) {
+        std::printf("OPEN FAIL: %s\n", err.c_str());
+        return 1;
+    }
+    double t_open = now_ms() - t0;
+    const WebmFileInfo& fi = dm.info();
+    uint64_t fsz = 0;
+    {
+        FILE* f = nullptr;
+#ifdef _WIN32
+        int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        if (wn > 0) {
+            std::wstring wp((size_t)wn, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wp[0], wn);
+            f = _wfopen(wp.c_str(), L"rb");
+        }
+#endif
+        if (!f) f = std::fopen(path.c_str(), "rb");
+        if (f) {
+            if (std::fseek(f, 0, SEEK_END) == 0) fsz = (uint64_t)std::ftell(f);
+            std::fclose(f);
+        }
+    }
+    std::printf("OPEN OK doctype=%s format=%s ts_scale=%uns duration_ms=%.1f file_bytes=%llu open_ms=%.1f tracks=%zu packets=%zu\n",
+                fi.doc_type.c_str(), dm.format().c_str(), fi.timestamp_scale_ns, fi.duration_ms,
+                (unsigned long long)fsz, t_open, fi.tracks.size(), dm.packet_count());
+    for (const auto& t : fi.tracks) {
+        std::printf("track #%u type=%u codec=%s", t.number, t.type, t.codec_id.c_str());
+        if (t.type == 1) {
+            std::printf(" %dx%d display=%dx%d colour=%d(range=%u matrix=%u transfer=%u primaries=%u)", t.width, t.height,
+                        t.display_width, t.display_height, t.has_colour ? 1 : 0, t.range, t.matrix_coefficients,
+                        t.transfer_characteristics, t.primaries);
+        } else if (t.type == 2) {
+            std::printf(" rate=%.0fHz ch=%d bitdepth=%d", t.sample_rate, t.channels, t.bit_depth);
+        }
+        std::printf(" default_dur_ns=%llu codec_private=%zu", (unsigned long long)t.default_duration_ns,
+                    t.codec_private.size());
+        if (!t.codec_private.empty()) std::printf(" cp=%s", hex_preview(t.codec_private.data(), t.codec_private.size()).c_str());
+        if (!t.language.empty()) std::printf(" lang=%s", t.language.c_str());
+        std::printf("\n");
+        std::vector<uint8_t> cfg;
+        if (t.codec_id == "V_VP9" && webm_build_vpcC(t, cfg))
+            std::printf("  vp9: fourcc=vp09 vpcC=%s (%zuB)\n", hex_preview(cfg.data(), cfg.size(), 32).c_str(), cfg.size());
+        if (t.codec_id == "V_AV1" && webm_build_av1C(t, cfg))
+            std::printf("  av1: fourcc=av01 av1C=%s (%zuB)\n", hex_preview(cfg.data(), cfg.size(), 32).c_str(), cfg.size());
+    }
+    for (const auto& t : fi.tracks) {
+        size_t n = dm.packet_count(t.number), kf = dm.keyframe_count(t.number);
+        // 逐包检查：pts 非递减统计
+        dm.rewind_track(t.number);
+        WebmPacket p;
+        int64_t first_pts = 0, last_pts = 0, first_key_pts = -1;
+        size_t got = 0, back_steps = 0, zero_size = 0;
+        while (dm.read_next_track(t.number, p)) {
+            if (got == 0) first_pts = p.pts_ns;
+            if (got > 0 && p.pts_ns < last_pts) ++back_steps;
+            if (p.keyframe && first_key_pts < 0) first_key_pts = p.pts_ns;
+            if (p.size == 0) ++zero_size;
+            last_pts = p.pts_ns;
+            ++got;
+        }
+        std::printf("track #%u: packets=%zu read=%zu keyframes=%zu bytes=%llu first_pts=%.3fms first_key=%.3fms last_pts=%.3fms back_steps=%zu zero_size=%zu\n",
+                    t.number, n, got, kf, (unsigned long long)dm.frame_bytes(t.number), first_pts / 1e6,
+                    first_key_pts < 0 ? -1.0 : first_key_pts / 1e6, last_pts / 1e6, back_steps, zero_size);
+    }
+    // 交错遍历前 N 个包
+    dm.rewind();
+    WebmPacket p;
+    for (int i = 0; i < show_packets && dm.read_next(p); ++i)
+        std::printf("pkt[%d] track=%u pts_ms=%.2f dur_ms=%.2f key=%d inv=%d disc=%d size=%zu head=%s\n", i, p.track,
+                    p.pts_ns / 1e6, p.duration_ns / 1e6, p.keyframe ? 1 : 0, p.invisible ? 1 : 0, p.discardable ? 1 : 0,
+                    p.size, p.data ? hex_preview(p.data, p.size, 8).c_str() : "");
+    // 关键帧 seek 自检：seek 到最后一个关键帧后能读出关键帧且 pts 与顺序遍历一致
+    const WebmTrackInfo* vt = dm.first_track_of_type(1);
+    if (vt && dm.keyframe_count(vt->number) > 0) {
+        size_t lastk = dm.keyframe_count(vt->number) - 1;
+        bool ok = dm.seek_track_to_keyframe(vt->number, lastk);
+        WebmPacket kp;
+        bool ok2 = ok && dm.read_next_track(vt->number, kp);
+        std::printf("seek_last_keyframe: %s key=%d pts_ms=%.2f\n", (ok && ok2 && kp.keyframe) ? "OK" : "FAIL",
+                    kp.keyframe ? 1 : 0, kp.pts_ns / 1e6);
+        if (!(ok && ok2 && kp.keyframe)) return 1;
+    }
+    return 0;
+}
+
+// 合成 WebM 自测（EBML 写入器 + 解析校验）
+void run_webm_selftest() {
+    int pass = 0, fail = 0;
+    auto chk = [&](bool cond, const char* name, const std::string& detail) {
+        if (cond) ++pass; else ++fail;
+        std::printf("%s: %s (%s)\n", cond ? "PASS" : "FAIL", name, detail.c_str());
+    };
+    auto put_id = [](std::vector<uint8_t>& o, uint32_t id) {
+        if (id > 0xFFFFFFu) { o.push_back((uint8_t)(id >> 24)); o.push_back((uint8_t)(id >> 16)); o.push_back((uint8_t)(id >> 8)); o.push_back((uint8_t)id); }
+        else if (id > 0xFFFFu) { o.push_back((uint8_t)(id >> 16)); o.push_back((uint8_t)(id >> 8)); o.push_back((uint8_t)id); }
+        else if (id > 0xFFu) { o.push_back((uint8_t)(id >> 8)); o.push_back((uint8_t)id); }
+        else o.push_back((uint8_t)id);
+    };
+    auto put_size = [](std::vector<uint8_t>& o, uint64_t v) {
+        int len = 1;
+        while (len < 8 && v >= ((1ULL << (7 * len)) - 1ULL)) ++len;
+        o.push_back((uint8_t)((0x80u >> (len - 1)) | (uint8_t)(v >> (8 * (len - 1)))));
+        for (int i = len - 2; i >= 0; --i) o.push_back((uint8_t)(v >> (8 * i)));
+    };
+    auto put_unk = [](std::vector<uint8_t>& o) { o.push_back(0xFF); };
+    auto elem = [&](std::vector<uint8_t>& o, uint32_t id, const std::vector<uint8_t>& payload) {
+        put_id(o, id); put_size(o, payload.size()); o.insert(o.end(), payload.begin(), payload.end());
+    };
+    auto uelem = [&](std::vector<uint8_t>& o, uint32_t id, uint64_t v) {
+        std::vector<uint8_t> p;
+        uint8_t b[8]; int n = 0;
+        do { b[n++] = (uint8_t)v; v >>= 8; } while (v && n < 8);
+        for (int i = n - 1; i >= 0; --i) p.push_back(b[i]);
+        elem(o, id, p);
+    };
+    auto felem = [&](std::vector<uint8_t>& o, uint32_t id, double d) {
+        std::vector<uint8_t> p;
+        uint64_t u; std::memcpy(&u, &d, 8);
+        for (int i = 7; i >= 0; --i) p.push_back((uint8_t)(u >> (8 * i)));
+        elem(o, id, p);
+    };
+    auto selem = [&](std::vector<uint8_t>& o, uint32_t id, const std::string& s) {
+        elem(o, id, std::vector<uint8_t>(s.begin(), s.end()));
+    };
+    auto put_vint = [](std::vector<uint8_t>& o, uint64_t v) {
+        int len = 1;
+        while (len < 8 && v >= ((1ULL << (7 * len)) - 1ULL)) ++len;
+        o.push_back((uint8_t)((0x80u >> (len - 1)) | (uint8_t)(v >> (8 * (len - 1)))));
+        for (int i = len - 2; i >= 0; --i) o.push_back((uint8_t)(v >> (8 * i)));
+    };
+    auto put_svint = [&](std::vector<uint8_t>& o, int64_t delta) {
+        int len = 1;
+        for (; len < 4; ++len) {
+            const int64_t bias = (int64_t)((1ULL << (7 * len - 1)) - 1ULL);
+            const int64_t x = delta + bias;
+            if (x >= 0 && x < (int64_t)((1ULL << (7 * len)) - 1ULL)) break;
+        }
+        const int64_t bias = (int64_t)((1ULL << (7 * len - 1)) - 1ULL);
+        put_vint(o, (uint64_t)(delta + bias));
+    };
+    // 生成 Block/SimpleBlock 负载（lacing: 0 none / 1 xiph / 2 fixed / 3 ebml）
+    auto block_payload = [&](uint32_t track, int rel, uint8_t flags, int lacing, const std::vector<std::vector<uint8_t>>& fr) {
+        std::vector<uint8_t> p;
+        put_vint(p, track);
+        p.push_back((uint8_t)((uint16_t)rel >> 8));
+        p.push_back((uint8_t)((uint16_t)rel & 0xFF));
+        p.push_back((uint8_t)(flags | (uint8_t)(lacing << 1)));
+        if (lacing != 0) {
+            p.push_back((uint8_t)(fr.size() - 1));
+            if (lacing == 1) {
+                for (size_t i = 0; i + 1 < fr.size(); ++i) {
+                    size_t s = fr[i].size();
+                    while (s >= 255) { p.push_back(255); s -= 255; }
+                    p.push_back((uint8_t)s);
+                }
+            } else if (lacing == 3) {
+                put_vint(p, fr[0].size());
+                for (size_t i = 1; i + 1 < fr.size(); ++i) put_svint(p, (int64_t)fr[i].size() - (int64_t)fr[i - 1].size());
+            }
+        }
+        for (const auto& f : fr) p.insert(p.end(), f.begin(), f.end());
+        return p;
+    };
+    auto bytes_of = [](const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+
+    // Info / Tracks
+    std::vector<uint8_t> info;
+    uelem(info, 0x2AD7B1, 1000000);
+    felem(info, 0x4489, 1234.0);
+    selem(info, 0x4D80, "vgemu-selftest");
+    std::vector<uint8_t> tracks;
+    {
+        std::vector<uint8_t> te;
+        uelem(te, 0xD7, 1);
+        uelem(te, 0x83, 1);
+        selem(te, 0x86, "V_VP9");
+        elem(te, 0x63A2, std::vector<uint8_t>{2, 10, 0x82, 1});
+        uelem(te, 0x23E383, 40000000ULL);
+        std::vector<uint8_t> vid;
+        uelem(vid, 0xB0, 640);
+        uelem(vid, 0xBA, 360);
+        std::vector<uint8_t> col;
+        uelem(col, 0x55B1, 1);
+        uelem(col, 0x55B9, 1);
+        uelem(col, 0x55BA, 1);
+        uelem(col, 0x55BB, 1);
+        elem(vid, 0x55B0, col);
+        elem(te, 0xE0, vid);
+        elem(tracks, 0xAE, te);
+    }
+    {
+        std::vector<uint8_t> te;
+        uelem(te, 0xD7, 2);
+        uelem(te, 0x83, 2);
+        selem(te, 0x86, "A_OPUS");
+        elem(te, 0x63A2, std::vector<uint8_t>(19, 0x55));
+        uelem(te, 0x23E383, 20000000ULL);
+        selem(te, 0x22B59C, "jpn");
+        std::vector<uint8_t> aud;
+        felem(aud, 0xB5, 48000.0);
+        uelem(aud, 0x9F, 2);
+        elem(te, 0xE1, aud);
+        elem(tracks, 0xAE, te);
+    }
+    // Cluster 0: SimpleBlock K1(key), SimpleBlock audio, BlockGroup P1(inter, dur 33)
+    std::vector<uint8_t> c0;
+    uelem(c0, 0xE7, 0);
+    {
+        std::vector<uint8_t> sb;
+        std::vector<uint8_t> payload = block_payload(1, 0, 0x80, 0, {bytes_of("K1")});
+        elem(sb, 0xA3, payload);
+        c0.insert(c0.end(), sb.begin(), sb.end());
+    }
+    {
+        std::vector<uint8_t> sb;
+        elem(sb, 0xA3, block_payload(2, 0, 0x80, 0, {bytes_of("A1")}));
+        c0.insert(c0.end(), sb.begin(), sb.end());
+    }
+    {
+        std::vector<uint8_t> bg;
+        elem(bg, 0xA1, block_payload(1, 33, 0x00, 0, {bytes_of("P1")}));
+        uelem(bg, 0x9B, 33);
+        std::vector<uint8_t> ref;
+        put_svint(ref, -33);
+        elem(bg, 0xFB, ref);
+        elem(c0, 0xA0, bg);
+    }
+    // Cluster 100: Xiph lacing 2 帧、fixed lacing 2 帧、EBML lacing 3 帧、invisible+discardable 帧
+    std::vector<uint8_t> c1;
+    uelem(c1, 0xE7, 100);
+    elem(c1, 0xA3, block_payload(1, 0, 0x80, 1, {bytes_of("Xiph1"), bytes_of("Xiph2")}));
+    elem(c1, 0xA3, block_payload(1, 40, 0x80, 2, {bytes_of("FixA"), bytes_of("FixB")}));
+    elem(c1, 0xA3, block_payload(1, 80, 0x80, 3, {bytes_of("E1"), bytes_of("Eb22"), bytes_of("Em333")}));
+    elem(c1, 0xA3, block_payload(2, 20, 0x89, 0, {bytes_of("A2audio")}));  // key + invisible(0x08) + discardable(0x01)
+
+    // ---- 变体 A：已知大小 Segment / Cluster ----
+    std::vector<uint8_t> seg;
+    elem(seg, 0x1549A966, info);
+    elem(seg, 0x1654AE6B, tracks);
+    elem(seg, 0x1F43B675, c0);
+    elem(seg, 0x1F43B675, c1);
+    std::vector<uint8_t> file;
+    {
+        std::vector<uint8_t> eb;
+        selem(eb, 0x4282, "webm");
+        elem(file, 0x1A45DFA3, eb);
+        elem(file, 0x18538067, seg);
+    }
+    WebmDemuxer dm;
+    std::string err;
+    bool ok = dm.open(file.data(), file.size(), &err);
+    const WebmTrackInfo* vt = ok ? dm.find_track(1) : nullptr;
+    const WebmTrackInfo* at = ok ? dm.find_track(2) : nullptr;
+    chk(ok && dm.info().doc_type == "webm" && dm.info().tracks.size() == 2 && vt && vt->type == 1 && vt->codec_id == "V_VP9" &&
+            vt->width == 640 && vt->height == 360 && vt->codec_private.size() == 4 && vt->default_duration_ns == 40000000ULL &&
+            at && at->type == 2 && at->codec_id == "A_OPUS" && at->sample_rate == 48000.0 && at->channels == 2 &&
+            at->language == "jpn" && dm.info().timestamp_scale_ns == 1000000 && dm.info().duration_ms == 1234.0,
+        "webm parse info/tracks", ok ? ("format=" + dm.format() + " tracks=" + std::to_string(dm.info().tracks.size())) : err);
+    chk(ok && dm.packet_count() == 11 && dm.packet_count(1) == 9 && dm.packet_count(2) == 2 && dm.keyframe_count(1) == 8 &&
+            dm.keyframe_count(2) == 2,
+        "webm packet counts", "total=" + std::to_string(dm.packet_count()) + " v=" + std::to_string(dm.packet_count(1)) +
+                                  " a=" + std::to_string(dm.packet_count(2)) + " kf_v=" + std::to_string(dm.keyframe_count(1)));
+    // 顺序遍历（全部包）+ 逐轨道校验
+    {
+        dm.rewind();
+        WebmPacket p;
+        std::vector<uint32_t> seq;
+        while (dm.read_next(p)) seq.push_back(p.track);
+        std::vector<uint8_t> vk, ak;
+        dm.rewind_track(1);
+        std::vector<WebmPacket> vpk;
+        while (dm.read_next_track(1, p)) { vpk.push_back(p); vk.push_back(p.keyframe ? 1 : 0); }
+        dm.rewind_track(2);
+        std::vector<WebmPacket> apk;
+        while (dm.read_next_track(2, p)) { apk.push_back(p); ak.push_back(p.keyframe ? 1 : 0); }
+        bool pts_ok = vpk.size() == 9 && vpk[0].pts_ns == 0 && vpk[1].pts_ns == 33000000LL && vpk[2].pts_ns == 100000000LL &&
+                      vpk[3].pts_ns == 100000000LL && vpk[4].pts_ns == 140000000LL && vpk[5].pts_ns == 140000000LL &&
+                      vpk[6].pts_ns == 180000000LL && vpk[7].pts_ns == 180000000LL && vpk[8].pts_ns == 180000000LL;
+        bool dur_ok = vpk.size() == 9 && vpk[0].duration_ns == 40000000LL && vpk[1].duration_ns == 33000000LL;
+        bool key_ok = vpk.size() == 9 && vk[0] == 1 && vk[1] == 0 && vk[2] == 1 && vk[8] == 1;
+        bool size_ok = vpk.size() == 9 && vpk[2].size == 5 && vpk[4].size == 4 && vpk[6].size == 2 && vpk[7].size == 4 &&
+                       vpk[8].size == 5;
+        bool data_ok = vpk.size() == 9 && vpk[2].data && std::memcmp(vpk[2].data, "Xiph1", 5) == 0 &&
+                       std::memcmp(vpk[4].data, "FixA", 4) == 0 && std::memcmp(vpk[5].data, "FixB", 4) == 0 &&
+                       std::memcmp(vpk[8].data, "Em333", 5) == 0 &&
+                       std::memcmp(vpk[0].data, "K1", 2) == 0 && std::memcmp(vpk[1].data, "P1", 2) == 0;
+        bool a_ok = apk.size() == 2 && apk[0].pts_ns == 0 && apk[0].keyframe && apk[0].duration_ns == 20000000LL &&
+                    std::memcmp(apk[0].data, "A1", 2) == 0 && apk[1].pts_ns == 120000000LL && apk[1].invisible &&
+                    apk[1].keyframe && apk[1].discardable && apk[1].size == 7 &&
+                    std::memcmp(apk[1].data, "A2audio", 7) == 0;
+        chk(seq.size() == 11 && seq[0] == 1 && seq[1] == 2 && seq[2] == 1 && seq[3] == 1 && seq[10] == 2, "webm interleaved order",
+            "n=" + std::to_string(seq.size()));
+        chk(pts_ok, "webm video pts (ticks*scale)", pts_ok && vpk.size() > 2 ? ("pts[2]=" + std::to_string(vpk[2].pts_ns)) : "");
+        chk(dur_ok, "webm duration (BlockDuration / DefaultDuration)", dur_ok ? "" : "mismatch");
+        chk(key_ok, "webm keyframe flags (SimpleBlock bit7 / BlockGroup no-ReferenceBlock)", "");
+        chk(size_ok && data_ok, "webm lacing split (xiph/fixed/ebml) + payload bytes",
+            "sizes=" + std::to_string(vpk.size() > 8 ? vpk[6].size : 0) + "," + std::to_string(vpk.size() > 8 ? vpk[7].size : 0) + "," +
+                std::to_string(vpk.size() > 8 ? vpk[8].size : 0));
+        chk(a_ok, "webm audio track packets + invisible/discardable flags", "");
+        // keyframe seek + rewind
+        bool sk = dm.seek_track_to_keyframe(1, 1);
+        WebmPacket kp;
+        bool sk2 = sk && dm.read_next_track(1, kp);
+        chk(sk2 && kp.keyframe && kp.pts_ns == 100000000LL, "webm seek_track_to_keyframe(1,#1) -> pts 100ms", "");
+        dm.rewind_track(1);
+        WebmPacket first;
+        chk(dm.read_next_track(1, first) && first.pts_ns == 0 && std::memcmp(first.data, "K1", 2) == 0, "webm rewind_track",
+            "");
+        static const uint8_t k1_expected[] = {0x80};
+        (void)k1_expected;
+    }
+    // ---- 变体 B：未知大小 Segment + 未知大小 Cluster + 尾部 Cues ----
+    {
+        std::vector<uint8_t> f2;
+        std::vector<uint8_t> eb;
+        selem(eb, 0x4282, "webm");
+        elem(f2, 0x1A45DFA3, eb);
+        put_id(f2, 0x18538067); put_unk(f2);
+        elem(f2, 0x1549A966, info);
+        elem(f2, 0x1654AE6B, tracks);
+        put_id(f2, 0x1F43B675); put_unk(f2);
+        std::vector<uint8_t> ca;
+        uelem(ca, 0xE7, 0);
+        elem(ca, 0xA3, block_payload(1, 0, 0x80, 0, {bytes_of("K1")}));
+        f2.insert(f2.end(), ca.begin(), ca.end());
+        put_id(f2, 0x1F43B675); put_unk(f2);
+        std::vector<uint8_t> cb;
+        uelem(cb, 0xE7, 50);
+        elem(cb, 0xA3, block_payload(1, 0, 0x80, 0, {bytes_of("K2")}));
+        f2.insert(f2.end(), cb.begin(), cb.end());
+        std::vector<uint8_t> cues;
+        uelem(cues, 0x1234, 1);
+        elem(f2, 0x1C53BB6B, cues);
+        WebmDemuxer d2;
+        std::string e2;
+        bool ok2 = d2.open(f2.data(), f2.size(), &e2);
+        dm.rewind();
+        WebmPacket p;
+        int n = 0;
+        bool pts2 = false;
+        if (ok2) {
+            d2.rewind_track(1);
+            std::vector<int64_t> pts;
+            while (d2.read_next_track(1, p)) { pts.push_back(p.pts_ns); ++n; }
+            pts2 = pts.size() == 2 && pts[0] == 0 && pts[1] == 50000000LL;
+        }
+        chk(ok2 && n == 2 && pts2, "webm unknown-size Segment/Cluster + trailing Cues",
+            ok2 ? ("packets=" + std::to_string(n)) : e2);
+    }
+    // ---- 编解码配置（vpcC / av1C / fourcc）----
+    {
+        WebmTrackInfo t;
+        t.codec_id = "V_VP9";
+        t.codec_private = {2, 10, 0x82, 1};
+        t.has_colour = true; t.primaries = 1; t.transfer_characteristics = 1; t.matrix_coefficients = 1;
+        std::vector<uint8_t> c;
+        bool okc = webm_build_vpcC(t, c);
+        const std::vector<uint8_t> exp = {0x01, 0, 0, 0, 2, 10, 0x82, 1, 1, 1, 0, 0};
+        chk(okc && c == exp, "webm_build_vpcC (4-byte CodecPrivate -> 12B vpcC record)", hex_preview(c.data(), c.size(), 32));
+        t.codec_private = {0x01, 0, 0, 0, 3, 51, 0x8E, 9, 16, 9, 0, 0};
+        std::vector<uint8_t> c2;
+        webm_build_vpcC(t, c2);
+        chk(c2 == t.codec_private, "webm_build_vpcC (existing FullBox passthrough)", hex_preview(c2.data(), c2.size(), 32));
+        WebmTrackInfo a;
+        a.codec_id = "V_AV1";
+        a.codec_private = {0x81, 0x08, 0x0C, 0x00};
+        std::vector<uint8_t> ac;
+        webm_build_av1C(a, ac);
+        chk(ac == a.codec_private, "webm_build_av1C (CodecPrivate passthrough)", hex_preview(ac.data(), ac.size(), 32));
+        a.codec_private.clear();
+        webm_build_av1C(a, ac);
+        chk(ac.size() == 4 && ac[0] == 0x81, "webm_build_av1C (default synth)", hex_preview(ac.data(), ac.size(), 32));
+        chk(webm_codec_fourcc("V_VP9") == "vp09" && webm_codec_fourcc("V_AV1") == "av01" && webm_codec_fourcc("X").empty(),
+            "webm_codec_fourcc", "");
+    }
+    // ---- 坏输入 ----
+    {
+        WebmDemuxer d;
+        std::string e;
+        std::vector<uint8_t> junk = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        bool b1 = d.open(junk.data(), junk.size(), &e);
+        std::vector<uint8_t> noSeg;
+        std::vector<uint8_t> eb;
+        selem(eb, 0x4282, "webm");
+        elem(noSeg, 0x1A45DFA3, eb);
+        bool b2 = d.open(noSeg.data(), noSeg.size(), &e);
+        chk(!b1 && !b2, "webm rejects junk / missing Segment", "");
+    }
+    std::printf("WEBM SELFTEST SUMMARY pass=%d fail=%d\n", pass, fail);
+    g_fail += fail;
+}
+
 int run_cli(int argc, char** argv) {
     if (argc < 2) {
-        std::printf("usage: harness_media <selftest|mp4|ogv|mpeg|mf|audio|bmv> ...\n");
+        std::printf("usage: harness_media <selftest|mp4|ogv|mpeg|mf|audio|bmv|webm|webm-selftest> ...\n");
         return 2;
     }
     std::string cmd = argv[1];
     if (cmd == "selftest") {
+        g_fail = 0;
         run_selftest();
+        return g_fail == 0 ? 0 : 1;
+    }
+    if (cmd == "webm-selftest") {
+        g_fail = 0;
+        int before = g_pass;
+        run_webm_selftest();
+        (void)before;
         return g_fail == 0 ? 0 : 1;
     }
     if (argc < 3) return 2;
@@ -786,6 +1214,7 @@ int run_cli(int argc, char** argv) {
     if (cmd == "mf") return cmd_mf(argc, argv);
     if (cmd == "audio") return cmd_audio(argc, argv);
     if (cmd == "bmv") return cmd_bmv(argc, argv);
+    if (cmd == "webm") return cmd_webm(argc, argv);
     std::printf("unknown command: %s\n", cmd.c_str());
     return 2;
 }
