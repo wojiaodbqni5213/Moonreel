@@ -133,7 +133,7 @@ int run_cli(int argc, char** argv) {
     using namespace vgemu;
     std::string root, out_dir, prefix = "ms";
     int frames = 2;
-    bool selftest = false, quiet = false, auto_adv = false;
+    bool selftest = false, quiet = false, auto_adv = false, bst_demo = false;
     std::vector<int> shot_frames;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -144,6 +144,7 @@ int run_cli(int argc, char** argv) {
         else if (a == "--out-dir") out_dir = next();
         else if (a == "--selftest") selftest = true;
         else if (a == "--auto") auto_adv = true;
+        else if (a == "--bst") bst_demo = true;
         else if (a == "--quiet-log") quiet = true;
         else if (root.empty() && !a.empty() && a[0] != '-') root = a;
     }
@@ -156,6 +157,7 @@ int run_cli(int argc, char** argv) {
     std::printf("PROBE=%d\n", probe);
     std::string err;
     if (!eng.start(src, &err)) { std::printf("START_FAIL %s\n", err.c_str()); return 1; }
+    if (bst_demo) { int bw_ = 0, bh_ = 0; eng.debug_decode_bst("pic\\bst\\bstem01a01.png", bw_, bh_); eng.debug_set_bust_pose(0, 1.0f, false); }
     const MoonstoneStats& st = eng.stats();
     std::printf("START_OK found=[%s]\n", st.found_file.c_str());
     std::printf("STATS archives=%d records=%d png=%d txt=%d ogg=%d wav=%d other=%d sig_ok=%d script_files=%d script_lines=%llu script_chars=%llu overlay_files=%d overlay_lines=%llu overlay_chars=%llu\n",
@@ -296,6 +298,74 @@ int run_cli(int argc, char** argv) {
         eng.vm_set_var("10017", 1);
         eng.vm_start("TITLE_START");
         check(eng.vm_wait() == 2 && eng.vm_menu().size() == 4 && eng.stats().vm.branches_skipped > skip_before, "R11 forced var takes skipped branch in VM");
+
+        // ================= R12 additions: bst busts / Ogg-WAV audio / presentation effects =================
+        if (eng.phase() != 1) { eng.vm_set_var("10017", 0); eng.vm_start("TITLE_START"); eng.input(13, true); eng.input(13, false); }
+        const MoonstoneStats& S = eng.stats();
+        const auto& bstn = eng.debug_bst_names();
+        std::printf("R12 BST members=%d refs=%d resolved=%d missing=%d decoded=%d last_sym=[%s] last_member=[%s] anchor=%d\n", (int)bstn.size(), S.bst_refs, S.bst_resolved, S.bst_missing, S.bst_decoded, S.bst_last_symbol.c_str(), S.bst_last_member.c_str(), S.bst_anchor);
+        check((int)bstn.size() == 801, "R12 801 pic\\bst\\*.png members enumerated");
+        int bw = 0, bh = 0;
+        bool bst_direct = eng.debug_decode_bst("pic\\bst\\bstem01a01.png", bw, bh);
+        check(bst_direct && bw == 600 && bh == 600, "R12 direct bst decode pic\\bst\\bstem01a01.png 600x600");
+        check(S.bst_refs >= 10 && S.bst_resolved > 0 && S.bst_resolved + S.bst_missing == S.bst_refs, "R12 bst symbols mapped to real members (resolved+missing == refs)");
+        check(S.bst_anchor == -1 || S.bst_anchor == 0 || S.bst_anchor == 1, "R12 bst position anchor parsed from _left/_center/_right suffix");
+        eng.debug_set_bust_pose(0, 1.0f, false);
+        Frame fb0; AudioChunk ab0; bool gb0 = eng.step(fb0, ab0);
+        uint32_t hb_center = frame_hash(fb0);
+        eng.debug_set_bust_pose(-1, 1.0f, false);
+        Frame fb1; AudioChunk ab1; bool gb1 = eng.step(fb1, ab1);
+        uint32_t hb_left = frame_hash(fb1);
+        eng.debug_set_bust_pose(1, 1.0f, false);
+        Frame fb2; AudioChunk ab2; bool gb2 = eng.step(fb2, ab2);
+        uint32_t hb_right = frame_hash(fb2);
+        eng.debug_set_bust_pose(0, 1.35f, false);
+        Frame fb3; AudioChunk ab3; bool gb3 = eng.step(fb3, ab3);
+        uint32_t hb_zoom = frame_hash(fb3);
+        eng.debug_set_bust_pose(0, 1.0f, true);
+        Frame fb4; AudioChunk ab4; bool gb4 = eng.step(fb4, ab4);
+        uint32_t hb_mirror = frame_hash(fb4);
+        check(gb0 && gb1 && gb2 && gb3 && gb4 && hb_center != hb_left && hb_left != hb_right && hb_center != hb_zoom && hb_center != hb_mirror, "R12 bust composition: left/center/right anchor, zoom 1.35, mirror all change the frame");
+        eng.debug_set_bust_pose(0, 1.0f, false);
+        // ---- audio: BGM (Ogg) decoded at start, looping in step(); WAV SE on demand ----
+        Frame fa; AudioChunk aa; bool ga = eng.step(fa, aa);
+        int apeaks = 0; for (int16_t s2 : aa.pcm) { int v = s2 < 0 ? -s2 : s2; if (v > apeaks) apeaks = v; }
+        check(ga && !aa.pcm.empty() && aa.sample_rate > 0 && aa.channels >= 1 && apeaks > 0, "R12 BGM Ogg decoded and emitted as PCM audio chunk");
+        check(S.bgm_decoded >= 1 && S.bgm_failed == 0 && S.bgm_peak > 0 && S.bgm_frames > 1000 && contains(S.bgm_member, "a6_01004.ogg") && S.audio_steps >= 1, "R12 Ogg BGM member stats (bgm\\a6_01004.ogg, rate/ch/frames/peak)");
+        bool se_ok = eng.debug_play_audio("-select.wav", false);
+        check(se_ok && S.se_decoded >= 1 && S.se_failed == 0 && S.se_peak > 0 && S.se_frames > 100 && contains(S.se_member, "-select.wav"), "R12 WAV SE (-select.wav) decoded (RIFF/WAVE)");
+        Frame fse; AudioChunk ase; bool gse = eng.step(fse, ase);
+        int sp = 0; for (int16_t s2 : ase.pcm) { int v = s2 < 0 ? -s2 : s2; if (v > sp) sp = v; }
+        check(gse && !ase.pcm.empty() && sp > 0, "R12 SE mixed into step audio chunk");
+        std::printf("R12 AUDIO bgm_decoded=%d failed=%d member=%s rate=%d ch=%d frames=%lld peak=%d | se_decoded=%d failed=%d member=%s frames=%lld peak=%d | steps=%d\n", S.bgm_decoded, S.bgm_failed, S.bgm_member.c_str(), S.bgm_rate, S.bgm_channels, S.bgm_frames, S.bgm_peak, S.se_decoded, S.se_failed, S.se_member.c_str(), S.se_frames, S.se_peak, S.audio_steps);
+        // ---- presentation effects: recorded from VM + rendered (fade / shake / flash / wait) ----
+        std::printf("R12 FX commands=%d active=%d rendered_frames=%d last=%s seen=%d\n", S.fx_commands, S.fx_active, S.fx_rendered_frames, S.fx_last.c_str(), (int)S.fx_seen.size());
+        check(S.fx_commands > 0 && !S.fx_seen.empty(), "R12 effect commands observed during real VM run (fade/shake/flash/wait/mask/...)");
+        for (int k = 0; k < 48; ++k) { Frame tmpf; AudioChunk tmpa; eng.step(tmpf, tmpa); }
+        check(S.fx_active == 0, "R12 pending VM effects finish (active back to 0 after durations)");
+        Frame fo0; AudioChunk ao0; eng.step(fo0, ao0); uint32_t h_no_fx = frame_hash(fo0);
+        auto avg_bright = [](const Frame& f) -> double { double s2 = 0; size_t n = 0; for (size_t k = 0; k + 3 < f.rgba.size(); k += 4) { s2 += f.rgba[k] + f.rgba[k + 1] + f.rgba[k + 2]; ++n; } return n ? s2 / (3.0 * (double)n) : 0.0; };
+        eng.debug_trigger_fx("SHAKE");
+        Frame fo1; AudioChunk ao1; eng.step(fo1, ao1); uint32_t h_shake = frame_hash(fo1);
+        check(S.fx_active >= 1 && h_shake != h_no_fx, "R12 SHAKE effect active and shifts the story frame");
+        for (int k = 0; k < 30; ++k) { Frame tmpf; AudioChunk tmpa; eng.step(tmpf, tmpa); }
+        check(S.fx_active == 0, "R12 SHAKE ends after its duration");
+        Frame fo2; AudioChunk ao2; eng.step(fo2, ao2); double b_base = avg_bright(fo2);
+        eng.debug_trigger_fx("FADEOUT");
+        for (int k = 0; k < 20; ++k) { Frame tmpf; AudioChunk tmpa; eng.step(tmpf, tmpa); }
+        Frame fo3; AudioChunk ao3; eng.step(fo3, ao3); double b_fade = avg_bright(fo3);
+        check(b_fade < b_base * 0.85, "R12 FADEOUT darkens the story frame progressively");
+        for (int k = 0; k < 30; ++k) { Frame tmpf; AudioChunk tmpa; eng.step(tmpf, tmpa); }
+        Frame fo4; AudioChunk ao4; eng.step(fo4, ao4); double b_back = avg_bright(fo4);
+        eng.debug_trigger_fx("FLASH");
+        Frame fo5; AudioChunk ao5; eng.step(fo5, ao5); double b_flash = avg_bright(fo5);
+        check(b_flash > b_back + 5.0, "R12 FLASH brightens the story frame");
+        eng.debug_trigger_fx("WAIT");
+        Frame fo6; AudioChunk ao6; eng.step(fo6, ao6);
+        check(S.fx_active >= 1 && S.fx_rendered_frames > 0, "R12 WAIT effect holds active and is rendered/counted");
+        for (int k = 0; k < 30; ++k) { Frame tmpf; AudioChunk tmpa; eng.step(tmpf, tmpa); }
+        check(S.fx_active == 0, "R12 WAIT finishes");
+        std::printf("R12 RUN bst_resolved=%d/%d refs=%d audio_steps=%d fx=%d seen=%d\n", S.bst_resolved, S.bst_refs, S.bst_refs, S.audio_steps, S.fx_commands, (int)S.fx_seen.size());
         (void)menus_answered; (void)as; (void)as2; (void)a2;
         std::printf("R11 RUN pages=%d page_chars=%llu steps=%d branches=%d taken=%d skipped=%d gotos=%d tail=%d calls=%d returns=%d vars=%d menus=%d text=%d speakers=%d bg_res=%d evt_res=%d bg_miss=%d evt_miss=%d bst=%d sym=%d notes=%d depth=%d done=%d steplimit=%d err=%d\n",
                     pages, (unsigned long long)V1.page_chars, V1.steps, V1.branches, V1.branches_taken, V1.branches_skipped, V1.gotos, V1.tail_gotos,

@@ -1,6 +1,7 @@
 // Moonreel iOS — 存档跨设备同步（端到端加密）：加密信封（.mrsync）+ 传输后端
-// 本文件：口令派生密钥（PBKDF2-HMAC-SHA256）+ AES-256-GCM 加密信封 + 配置/钥匙串 + 引擎编排 + 镜像文件夹/LAN 提供方。
-// R11-17 起 WebDAV 与 S3 兼容存储的真实网络实现位于 SaveSyncBackends.swift（URLSession + 系统 TLS，无第三方库、无 GPL）。
+// 本文件：口令派生密钥（PBKDF2-HMAC-SHA256）+ AES-256-GCM 加密信封 + 配置/钥匙串 + 引擎编排 + 镜像文件夹提供方 + 自检。
+// R11-17 起 WebDAV 与 S3 兼容存储的真实网络实现位于 SaveSyncBackends.swift（URLSession + 系统 TLS，无第三方库、无 GPL）；
+// R12-19 起局域网直连（VGLANProvider：Bonjour/UDP 发现 + TCP 分块 + 同步口令会话确认）也在 SaveSyncBackends.swift。
 // 设计原则：上传前在本机加密，服务器 / 网盘 / 对端只看到密文；口令与云密钥只存钥匙串（可选），不上传、不写日志。
 import Foundation
 import CryptoKit
@@ -142,7 +143,7 @@ enum VGSyncProviderKind: String, CaseIterable, Codable {
         case .localFolder: return "镜像文件夹（本机 · 可用）"
         case .webdav: return "WebDAV（可用）"
         case .s3: return "S3 兼容存储（可用）"
-        case .lan: return "局域网直连（未实现）"
+        case .lan: return "局域网直连（可用）"
         }
     }
 
@@ -151,12 +152,12 @@ enum VGSyncProviderKind: String, CaseIterable, Codable {
         case .localFolder: return "把加密后的 .mrsync 写到 Moonreel 的 Documents/SyncMirror/；可交给「文件」或 iCloud 网盘同步到其他设备。只写出密文。"
         case .webdav: return "PROPFIND 列目录 / PUT 上传 / GET 下载 / DELETE 删除（必要时 MKCOL 建目录），Basic 认证走系统 TLS。服务器只看到 .mrsync 密文。仅支持 https 地址。"
         case .s3: return "AWS SigV4 签名的 ListObjectsV2 / PUT / GET / DELETE（路径风格，兼容 AWS S3、MinIO、R2、B2 等 S3 兼容服务）。仅支持 https 地址。"
-        case .lan: return "本轮未实现：局域网直连（Bonjour 发现 + 点对点收发密文）仍是阶段 2 计划，不发起网络请求；同网无云请先用镜像文件夹。"
+        case .lan: return "同一 Wi-Fi 下直连另一台 Moonreel：Bonjour（_moonreel._sync._tcp）为主、UDP 47823 广播公告为回退发现对端；TCP 47822 分块收发 .mrsync 密文（256 KiB/块，单文件上限 64 MB）。两端输入同一同步口令做会话确认（口令不传输）；对端只拿到密文。"
         }
     }
 
-    /// 真正的网络/文件传输是否已实现：localFolder、WebDAV、S3 可用；LAN 仍是如实标注的骨架
-    var isTransportReady: Bool { self != .lan }
+    /// 真正的网络/文件传输是否已实现：镜像文件夹、WebDAV、S3、局域网直连均已实现（网络动作只在用户点按时发生）
+    var isTransportReady: Bool { true }
 }
 
 struct VGSyncConfig: Codable, Equatable {
@@ -359,50 +360,28 @@ struct VGSyncLocalFolderProvider: VGSyncProvider {
     }
 }
 
-// WebDAV 与 S3 兼容存储的真实网络实现见 SaveSyncBackends.swift（VGSWebDAVProvider / VGS3Provider）。
-// 局域网直连（阶段 2）仍是如实标注的骨架：只保留协议计划，不发起网络监听或连接。
-
-/// 局域网直连传输骨架（阶段 2，未实现）：只保留协议计划，不发起网络请求
-struct VGLANProvider: VGSyncProvider {
-    let config: VGSyncConfig
-
-    var kind: VGSyncProviderKind { .lan }
-
-    static func plannedProtocol() -> [String] {
-        return ["Bonjour 广播 _moonreel._tcp，交换设备名与能力位",
-                "用户在两端各自输入同一同步口令（不传输口令本身）",
-                "对端发送随机挑战，双方以 PBKDF2(口令, 挑战盐) 派生会话确认值，防止被动回放",
-                "走 NWConnection 收发 .mrsync 密文（一次传输一个信封，大小上限 64 MB）",
-                "口令错误或密文被改时 GCM 认证失败，直接丢弃并记录 save.sync.lan.reject"]
-    }
-
-    private func pending(_ op: String) -> VGSyncError {
-        return VGSyncError.message("局域网" + op + "尚未实现：本轮只落地了 WebDAV 与 S3 兼容存储；局域网直连仍是阶段 2 计划（Bonjour 发现 + 会话确认 + 密文信封收发），当前不发起任何网络请求。")
-    }
-
-    func list(remotePath: String) throws -> [VGSyncRemoteItem] { throw pending("列表") }
-    func upload(name: String, data: Data, remotePath: String) throws { throw pending("上传") }
-    func download(name: String, remotePath: String) throws -> Data { throw pending("下载") }
-    func delete(name: String, remotePath: String) throws { throw pending("删除") }
-}
+// WebDAV、S3 兼容存储与局域网直连（R12-19）的真实实现都在 SaveSyncBackends.swift：
+// VGSWebDAVProvider / VGS3Provider / VGLANProvider（+ VGSyncLANHost / VGSyncLANDiscovery / VGSyncLANCodec）。
+// 局域网直连只在本机组播/广播权限可用时用 UDP 公告做回退发现；Bonjour 是主通道。所有网络动作都只在用户点按时发生。
 
 // MARK: - 同步引擎（加密信封 + 传输编排）
 
 enum VGSyncEngine {
     static let fileExtension = "mrsync"
 
-    /// 构造提供方；WebDAV/S3 需要从钥匙串取远程密钥，缺少时抛出中文错误（不发起请求）
-    static func makeProvider(config: VGSyncConfig) throws -> VGSyncProvider {
+    /// 构造提供方；WebDAV/S3 需要从钥匙串取远程密钥，缺少时抛出中文错误（不发起请求）。
+    /// 局域网直连用同步口令（password）做会话确认——口令不传输。
+    static func makeProvider(config: VGSyncConfig, password: String? = nil) throws -> VGSyncProvider {
         switch config.kind {
         case .localFolder: return VGSyncLocalFolderProvider(root: VGSyncLocalFolderProvider.defaultMirrorRoot)
         case .webdav: return try VGSWebDAVProvider(config: config)
         case .s3: return try VGS3Provider(config: config)
-        case .lan: return VGLANProvider(config: config)
+        case .lan: return try VGLANProvider(config: config, passphrase: password)
         }
     }
 
     /// 测试连接：不搬运存档，只做最轻量的认证/可达性探测
-    static func probe(config: VGSyncConfig) throws -> String {
+    static func probe(config: VGSyncConfig, password: String? = nil) throws -> String {
         switch config.kind {
         case .localFolder:
             let fm = FileManager.default
@@ -418,7 +397,7 @@ enum VGSyncEngine {
         case .s3:
             return try VGS3Provider(config: config).probe()
         case .lan:
-            throw VGSyncError.message("局域网直连尚未实现（本轮未落地），无法测试连接。")
+            return try VGLANProvider(config: config, passphrase: password).probe()
         }
     }
 
@@ -524,29 +503,38 @@ enum VGSyncEngine {
         }
     }
 
-    /// 加密并上传一套备份（镜像文件夹 / WebDAV / S3 可用；局域网会抛出「尚未实现」）
+    /// 加密并上传一套备份（镜像文件夹 / WebDAV / S3 / 局域网直连可用）
     @discardableResult
     static func upload(set: VGSaveSet, gameKey: String, config: VGSyncConfig, password: String) throws -> VGSyncRemoteItem {
         let plain = try zipData(of: set)
         let envelope = try encrypt(plain: plain, password: password, gameKey: gameKey, setName: set.name)
         let data = try encodeEnvelope(envelope)
         let name = remoteName(gameKey: gameKey, setName: set.name)
-        let provider = try makeProvider(config: config)
+        let provider = try makeProvider(config: config, password: password)
         try provider.upload(name: name, data: data, remotePath: config.remotePath)
         VGLog.write("save.sync.upload kind=\(config.kind.rawValue) game=\(gameKey) set=\(set.name) bytes=\(data.count) plain=\(plain.count)")
         return VGSyncRemoteItem(name: name, byteCount: data.count, modified: Date().timeIntervalSince1970)
     }
 
-    static func listRemote(config: VGSyncConfig) throws -> [VGSyncRemoteItem] {
-        return try makeProvider(config: config).list(remotePath: config.remotePath)
+    /// 远程列表；局域网直连需要同步口令（password）做会话确认，其余提供方忽略该参数
+    static func listRemote(config: VGSyncConfig, password: String? = nil) throws -> [VGSyncRemoteItem] {
+        return try makeProvider(config: config, password: password).list(remotePath: config.remotePath)
     }
 
     /// 下载密文 → 本机解密 → 校验 → 以新备份存档集导入（不直接写游戏目录，与导入 zip 一样需要再点「恢复到游戏」）
     static func downloadAndImport(name: String, game: VGToolGame, config: VGSyncConfig, password: String) throws -> VGSaveImportOutcome {
-        let provider = try makeProvider(config: config)
+        let provider = try makeProvider(config: config, password: password)
         let data = try provider.download(name: name, remotePath: config.remotePath)
-        let envelope = try decodeEnvelope(data)
-        let plain = try decrypt(envelope, password: password)
+        let plain: Data
+        do {
+            let envelope = try decodeEnvelope(data)
+            plain = try decrypt(envelope, password: password)
+        } catch {
+            // R12-23：口令不对 / 信封损坏时也落一条导入失败记录（R12-18 清单 H4-3 预期 `save.sync.import … ok=0`）；
+            // 不写文件名以外的内容，不经过明文，错误原文由调用方显示（「解密失败：口令不对，或密文被改动/截断」）。
+            VGLog.write("save.sync.import kind=\(config.kind.rawValue) name=\(name) ok=0 files=0")
+            throw error
+        }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("mrsync-" + UUID().uuidString + ".zip")
         defer { try? FileManager.default.removeItem(at: temp) }
         do {
@@ -637,6 +625,136 @@ enum VGSyncSelfTest {
         } catch {
             out.append(VGSyncSelfTestItem(name: "AES-256-GCM 往返（含 AAD）", ok: false, detail: error.localizedDescription))
         }
+        // R12-19：局域网直连的纯本机用例（帧/分块/会话确认/发现公告/对端地址），不打开任何套接字
+        out.append(contentsOf: runLAN())
+        return out
+    }
+
+    /// R12-19 新增：局域网直连（moonreel.lan.1）纯逻辑自检。固定向量由 Python 镜像 G:/VGEmuTmp/r12/R12-19/lan_ref.py 生成。
+    static func runLAN() -> [VGSyncSelfTestItem] {
+        var out: [VGSyncSelfTestItem] = []
+
+        // 1) 帧编解码往返 + 跨语言固定帧
+        do {
+            let ping = try VGSyncLANCodec.encodeFrame(header: VGSyncLANHeader(t: "ping"))
+            let data = try VGSyncLANCodec.encodeFrame(header: VGSyncLANHeader(t: "data", i: 0), payload: Data("hi".utf8))
+            let headerLen = VGSyncLANCodec.readBE32(data.prefix(4))
+            let headerBytes = Data(data.dropFirst(4).prefix(headerLen))
+            let payloadLen = VGSyncLANCodec.readBE32(data.dropFirst(4 + headerLen).prefix(4))
+            let payload = Data(data.dropFirst(4 + headerLen + 4).prefix(payloadLen))
+            let decoded = try VGSyncLANCodec.decodeHeader(headerBytes)
+            let ok = VGSyncCrypto.hex(ping) == "0000000c7b2274223a2270696e67227d00000000"
+                && VGSyncCrypto.hex(data) == "000000127b2269223a302c2274223a2264617461227d000000026869"
+                && headerLen == 18 && payloadLen == 2 && decoded.t == "data" && decoded.i == 0 && payload == Data("hi".utf8)
+            out.append(VGSyncSelfTestItem(name: "LAN 帧编解码往返（跨实现固定帧）", ok: ok, detail: "hdr=" + String(decoded.t) + " payload=" + String(payload.count)))
+        } catch {
+            out.append(VGSyncSelfTestItem(name: "LAN 帧编解码往返（跨实现固定帧）", ok: false, detail: "error"))
+        }
+
+        // 2) 分块与重组：700000 B → 3 块 [262144, 262144, 175712]；恰好 256 KiB 为 1 块；空载荷 0 块
+        do {
+            let payload = Data((0..<700_000).map { UInt8(($0 * 131 + 7) & 0xFF) })
+            let parts = VGSyncLANCodec.chunk(payload)
+            let sizes = parts.map { $0.count }
+            let digest = VGSyncCrypto.sha256Hex(payload)
+            let back = try VGSyncLANCodec.reassemble(parts, expectedChunks: parts.count, expectedBytes: payload.count, expectedSHA256: digest)
+            let exact = VGSyncLANCodec.chunk(Data(payload.prefix(VGSyncLANProtocol.chunkSize)))
+            let emptyOK = VGSyncLANCodec.chunk(Data()).isEmpty && VGSyncLANCodec.chunkCount(totalBytes: 0) == 0
+            let ok = sizes == [262144, 262144, 175712] && back == payload && exact.count == 1 && exact[0].count == VGSyncLANProtocol.chunkSize && emptyOK
+            out.append(VGSyncSelfTestItem(name: "LAN 分块与重组（256 KiB 块 / SHA-256）", ok: ok, detail: "chunks=" + sizes.map { String($0) }.joined(separator: ",")))
+        } catch {
+            out.append(VGSyncSelfTestItem(name: "LAN 分块与重组（256 KiB 块 / SHA-256）", ok: false, detail: "error"))
+        }
+
+        // 3) 分块异常必须拒绝：缺块/多块/换序/末块尺寸不符/摘要不符/计数不符/超 64 MB
+        do {
+            let payload = Data((0..<700_000).map { UInt8(($0 * 37 + 3) & 0xFF) })
+            let parts = VGSyncLANCodec.chunk(payload)
+            let digest = VGSyncCrypto.sha256Hex(payload)
+            let lastShort = Data(parts[2].dropLast())
+            let attempts: [() throws -> Data] = [
+                { try VGSyncLANCodec.reassemble(Array(parts.prefix(2)), expectedChunks: 3, expectedBytes: payload.count, expectedSHA256: digest) },
+                { try VGSyncLANCodec.reassemble(parts + [Data([1])], expectedChunks: 3, expectedBytes: payload.count, expectedSHA256: digest) },
+                { try VGSyncLANCodec.reassemble([parts[1], parts[0], parts[2]], expectedChunks: 3, expectedBytes: payload.count, expectedSHA256: digest) },
+                { try VGSyncLANCodec.reassemble([parts[0], parts[1], lastShort], expectedChunks: 3, expectedBytes: payload.count, expectedSHA256: digest) },
+                { try VGSyncLANCodec.reassemble(parts, expectedChunks: 3, expectedBytes: payload.count, expectedSHA256: String(repeating: "0", count: 64)) },
+                { try VGSyncLANCodec.reassemble(parts, expectedChunks: 4, expectedBytes: payload.count, expectedSHA256: digest) },
+                { try VGSyncLANCodec.reassemble(parts, expectedChunks: 3, expectedBytes: VGSyncLANProtocol.maxObjectBytes + 1, expectedSHA256: digest) }
+            ]
+            var rejected = 0
+            for attempt in attempts {
+                do { _ = try attempt() } catch { rejected += 1 }
+            }
+            out.append(VGSyncSelfTestItem(name: "LAN 分块异常必须拒绝（缺块/多块/换序/尺寸/摘要/计数/超限）", ok: rejected == attempts.count, detail: "rejected=" + String(rejected) + "/" + String(attempts.count)))
+        }
+
+        // 4) 会话确认跨实现固定向量（PBKDF2-HMAC-SHA256 + HMAC-SHA256，client/host 域分离）
+        do {
+            let serverNonce = "00112233445566778899aabbccddeeff"
+            let clientNonce = "ffeeddccbbaa99887766554433221100"
+            let clientProof = VGSyncLANHandshake.clientProof(passphrase: "moonreel-lan-selftest", serverNonce: serverNonce, clientNonce: clientNonce, iterations: 1000)
+            let hostProof = VGSyncLANHandshake.hostProof(passphrase: "moonreel-lan-selftest", serverNonce: serverNonce, clientNonce: clientNonce, iterations: 1000)
+            let ok = clientProof == "82d288a82a2041eeaef14c494bd8d51e782a9053a21139cba4136e1534b52162"
+                && hostProof == "9d86bf3f63eda4808c3cae46299e0bf2db1c36c2805ece9a855098813b3c9d27"
+            out.append(VGSyncSelfTestItem(name: "LAN 会话确认（跨实现固定向量）", ok: ok, detail: String(clientProof.prefix(16)) + "…"))
+        }
+
+        // 5) 错口令 / 换挑战 / 域分离：证明必须不同；常数时间比较自反；格式校验
+        do {
+            let serverNonce = "00112233445566778899aabbccddeeff"
+            let clientNonce = "ffeeddccbbaa99887766554433221100"
+            let good = VGSyncLANHandshake.clientProof(passphrase: "moonreel-lan-selftest", serverNonce: serverNonce, clientNonce: clientNonce, iterations: 1000)
+            let wrongPw = VGSyncLANHandshake.clientProof(passphrase: "moonreel-lan-selftesX", serverNonce: serverNonce, clientNonce: clientNonce, iterations: 1000)
+            let otherNonce = VGSyncLANHandshake.clientProof(passphrase: "moonreel-lan-selftest", serverNonce: "ffeeddccbbaa99887766554433221100", clientNonce: clientNonce, iterations: 1000)
+            let hostSide = VGSyncLANHandshake.hostProof(passphrase: "moonreel-lan-selftest", serverNonce: serverNonce, clientNonce: clientNonce, iterations: 1000)
+            let ok = good != wrongPw && good != otherNonce && good != hostSide && good.count == 64
+                && VGSyncLANHandshake.constantTimeEquals(good, good) && !VGSyncLANHandshake.constantTimeEquals(good, wrongPw)
+                && !VGSyncLANHandshake.constantTimeEquals(good, String(good.dropLast()))
+                && VGSyncLANHandshake.isNonce(clientNonce) && VGSyncLANHandshake.isDigest(good)
+                && !VGSyncLANHandshake.isNonce("xyz") && !VGSyncLANHandshake.isDigest(good.uppercased())
+            out.append(VGSyncSelfTestItem(name: "LAN 会话确认：错口令/换挑战/域分离必须不同", ok: ok, detail: ok ? "wrong-pw & replay differ" : "unexpected"))
+        }
+
+        // 6) 发现公告编解码 + 负例（错 magic/截断/端口越界/设备名过长/含控制字符/协议版本不符）
+        do {
+            let announce = VGSyncLANAnnounce(app: "moonreel", v: 1, proto: VGSyncLANProtocol.name, name: "月轨 iPhone", port: Int(VGSyncLANProtocol.defaultPort), fp: "1a2b3c4d")
+            let encoded = try VGSyncLANBeacon.encode(announce)
+            let expectedHex = "4d4f4f4e5245454c5f4c414e5f414e4e4f554e43455f56310a7b22617070223a226d6f6f6e7265656c222c226670223a223161326233633464222c226e616d65223a22e69c88e8bda8206950686f6e65222c22706f7274223a34373832322c2270726f746f223a226d6f6f6e7265656c2e6c616e2e31222c2276223a317d"
+            let decoded = VGSyncLANBeacon.decode(encoded)
+            var badMagic = encoded
+            badMagic[0] = 0x58
+            var badPort = announce
+            badPort.port = 70000
+            var badName = announce
+            badName.name = String(repeating: "x", count: 49)
+            var badCtl = announce
+            badCtl.name = "a\nb"
+            var badProto = announce
+            badProto.proto = "moonreel.lan.2"
+            var rejected = 0
+            for candidate in [badPort, badName, badCtl, badProto] {
+                do { _ = try VGSyncLANBeacon.encode(candidate) } catch { rejected += 1 }
+            }
+            let ok = decoded == announce && VGSyncCrypto.hex(encoded) == expectedHex && encoded.count <= VGSyncLANProtocol.maxAnnounceBytes
+                && VGSyncLANBeacon.decode(badMagic) == nil && VGSyncLANBeacon.decode(encoded.dropLast(3)) == nil
+                && VGSyncLANBeacon.decode(Data()) == nil && VGSyncLANBeacon.decode(encoded + Data(repeating: 0x20, count: 600)) == nil
+                && rejected == 4
+            out.append(VGSyncSelfTestItem(name: "LAN 发现公告编解码（magic/字段/负例）", ok: ok, detail: "bytes=" + String(encoded.count)))
+        } catch {
+            out.append(VGSyncSelfTestItem(name: "LAN 发现公告编解码（magic/字段/负例）", ok: false, detail: "error"))
+        }
+
+        // 7) 对端地址解析：主机:端口 / [IPv6]:端口 / bonjour:名称；拒绝缺端口、越界、非法字符
+        do {
+            var ok = VGSyncLANProtocol.parseEndpointSpec("192.168.1.20:47822") == VGSyncLANTargetSpec.hostPort("192.168.1.20", 47822)
+                && VGSyncLANProtocol.parseEndpointSpec("[fe80::1]:47822") == VGSyncLANTargetSpec.hostPort("fe80::1", 47822)
+                && VGSyncLANProtocol.parseEndpointSpec("bonjour:月轨 iPhone") == VGSyncLANTargetSpec.bonjour("月轨 iPhone")
+            for bad in ["", "hostonly", "host:0", "host:70000", "host:abc", "http://x:1", "a b:1", "1.2.3.4:5:6", "[::1]", "bonjour:"] {
+                if VGSyncLANProtocol.parseEndpointSpec(bad) != nil { ok = false }
+            }
+            out.append(VGSyncSelfTestItem(name: "LAN 对端地址解析（主机:端口 / [IPv6]:端口 / bonjour:名）", ok: ok, detail: ok ? "parse ok" : "parse"))
+        }
+
         return out
     }
 }

@@ -33,13 +33,14 @@ struct ProfEntry {
     uint64_t calls = 0;
 };
 struct ProfFrame {
-    const void* key = nullptr;
+    std::string key;
     double t0 = 0, child_ns = 0;
 };
 struct ProfState {
     bool init = false, enabled = false, reported = false;
-    std::unordered_map<const void*, ProfEntry> entries;
-    std::unordered_map<const void*, std::string> names;
+    // R12-03：改为按稳定符号名聚合（原实现以 Function* 为键，而 Vm::bind_member 每次成员访问会复制出临时
+    // Function 对象，地址复用导致调用/耗时串到别的函数上——R11-07 的 native:clear 归因即因此不可靠）。
+    std::unordered_map<std::string, ProfEntry> entries;
     std::vector<ProfFrame> stack;
     void ensure_init() {
         if (!init) {
@@ -59,25 +60,23 @@ inline double prof_now_ns() {
 }
 struct ProfScope {
     ProfState* st = nullptr;
-    const void* key = nullptr;
+    std::string key;
     double t0 = 0;
     // 名字延迟到采样开启时才构造（未设 VG_TRACE_PROF 时零字符串分配，不拖慢正常路径）；
     // 采样名带所属类：脚本函数 "Class.fn"，原生方法 "native:Class.fn"。
-    ProfScope(const void* k, const Function* fn, bool native) {
+    ProfScope(const void*, const Function* fn, bool native) {
         ProfState& s = prof_state();
         s.ensure_init();
         if (!s.enabled) return;
         st = &s;
-        key = k;
         t0 = prof_now_ns();
-        std::string name = native ? "native:" : "";
+        key = native ? "native:" : "";
         if (fn->owner_class) {
-            name += fn->owner_class->cls_name;
-            name += ".";
+            key += fn->owner_class->cls_name;
+            key += ".";
         }
-        name += fn->name.empty() ? std::string("<anonymous>") : fn->name;
-        s.names.emplace(k, std::move(name));
-        s.stack.push_back({k, t0, 0.0});
+        key += fn->name.empty() ? std::string("<anonymous>") : fn->name;
+        s.stack.push_back({key, t0, 0.0});
     }
     ~ProfScope() {
         if (!st) return;
@@ -102,8 +101,8 @@ std::string prof_report(bool reset) {
     std::string out;
     if (!s.enabled) return out;
     const int top = std::getenv("VG_TRACE_PROF_TOP") ? std::atoi(std::getenv("VG_TRACE_PROF_TOP")) : 25;
-    std::vector<std::pair<const void*, ProfEntry>> v(s.entries.begin(), s.entries.end());
-    std::sort(v.begin(), v.end(), [](const std::pair<const void*, ProfEntry>& a, const std::pair<const void*, ProfEntry>& b) {
+    std::vector<std::pair<std::string, ProfEntry>> v(s.entries.begin(), s.entries.end());
+    std::sort(v.begin(), v.end(), [](const std::pair<std::string, ProfEntry>& a, const std::pair<std::string, ProfEntry>& b) {
         if (a.second.self_ns != b.second.self_ns) return a.second.self_ns > b.second.self_ns;
         return a.second.incl_ns > b.second.incl_ns;
     });
@@ -112,10 +111,8 @@ std::string prof_report(bool reset) {
     for (auto& kv : v) {
         if (n >= top) break;
         const ProfEntry& e = kv.second;
-        auto ni = s.names.find(kv.first);
-        const std::string& nm = ni != s.names.end() ? ni->second : std::string("?");
         std::snprintf(buf, sizeof buf, "[prof.rank] #%d self=%.1fms incl=%.1fms calls=%llu fn=%s", n + 1, e.self_ns / 1e6,
-                      e.incl_ns / 1e6, (unsigned long long)e.calls, nm.c_str());
+                      e.incl_ns / 1e6, (unsigned long long)e.calls, kv.first.c_str());
         out += buf;
         out += "\n";
         ++n;
@@ -474,7 +471,7 @@ static bool object_get_var(Object* o, const std::string& name, Value* out) {
 
 bool Vm::lookup_var(const std::string& name, Value* out) {
     const char* lk = std::getenv("VG_TRACE_LOOKUP");
-    const bool tr = lk && name == lk;
+    (void)lk;  // R12-06: 保留 env 读取占位（原 `tr` 变量未使用）
     if (!frames_.empty()) {
         Frame& f = fr();
         for (auto sc = f.scope; sc; sc = sc->parent) {

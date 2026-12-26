@@ -578,6 +578,54 @@ void KrkrHost::register_graphics_natives() {
             }
             return Value::void_();
         }
+        // R12-03 性能：解码结果缓存（按 storage 名；只缓存不可变解码像素，每个 Layer 仍拿独立 bgra 拷贝，
+        // 因此后续 drawText/fillRect 改写互不影响）。KAGEX 反复用 loadImages 加载同名按钮/Logo/菜单图，
+        // 重负载实测 f4890 单 tick 31 次 loadImages 合计 ~9.7s（VG_TRACE_PROF 字符串键版），是标题/ADV 构造的真实热点。
+        // VG_NO_LOADIMG_CACHE=1 关闭；VG_TRACE_LOADIMG=1 打印每次加载/命中/耗时统计（未设 env 时零输出）。
+        static const bool li_diag = std::getenv("VG_TRACE_LOADIMG") != nullptr;
+        static const bool li_nocache = std::getenv("VG_NO_LOADIMG_CACHE") != nullptr;
+        struct LoadImgCache {
+            std::unordered_map<std::string, std::shared_ptr<KrkrBitmap>> m;
+            size_t bytes = 0;
+        };
+        static LoadImgCache lic;
+        static unsigned long long li_calls = 0, li_hits = 0, li_miss = 0;
+        static double li_hit_ms = 0, li_miss_ms = 0;
+        static bool li_reg = []() {
+            std::atexit([]() {
+                if (std::getenv("VG_TRACE_LOADIMG"))
+                    std::fprintf(stderr, "[loadimg.stats] calls=%llu hits=%llu miss=%llu hit_ms=%.1f miss_ms=%.1f\n", li_calls,
+                                 li_hits, li_miss, li_hit_ms, li_miss_ms);
+            });
+            return true;
+        }();
+        (void)li_reg;
+        const auto lt0 = std::chrono::steady_clock::now();
+        auto li_finish = [&](const char* tag, const char* nm, int w, int h, size_t rawsz) {
+            if (!li_diag) return;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lt0).count();
+            std::fprintf(stderr, "[loadimg] %s '%s' %dx%d raw=%zu ms=%.1f\n", tag, nm, w, h, rawsz, ms);
+        };
+        ++li_calls;
+        if (!li_nocache) {
+            auto ci = lic.m.find(name);
+            if (ci != lic.m.end() && ci->second) {
+                const KrkrBitmap& c = *ci->second;
+                l->bmp = std::make_shared<KrkrBitmap>();
+                l->bmp->w = c.w;
+                l->bmp->h = c.h;
+                l->bmp->bgra = c.bgra;
+                set_prop(tv.o.get(), "imageWidth", I(c.w));
+                set_prop(tv.o.get(), "imageHeight", I(c.h));
+                set_prop(tv.o.get(), "imageLeft", I(0));
+                set_prop(tv.o.get(), "imageTop", I(0));
+                set_prop(tv.o.get(), "hasImage", I(1));
+                ++li_hits;
+                if (li_diag) li_hit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lt0).count();
+                li_finish("hit", name.c_str(), c.w, c.h, 0);
+                return Value::void_();
+            }
+        }
         std::vector<uint8_t> raw;
         if (!host_of(v)->read_storage(name, raw)) {
             host_of(v)->log_line("[Layer.loadImages] not found: " + name);
@@ -598,8 +646,25 @@ void KrkrHost::register_graphics_natives() {
         l->bmp->w = img.width;
         l->bmp->h = img.height;
         l->bmp->bgra = std::move(img.bgra);
-        set_prop(tv.o.get(), "imageWidth", I(img.width));
-        set_prop(tv.o.get(), "imageHeight", I(img.height));
+        ++li_miss;
+        if (!li_nocache && !l->bmp->bgra.empty()) {
+            const size_t bytes = l->bmp->bgra.size();
+            static const size_t kCacheCap = (size_t)512 * 1024 * 1024;
+            if (lic.bytes + bytes > kCacheCap) {
+                lic.m.clear();
+                lic.bytes = 0;
+            }
+            auto cp = std::make_shared<KrkrBitmap>();
+            cp->w = l->bmp->w;
+            cp->h = l->bmp->h;
+            cp->bgra = l->bmp->bgra;
+            lic.m[name] = cp;
+            lic.bytes += bytes;
+        }
+        if (li_diag) li_miss_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lt0).count();
+        li_finish("load", name.c_str(), l->bmp->w, l->bmp->h, raw.size());
+        set_prop(tv.o.get(), "imageWidth", I(l->bmp->w));
+        set_prop(tv.o.get(), "imageHeight", I(l->bmp->h));
         set_prop(tv.o.get(), "imageLeft", I(0));
         set_prop(tv.o.get(), "imageTop", I(0));
         set_prop(tv.o.get(), "hasImage", I(1));
@@ -2124,7 +2189,31 @@ void KrkrHost::render_layer(const std::shared_ptr<KrkrLayer>& layer, Frame& fram
     // explicit_visible 由 TJS 成员写入钩子维护（set_member / instance_set(隐式 this) / super 代理 / Layer.setVisible），
     // 与 find_front_layer 命中过滤同口径。VG_LEGACY_IMPLICIT_VISIBLE=1 可回到 R10 的“隐式层照画”行为做对照。
     static const bool r11_legacy_implicit_visible = std::getenv("VG_LEGACY_IMPLICIT_VISIBLE") != nullptr;
-    if (!is_primary && !layer->explicit_visible && !r11_legacy_implicit_visible) return;
+    // R12-03 误伤白名单：R11-07 的“从未显式赋 visible 的非主层不画”会误伤真 krkr2 中本就隐式可见的 KAGEX 对象，
+    // 在空闲机三作复跑中实测到两处：
+    //   · 献神 开场汉化组通知：Logo 51 → ActivateLayer 52 → ADVObject 53/57/61/65/69/73（构造函数从不给自身赋
+    //     visible=true，只给子 _base/_spr 赋值）→ 整棵通知子树（文字+Q版角色）被滤掉（f299 mean 254.8 vs R10 239.4）。
+    //   · 甘神 Logo 过场：Logo 25 → Sprite/Layer 26/27/28…34（FRM_0504/0506/0512 等）与 System.tjs 全局白幕
+    //     SPR_COVER（id35 Sprite + 子 id36 Layer；CreateSprCover() 只配 absolute/type/opacity，从不赋 visible）。
+    // 白名单：自身或祖先类为 ADVObject / ADVObjectChapter / Logo；以及 TJS 全局 SPR_COVER 对象及其直接子层。
+    // 模板层（甘神 IMG_SAVEDATA_* id4..24、SavedataHeader、_sprLogo；献神 QuickSaveMenu/SubMenu 系）不在白名单内，仍隐藏。
+    // 可用 VG_NO_IMPLICIT_WHITELIST=1 关闭白名单回到 R11-07 的纯过滤行为做 A/B。
+    static const bool r11_no_implicit_whitelist = std::getenv("VG_NO_IMPLICIT_WHITELIST") != nullptr;
+    bool r11_implicit_ok = layer->explicit_visible || r11_legacy_implicit_visible;
+    if (!r11_implicit_ok && !r11_no_implicit_whitelist) {
+        for (const KrkrLayer* p = layer.get(); p && !r11_implicit_ok; p = p->parent.get()) {
+            if (!p->tjs) continue;
+            const std::string& c = p->tjs->cls_name;
+            if (c == "ADVObject" || c == "ADVObjectChapter" || c == "Logo") r11_implicit_ok = true;
+        }
+        if (!r11_implicit_ok) {
+            Value sc = vm_.get_global("SPR_COVER");
+            if (sc.isObj() && sc.o &&
+                (layer->tjs.get() == sc.o.get() || (layer->parent && layer->parent->tjs.get() == sc.o.get())))
+                r11_implicit_ok = true;
+        }
+    }
+    if (!is_primary && !r11_implicit_ok) return;
     int opacity = (int)prop_num(o, "opacity", 255);
     if (is_primary) opacity = 255;  // 主图层不允许透明/不可见（KiriKiri 约束）
     opacity = opacity * parent_opacity / 255;

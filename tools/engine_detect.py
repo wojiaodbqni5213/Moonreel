@@ -44,7 +44,7 @@ import struct
 import sys
 import tempfile
 
-TOOL_VERSION = "1.2.0"
+TOOL_VERSION = "1.2.1"
 # 1.1.0 (R10-20): align implemented_in_vgemu metadata with the runtime
 # REGISTER_ENGINE engines (qlie/leaf/tanuki/silkyplus/system-nnn->blackcyc);
 # moonstone implemented in R10-11 (probe/archive; sample detected by
@@ -57,6 +57,16 @@ TOOL_VERSION = "1.2.0"
 #   * nexas: .tpf low marker now ignores Tencent UiTPF XML files (A:/I: 37 *.tpf were UTF-8 BOM
 #     '<?xml', R11-16 scan); only non-XML .tpf counts as a weak NeXAS candidate.
 #   All other facts from R11-16 full-disk read-only scan (see G:/VGEmuTmp/r11/R11-16/SUMMARY.md).
+# 1.2.1 (R12-21): structural hardening for no-sample families, marker count unchanged (98/346, 97/97):
+#   * flash: bare 3-byte FWS/CWS/ZWS magic -> 'swf_header' structure check (signature + version
+#     1..64 + declared length; FWS declared==size, CWS zlib header, ZWS bounds), SWF spec facts;
+#   * n2system / nitrosharp: bare NPA\x01 magic -> 'nitro_npa' / 'nitro_npa_nss' / 'nitro_npa_system'
+#     structure check (NPA header counts + dir table bounds + payload placement, GARbro ArcNPA facts);
+#   * nitrosharp: bare NPK2 magic -> 'nitro_npk' structure check (count @0x18 + AES-CBC index size
+#     @0x1C multiple of 16 inside file, GARbro ArcNPK facts);
+#   * mages: bare MPK\0 magic on script.mpk/system.mpk -> 'mpk_archive' structure check, VALIDATED
+#     on real samples E:/新建文件夹 (16)/my/my/STEINS;GATE{,0} USRDIR/*.mpk (30/30 ok, R12-21 v3 scan).
+#   All other new checks doc-derived (no real sample on disk yet); fixtures in G:/VGEmuTmp/r12/R12-21/.
 SCHEMA = "vgemu.engine_detect/1"
 DEFAULT_MAX_DEPTH = 4
 MAX_DIRS_PER_TOP = 600
@@ -295,6 +305,199 @@ def custom_nexas_tpf(d, lnames, ld, files, caches):
     return None
 
 
+def custom_swf_header(d, lnames, ld, files, caches):
+    """SWF header structure (public SWF File Format Spec v19 facts, R12-21; replaces the bare
+    3-byte magic). Signature FWS/CWS/ZWS @0, version bytes[3] in 1..64, le32(4) = uncompressed
+    file length. FWS: declared == real size (>=8). CWS (zlib): declared >= 8, size >= 10 and
+    bytes[8:10] is a valid zlib header (CM=8, CINFO<=7, (CMF<<8|FLG)%31==0). ZWS (LZMA):
+    declared >= 8, size >= 13."""
+    for name, size in files:
+        if os.path.splitext(name)[1].lower() != ".swf" or size < 8:
+            continue
+        h = caches.range(os.path.join(d, name), 0, 10)
+        if len(h) < 8:
+            continue
+        sig = h[:3]
+        if sig not in (b"FWS", b"CWS", b"ZWS"):
+            continue
+        ver = h[3]
+        if not (1 <= ver <= 64):
+            continue
+        declared = _u32(h, 4)
+        if sig == b"FWS":
+            if declared != size or size > 0x40000000:
+                continue
+        elif sig == b"CWS":
+            if len(h) < 10 or declared < 8 or size < 10 or declared > 0x40000000:
+                continue
+            cmf, flg = h[8], h[9]
+            if (cmf & 0x0F) != 8 or (cmf >> 4) > 7 or ((cmf << 8) | flg) % 31 != 0:
+                continue
+        else:  # ZWS
+            if declared < 8 or size < 13 or declared > 0x40000000:
+                continue
+        return "SWF header ok: %s (%s v%d, declared=%d, size=%d)" % (
+            name, sig.decode("ascii"), ver, declared, size)
+    return None
+
+
+def _nitro_npa_ok(d, name, size, caches):
+    """NPA archive structure (GARbro ArcNPA.cs facts, MIT, R12-21; doc-derived, no real sample
+    on disk yet). Header 41 bytes: 'NPA\\x01' @0, compressed bytes[15] and encrypted bytes[16]
+    in {0,1}, le32(17) total_count, le32(21) folder_count, le32(25) file_count with
+    1 <= total <= 0x100000, total >= folder + file, file_count >= 1; le32(37) dir_size with
+    total*21 <= dir_size and 41 + dir_size <= size. Dir table @41, stride 4+name_size+17
+    (le32 name_size, name, u8 type, le32 id, le32 offset, le32 size, le32 unpacked_size);
+    non-directory entries (type != 1) must satisfy dir_size + offset + 41 + size <= file size."""
+    if size < 41 + 21 + 4 or size > 8 * 1024 * 1024 * 1024:
+        return None
+    p = os.path.join(d, name)
+    h = caches.range(p, 0, 41)
+    if len(h) < 41 or h[:4] != b"NPA\x01":
+        return None
+    if h[15] > 1 or h[16] > 1:
+        return None
+    total = _u32(h, 17)
+    folders = _u32(h, 21)
+    nfiles = _u32(h, 25)
+    if not (1 <= total <= 0x100000) or folders > total or nfiles > total:
+        return None
+    if total < folders + nfiles or nfiles == 0:
+        return None
+    dir_size = _u32(h, 37)
+    if dir_size < total * 21 or 41 + dir_size > size:
+        return None
+    cap = min(dir_size, 1 << 20)
+    tbl = caches.range(p, 41, cap)
+    full = dir_size <= cap
+    cur = 0
+    walked = 0
+    for _ in range(total):
+        if cur + 4 > len(tbl):
+            if full:
+                return None
+            break
+        nlen = _u32(tbl, cur)
+        if nlen > 0x10000 or cur + 4 + nlen + 17 > len(tbl):
+            if full:
+                return None
+            break
+        etype = tbl[cur + 4 + nlen]
+        info = cur + 5 + nlen
+        off = _u32(tbl, info + 4)
+        esz = _u32(tbl, info + 8)
+        if etype != 1 and dir_size + off + 41 + esz > size:
+            return None
+        cur = info + 16
+        walked += 1
+    return "NPA structure ok: %s (total=%d files=%d folders=%d dir=%d walked=%d)" % (
+        name, total, nfiles, folders, dir_size, walked)
+
+
+def custom_nitro_npa(d, lnames, ld, files, caches):
+    """Any *.npa with a valid NPA archive structure (see _nitro_npa_ok)."""
+    for name, size in files:
+        if os.path.splitext(name)[1].lower() != ".npa":
+            continue
+        ev = _nitro_npa_ok(d, name, size, caches)
+        if ev:
+            return ev
+    return None
+
+
+def custom_nitro_npa_nss(d, lnames, ld, files, caches):
+    """nss.npa with a valid NPA archive structure (N2System script archive)."""
+    for name, size in files:
+        if name.lower() != "nss.npa":
+            continue
+        return _nitro_npa_ok(d, name, size, caches)
+    return None
+
+
+def custom_nitro_npa_system(d, lnames, ld, files, caches):
+    """system.npa with a valid NPA archive structure (N2System system archive)."""
+    for name, size in files:
+        if name.lower() != "system.npa":
+            continue
+        return _nitro_npa_ok(d, name, size, caches)
+    return None
+
+
+def custom_nitro_npk(d, lnames, ld, files, caches):
+    """NPK2 archive structure (GARbro ArcNPK.cs facts, MIT, R12-21; doc-derived, no real sample
+    on disk yet): 'NPK2' @0, AES-CBC IV @8..0x17, le32(0x18) entry count in 1..0x20000,
+    le32(0x1C) AES-CBC encrypted index size (multiple of 16, 0x20 + index_size <= file size)."""
+    for name, size in files:
+        if os.path.splitext(name)[1].lower() != ".npk" or size < 0x30:
+            continue
+        h = caches.range(os.path.join(d, name), 0, 0x20)
+        if len(h) < 0x20 or h[:4] != b"NPK2":
+            continue
+        count = _u32(h, 0x18)
+        idx = _u32(h, 0x1C)
+        if not (1 <= count <= 0x20000):
+            continue
+        if idx < 16 or idx % 16 != 0 or 0x20 + idx > size:
+            continue
+        return "NPK2 structure ok: %s (count=%d, index_size=%d)" % (name, count, idx)
+    return None
+
+
+def custom_mpk_archive(d, lnames, ld, files, caches):
+    """MPK archive structure (GARbro ArcMPK.cs facts, MIT). R12-21: validated on REAL samples
+    E:/新建文件夹 (16)/my/my/STEINS;GATE{,0} USRDIR/*.mpk (30/30 files pass; probe log
+    G:/VGEmuTmp/r12/R12-21/logs/probe_mages_mpk_r12.log). 'MPK\\0' @0; le32(8) count in
+    1..0x100000; table @0x48 stride 0x100, index_end = 0x48 + count*0x100 <= file size; entry:
+    i64 offset @+0, u32 size @+8, u32 unpacked_size @+0x10, NUL-padded name @+0x18 (0xE0 bytes).
+    Payload must lie in [index_end, size]; names non-empty, no control chars; an all-zero record
+    is a placeholder (STEINS;GATE shader.mpk #118). Validates the first min(count, 256) entries
+    (prefix walk; table extent is checked arithmetically)."""
+    for name, size in files:
+        if os.path.splitext(name)[1].lower() != ".mpk" or size < 0x48 + 0x100:
+            continue
+        p = os.path.join(d, name)
+        h = caches.range(p, 0, 0x48)
+        if len(h) < 0x48 or h[:4] != b"MPK\0":
+            continue
+        count = _u32(h, 8)
+        if not (1 <= count <= 0x100000):
+            continue
+        index_end = 0x48 + count * 0x100
+        if index_end > size:
+            continue
+        walk = min(count, 256)
+        tbl = caches.range(p, 0x48, walk * 0x100)
+        if len(tbl) < walk * 0x100:
+            continue
+        good = 0
+        placeholders = 0
+        first_name = ""
+        ok = True
+        for i in range(walk):
+            raw = tbl[i * 0x100:(i + 1) * 0x100]
+            off = struct.unpack_from("<q", raw, 0)[0]
+            esz = _u32(raw, 8)
+            usz = _u32(raw, 0x10)
+            nm_raw = raw[0x18:0x18 + 0xE0]
+            if off == 0 and esz == 0 and usz == 0 and not any(nm_raw):
+                placeholders += 1
+                continue
+            nul = nm_raw.find(b"\0")
+            if nul <= 0 or any(c < 0x20 or c == 0x7F for c in nm_raw[:nul]):
+                ok = False
+                break
+            if off < index_end or esz <= 0 or off + esz > size:
+                ok = False
+                break
+            if not first_name:
+                first_name = nm_raw[:nul].decode("cp932", "replace")[:32]
+            good += 1
+        if ok and good >= 1:
+            return "MPK archive ok: %s (count=%d, walked=%d, placeholders=%d, first=%s)" % (
+                name, count, walk, placeholders, first_name)
+    return None
+
+
 CUSTOM_CHECKS = {
     "fvp_hcb": custom_fvp_hcb,
     "adv32_mes": custom_adv32_mes,
@@ -304,6 +507,12 @@ CUSTOM_CHECKS = {
     "entis_container": custom_entis_container,
     "nexas_pac": custom_nexas_pac,
     "nexas_tpf": custom_nexas_tpf,
+    "swf_header": custom_swf_header,
+    "nitro_npa": custom_nitro_npa,
+    "nitro_npa_nss": custom_nitro_npa_nss,
+    "nitro_npa_system": custom_nitro_npa_system,
+    "nitro_npk": custom_nitro_npk,
+    "mpk_archive": custom_mpk_archive,
 }
 # --- capped read-only file cache --------------------------------------------
 class ReadCaches:
@@ -779,7 +988,7 @@ add(
     ], aliases=["rfvp", "Favorite"], source="ShinkiEMU rfvp core docs + GARbro Favorite/ArcFVP.cs facts"),
     fam("mages", "MAGES. Engine (impacto)", [
         m_magic(exts=[".cpk"], offset=0, magic=b"CPK ", w="high"),
-        m_magic(names=["script.mpk", "system.mpk"], offset=0, magic=b"MPK\0", w="high"),
+        m_custom("mpk_archive", "high", why="MPK archive ok (MPK\\0 + count + 0x100-stride table + payload placement)"),
         m_file("SYSTEM.CPK", "medium"),
         m_file("SCRIPT.CPK", "medium"),
         m_file("SCRIPT.cls", "low"),
@@ -787,24 +996,27 @@ add(
         m_path("USRDIR/script.mpk", "low"),
         m_ext([".cpk"], "low"),
         m_exe([b"MAGES", b"MAGES."], "low"),
-    ], aliases=["impacto", "MAGES."], source="ShinkiEMU impacto core docs + formats.rs mages/cpk/mpk"),
+    ], aliases=["impacto", "MAGES."],
+       source="ShinkiEMU impacto core docs + formats.rs mages/cpk/mpk + GARbro NitroPlus/ArcMPK.cs facts",
+       note="R12-21: bare MPK\\0 magic on script.mpk/system.mpk replaced by mpk_archive structure check, VALIDATED on real samples E:/新建文件夹 (16)/my/my/STEINS;GATE and STEINS;GATE 0 (USRDIR/*.mpk, 30/30 files pass; marker count unchanged 9; doc-derived for CPK side). STEINS;GATE exe identity strings (5pb/nitroplus/mages_steam/MPK) sit beyond the 256 KiB exe sniff window, so detection rests on the MPK container + USRDIR layout; probe-only prototype: G:/VGEmuTmp/r12/R12-21/probe_mpk.py (no engine registered)."),
     fam("n2system", "N2System / Nitroplus NPA", [
-        m_magic(names=["nss.npa"], offset=0, magic=b"NPA\x01", w="high"),
-        m_magic(names=["system.npa"], offset=0, magic=b"NPA\x01", w="high"),
+        m_custom("nitro_npa_nss", "high", why="nss.npa NPA structure ok (header counts + dir table + payload bounds)"),
+        m_custom("nitro_npa_system", "high", why="system.npa NPA structure ok (header counts + dir table + payload bounds)"),
         m_pair(["nss.npa", "system.npa"], "high", why="N2System nss.npa + system.npa"),
         m_exe([b"N2System", b"n2system"], "medium"),
-        m_magic(exts=[".npa"], offset=0, magic=b"NPA\x01", w="low"),
-    ], aliases=["n2", "N2"], source="ShinkiEMU crysirror/archives.rs + GARbro ArcNPA.cs (NPA\\x01)"),
+        m_custom("nitro_npa", "low", why="*.npa NPA structure ok"),
+    ], aliases=["n2", "N2"], source="ShinkiEMU crysirror/archives.rs + GARbro ArcNPA.cs (NPA\\x01 header + dir table facts)",
+       note="R12-21: bare NPA\\x01 name magics replaced by NPA structure checks (41-byte header counts, dir_size bounds, entry stride 4+name_len+17, payload placement); marker count unchanged, doc-derived, no real sample on disk yet."),
     fam("nitrosharp", "NitroSharp (NPA/NPS/NPK)", [
-        m_magic(exts=[".npk"], offset=0, magic=b"NPK2", w="high"),
-        m_magic(exts=[".npa"], offset=0, magic=b"NPA\x01", w="low"),
+        m_custom("nitro_npk", "high", why="NPK2 structure ok (count @0x18, AES-CBC index size @0x1C inside file)"),
+        m_custom("nitro_npa", "low", why="*.npa NPA structure ok"),
         m_ext([".npk"], "low"),
         m_ext([".nps"], "low"),
         m_ext([".pak"], "low"),
         m_ext([".npa"], "low"),
         m_exe([b"NitroSharp", b"nitrosharp"], "medium"),
-    ], aliases=["nitrosharp"], source="ShinkiEMU metadata + GARbro ArcNPK.cs (NPK2) / ArcNPA.cs facts",
-       note="NPA archive is shared by Nitroplus engines; confidence medium unless NitroSharp exe string."),
+    ], aliases=["nitrosharp"], source="ShinkiEMU metadata + GARbro ArcNPK.cs (NPK2 header/index facts) / ArcNPA.cs facts",
+       note="NPA archive is shared by Nitroplus engines; confidence medium unless NitroSharp exe string. R12-21: bare NPK2 / NPA\\x01 magics replaced by nitro_npk / nitro_npa structure checks; marker count unchanged, doc-derived, no real sample on disk yet."),
     fam("nitroplus-diesel", "Nitroplus Diesel", [
         m_magic(exts=[".pak"], offset=0, magic=[b"\x02\x00\x00\x00", b"\x03\x00\x00\x00"], w="medium",
                 why="Nitro+ PAK v2/v3 header (Diesel era)"),
@@ -979,10 +1191,12 @@ add(
         m_exe([b"cocos2d", b"Cocos2d"], "low"),
     ], aliases=["cocos2d-x", "cocos"], source="ShinkiEMU crysirror/players.rs cocos2d (project.json/main.js/config.json/lua markers)"),
     fam("flash", "Flash (SWF)", [
-        m_magic(exts=[".swf"], offset=0, magic=[b"FWS", b"CWS", b"ZWS"], w="high"),
+        m_custom("swf_header", "high", why="SWF header ok (FWS/CWS/ZWS + version + declared length)"),
         m_ext([".swf"], "medium"),
         m_content("index.html", b".swf", "low"),
-    ], aliases=["flash", "macromedia"], source="ShinkiEMU crysirror/players.rs flash (FWS/CWS/ZWS top-level swf)"),
+    ], aliases=["flash", "macromedia"],
+       source="ShinkiEMU crysirror/players.rs flash (FWS/CWS/ZWS top-level swf) + public SWF File Format Spec v19 header",
+       note="R12-21: bare 3-byte FWS/CWS/ZWS magic replaced by swf_header structural check (version 1..64, declared length; FWS size match, CWS zlib header, ZWS bounds); marker count unchanged, doc-derived, no real sample on disk yet."),
     fam("ruffle", "Ruffle (Flash web player)", [
         m_file("ruffle.js", "medium"),
         m_file("ruffle.wasm", "medium"),
@@ -1505,6 +1719,43 @@ def _synth_custom(root, fn):
         _write(root, "fixture_nexas.pac", bytes(data))
     elif fn == "nexas_tpf":
         _write(root, "fixture_nexas_tpf.tpf", b"TPF\x00" + bytes(60))
+    elif fn == "swf_header":
+        size = 24
+        _write(root, "fixture_flash.swf", b"FWS" + bytes([10]) + struct.pack("<I", size) + bytes(size - 8))
+    elif fn in ("nitro_npa", "nitro_npa_nss", "nitro_npa_system"):
+        # minimal valid NPA: total=1, files=1, folders=0, dir_size=26 (entry 'a.txt': 4+5+17), payload 4B
+        hdr = bytearray(41)
+        hdr[0:4] = b"NPA\x01"
+        struct.pack_into("<I", hdr, 17, 1)
+        struct.pack_into("<I", hdr, 21, 0)
+        struct.pack_into("<I", hdr, 25, 1)
+        struct.pack_into("<I", hdr, 37, 26)
+        entry = struct.pack("<I", 5) + b"a.txt" + bytes([0]) + struct.pack("<IIII", 0, 0, 4, 4)
+        data = bytes(hdr) + entry + b"DATA"
+        if fn == "nitro_npa_nss":
+            _write(root, "nss.npa", data)
+        elif fn == "nitro_npa_system":
+            _write(root, "system.npa", data)
+        else:
+            _write(root, "fixture_nitro.npa", data)
+    elif fn == "nitro_npk":
+        # minimal valid NPK2: count=1 @0x18, encrypted index_size=16 @0x1C, 0x20+16 == size
+        data = bytearray(0x30)
+        data[0:4] = b"NPK2"
+        struct.pack_into("<I", data, 0x18, 1)
+        struct.pack_into("<I", data, 0x1C, 16)
+        _write(root, "fixture_npk.npk", bytes(data))
+    elif fn == "mpk_archive":
+        # minimal valid MPK (layout validated on real STEINS;GATE samples): count=1, table @0x48
+        # (0x100), payload at 0x148 (4 bytes), name 'a.cg'
+        data = bytearray(0x14C)
+        data[0:4] = b"MPK\0"
+        struct.pack_into("<I", data, 8, 1)
+        struct.pack_into("<qII", data, 0x48, 0x148, 4, 0)
+        struct.pack_into("<I", data, 0x48 + 0x10, 4)
+        data[0x48 + 0x18:0x48 + 0x18 + 5] = b"a.cg\0"
+        data[0x148:0x14C] = b"DATA"
+        _write(root, "fixture_mages.mpk", bytes(data))
 
 
 def synth_marker(root, m, fid, idx):

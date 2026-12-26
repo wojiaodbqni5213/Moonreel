@@ -769,6 +769,11 @@ bool CmvsEngine::step(Frame& frame, AudioChunk& audio) {
     std::string err;
     using clk = std::chrono::steady_clock;
     auto t0 = clk::now();
+    // R12-17 诊断：VG_CMVS_PROBE=1 每帧打印 CVNS 渐变等待状态（色恋華 停 logo.pss 根因定位用；默认零开销）
+    if (std::getenv("VG_CMVS_PROBE"))
+        std::fprintf(stderr, "[probe] pc=%#x img=%s fade_exists=%d to_normal=%d dur=%u el=%u dlg=%d\n", vm_->pc,
+                     vm_->img() ? vm_->img()->name.c_str() : "-", (int)vm_->cvns.fade_exists, (int)vm_->cvns.fade_to_normal,
+                     vm_->cvns.fade_duration, vm_->cvns.fade_elapsed, (int)vm_->cvns.used);
     // 推进 VM 直到一次 yield（SYSTEM 0000，脚本帧边界）
     uint64_t guard = 0;
     bool yielded = false;

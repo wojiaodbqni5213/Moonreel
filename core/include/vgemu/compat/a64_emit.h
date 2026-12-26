@@ -37,6 +37,11 @@ uint32_t e_sdiv(int rd, int rn, int rm);
 uint32_t e_lslv(int rd, int rn, int rm);
 uint32_t e_lsrv(int rd, int rn, int rm);
 uint32_t e_asrv(int rd, int rn, int rm);
+uint32_t e_rorv(int rd, int rn, int rm);              /* R12: RORV Wd,Wn,Wm (rotate right by register low 5 bits) */
+uint32_t e_umulh(int rd, int rn, int rm);             /* R12: UMULH Wd,Wn,Wm (high 32 of unsigned 32x32) */
+uint32_t e_smulh(int rd, int rn, int rm);             /* R12: SMULH Wd,Wn,Wm (high 32 of signed 32x32) */
+uint32_t e_ubfm(int rd, int rn, int immr, int imms);  /* R12: UBFM Wd,Wn,#immr,#imms (zero-extend low bits) */
+uint32_t e_sbfm(int rd, int rn, int immr, int imms);  /* R12: SBFM Wd,Wn,#immr,#imms (sign-extend low bits) */
 uint32_t e_mul(int rd, int rn, int rm);               /* MADD Wd,Wn,Wm,WZR */
 uint32_t e_madd(int rd, int rn, int rm, int ra);
 uint32_t e_ldr_w(int rt, int rn, uint32_t off);       /* unsigned offset, multiple of 4 */
@@ -47,6 +52,13 @@ uint32_t e_ldrb_w(int rt, int rn, uint32_t off);
 uint32_t e_strb_w(int rt, int rn, uint32_t off);
 uint32_t e_ldrh_w(int rt, int rn, uint32_t off);
 uint32_t e_strh_w(int rt, int rn, uint32_t off);
+/* R12: register-offset guest-memory accesses: [Xn, Wm, UXTW] (option 2) */
+uint32_t e_ldr_w_reg(int rt, int rn, int rm, int option);
+uint32_t e_str_w_reg(int rt, int rn, int rm, int option);
+uint32_t e_ldrb_reg(int rt, int rn, int rm, int option);
+uint32_t e_strb_reg(int rt, int rn, int rm, int option);
+uint32_t e_ldrh_reg(int rt, int rn, int rm, int option);
+uint32_t e_strh_reg(int rt, int rn, int rm, int option);
 uint32_t e_b(int64_t imm_insns);
 uint32_t e_bl(int64_t imm_insns);
 uint32_t e_bcond(int cond, int64_t imm_insns);
@@ -69,12 +81,18 @@ typedef struct A64Code {
     int nlabels;
     int frame_bytes, vreg_slots;
     int patch_fail, unsupported_ir;
+    int trace_mode;                /* R12: 1 = trace block: x86 RET is executed in code and w0 returns the next guest eip */
 } A64Code;
 
-/* Compile an (optimised) IrFunc into A64 code. Calling convention:
- *   x0 = uint32_t gpr[8] guest register file; returns eax in w0.
- * Skeleton backend uses stack slots for all vregs (no register allocator yet). */
+/* Compile an (optimised) IrFunc into A64 code. Calling convention (R12):
+ *   x0 = uint32_t gpr[8] guest register file; x1 = uint8_t *guest_mem (host base of the flat guest address
+ *   space; the A64 code computes guest_base + zero-extended guest VA for memory operands); returns eax in w0.
+ * Classic mode (trace_mode=0): block ends at RET; w0 = eax, the caller pops the return address.
+ * Trace mode (trace_mode=1): the block pops the guest return address itself (IR_RET loads [esp], esp+=4),
+ * CALL blocks push and fall-through blocks continue at guest_pc_end; w0 = next guest eip.
+ * Backend uses stack slots for all vregs (no register allocator yet). */
 int a64_compile_ir(const IrFunc *f, A64Code *code);
+int a64_compile_ir_ex(const IrFunc *f, A64Code *code, int trace_mode);
 /* structural classifier of emitted words (for tests): returns non-zero if word looks like one of our emitted families */
 int a64_word_known(uint32_t w);
 const char *a64_word_family(uint32_t w);

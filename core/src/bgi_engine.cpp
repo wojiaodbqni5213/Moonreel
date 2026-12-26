@@ -17,8 +17,10 @@
 #include <functional>
 
 #include "vgemu/audio.h"
+#include "vgemu/bmv_video.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/game_config.h"
+#include "vgemu/mpeg_video.h"
 
 // Platform raster backend: the GDI/OTF implementation is compiled only on
 // Windows. Define VGEMU_BGI_SIMULATE_NOWIN to exercise the non-Windows
@@ -1352,6 +1354,114 @@ struct BpVm {
     std::vector<std::string> bitmap_loads;   // "load bmp=0x.. archive=[..] resource=[..]"
     std::vector<std::string> bitmap_specs;   // "create bmp=0x.. w=.. h=.. fmt=.." / "clone ..." / "region ..."
 
+    // ---- round 12: real bitmap slots, display objects and icon-input items ----
+    // Behaviour facts from the public ethornell-rs contract notes (MPL-2.0,
+    // read-only): 90:10 loads a 0..0x3FFF bitmap slot from (archive, name);
+    // 90:11/90:12 create/release; 90:16 writes {0, pitch, w, h, fmt, bpp};
+    // 90:1F copies a source rectangle into another slot; 91:1F clones;
+    // 90:18 blits source over destination at (x, y); 90:50/90:80 allocate
+    // sprite (0x80000000|slot) and window (0xB0000000|slot) objects.
+    struct BpBitmap { int w = 0, h = 0, fmt = 2; bool loaded = false; std::string res; };
+    std::map<int, BpBitmap> bitmaps;
+    struct BpGraphOp { uint8_t kind = 0; int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0; std::string res; };
+    // kinds: 1 load(a=slot), 2 create(a=slot,b=w,c=h,d=fmt), 3 region(a=dst,b=src,c=x,d=y,e=w,f=h),
+    //        4 clone(a=dst,b=src), 5 blit(a=dst,b=x,c=y,d=src,e=mode,f=level), 6 fill(a=slot),
+    //        7 release(a=slot)
+    std::vector<BpGraphOp> graph_ops;
+    std::vector<std::string> blit_log;
+    void gop(const BpGraphOp& o) { if (graph_ops.size() < 8192) graph_ops.push_back(o); }
+    struct BpSpriteObj { int x = 0, y = 0, bmp = -1, blend = 0, transp = 0, priority = 0, poff_x = 0, poff_y = 0; bool enabled = true, suppressed = false, configured = false; };
+    std::map<int, BpSpriteObj> sprites;      // handle 0x80000000|slot -> sprite
+    std::map<int, int> filter_handles;       // 0x90000000|slot -> 1
+    struct BpWindowObj { int w = 0, h = 0, x = 0, y = 0, blend = 0, transp = 0, priority = 0, back_bmp = -1; int vx = 0, vy = 0, vw = 0, vh = 0; bool configured = false; };
+    std::map<int, BpWindowObj> windows;      // handle 0xB0000000|slot -> window
+    int default_priority = 0;
+    // Host hook: resolve a real resource name to its decoded dimensions (w, h, format).
+    std::function<bool(const std::string&, int&, int&, int&)> graph_resource;
+    BpSpriteObj* sprite_at(int h) { auto it = sprites.find(h); return it == sprites.end() ? nullptr : &it->second; }
+    BpWindowObj* window_at(int h) { auto it = windows.find(h); return it == windows.end() ? nullptr : &it->second; }
+
+    // Extended icon-input processor (91:B8 create / 91:BA configure / 90:BF pop).
+    // Descriptor tree layout (40-byte root -> 64-byte groups -> 196-byte items)
+    // as documented by the public contract notes; item rects come from
+    // (x, y) plus the resolved normal bitmap size.
+    struct BpInputItem { int group = 0, index = 0, ordinal = 0; int depth = 0, x = 0, y = 0, w = 0, h = 0; int normal = -1, hover = -1, selected = -1, hover_selected = -1, mask = -1; int flags = 0; bool selected_now = false; };
+    struct BpInputGroup { int index = 0, nav_cols = 0, initial_item = -1, selection_enabled = 0, pointer_selection = 0, pointer_activation = 0, exclusion_key = -1, ext_flags = 0; bool selection_on = false; };
+    struct BpInputProcessor {
+        int handle = 0;
+        bool extended = true, configured = false, pointer_enabled = true;
+        int initial_group = -1, current_group = -1, current_item = -1, hover_item = -1;
+        std::vector<BpInputGroup> groups;
+        std::vector<BpInputItem> items;
+        std::vector<std::array<int32_t, 3>> events;   // FIFO [code, payload, parameter]
+        int state = 0, state_group = -1, state_item = -1;
+    };
+    std::map<int, BpInputProcessor> input_procs;
+    std::vector<std::string> icon_trace;
+    int icon_proc_next = 1;
+    uint32_t graph_events_emitted = 0;
+    int graph_events_popped = 0, icon_polls = 0;
+    int parse_extended_input_descriptor(BpInputProcessor& p, uint32_t root) {
+        // 40-byte root: +0 group count, +4 groups pointer, +8 initial group,
+        // +12..+39 seven i32 flags; +0x20 == 0 enables pointer processing.
+        p.groups.clear(); p.items.clear();
+        if (!root) return 3;
+        const int group_count = std::max(0, std::min(256, rd_int(root, 2)));
+        const uint32_t groups_ptr = (uint32_t)rd_int(root + 4u, 2);
+        p.initial_group = rd_int(root + 8u, 2);
+        p.pointer_enabled = rd_int(root + 32u, 2) == 0;
+        p.current_group = p.initial_group;
+        if (!groups_ptr) { p.configured = true; return 0; }
+        int ordinal = 0;
+        for (int g = 0; g < group_count; ++g) {
+            const uint32_t gp = groups_ptr + (uint32_t)g * 64u;
+            const int raw_count = rd_int(gp, 2);
+            const int region_count = std::min(256, raw_count & 0xffff);
+            const uint32_t regions_ptr = (uint32_t)rd_int(gp + 8u, 2);
+            BpInputGroup gr;
+            gr.index = g; gr.nav_cols = rd_int(gp + 4u, 2); gr.initial_item = rd_int(gp + 12u, 2);
+            gr.selection_enabled = rd_int(gp + 20u, 2) != 0;
+            gr.pointer_selection = rd_int(gp + 24u, 2) != 0;
+            gr.pointer_activation = rd_int(gp + 28u, 2) != 0;
+            gr.exclusion_key = rd_int(gp + 32u, 2);
+            gr.ext_flags = rd_int(gp + 60u, 2);
+            gr.selection_on = gr.selection_enabled;
+            p.groups.push_back(gr);
+            if (!regions_ptr) continue;
+            for (int i = 0; i < region_count; ++i) {
+                const uint32_t ip = regions_ptr + (uint32_t)i * 196u;
+                BpInputItem it;
+                it.group = g; it.index = i; it.ordinal = ordinal++;
+                const int first = rd_int(ip, 2);
+                it.depth = rd_int(ip + 4u, 2);
+                it.x = rd_int(ip + 8u, 2); it.y = rd_int(ip + 12u, 2);
+                it.normal = rd_int(ip + 32u, 2); it.hover = rd_int(ip + 36u, 2);
+                it.selected = rd_int(ip + 40u, 2); it.hover_selected = rd_int(ip + 44u, 2);
+                it.mask = first == 0 ? -2 : rd_int(ip + 48u, 2);
+                it.flags = rd_int(ip + 192u, 2);
+                auto bt = bitmaps.find(it.normal);
+                if (bt != bitmaps.end()) { it.w = bt->second.w; it.h = bt->second.h; }
+                it.selected_now = (i == p.groups[(size_t)g].initial_item);
+                p.items.push_back(it);
+            }
+            if (p.groups[(size_t)g].initial_item >= 0) {
+                bool ok = false;
+                for (const auto& it : p.items) if (it.group == g && it.index == p.groups[(size_t)g].initial_item && it.depth != 0) ok = true;
+                if (!ok) { p.groups[(size_t)g].initial_item = -1; for (auto& it : p.items) if (it.group == g) it.selected_now = false; }
+            }
+        }
+        p.configured = true;
+        return 0;
+    }
+    std::function<void(int processor, int code, int payload, int param)> on_input_event;
+    void push_input_event(int processor, int code, int payload, int param) {
+        auto it = input_procs.find(processor);
+        if (it == input_procs.end()) return;
+        if (it->second.events.size() >= 256) return;
+        it->second.events.push_back({code, payload, param});
+        ++graph_events_emitted;
+    }
+
     struct StepRec { uint32_t at; uint8_t op; uint8_t sub; };
     std::vector<StepRec> recent;  // ring of last executed instructions (debug/evidence)
     void note_step(size_t at, int op, int kind, int sub) {
@@ -1814,44 +1924,206 @@ struct BpVm {
                 break;
             }
             case 0x81DA: out[0] = 0; break;     // LookupSentence(dst, group, key): miss -> script uses fallback text
-            case 0x9010: {                      // GraphLoadBitmap(bitmap, archive, resource): synchronous load model
+            case 0x9009: default_priority = argc > 0 ? a[0] : 0; outn = 0; break;  // SetDefaultPriority
+            case 0x9010: {                      // GraphLoadBitmap(slot, archive, resource): real size from overlay
                 ++g_load_bitmap;
                 const int32_t bmp = argc > 2 ? a[2] : 0;
+                int w = 0, h = 0, fmt = 2;
+                const bool ok = (graph_resource && bmp >= 0 && bmp < 0x4000 && !s0.empty()) ? graph_resource(s0, w, h, fmt) : false;
+                if (ok) { BpBitmap b; b.w = w; b.h = h; b.fmt = fmt; b.loaded = true; b.res = s0; bitmaps[bmp] = b; }
+                else bitmaps.erase(bmp);
+                BpGraphOp o; o.kind = 1; o.a = bmp; o.b = ok ? w : 0; o.c = ok ? h : 0; o.res = s0; gop(o);
                 if (bitmap_loads.size() < 64) {
-                    char b[320]; std::snprintf(b, sizeof b, "load bmp=0x%x archive=[%s] resource=[%s]", (unsigned)bmp, s1.c_str(), s0.c_str());
+                    char b[360]; std::snprintf(b, sizeof b, "load bmp=0x%x archive=[%s] resource=[%s] ok=%d w=%d h=%d", (unsigned)bmp, s1.c_str(), s0.c_str(), ok ? 1 : 0, w, h);
                     bitmap_loads.push_back(b);
                 }
                 break;
             }
-            case 0x9011: {                      // GraphCreateBitmap(bitmap, width, height, format)
+            case 0x9011: {                      // GraphCreateBitmap(slot, width, height, format)
                 ++g_create_bitmap;
                 const int32_t bmp = argc > 3 ? a[3] : 0, w = argc > 2 ? a[2] : 0, h = argc > 1 ? a[1] : 0, fmt = argc > 0 ? a[0] : 0;
+                const bool ok = bmp >= 0 && bmp < 0x4000 && w > 0 && w <= 8192 && h > 0 && h <= 8192;
+                if (ok) { BpBitmap b; b.w = w; b.h = h; b.fmt = fmt == 7 ? 1 : fmt; bitmaps[bmp] = b; }
+                BpGraphOp o; o.kind = 2; o.a = bmp; o.b = w; o.c = h; o.d = fmt; gop(o);
                 if (bitmap_specs.size() < 64) {
                     char b[128]; std::snprintf(b, sizeof b, "create bmp=0x%x w=%d h=%d fmt=%d", (unsigned)bmp, w, h, fmt);
                     bitmap_specs.push_back(b);
                 }
                 break;
             }
-            case 0x9012: ++g_release; break;    // GraphReleaseBitmap
-            case 0x9018: ++g_blit; break;       // GraphBlitBitmap (6 operands)
+            case 0x9012: {                      // GraphReleaseBitmap(slot) -> 1 when released
+                ++g_release;
+                const int32_t bmp = argc > 0 ? a[0] : -1;
+                out[0] = bitmaps.erase(bmp) ? 1 : 0;
+                BpGraphOp o; o.kind = 7; o.a = bmp; gop(o);
+                break;
+            }
+            case 0x9013: {                      // GraphFillBitmap(bitmap, color)
+                const int32_t bmp = argc > 1 ? a[1] : -1;
+                BpGraphOp o; o.kind = 6; o.a = bmp; o.b = argc > 0 ? a[0] : 0; gop(o);
+                break;
+            }
+            case 0x9016: {                      // GraphQueryBitmapInfo(info*, bitmap) -> found
+                const uint32_t info = argc > 1 ? (uint32_t)a[1] : 0;
+                const int32_t bmp = argc > 0 ? a[0] : -1;
+                auto it = bitmaps.find(bmp);
+                const bool found = it != bitmaps.end();
+                if (info) {
+                    int32_t w = 0, h = 0, fmt = 0, bpp = 0, pitch = 0;
+                    if (found) {
+                        w = it->second.w; h = it->second.h; fmt = it->second.fmt;
+                        bpp = fmt == 0 ? 16 : (fmt == 3 ? 8 : 32);
+                        pitch = w * bpp / 8;
+                    }
+                    const int32_t rec[6] = {0, pitch, w, h, fmt, bpp};
+                    for (int i = 0; i < 6; ++i) wr_int(info + 4u * (uint32_t)i, 2, rec[i]);
+                }
+                out[0] = found ? 1 : 0;
+                break;
+            }
+            case 0x9017: {                      // GraphValidateBitmapFormat(bitmap, expected)
+                const int32_t bmp = argc > 1 ? a[1] : -1, expected = argc > 0 ? a[0] : 0;
+                auto it = bitmaps.find(bmp);
+                out[0] = it == bitmaps.end() ? 1 : ((it->second.fmt == expected || (it->second.fmt == 2 && expected == 1)) ? 0 : 2);
+                break;
+            }
+            case 0x9018: {                      // GraphBlitBitmap(dst, x, y, source, mode, level)
+                ++g_blit;
+                const int32_t dst = argc > 5 ? a[5] : -1, x = argc > 4 ? a[4] : 0, y = argc > 3 ? a[3] : 0;
+                const int32_t src = argc > 2 ? a[2] : -1, mode = argc > 1 ? a[1] : 0, level = argc > 0 ? a[0] : 0;
+                BpGraphOp o; o.kind = 5; o.a = dst; o.b = x; o.c = y; o.d = src; o.e = mode; o.f = level; gop(o);
+                if (blit_log.size() < 160) { char b[128]; std::snprintf(b, sizeof b, "blit dst=0x%x x=%d y=%d src=0x%x mode=0x%x level=%d", (unsigned)dst, x, y, (unsigned)src, (unsigned)mode, level); blit_log.push_back(b); }
+                break;
+            }
             case 0x901F: {                      // GraphCreateBitmapRegion(dst, src, x, y, w, h)
                 ++g_region;
-                if (bitmap_specs.size() < 64) {
-                    char b[160]; std::snprintf(b, sizeof b, "region dst=0x%x src=0x%x x=%d y=%d w=%d h=%d", (unsigned)(argc > 5 ? a[5] : 0), (unsigned)(argc > 4 ? a[4] : 0), argc > 3 ? a[3] : 0, argc > 2 ? a[2] : 0, argc > 1 ? a[1] : 0, argc > 0 ? a[0] : 0);
+                const int32_t dst = argc > 5 ? a[5] : -1, src = argc > 4 ? a[4] : -1, x = argc > 3 ? a[3] : 0, y = argc > 2 ? a[2] : 0, w = argc > 1 ? a[1] : 0, h = argc > 0 ? a[0] : 0;
+                auto it = bitmaps.find(src);
+                if (it != bitmaps.end() && w > 0 && h > 0 && dst >= 0 && dst < 0x4000) { BpBitmap b; b.w = w; b.h = h; b.fmt = it->second.fmt; b.res = it->second.res; bitmaps[dst] = b; }
+                BpGraphOp o; o.kind = 3; o.a = dst; o.b = src; o.c = x; o.d = y; o.e = w; o.f = h; gop(o);
+                if (bitmap_specs.size() < 96) {
+                    char b[160]; std::snprintf(b, sizeof b, "region dst=0x%x src=0x%x x=%d y=%d w=%d h=%d", (unsigned)dst, (unsigned)src, x, y, w, h);
                     bitmap_specs.push_back(b);
                 }
                 break;
             }
-            case 0x911F: ++g_clone; break;      // GraphCloneBitmap
-            case 0x903D: out[0] = 0; break;     // HitTestObjectAtPointer: miss
-            case 0x9050: out[0] = (int32_t)(0x3000 + handle_next++); break;  // CreateSpriteObject -> sprite id
-            case 0x9080: out[0] = (int32_t)(0x4000 + handle_next++); break;  // CreateWindowObject -> window handle
+            case 0x911F: {                      // GraphCloneBitmap(dst, src)
+                ++g_clone;
+                const int32_t dst = argc > 1 ? a[1] : -1, src = argc > 0 ? a[0] : -1;
+                auto it = bitmaps.find(src);
+                if (it != bitmaps.end() && dst >= 0 && dst < 0x4000) bitmaps[dst] = it->second;
+                BpGraphOp o; o.kind = 4; o.a = dst; o.b = src; gop(o);
+                break;
+            }
+            case 0x9031: { const int32_t obj = argc > 1 ? a[1] : 0; if (BpSpriteObj* s = sprite_at(obj)) s->enabled = argc > 0 && a[0] != 0; break; }
+            case 0x9033: { const int32_t obj = argc > 2 ? a[2] : 0; BpSpriteObj* s = sprite_at(obj); if (s) { s->x = argc > 1 ? a[1] : 0; s->y = argc > 0 ? a[0] : 0; } BpWindowObj* w = window_at(obj); if (w) { w->x = argc > 1 ? a[1] : 0; w->y = argc > 0 ? a[0] : 0; } break; }
+            case 0x9034: break;                 // SetObjectMaskAlpha
+            case 0x9037: { const int32_t obj = argc > 2 ? a[2] : 0; if (BpSpriteObj* s = sprite_at(obj)) { s->poff_x = argc > 1 ? a[1] : 0; s->poff_y = argc > 0 ? a[0] : 0; } break; }
+            case 0x9038: break;                 // SetObjectProperty (class specific)
+            case 0x904C: break;                 // SetCurrentObjectRenderControls
+            case 0x9050: {                      // CreateSpriteObject -> 0x80000000|slot (first free of 512)
+                int slot = 0; while (slot < 512 && sprites.count((int)(0x80000000u | (uint32_t)slot))) ++slot;
+                const int h = (int)(0x80000000u | (uint32_t)slot);
+                if (slot < 512) sprites[h] = BpSpriteObj{};
+                out[0] = h;
+                break;
+            }
+            case 0x9056: {                      // ConfigureSpriteSingleBitmap(sprite, x, y, bitmap, blend, transparency, priority)
+                const int32_t hd = argc > 6 ? a[6] : 0;
+                BpSpriteObj* s = sprite_at(hd);
+                if (s) { s->x = argc > 5 ? a[5] : 0; s->y = argc > 4 ? a[4] : 0; s->bmp = argc > 3 ? a[3] : -1; s->blend = argc > 2 ? a[2] : 0; s->transp = argc > 1 ? a[1] : 0; s->priority = argc > 0 ? a[0] : 0; s->configured = true; }
+                break;
+            }
+            case 0x9057: {                      // ReplaceSpritePrimaryBitmap(sprite, bitmap)
+                const int32_t hd = argc > 1 ? a[1] : 0;
+                if (BpSpriteObj* s = sprite_at(hd)) s->bmp = argc > 0 ? a[0] : -1;
+                break;
+            }
+            case 0x9060: {                      // CreateFilterObject -> 0x90000000|slot
+                int slot = 0; while (slot < 64 && filter_handles.count((int)(0x90000000u | (uint32_t)slot))) ++slot;
+                const int h = (int)(0x90000000u | (uint32_t)slot);
+                if (slot < 64) filter_handles[h] = 1;
+                out[0] = h;
+                break;
+            }
+            case 0x9080: {                      // CreateWindowObject(width, height) -> 0xB0000000|slot
+                int w = argc > 1 ? a[1] : 0, hh = argc > 0 ? a[0] : 0;
+                if (w < 32) w *= 32;
+                if (hh < 20) hh *= 32;
+                int slot = 0; while (slot < 16 && windows.count((int)(0xB0000000u | (uint32_t)slot))) ++slot;
+                const int h = (int)(0xB0000000u | (uint32_t)slot);
+                if (slot < 16) { BpWindowObj o; o.w = w; o.h = hh; windows[h] = o; }
+                out[0] = h;
+                break;
+            }
+            case 0x9085: {                      // ConfigureWindowObject(window, x, y, blend, transparency, reserved, priority)
+                const int32_t hd = argc > 6 ? a[6] : 0;
+                if (BpWindowObj* w = window_at(hd)) { w->x = argc > 5 ? a[5] : 0; w->y = argc > 4 ? a[4] : 0; w->blend = argc > 3 ? a[3] : 0; w->transp = argc > 2 ? a[2] : 0; w->priority = argc > 0 ? a[0] : 0; w->configured = true; }
+                break;
+            }
+            case 0x9086: {                      // SetWindowBackgroundBitmap(window, decoration, frame, back)
+                const int32_t hd = argc > 3 ? a[3] : 0;
+                if (BpWindowObj* w = window_at(hd)) w->back_bmp = argc > 0 ? a[0] : -1;
+                break;
+            }
+            case 0x9088: {                      // SetWindowValidRegion(window, x, y, width, height)
+                const int32_t hd = argc > 4 ? a[4] : 0;
+                if (BpWindowObj* w = window_at(hd)) { w->vx = argc > 3 ? a[3] : 0; w->vy = argc > 2 ? a[2] : 0; w->vw = argc > 1 ? a[1] : 0; w->vh = argc > 0 ? a[0] : 0; }
+                break;
+            }
+            case 0x9131: { const int32_t obj = argc > 1 ? a[1] : 0; if (BpSpriteObj* s = sprite_at(obj)) s->suppressed = argc > 0 && a[0] != 0; break; }
             case 0x90B7: out[0] = 1; break;     // ApplyIconInputLayoutEx -> status
-            case 0x90B9: out[0] = 1; break;     // ReleaseIconInputProcessor
-            case 0x90BC: out[0] = 0; break;     // GetIconInputState: idle
-            case 0x90BF: out[0] = 0; break;     // PopIconInputEvent: none
-            case 0x91B8: out[0] = (int32_t)(0x5000 + handle_next++); break;  // CreateExtendedIconInputProcessor -> id
-            case 0x91BA: out[0] = 1; break;
+            case 0x90B9: { if (argc > 0) input_procs.erase(a[0]); if (icon_trace.size() < 200) icon_trace.push_back("90:b9 release proc=0x" + std::to_string((unsigned)(argc > 0 ? a[0] : 0))); break; }  // ReleaseIconInputProcessor
+            case 0x90BC: {                      // GetIconInputState(out*, processor) -> 1 when processor exists
+                const uint32_t outp = argc > 1 ? (uint32_t)a[1] : 0;
+                auto it = input_procs.find(argc > 0 ? a[0] : -1);
+                if (it == input_procs.end()) { out[0] = 0; break; }
+                if (outp) { const int32_t rec[6] = {it->second.configured ? 1 : 0, it->second.state_group, it->second.state_item, it->second.state, 0, 0}; for (int i = 0; i < 6; ++i) wr_int(outp + 4u * (uint32_t)i, 2, rec[i]); }
+                out[0] = 1;
+                break;
+            }
+            case 0x90BF: {                      // PopIconInputEvent(out*, processor): [code, payload, parameter]
+                const uint32_t outp = argc > 1 ? (uint32_t)a[1] : 0;
+                auto it = input_procs.find(argc > 0 ? a[0] : -1);
+                if (it == input_procs.end()) { out[0] = 0; break; }
+                ++icon_polls;
+                int32_t ev[3] = {0, 0, 0};
+                if (!it->second.events.empty()) { ev[0] = it->second.events.front()[0]; ev[1] = it->second.events.front()[1]; ev[2] = it->second.events.front()[2]; it->second.events.erase(it->second.events.begin()); ++graph_events_popped;
+                    if (icon_trace.size() < 200) { char b[128]; std::snprintf(b, sizeof b, "90:bf pop proc=0x%x code=0x%x payload=0x%x param=%d pc=%u", (unsigned)a[0], (unsigned)ev[0], (unsigned)ev[1], ev[2], (unsigned)pc); icon_trace.push_back(b); } }
+                if (outp) for (int i = 0; i < 3; ++i) wr_int(outp + 4u * (uint32_t)i, 2, ev[i]);
+                out[0] = 1;
+                break;
+            }
+            case 0x91B8: {                      // CreateExtendedIconInputProcessor(window) -> DCIPIconEx handle
+                const int h = (int)(0xC0000000u | (uint32_t)icon_proc_next++);
+                BpInputProcessor p; p.handle = h; p.extended = true; p.configured = false;
+                input_procs[h] = p;
+                out[0] = h;
+                if (icon_trace.size() < 200) { char b[96]; std::snprintf(b, sizeof b, "91:b8 create proc=0x%x window=0x%x", (unsigned)h, (unsigned)(argc > 0 ? a[0] : 0)); icon_trace.push_back(b); }
+                break;
+            }
+            case 0x91BA: {                      // ConfigureExtendedIconInputProcessor(processor, descriptor) -> status
+                const int32_t ph = argc > 1 ? a[1] : 0;
+                const uint32_t root = argc > 0 ? (uint32_t)a[0] : 0;
+                auto it = input_procs.find(ph);
+                if (it == input_procs.end()) { out[0] = 1; break; }
+                if (!it->second.extended) { out[0] = 4; break; }
+                out[0] = parse_extended_input_descriptor(it->second, root);
+                if (icon_trace.size() < 200) { char b[128]; std::snprintf(b, sizeof b, "91:ba configure proc=0x%x root=0x%x status=%d groups=%d items=%d", (unsigned)ph, (unsigned)root, out[0], (int)it->second.groups.size(), (int)it->second.items.size()); icon_trace.push_back(b); }
+                break;
+            }
+            case 0x91BB: {                      // SetExtendedIconInputItemState(processor, group, item, state)
+                const int32_t ph = argc > 3 ? a[3] : 0; const int g = argc > 2 ? a[2] : -1, i = argc > 1 ? a[1] : -1;
+                auto it = input_procs.find(ph);
+                if (it == input_procs.end()) { out[0] = 1; break; }
+                if (!it->second.extended) { out[0] = 4; break; }
+                if (g < 0 || g >= (int)it->second.groups.size()) { out[0] = 2; break; }
+                const int idx = argc > 0 ? a[0] : 0;
+                it->second.state = idx; it->second.state_group = g; it->second.state_item = i;
+                out[0] = 0;
+                break;
+            }
+            case 0x90B8: out[0] = (int32_t)(0xC0000000u | (uint32_t)icon_proc_next++); break;  // CreateIconInputProcessor (compact)
             case 0xA024: out[0] = 1; break;     // PlaySe -> channel/status
             case 0xB006: out[0] = 1; break;     // QueryCursorVisible
             case 0xB080: scrip_messages.push_back("ShowMessage: " + s0); break;
@@ -1866,7 +2138,7 @@ struct BpVm {
                 // specific overrides above already set explicit zeroes.
                 switch (skey) {
                     case 0x8002: case 0x801A: case 0x8030: case 0x8033: case 0x8034: case 0x8035: case 0x8047: case 0x8049: case 0x804B: case 0x804C: case 0x8059: case 0x805A: case 0x80DA: case 0x80E3: case 0x80FD:
-                    case 0x8100: case 0x81D8: case 0x81DA: case 0x903D: case 0x90BC: case 0x90BF: case 0xB08C:
+                    case 0x8100: case 0x81D8: case 0x81DA: case 0x9012: case 0x9016: case 0x9017: case 0x903D: case 0x90BC: case 0x90BF: case 0xB08C:
                         break;
                     default: v = 1; break;
                 }
@@ -2360,6 +2632,282 @@ struct BgiEngine::Impl {
     int hint_frames = 0;
     std::string hint;
 
+    // ---- round 12: live title._bp runtime (executes inside the engine title loop) ----
+    std::unique_ptr<BpVm> title_vm;
+    bool title_bp_started = false;
+    size_t title_ops_applied = 0;
+    std::map<int, std::shared_ptr<Image>> bp_pixels;          // bitmap slot -> composed BGRA pixels
+    std::map<std::string, std::shared_ptr<Image>> bp_images;  // decoded resource cache (BP-only; not stats_.images_decoded)
+    bool title_bp_visible = false;
+    std::vector<BgiHotZone> title_bp_zones;
+    std::vector<BgiHotZone> title_bp_items_all;
+    int title_bp_zone_cursor = -1;
+    std::string title_bp_source;      // evidence: how the visible title was composed
+    int title_bp_back_slot = -1;      // bitmap slot holding title._bp's own background composite (0x700)
+    std::map<std::string, std::vector<int>> title_bp_sheet_regions;  // lower resource name -> BP region slots
+    int title_bp_boot_quota = 300000;
+    int title_bp_frame_quota = 24000;
+
+    // ---- round 12: MPEG-1 movie playback (core mpeg_video.cpp / pl_mpeg) ----
+    std::unique_ptr<MpegVideoFile> movie;
+    std::string movie_res;
+    int movie_frames_decoded = 0;
+    double movie_step_acc = 0.0;
+    Image movie_frame;                // last decoded frame (BGRA)
+    bool movie_from_bcs = false;      // BCS VM is paused while the movie plays
+
+    // ---- round 12: live title._bp runtime: helpers ----
+    std::shared_ptr<Image> bp_decode_image(const std::string& res) {
+        const std::string key = lower_ascii(res);
+        auto it = bp_images.find(key);
+        if (it != bp_images.end()) return it->second;
+        std::vector<uint8_t> raw; OverlayReadProvenance prov;
+        std::shared_ptr<Image> out;
+        if (q && !key.empty() && q->read_resource(key, raw, &prov)) {
+            BgiImage im; std::string err;
+            if (bgi_image_decode(raw.data(), raw.size(), im, &err)) {
+                out = std::make_shared<Image>();
+                out->width = im.width; out->height = im.height; out->has_alpha = im.alpha;
+                out->bgra.resize(im.rgba.size());
+                for (size_t i = 0; i < im.rgba.size(); i += 4) {
+                    out->bgra[i] = im.rgba[i + 2]; out->bgra[i + 1] = im.rgba[i + 1];
+                    out->bgra[i + 2] = im.rgba[i]; out->bgra[i + 3] = im.rgba[i + 3];
+                }
+            }
+        }
+        bp_images[key] = out;
+        return out;
+    }
+    static void bp_blit_pixels(Image& dst, int dx, int dy, const Image& src, int mode, int level) {
+        if (level < 0) level = 0;
+        if (level > 256) level = 256;
+        (void)mode;
+        for (int y = 0; y < src.height; ++y) {
+            const int ty = dy + y;
+            if (ty < 0 || ty >= dst.height) continue;
+            for (int x = 0; x < src.width; ++x) {
+                const int tx = dx + x;
+                if (tx < 0 || tx >= dst.width) continue;
+                const uint8_t* s = &src.bgra[((size_t)y * (size_t)src.width + (size_t)x) * 4];
+                uint8_t* d = &dst.bgra[((size_t)ty * (size_t)dst.width + (size_t)tx) * 4];
+                int a = s[3];
+                if (level > 0) a = a * (256 - level) / 256;
+                if (a <= 0) continue;
+                if (a >= 255) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255; continue; }
+                for (int c = 0; c < 3; ++c) d[c] = (uint8_t)((s[c] * a + d[c] * (255 - a)) / 255);
+                d[3] = (uint8_t)std::max<int>(d[3], a);
+            }
+        }
+    }
+    // Incremental replay of title._bp's own graph requests into pixel bitmaps.
+    void title_bp_apply_ops() {
+        if (!title_vm) return;
+        std::vector<BpVm::BpGraphOp>& ops = title_vm->graph_ops;
+        while (title_ops_applied < ops.size()) {
+            const BpVm::BpGraphOp o = ops[title_ops_applied++];
+            switch (o.kind) {
+                case 1: { auto im = bp_decode_image(o.res); if (im) bp_pixels[o.a] = im; else bp_pixels.erase(o.a); break; }
+                case 2: {
+                    if (o.b > 0 && o.c > 0 && (int64_t)o.b * (int64_t)o.c <= 4096 * 4096) {
+                        auto im = std::make_shared<Image>(); im->width = o.b; im->height = o.c; im->has_alpha = true;
+                        im->bgra.assign((size_t)o.b * (size_t)o.c * 4, 0);
+                        bp_pixels[o.a] = im;
+                    } else bp_pixels.erase(o.a);
+                    break;
+                }
+                case 3: {
+                    auto sit = bp_pixels.find(o.b);
+                    if (sit != bp_pixels.end() && sit->second && o.e > 0 && o.f > 0 && o.e <= 4096 && o.f <= 4096) {
+                        auto im = std::make_shared<Image>(); im->width = o.e; im->height = o.f; im->has_alpha = sit->second->has_alpha;
+                        im->bgra.assign((size_t)o.e * (size_t)o.f * 4, 0);
+                        const Image& s = *sit->second;
+                        for (int y = 0; y < o.f; ++y) {
+                            const int sy = o.d + y; if (sy < 0 || sy >= s.height) continue;
+                            for (int x = 0; x < o.e; ++x) {
+                                const int sx = o.c + x; if (sx < 0 || sx >= s.width) continue;
+                                std::memcpy(&im->bgra[((size_t)y * (size_t)o.e + (size_t)x) * 4], &s.bgra[((size_t)sy * (size_t)s.width + (size_t)sx) * 4], 4);
+                            }
+                        }
+                        bp_pixels[o.a] = im;
+                    } else bp_pixels.erase(o.a);
+                    break;
+                }
+                case 4: { auto sit = bp_pixels.find(o.b); if (sit != bp_pixels.end() && sit->second) bp_pixels[o.a] = sit->second; else bp_pixels.erase(o.a); break; }
+                case 5: {
+                    auto dit = bp_pixels.find(o.a), sit = bp_pixels.find(o.d);
+                    if (dit != bp_pixels.end() && dit->second && sit != bp_pixels.end() && sit->second) bp_blit_pixels(*dit->second, o.b, o.c, *sit->second, o.e, o.f);
+                    break;
+                }
+                case 6: {
+                    auto dit = bp_pixels.find(o.a);
+                    if (dit != bp_pixels.end() && dit->second) { const uint32_t c = (uint32_t)o.b; for (size_t i = 0; i + 3 < dit->second->bgra.size(); i += 4) { dit->second->bgra[i] = (uint8_t)(c >> 16); dit->second->bgra[i + 1] = (uint8_t)(c >> 8); dit->second->bgra[i + 2] = (uint8_t)c; dit->second->bgra[i + 3] = 255; } }
+                    break;
+                }
+                case 7: bp_pixels.erase(o.a); break;
+                default: break;
+            }
+        }
+        title_bp_index();
+    }
+    // Index title._bp's own graph outputs: the full-screen composite slot
+    // (SGTitle990000 background + ver_number/ver_append overlays) and the
+    // 320x90 / 112..148x39 region bitmaps it cut from each SGTitle sheet
+    // (normal / dim / active cells).
+    void title_bp_index() {
+        title_bp_back_slot = -1;
+        title_bp_sheet_regions.clear();
+        if (!title_vm) return;
+        for (const auto& kv : title_vm->bitmaps) {
+            const std::string r = lower_ascii(kv.second.res);
+            if (kv.second.loaded) { if (r == "sgtitle990000") title_bp_back_slot = kv.first; }
+            else if (!r.empty() && ((kv.second.w == 320 && kv.second.h == 90) || (kv.second.h >= 38 && kv.second.h <= 39 && kv.second.w >= 100 && kv.second.w <= 160)))
+                title_bp_sheet_regions[r].push_back(kv.first);
+        }
+    }
+    const Image* bp_sheet_cell(const std::string& res, int cell_index) {
+        auto it = title_bp_sheet_regions.find(lower_ascii(res));
+        if (it == title_bp_sheet_regions.end() || cell_index < 0 || (int)it->second.size() <= cell_index) return nullptr;
+        auto pit = bp_pixels.find(it->second[(size_t)cell_index]);
+        if (pit == bp_pixels.end() || !pit->second) return nullptr;
+        return pit->second.get();
+    }
+    static std::string bp_menu_id_from_res(const std::string& res) {
+        const std::string r = lower_ascii(res);
+        if (r.rfind("sgtitle", 0) != 0) return {};
+        const std::string d = r.substr(7);
+        if (d == "000000") return "menu:start";
+        if (d == "000100" || d == "000103") return "menu:continue";
+        if (d == "000200" || d == "000203") return "menu:load";
+        if (d == "000300") return "menu:config";
+        if (d == "000400") return "menu:gallery";
+        if (d == "000500") return "menu:exit";
+        if (d == "000600") return "menu:official";
+        if (d == "000700" || d == "000750") return "menu:append";
+        if (d == "001000") return "lang:jp";
+        if (d == "001100") return "lang:en";
+        if (d == "001200") return "lang:tc";
+        if (d == "001300") return "lang:sc";
+        if (d == "001400") return "lang:kr";
+        return {};
+    }
+    // Bind title._bp's icon-input item table to clickable hot zones (geometry from the BP descriptor).
+    void bind_title_bp_items() {
+        title_bp_items_all.clear(); title_bp_zones.clear();
+        if (!title_vm) return;
+        for (const auto& kv : title_vm->input_procs) {
+            const BpVm::BpInputProcessor& p = kv.second;
+            for (const auto& it : p.items) {
+                if (!it.w || !it.h || it.depth == 0 || it.mask == -2) continue;
+                BgiHotZone z; z.x = it.x; z.y = it.y; z.w = it.w; z.h = it.h;
+                auto bt = title_vm->bitmaps.find(it.normal);
+                if (bt != title_vm->bitmaps.end()) z.id = bp_menu_id_from_res(bt->second.res);
+                if (z.id.empty()) { char b[48]; std::snprintf(b, sizeof b, "bp:%d:%d", it.group, it.index); z.id = b; }
+                else title_bp_zones.push_back(z);
+                title_bp_items_all.push_back(z);
+            }
+        }
+    }
+    void start_title_bp() {
+        if (title_bp_started) return;
+        title_bp_started = true;
+        if (!q) return;
+        std::vector<uint8_t> raw; OverlayReadProvenance prov;
+        if (!q->read_resource("title._bp", raw, &prov) || raw.size() < 8) { log("title._bp missing; visible title stays adapter-composited"); return; }
+        std::vector<uint8_t> dec;
+        if (raw.size() >= 16 && std::memcmp(raw.data(), "DSC FORMAT 1.00\0", 16) == 0) {
+            std::string e;
+            if (!dsc_decompress(raw.data(), raw.size(), dec, &e)) { log("title._bp DSC decode failed: " + e); return; }
+        } else dec = raw;
+        if (dec.size() < 8) return;
+        const uint32_t hdr = le32(dec.data());
+        if (hdr < 4 || hdr >= dec.size()) return;
+        std::unique_ptr<BpVm> vm(new BpVm());
+        vm->code_buf.assign(dec.begin() + (std::ptrdiff_t)hdr, dec.end());
+        vm->code = vm->code_buf.data(); vm->len = vm->code_buf.size();
+        vm->trace_limit = 0;
+        vm->read_res = [this](const std::string& p, std::vector<uint8_t>& out) { return q->read_resource(p, out); };
+        vm->stat_res = [this](const std::string& p, uint64_t& sz) -> bool {
+            if (q->src_.file_size && q->src_.file_size(p, sz)) return true;
+            std::vector<uint8_t> r;
+            if (!q->read_resource(p, r) || r.empty()) return false;
+            if (r.size() >= 16 && std::memcmp(r.data(), "DSC FORMAT 1.00\0", 16) == 0) {
+                std::vector<uint8_t> d; std::string de;
+                if (dsc_decompress(r.data(), r.size(), d, &de)) { sz = d.size(); return true; }
+            }
+            sz = r.size();
+            return true;
+        };
+        vm->graph_resource = [this](const std::string& name, int& w, int& h, int& fmt) {
+            auto im = bp_decode_image(name);
+            if (!im) return false;
+            w = im->width; h = im->height; fmt = 2;
+            return true;
+        };
+        const size_t m40 = vm->append_bp_module("sysprg.arc", "loadbmpdx._bp");
+        const size_t m41 = vm->append_bp_module("sysprg.arc", "loadsysbmp._bp");
+        if (m40) vm->mediation[0x40] = m40;
+        if (m41) vm->mediation[0x41] = m41;
+        title_vm = std::move(vm);
+        log("title._bp live runtime: attached (bytes=" + std::to_string(dec.size()) + " code=" + std::to_string(title_vm->len) +
+            " from=" + prov.layer + "); pumping inside the engine title loop");
+    }
+    void pump_title_bp(int quota) {
+        if (!q) return;
+        BgiStats& S = q->stats_;
+        if (!title_vm) { start_title_bp(); if (!title_vm) return; }
+        title_vm->run(title_vm->executed + quota);
+        title_bp_apply_ops();
+        S.bp_title_executed = title_vm->executed;
+        S.bp_title_blits = title_vm->g_blit;
+        S.bp_title_sprites = (int)title_vm->sprites.size();
+        S.bp_title_windows = (int)title_vm->windows.size();
+        int items = 0; for (const auto& kv : title_vm->input_procs) items += (int)kv.second.items.size();
+        S.bp_title_items = items;
+        S.bp_title_polls = title_vm->icon_polls;
+        S.bp_title_events = title_vm->graph_events_popped;
+        int served = 0; for (const auto& kv : title_vm->bitmaps) if (kv.second.loaded || !kv.second.res.empty()) ++served;
+        S.bp_title_bitmaps = served;
+        bind_title_bp_items();
+    }
+    // Route a pointer click through title._bp's own icon-input processors: queue the
+    // documented DCIPIconEx events (01 raw hit / 02 pointer-current / 04 selection / 06 state)
+    // on the matching processor, pump the VM, then return the menu id of the hit item.
+    std::string title_bp_click(int px, int py) {
+        if (!title_vm || title_bp_items_all.empty()) return {};
+        int hit_proc = 0;
+        const BpVm::BpInputItem* hit = nullptr;
+        for (const auto& kv : title_vm->input_procs) {
+            const BpVm::BpInputProcessor& p = kv.second;
+            for (const auto& it : p.items) {
+                if (!it.w || !it.h || it.depth == 0 || it.mask == -2) continue;
+                if (px >= it.x && px < it.x + it.w && py >= it.y && py < it.y + it.h) { if (!hit || it.ordinal > hit->ordinal) { hit = &it; hit_proc = kv.first; } }
+            }
+        }
+        if (!hit) return {};
+        const int payload = ((hit->group & 0xffff) << 16) | (hit->index & 0xffff);
+        title_vm->push_input_event(hit_proc, 0x10000001, payload, 0);
+        title_vm->push_input_event(hit_proc, 0x10000002, payload, hit->hover >= 0 ? 1 : 0);
+        title_vm->push_input_event(hit_proc, 0x10000004, payload, 0);
+        title_vm->push_input_event(hit_proc, 0x10000006, payload, 1);
+        for (auto& kv : title_vm->input_procs) {
+            BpVm::BpInputProcessor& p = kv.second;
+            if (kv.first != hit_proc) continue;
+            p.current_group = hit->group; p.current_item = hit->index; p.hover_item = hit->index;
+            p.state_group = hit->group; p.state_item = hit->index; p.state = 1;
+            for (auto& it : p.items) it.selected_now = (it.group == hit->group && it.index == hit->index);
+        }
+        std::string id;
+        auto bt = title_vm->bitmaps.find(hit->normal);
+        if (bt != title_vm->bitmaps.end()) id = bp_menu_id_from_res(bt->second.res);
+        char b[256];
+        std::snprintf(b, sizeof b, "title._bp click: pointer=(%d,%d) item=group%d:item%d ordinal=%d rect=(%d,%d %dx%d) res=%s id=%s -> queued icon-input events 0x10000001/02/04/06",
+                      px, py, hit->group, hit->index, hit->ordinal, hit->x, hit->y, hit->w, hit->h,
+                      bt != title_vm->bitmaps.end() ? bt->second.res.c_str() : "-", id.empty() ? "-" : id.c_str());
+        log(b);
+        pump_title_bp(120000);
+        ++q->stats_.bp_title_clicks;
+        return id;
+    }
     // story state
     std::string script_name;
     std::vector<uint8_t> code;
@@ -2645,9 +3193,10 @@ struct BgiEngine::Impl {
 
     void set_layer(int id, const std::string& name) {
         if (name.empty()) return;
-        if (ends_with_ci(name, ".mpg") || ends_with_ci(name, ".bm")) {
-            ++q->stats_.movies_skipped;
-            if (logged_missing.insert("movie:" + lower_ascii(name)).second) log("movie not played (skipped): " + name);
+        if (ends_with_ci(name, ".mpg") || ends_with_ci(name, ".mpeg") || ends_with_ci(name, ".bm")) {
+            // Round 12: MPEG-1 PS is played through core mpeg_video (pl_mpeg);
+            // BMV stays BLOCKED (private codec) and is counted as skipped.
+            start_movie(name);
             return;
         }
         if (id == 0) {
@@ -2712,6 +3261,9 @@ struct BgiEngine::Impl {
             return out;
         }
         if (mode != Mode::Title) return out;
+        // Round 12: clickable geometry comes from title._bp's own icon-input item
+        // table (91:BA descriptor rects) once the live title VM has bound it.
+        if (!title_bp_zones.empty()) return title_bp_zones;
         int n = 0; const MenuDef* m = menu_defs(n);
         for (int i = 0; i < n; ++i) {
             BgiHotZone z; z.id = m[i].id; z.x = kMenuX; z.y = kMenuY0 + i * kMenuStep; z.w = kMenuW; z.h = kMenuH;
@@ -2736,10 +3288,17 @@ struct BgiEngine::Impl {
         const int W = S.width, H = S.height;
         if (q->surface_.rgba.size() != (size_t)W * (size_t)H * 4) q->surface_.reset(W, H);
         q->surface_.clear(8, 8, 12, 255);
+        // Round 12: the visible title is assembled from title._bp's own executed graph
+        // outputs: its background composite (SGTitle990000 + the ver_number/ver_append
+        // overlays the BP program blitted into slot 0x700) and the per-state region
+        // bitmaps it cut from every SGTitle sheet (normal / dim / active cells).
+        // Menu placement stays the adapter layout: title._bp's sprite placement refers to
+        // object-internal bitmaps (0x4xx) whose allocator is not modelled yet.
+        bool bp_art = false;
         {
-            auto bg = get_image("sgtitle990000");
-            if (bg) q->surface_.blit_bgra_scaled(*bg, 0, 0, W, H);
-            else q->surface_.clear(14, 12, 24, 255);
+            auto bit = title_bp_back_slot >= 0 ? bp_pixels.find(title_bp_back_slot) : bp_pixels.end();
+            if (bit != bp_pixels.end() && bit->second) { q->surface_.blit_bgra_scaled(*bit->second, 0, 0, W, H); bp_art = true; }
+            else { auto bg = get_image("sgtitle990000"); if (bg) q->surface_.blit_bgra_scaled(*bg, 0, 0, W, H); else q->surface_.clear(14, 12, 24, 255); }
         }
         // Real localized title logo over the artwork.
         auto logo = get_image("sgtitle990100_" + lang_file(lang));
@@ -2750,46 +3309,50 @@ struct BgiEngine::Impl {
         std::string hl = !hover.empty() ? hover : menu_id_at(selected);
         SoftGlyphRaster& glyph = q->glyph_;
 
-        // Menu buttons from the real SGTitle sheets (3 cells: normal / dim / active).
+        // Menu buttons: title._bp region bitmaps (cell 0 normal, cell 2 active) first,
+        // then the sheet-cell fallback, then the text fallback.
         int n = 0; const MenuDef* m = menu_defs(n);
         for (int i = 0; i < n; ++i) {
             const int x = kMenuX, y = kMenuY0 + i * kMenuStep;
-            auto img = get_image(m[i].img);
             const bool act = hl == m[i].id;
+            const int cell = act ? 2 : 0;
+            const Image* bpi = bp_sheet_cell(m[i].img, cell);
+            if (bpi && bpi->width > 0) { q->surface_.blit_bgra(*bpi, x, y, 255); bp_art = true; continue; }
+            auto img = get_image(m[i].img);
             if (img && img->width >= 3) {
                 const int cw = img->width / 3, ch = img->height;
-                const int cell = act ? 2 : 0;
-                if (cw <= kMenuW && ch <= kMenuH) {
-                    q->surface_.blit_bgra_rect(*img, cell * cw, 0, cw, ch, x, y, 255);
-                } else {
-                    q->surface_.blit_bgra_rect(*img, cell * cw, 0, cw, ch, x, y, 255);
-                }
+                q->surface_.blit_bgra_rect(*img, cell * cw, 0, cw, ch, x, y, 255);
             } else if (glyph) {
                 q->surface_.fill_rect(x, y, kMenuW, kMenuH, act ? 230 : 70, act ? 60 : 60, act ? 120 : 74, 235);
                 SoftTextStyle st; st.size = 34; st.r = st.g = st.b = 250; st.shadow = true;
                 soft_draw_text(q->surface_, glyph, m[i].fallback, x + 24, y + 26, kMenuW - 40, st, 1);
             }
         }
-        // Language buttons.
+        // Language buttons: title._bp region bitmaps first, then the sheet-cell fallback.
         int ln = 0; const LangDef* ld = lang_defs(ln);
         auto lz = lang_zones();
         for (int i = 0; i < ln && i < (int)lz.size(); ++i) {
-            auto img = get_image(ld[i].img);
             const bool cur = lang == std::string(ld[i].id + 5);
             const bool act = (hl == ld[i].id) || cur;
+            const int cell = act ? 2 : 0;
+            const Image* bpi = bp_sheet_cell(ld[i].img, cell);
+            if (bpi && bpi->width > 0) { q->surface_.blit_bgra(*bpi, lz[(size_t)i].x, lz[(size_t)i].y, 255); bp_art = true; continue; }
+            auto img = get_image(ld[i].img);
             if (img && img->width >= 3) {
                 const int cw = img->width / 3, ch = img->height;
-                q->surface_.blit_bgra_rect(*img, (act ? 2 : 0) * cw, 0, cw, ch, lz[(size_t)i].x, lz[(size_t)i].y, 255);
+                q->surface_.blit_bgra_rect(*img, cell * cw, 0, cw, ch, lz[(size_t)i].x, lz[(size_t)i].y, 255);
             } else if (glyph) {
                 q->surface_.fill_rect(lz[(size_t)i].x, lz[(size_t)i].y, lz[(size_t)i].w, lz[(size_t)i].h, cur ? 230 : 60, cur ? 60 : 60, cur ? 120 : 80, 235);
                 SoftTextStyle st; st.size = 24; st.r = st.g = st.b = 250;
                 soft_draw_text(q->surface_, glyph, ld[i].fallback, lz[(size_t)i].x + 10, lz[(size_t)i].y + 8, lz[(size_t)i].w - 16, st, 1);
             }
         }
+        title_bp_visible = bp_art;
+        S.bp_title_visible = bp_art;
         if (glyph) {
             // Footer / adapter transparency line (not part of the original UI).
             SoftTextStyle st; st.size = 18; st.r = 235; st.g = 235; st.b = 240; st.shadow = true;
-            const std::string foot = "BGI/Ethornell 标题菜单（真实按钮/语言 Logo；title._bp 初始化由 BP VM 执行，可见菜单仍由适配器合成）  语言=" + lang +
+            const std::string foot = std::string(bp_art ? "BGI/Ethornell 标题（可见标题图元来自 title._bp 图元请求：合成底图+区域位图）" : "BGI/Ethornell 标题菜单（适配器合成回退）") + "  语言=" + lang +
                                      "（" + lang_file(lang) + "._bsi）  章节=" + std::to_string(chapter_order().size()) +
                                      "  字体=" + (q->stats_.font_face.empty() ? std::string("-") : q->stats_.font_face) +
                                      "  存档=" + (save_dir.empty() ? std::string("内存") : std::string("磁盘槽0-2"));
@@ -2813,8 +3376,15 @@ struct BgiEngine::Impl {
                 }
             }
         }
-        q->status_ = "标题菜单（START/LOAD/语言切换/EXIT）";
+        q->status_ = bp_art ? std::string("标题（title._bp 图元合成）") : std::string("标题菜单（适配器合成回退）");
         dirty = false;
+        if (bp_art && title_bp_source.empty()) {
+            title_bp_source = "title._bp";
+            char b[200];
+            std::snprintf(b, sizeof b, "title._bp drives visible title: background composite slot=0x%x, %d sheet region set(s), executed=%d",
+                          title_bp_back_slot, (int)title_bp_sheet_regions.size(), title_vm ? title_vm->executed : 0);
+            log(b);
+        }
     }
 
     // ---------- story: BCS VM ----------
@@ -2867,7 +3437,88 @@ struct BgiEngine::Impl {
             " channels=" + std::to_string(dec.channels) + " samples=" + std::to_string(dec.pcm.size()));
     }
 
-    enum class StepResult { Continue, Yield, Finished, Error, Unsupported };
+    enum class StepResult { Continue, Yield, Finished, Error, Unsupported, Movie };
+
+    // ---------- round 12: MPEG-1 movie playback (core mpeg_video.cpp / pl_mpeg) ----------
+    bool movie_active() const { return movie && movie->valid(); }
+    bool start_movie(const std::string& name) {
+        BgiStats& S = q->stats_;
+        const std::string lname = lower_ascii(name);
+        if (ends_with_ci(lname, ".bm")) {
+            // BGI BMV: container metadata only (private arithmetic-coded DCT blocks,
+            // no public decoder) -> stays skipped / BLOCKED, never reported as played.
+            ++S.movies_skipped;
+            if (logged_missing.insert("movie:" + lname).second) {
+                std::vector<uint8_t> raw; OverlayReadProvenance prov;
+                std::string extra;
+                if (q->read_resource(name, raw, &prov) && raw.size() >= 64) {
+                    BmvHeaderInfo info; std::string be;
+                    if (probe_bmv(raw.data(), raw.size(), info, &be)) {
+                        extra = " container=BF_Movie " + std::to_string(info.width) + "x" + std::to_string(info.height) + " bpp=" + std::to_string(info.bpp) +
+                                " fps=" + std::to_string(info.fps) + " frames=" + std::to_string(info.frame_count) + " key_interval=" + std::to_string(info.key_interval) +
+                                " quant_jpeg_div5=" + (info.quant_tables_jpeg_div5 ? "1" : "0") + " codec=BLOCKED(private arithmetic DCT)";
+                    } else extra = " container probe failed: " + be;
+                }
+                log("movie not played (BMV codec BLOCKED): " + name + extra);
+            }
+            return false;
+        }
+        if (!ends_with_ci(lname, ".mpg") && !ends_with_ci(lname, ".mpeg")) return false;
+        if (movie) end_movie(false);
+        std::vector<uint8_t> raw; OverlayReadProvenance prov;
+        if (!q->read_resource(name, raw, &prov) || raw.size() < 0x100) { log("movie missing: " + name); return false; }
+        std::unique_ptr<MpegVideoFile> mv(new MpegVideoFile());
+        std::string e;
+        if (!mv->open(raw, &e)) { log("movie open failed: " + name + " reason=" + e + " bytes=" + std::to_string(raw.size())); return false; }
+        movie = std::move(mv); movie_res = name; movie_frames_decoded = 0; movie_step_acc = 0.0;
+        movie_frame = Image{};
+        S.movie_name = name; S.movie_width = movie->width(); S.movie_height = movie->height(); ++S.movies_played;
+        log("movie play: " + name + " " + std::to_string(movie->width()) + "x" + std::to_string(movie->height()) + " fps=" + std::to_string(movie->fps()) +
+            " duration_ms=" + std::to_string((long long)movie->duration_ms()) + " bytes=" + std::to_string(raw.size()) + " from=" + prov.layer + " decoder=pl_mpeg(MPEG-1 PS)");
+        // present the first decoded frame immediately
+        if (!movie_next_frame()) { log("movie decode failed on first frame: " + name); end_movie(true); return false; }
+        return true;
+    }
+    bool movie_next_frame() {
+        if (!movie) return false;
+        std::string e;
+        if (!movie->decode_next(&e)) return false;
+        const uint8_t* px = movie->frame_bgra();
+        const int w = movie->width(), h = movie->height();
+        if (!px || w <= 0 || h <= 0) return false;
+        // pl_mpeg's plm_frame_to_bgra writes B,G,R only (alpha byte not filled by the
+        // converter), so treat the frame as opaque: has_alpha=false makes the surface
+        // blit use the RGB channels at full opacity.
+        movie_frame.width = w; movie_frame.height = h; movie_frame.has_alpha = false;
+        movie_frame.bgra.assign(px, px + (size_t)w * (size_t)h * 4);
+        ++movie_frames_decoded; ++q->stats_.movie_frames;
+        return true;
+    }
+    void end_movie(bool eof) {
+        if (!movie) return;
+        const std::string name = movie_res;
+        const int frames = movie_frames_decoded;
+        movie->close(); movie.reset(); movie_res.clear(); movie_frame = Image{};
+        dirty = true;
+        log(std::string(eof ? "movie end (eof): " : "movie end (skipped): ") + name + " frames=" + std::to_string(frames));
+        if (mode == Mode::Story && movie_from_bcs) { movie_from_bcs = false; if (!done) run_until_yield(); }
+    }
+    // One engine frame (30 fps) of the active movie: pace the 25 fps source by
+    // pl_mpeg decode_next and blit the BGRA frame scaled to the 1920x1080 surface.
+    void compose_movie() {
+        BgiStats& S = q->stats_;
+        if (!movie) return;
+        const int W = S.width, H = S.height;
+        movie_step_acc += movie->fps() / 30.0;
+        while (movie && movie_step_acc >= 1.0 - 1e-9) { if (!movie_next_frame()) { end_movie(true); return; } movie_step_acc -= 1.0; }
+        if (!movie) return;
+        if (q->surface_.rgba.size() != (size_t)W * (size_t)H * 4) q->surface_.reset(W, H);
+        q->surface_.clear(0, 0, 0, 255);
+        if (!movie_frame.bgra.empty() && movie_frame.width > 0 && movie_frame.height > 0) q->surface_.blit_bgra_scaled(movie_frame, 0, 0, W, H);
+        char b[200];
+        std::snprintf(b, sizeof b, "MPEG-1 播放中: %s 帧#%d (%dx%d, pl_mpeg)", movie_res.c_str(), movie_frames_decoded, movie_frame.width, movie_frame.height);
+        q->status_ = b;
+    }
 
     void handle_msg(const std::vector<BcsVal>& args) {
         std::string orig_text, orig_speaker;
@@ -3050,11 +3701,11 @@ struct BgiEngine::Impl {
             case 0x1a4: for (const auto& v : args) if (v.kind == BcsVal::Str) { play_voice(v.s); break; } return StepResult::Continue;
             case 0x1a6: voice.pcm.clear(); voice_cursor = 0; voice_name.clear(); return StepResult::Continue;
             case 0x1bf: {
-                ++S.movies_skipped;
-                for (const auto& v : args) if (v.kind == BcsVal::Str) {
-                    if (logged_missing.insert("movie:" + lower_ascii(v.s)).second) log("movie not played (skipped): " + v.s);
-                    break;
-                }
+                // Scenario movie call: MPEG-1 PS plays through pl_mpeg; BMV stays skipped.
+                std::string mv;
+                for (const auto& v : args) if (v.kind == BcsVal::Str) { mv = v.s; break; }
+                if (!mv.empty() && start_movie(mv)) { movie_from_bcs = true; return StepResult::Movie; }
+                if (mv.empty()) ++S.movies_skipped;
                 return StepResult::Continue;
             }
             case 0x01c: handle_script_call(args); return StepResult::Continue;
@@ -3136,6 +3787,7 @@ struct BgiEngine::Impl {
         while (!done && budget-- > 0) {
             const size_t before = pc;
             const StepResult r = bcs_step();
+            if (r == StepResult::Movie) { q->waiting_click_ = false; dirty = true; return; }  // BCS paused; movie frames take over
             if (r == StepResult::Yield) { q->waiting_click_ = true; page = 0; compute_pages(); dirty = true; return; }
             if (r == StepResult::Finished) { finish_story(); return; }
             if (r == StepResult::Error) {
@@ -3184,6 +3836,7 @@ struct BgiEngine::Impl {
 
     void advance_story() {
         if (mode != Mode::Story) return;
+        if (movie) return;  // movie frames advance on their own; a click skips via on_confirm
         if (pages > 1 && page + 1 < pages) { ++page; dirty = true; return; }
         if (!q->waiting_click_) return;
         q->waiting_click_ = false;
@@ -3378,8 +4031,12 @@ struct BgiEngine::Impl {
     }
 
     void on_confirm() {
+        if (movie) { end_movie(false); return; }  // click skips the running movie and resumes the scenario
         if (confirm_exit) { q->exited_ = true; dirty = true; return; }
         if (mode == Mode::Title) {
+            // Round 12: route the click through title._bp's icon-input processors first.
+            const std::string bp_id = title_bp_click(q->pointer_x_, q->pointer_y_);
+            if (!bp_id.empty()) { activate(bp_id); return; }
             const std::string hz = hover_zone_id();
             if (!hz.empty()) activate(hz);
             else activate(menu_id_at(selected));
@@ -3472,8 +4129,9 @@ struct BgiEngine::Impl {
     }
 
     std::string current_status() const {
+        if (movie) return "MPEG-1 播放中: " + movie_res + " 帧#" + std::to_string(movie_frames_decoded) + " (" + std::to_string(movie_frame.width) + "x" + std::to_string(movie_frame.height) + ", pl_mpeg)";
         if (mode == Mode::Title && story_done) return script_name + " 播放完毕（END），返回标题菜单";
-        if (mode == Mode::Title) return confirm_exit ? "退出确认" : "标题菜单（START/LOAD/语言/EXIT）";
+        if (mode == Mode::Title) return confirm_exit ? "退出确认" : (title_bp_visible ? std::string("标题（title._bp 图元合成）") : std::string("标题菜单（START/LOAD/语言/EXIT）"));
         std::string s = "场景 " + script_name + " 消息#" + std::to_string(cur_idx) + " 语言=" + lang;
         if (pages > 1) s += " 页" + std::to_string(page + 1) + "/" + std::to_string(pages);
         return s;
@@ -3749,6 +4407,11 @@ bool BgiEngine::start(const GameSource& src, std::string* err) {
     log_line("localization packs: loaded=" + std::to_string(stats_.localizations_loaded) + "/5 default=" + impl_->lang);
     // Title BGM (same resource the 2nd-round adapter decoded: ov_bgm110, BW/Ogg).
     impl_->play_bgm("ov_bgm110");
+    // Round 12: attach title._bp to the engine title loop and pump one boot slice so
+    // its own graph requests (bitmaps, window, sprites, icon-input items) exist before
+    // the first visible frame is composed.
+    impl_->start_title_bp();
+    impl_->pump_title_bp(impl_->title_bp_boot_quota);
     impl_->compose_title();
     stats_.save_slots_found = impl_->count_disk_slots();
     stats_.cfg_decode_override = g_bgi_decode_override_count;
@@ -3757,7 +4420,10 @@ bool BgiEngine::start(const GameSource& src, std::string* err) {
     log_line("chapters registered by main: " + std::to_string(stats_.chapters_total) + " (" + chapter_list_text() + ")");
     log_line("start ok: BGI/Ethornell ARC20 archives=" + std::to_string(stats_.archives) + " entries=" + std::to_string(stats_.entries) +
              " scripts=" + std::to_string(stats_.scripts) + " size=1920x1080 overlay=archive<loose<patch");
-    log_line("title adapter: real SGTitle* button sheets + localized SGTitle990100_* logo; title._bp bootstrap executes in the BP VM (bp_inspect) through its modules to the cooperative idle loop; the visible menu remains adapter-composited");
+    log_line("title._bp live runtime: executed=" + std::to_string(stats_.bp_title_executed) + " bitmaps=" + std::to_string(stats_.bp_title_bitmaps) +
+             " windows=" + std::to_string(stats_.bp_title_windows) + " sprites=" + std::to_string(stats_.bp_title_sprites) +
+             " items=" + std::to_string(stats_.bp_title_items) + " visible_from_bp=" + (stats_.bp_title_visible ? "1" : "0") +
+             (stats_.bp_title_visible ? std::string("") : std::string(" (adapter-composited fallback)")));
     log_line("overlay audit follows through overlay_audit_text()");
     return true;
 }
@@ -3779,6 +4445,32 @@ std::string BgiEngine::overlay_audit_text() const { return overlay_ ? overlay_->
 
 bool BgiEngine::set_language(const std::string& lang) { return impl_ && impl_->set_language(lang); }
 void BgiEngine::set_auto_chapters(bool on) { if (impl_) impl_->auto_chapters = on; }
+std::string BgiEngine::title_bp_summary() const {
+    if (!impl_ || !impl_->title_vm) return "title._bp: not attached";
+    const BpVm& vm = *impl_->title_vm;
+    int items = 0, procs = 0;
+    for (const auto& kv : vm.input_procs) { ++procs; items += (int)kv.second.items.size(); }
+    char b[512];
+    std::snprintf(b, sizeof b, "title._bp live: executed=%d visible_from_bp=%d bitmaps=%d blits=%d windows=%d sprites=%d processors=%d items=%d polls=%d events_popped=%u events_queued=%u bytes=%d",
+                  vm.executed, stats_.bp_title_visible ? 1 : 0, (int)vm.bitmaps.size(), vm.g_blit, (int)vm.windows.size(), (int)vm.sprites.size(),
+                  procs, items, vm.icon_polls, (unsigned)vm.graph_events_popped, (unsigned)vm.graph_events_emitted, (int)vm.len);
+    return b;
+}
+bool BgiEngine::title_bp_visible() const { return impl_ && stats_.bp_title_visible; }
+bool BgiEngine::title_bp_click_at(int x, int y) {
+    if (!impl_) return false;
+    const std::string id = impl_->title_bp_click(x, y);
+    if (id.empty()) return false;
+    impl_->activate(id);
+    return true;
+}
+bool BgiEngine::play_movie(const std::string& resource) { return impl_ && impl_->start_movie(resource); }
+bool BgiEngine::movie_active() const { return impl_ && impl_->movie != nullptr; }
+bool BgiEngine::movie_frame_info(int& w, int& h, int& decoded) const {
+    if (!impl_ || !impl_->movie) return false;
+    w = impl_->movie_frame.width; h = impl_->movie_frame.height; decoded = impl_->movie_frames_decoded;
+    return true;
+}
 bool BgiEngine::start_story(const std::string& script) { return impl_ && impl_->start_story(script); }
 bool BgiEngine::in_story() const { return impl_ && impl_->mode == Impl::Mode::Story; }
 bool BgiEngine::story_done() const { return impl_ && impl_->story_done; }
@@ -3836,8 +4528,24 @@ bool BgiEngine::step(Frame& frame, AudioChunk& audio) {
     if (!impl_) { frame = Frame{}; return false; }
     if (impl_->hint_frames > 0 && --impl_->hint_frames == 0) impl_->hint.clear();
     if (exited_) { frame = Frame{}; frame.width = 0; frame.height = 0; frame.rgba.clear(); return false; }
-    if (impl_->mode == Impl::Mode::Title) { if (impl_->dirty) impl_->compose_title(); }
-    else { if (impl_->dirty) impl_->compose_story(); }
+    if (impl_->movie) {
+        // Round 12: an active MPEG-1 movie takes over the frame (30 fps pacing -> pl_mpeg BGRA).
+        impl_->compose_movie();
+        if (!impl_->movie && impl_->dirty) {
+            if (impl_->mode == Impl::Mode::Story) impl_->compose_story();
+            else if (impl_->mode == Impl::Mode::Title) impl_->compose_title();
+        }
+    } else if (impl_->mode == Impl::Mode::Title) {
+        if (impl_->title_vm) {
+            // Round 12: title._bp runs live in the title loop (one cooperative slice per frame).
+            impl_->pump_title_bp(impl_->title_bp_frame_quota);
+            ++stats_.bp_title_frames;
+            impl_->dirty = true;
+        }
+        if (impl_->dirty) impl_->compose_title();
+    } else {
+        if (impl_->dirty) impl_->compose_story();
+    }
     impl_->build_audio(audio);
     status_ = impl_->current_status();
     surface_.to_frame(frame);
@@ -3905,6 +4613,16 @@ BgiBpResult BgiEngine::bp_inspect(const std::string& script, int budget, bool ex
             sz = raw.size();
             return true;
         };
+        // Round 12: GraphLoadBitmap resolves real resources through the overlay so
+        // QueryBitmapInfo / bitmap regions / blits / object placement use real sizes.
+        vm.graph_resource = [this](const std::string& name, int& w, int& h, int& fmt) {
+            std::vector<uint8_t> raw;
+            if (name.empty() || !read_resource(name, raw) || raw.empty()) return false;
+            BgiImage im; std::string e;
+            if (!bgi_image_decode(raw.data(), raw.size(), im, &e)) return false;
+            w = im.width; h = im.height; fmt = 2;
+            return true;
+        };
         // BGI 1.678 boot prelude: ipl._bp registers the built-in mediation
         // programs before the game program runs (FF F0 slots): 0x40 =
         // sysprg.arc:loadbmpdx._bp, 0x41 = sysprg.arc:loadsysbmp._bp.
@@ -3954,6 +4672,44 @@ BgiBpResult BgiEngine::bp_inspect(const std::string& script, int budget, bool ex
                 obs += g; obs += "\n";
                 for (const auto& s : vm.bitmap_loads) obs += "bitmap_" + s + "\n";
                 for (const auto& s : vm.bitmap_specs) obs += "bitmap_" + s + "\n";
+                for (const auto& s : vm.blit_log) obs += "graph_" + s + "\n";
+                for (const auto& kv : vm.windows) {
+                    const auto& w = kv.second;
+                    char b[200]; std::snprintf(b, sizeof b, "window handle=0x%x w=%d h=%d x=%d y=%d blend=%d transp=%d prio=%d back=0x%x valid=%d,%d,%d,%d", (unsigned)kv.first, w.w, w.h, w.x, w.y, w.blend, w.transp, w.priority, (unsigned)w.back_bmp, w.vx, w.vy, w.vw, w.vh);
+                    obs += "graph_object "; obs += b; obs += "\n";
+                }
+                for (const auto& kv : vm.sprites) {
+                    const auto& s = kv.second;
+                    auto bt = vm.bitmaps.find(s.bmp);
+                    char b[220]; std::snprintf(b, sizeof b, "sprite handle=0x%x x=%d y=%d bmp=0x%x bw=%d bh=%d blend=%d transp=%d prio=%d enabled=%d suppressed=%d configured=%d", (unsigned)kv.first, s.x, s.y, (unsigned)s.bmp, bt == vm.bitmaps.end() ? 0 : bt->second.w, bt == vm.bitmaps.end() ? 0 : bt->second.h, s.blend, s.transp, s.priority, s.enabled ? 1 : 0, s.suppressed ? 1 : 0, s.configured ? 1 : 0);
+                    obs += "graph_object "; obs += b; obs += "\n";
+                }
+                for (const auto& kv : vm.input_procs) {
+                    const auto& p = kv.second;
+                    char b[160]; std::snprintf(b, sizeof b, "processor handle=0x%x extended=%d configured=%d pointer=%d groups=%d items=%d init_group=%d", (unsigned)kv.first, p.extended ? 1 : 0, p.configured ? 1 : 0, p.pointer_enabled ? 1 : 0, (int)p.groups.size(), (int)p.items.size(), p.initial_group);
+                    obs += "graph_input "; obs += b; obs += "\n";
+                    for (const auto& it : p.items) {
+                        char q[220]; std::snprintf(q, sizeof q, "processor_item handle=0x%x group=%d index=%d depth=%d x=%d y=%d w=%d h=%d normal=0x%x hover=0x%x selected=0x%x mask=%d flags=0x%x sel=%d", (unsigned)kv.first, it.group, it.index, it.depth, it.x, it.y, it.w, it.h, (unsigned)it.normal, (unsigned)it.hover, (unsigned)it.selected, it.mask, (unsigned)it.flags, it.selected_now ? 1 : 0);
+                        obs += "graph_input "; obs += q; obs += "\n";
+                    }
+                }
+                { char g2[160]; std::snprintf(g2, sizeof g2, "graph_model ops=%d bitmaps=%d blits=%d sprites=%d windows=%d events_emitted=%u events_popped=%d icon_polls=%d", (int)vm.graph_ops.size(), (int)vm.bitmaps.size(), vm.g_blit, (int)vm.sprites.size(), (int)vm.windows.size(), (unsigned)vm.graph_events_emitted, vm.graph_events_popped, vm.icon_polls); obs += g2; obs += "\n"; }
+                for (const auto& o : vm.graph_ops) {
+                    char b[220];
+                    switch (o.kind) {
+                        case 1: std::snprintf(b, sizeof b, "load slot=0x%x w=%d h=%d res=%s", o.a, o.b, o.c, o.res.c_str()); break;
+                        case 2: std::snprintf(b, sizeof b, "create slot=0x%x w=%d h=%d fmt=%d", o.a, o.b, o.c, o.d); break;
+                        case 3: std::snprintf(b, sizeof b, "region dst=0x%x src=0x%x x=%d y=%d w=%d h=%d", o.a, o.b, o.c, o.d, o.e, o.f); break;
+                        case 4: std::snprintf(b, sizeof b, "clone dst=0x%x src=0x%x", o.a, o.b); break;
+                        case 5: std::snprintf(b, sizeof b, "blit dst=0x%x x=%d y=%d src=0x%x mode=0x%x level=%d", o.a, o.b, o.c, o.d, o.e, o.f); break;
+                        case 6: std::snprintf(b, sizeof b, "fill slot=0x%x color=0x%x", o.a, o.b); break;
+                        case 7: std::snprintf(b, sizeof b, "release slot=0x%x", o.a); break;
+                        default: b[0] = 0; break;
+                    }
+                    obs += "graph_op "; obs += b; obs += "\n";
+                }
+                for (const auto& kv : vm.bitmaps) { char b[180]; std::snprintf(b, sizeof b, "slot=0x%x w=%d h=%d fmt=%d loaded=%d res=%s", (unsigned)kv.first, kv.second.w, kv.second.h, kv.second.fmt, kv.second.loaded ? 1 : 0, kv.second.res.c_str()); obs += "graph_bitmap "; obs += b; obs += "\n"; }
+                for (const auto& s : vm.icon_trace) obs += "graph_icon_trace " + s + "\n";
             }
             for (const auto& s : vm.scrip_messages) obs += "msg " + s + "\n";
             r.observations = obs;

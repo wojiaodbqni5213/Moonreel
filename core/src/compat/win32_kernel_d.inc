@@ -11,7 +11,7 @@
 #define WIN_EXT_MAX_OBJ 64
 #define WIN_EXT_MAX_ENV 16
 typedef struct WinGdiBitmap { int used; uint32_t w, h, bpp, px; } WinGdiBitmap;
-typedef struct WinGdiDC { int used; uint32_t w, h, sel; int32_t text_color, bk_color; int bk_mode; uint32_t brush; } WinGdiDC;
+typedef struct WinGdiDC { int used; uint32_t w, h, sel; int32_t text_color, bk_color; int bk_mode; uint32_t brush; uint32_t font; } WinGdiDC;
 typedef struct WinGdiObj { int used; int kind; uint32_t color, w, h; } WinGdiObj;
 typedef struct WinRegVal { int used; char name[64]; uint32_t type, len; uint8_t data[128]; } WinRegVal;
 typedef struct WinRegKey { int used; uint32_t handle; char path[160]; WinRegVal vals[WIN_EXT_MAX_REGVALS]; } WinRegKey;
@@ -32,6 +32,8 @@ typedef struct WinExt {
     char env_store[WIN_EXT_MAX_ENV][192];
     int msg_quit_sent;
     uint32_t last_find_error;
+    /* R12: TextOutA real glyph rasterisation counters (hDC draws, glyphs, covered pixels) */
+    uint64_t textout_calls, textout_glyphs, textout_pixels;
 } WinExt;
 static WinExt *winext(WinEnv *e) { if (!e) return NULL; if (!e->ext) e->ext = calloc(1, sizeof(WinExt)); return (WinExt *)e->ext; }
 
@@ -106,7 +108,7 @@ static int k_CreateDIBSection(X86Cpu *c, X86Thunk *t) { (void)t; WinEnv *e = ken
 static int k_SelectObject(X86Cpu *c, X86Thunk *t) { (void)t; WinExt *x = winext(kenv(c)); if (!x) RET(0); WinGdiDC *d = gdi_dc(x, ARG(0)); if (!d) RET(0);
     uint32_t obj = ARG(1); WinGdiBitmap *b = gdi_bmp(x, obj);
     if (b) { uint32_t old = d->sel; d->sel = obj; d->w = b->w; d->h = b->h; RET(old); }
-    if ((obj & 0xFFFFFF00u) == 0x8F000000u) { if (gdi_obj(x, obj)) { if (x->obj[obj & 0xffu].kind == 2) d->brush = obj; RET(obj); } }
+    if ((obj & 0xFFFFFF00u) == 0x8F000000u) { WinGdiObj *o = gdi_obj(x, obj); if (o) { if (o->kind == 2) d->brush = obj; else if (o->kind == 3) d->font = obj; RET(obj); } }
     RET(0); }
 static int k_GetObjectA(X86Cpu *c, X86Thunk *t) { (void)t; WinExt *x = winext(kenv(c)); if (!x) RET(0); uint32_t h = ARG(0), cb = ARG(1), out = ARG(2); WinGdiBitmap *b = gdi_bmp(x, h);
     if (!b || !out) RET(0);
@@ -121,7 +123,9 @@ static int k_CreateBitmap(X86Cpu *c, X86Thunk *t) { (void)t; WinEnv *e = kenv(c)
 static int k_CreateSolidBrush(X86Cpu *c, X86Thunk *t) { (void)t; WinExt *x = winext(kenv(c)); RET(x ? gdi_obj_new(x, 2, ARG(0), 0) : 0); }
 static int k_CreatePen(X86Cpu *c, X86Thunk *t) { (void)t; WinExt *x = winext(kenv(c)); RET(x ? gdi_obj_new(x, 1, ARG(2), ARG(0)) : 0); }
 static int k_CreateFontA(X86Cpu *c, X86Thunk *t) { (void)t; WinExt *x = winext(kenv(c)); RET(x ? gdi_obj_new(x, 3, 0, ARG(0)) : 0); }
-static int k_CreateFontIndirectA(X86Cpu *c, X86Thunk *t) { (void)t; WinExt *x = winext(kenv(c)); RET(x ? gdi_obj_new(x, 3, 0, 12) : 0); }
+static int k_CreateFontIndirectA(X86Cpu *c, X86Thunk *t) { (void)t; WinExt *x = winext(kenv(c)); if (!x) RET(0);
+    int32_t lfHeight = 0; if (ARG(0)) x86mem_read(c->mem, ARG(0), &lfHeight, 4); /* LOGFONT.lfHeight is the first field */
+    RET(gdi_obj_new(x, 3, 0, (uint32_t)lfHeight)); }
 static int k_GetStockObject(X86Cpu *c, X86Thunk *t) { (void)t; WinExt *x = winext(kenv(c)); if (!x) RET(0); uint32_t i = ARG(0) & 0x3Fu; if (i == 0) i = 1;
     if (!x->obj[i].used) { x->obj[i].used = 1; x->obj[i].kind = 4; x->obj[i].color = i == 4 ? 0xFFFFFFu : 0; }
     RET(0x8F000000u | i); }
@@ -198,8 +202,44 @@ static int k_GetDIBits(X86Cpu *c, X86Thunk *t) { (void)t; WinEnv *e = kenv(c); W
     if (tw > b->w) tw = b->w; if (th > b->h - start) th = b->h - start;
     uint32_t n = tw * th * 4u; if (x86mem_is_mapped(e->mem, bits, n)) memcpy(x86mem_ptr(e->mem, bits), x86mem_ptr(e->mem, b->px) + (size_t)start * b->w * 4u, n);
     RET(th); }
-static int k_TextOutA(X86Cpu *c, X86Thunk *t) { (void)t; RET(1); }
-static int k_GetTextExtentPoint32A(X86Cpu *c, X86Thunk *t) { (void)t; uint32_t n = ARG(2), out = ARG(3); if (out) { uint32_t sz[2] = { n * 8u, 16u }; x86mem_write(c->mem, out, sz, 8); } RET(1); }
+/* R12: TextOutA rasterises real glyphs through the C SoftGlyphRaster (vg_gfx_softglyph_raster) onto the DC's
+ * selected DIB / C3 soft surface (vg_gfx_surface), honouring text colour, opaque background mode and font height. */
+static int gdi_text_size(WinExt *x, WinGdiDC *d) {
+    int size = 16;
+    if (x && d && d->font) { WinGdiObj *f = gdi_obj(x, d->font); if (f) { int h = (int)(int32_t)f->w; if (h < 0) h = -h; if (h >= 6 && h <= 64) size = h; } }
+    return size;
+}
+static uint32_t gdi_argb(int32_t colorref) { return 0xFF000000u | (((uint32_t)colorref & 0xFFu) << 16) | ((uint32_t)colorref & 0xFF00u) | (((uint32_t)colorref >> 16) & 0xFFu); }
+static int k_TextOutA(X86Cpu *c, X86Thunk *t) { (void)t;
+    WinEnv *e = kenv(c); WinExt *x = winext(e); if (!x) RET(1);
+    WinGdiBitmap *b = NULL; WinGdiDC *d = gdi_dc_resolve(c, x, ARG(0), &b);
+    uint32_t sp = ARG(3), cb = ARG(4);
+    if (!d || !b || !sp) RET(1);
+    char text[520]; int len = 0;
+    if ((int32_t)cb <= 0) { for (; len < 511; len++) { uint8_t ch = 0; if (x86mem_read(e->mem, sp + (uint32_t)len, &ch, 1) != 0 || ch == 0) break; text[len] = (char)ch; } }
+    else { len = (int)cb; if (len > 511) len = 511; if (x86mem_read(e->mem, sp, text, (uint32_t)len) != 0) RET(1); }
+    text[len] = 0;
+    int x0 = (int32_t)ARG(1), y0 = (int32_t)ARG(2), size = gdi_text_size(x, d);
+    VgGfxSurface dst = { b->w, b->h, (uint32_t *)x86mem_ptr(e->mem, b->px) };
+    uint32_t argb = gdi_argb(d->text_color);
+    int adv = vg_gfx_text_measure(text, len, size, vg_gfx_softglyph_raster);
+    if (d->bk_mode == 2 && adv > 0) vg_gfx_surface_fill_rect(&dst, x0, y0, adv, size, gdi_argb(d->bk_color));
+    int pen = vg_gfx_draw_text_raster(&dst, text, len, x0, y0, size, argb, vg_gfx_softglyph_raster);
+    x->textout_calls++; x->textout_glyphs += (uint64_t)len;
+    { VgSoftGlyph g; for (int i = 0; i < len; i++) if (vg_gfx_softglyph_raster((uint8_t)text[i], size, &g) && g.width > 0) { for (int k = 0; k < g.width * g.height; k++) if (g.alpha[k]) x->textout_pixels++; } }
+    RET(pen >= 0 ? 1u : 0u); }
+static int k_GetTextExtentPoint32A(X86Cpu *c, X86Thunk *t) { (void)t; WinEnv *e = kenv(c); WinExt *x = winext(e);
+    uint32_t sp = ARG(1), n = ARG(2), out = ARG(3);
+    if (out) {
+        int size = x ? gdi_text_size(x, gdi_dc(x, ARG(0))) : 16;
+        char text[520]; int len = n > 511 ? 511 : (int)n;
+        if (!sp || len <= 0 || !x || x86mem_read(e->mem, sp, text, (uint32_t)len) != 0) len = 0;
+        text[len] = 0;
+        int wd = len > 0 ? vg_gfx_text_measure(text, len, size, vg_gfx_softglyph_raster) : 0; if (wd < 0) wd = 0;
+        uint32_t sz[2] = { (uint32_t)wd, (uint32_t)size };
+        x86mem_write(c->mem, out, sz, 8);
+    }
+    RET(1); }
 static int k_GetSysColor(X86Cpu *c, X86Thunk *t) { (void)t; switch (ARG(0)) { case 5: case 4: RET(0xFFFFFFu); case 15: RET(0xF0F0F0u); case 8: case 18: RET(0); case 6: RET(0x9A9A9Au); default: RET(0xC0C0C0u); } }
 static int k_GetWindowDC(X86Cpu *c, X86Thunk *t) { (void)t; return k_ext_get_dc(c); }
 static int k_CreatePalette(X86Cpu *c, X86Thunk *t) { (void)t; RET(0x00050001u); }

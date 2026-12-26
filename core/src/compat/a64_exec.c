@@ -21,6 +21,7 @@ typedef struct {
     int n, z, c, v;
     uint32_t *gpr;
     uint8_t *stack;
+    const A64GuestMem *gm; /* R12: guest memory for memory-operand blocks (NULL = none attached) */
     uint32_t bad_pc, bad_insn;
     const char *fault;
     uint64_t steps;
@@ -57,7 +58,24 @@ static int sim_cond(const A64Sim *s, int cond) {
     return (cond & 1) ? !r : r;
 }
 
-/* memory: ctx region <-> gpr[], stack region <-> host stack bytes */
+/* R12: guest memory region [A64_GUEST_BASE, A64_GUEST_BASE+4GiB) backed by the flat host guest space.
+ * Permissions mirror the IA-32 interpreter (X86_PROT_*: bit0 read, bit1 write, bit2 exec). */
+static int sim_guest_ok(const A64Sim *s, uint64_t addr, int size, int wr) {
+    const A64GuestMem *g = s->gm;
+    if (!g || !g->base || !g->committed || !g->prot || size <= 0) return 0;
+    if (addr < A64_GUEST_BASE) return 0;
+    uint64_t ga = addr - A64_GUEST_BASE;
+    if (ga + (uint64_t)size > 0x100000000ull) return 0;
+    uint32_t p0 = (uint32_t)(ga >> 12), p1 = (uint32_t)((ga + (uint64_t)size - 1) >> 12);
+    if (p1 >= g->pages) return 0;
+    for (uint32_t p = p0; p <= p1; p++) {
+        if (!((g->committed[p >> 3] >> (p & 7)) & 1)) return 0;
+        if (wr) { if (!(g->prot[p] & 2u)) return 0; }
+        else if (!(g->prot[p] & (1u | 4u))) return 0;
+    }
+    return 1;
+}
+/* memory: ctx region <-> gpr[], stack region <-> host stack bytes, guest region <-> flat guest space */
 static int sim_rd(A64Sim *s, uint64_t addr, int size, uint64_t *out) {
     uint64_t v = 0;
     if (addr >= VG_A64_CTX_BASE && addr + (uint64_t)size <= VG_A64_CTX_BASE + VG_A64_CTX_SIZE) {
@@ -71,6 +89,8 @@ static int sim_rd(A64Sim *s, uint64_t addr, int size, uint64_t *out) {
     } else if (addr >= VG_A64_STACK_BASE && addr + (uint64_t)size <= VG_A64_STACK_BASE + VG_A64_STACK_SIZE) {
         uint64_t off = addr - VG_A64_STACK_BASE;
         memcpy(&v, s->stack + off, (size_t)size);
+    } else if (sim_guest_ok(s, addr, size, 0)) {
+        memcpy(&v, s->gm->base + (addr - A64_GUEST_BASE), (size_t)size);
     } else { s->fault = "load address not mapped"; return -1; }
     *out = v; return 0;
 }
@@ -85,6 +105,8 @@ static int sim_wr(A64Sim *s, uint64_t addr, int size, uint64_t val) {
     } else if (addr >= VG_A64_STACK_BASE && addr + (uint64_t)size <= VG_A64_STACK_BASE + VG_A64_STACK_SIZE) {
         uint64_t off = addr - VG_A64_STACK_BASE;
         memcpy(s->stack + off, &val, (size_t)size);
+    } else if (sim_guest_ok(s, addr, size, 1)) {
+        memcpy(s->gm->base + (addr - A64_GUEST_BASE), &val, (size_t)size);
     } else { s->fault = "store address not mapped"; return -1; }
     return 0;
 }
@@ -95,14 +117,17 @@ static inline uint64_t rregsp(const A64Sim *s, int r) { return r == 31 ? s->sp :
 static int64_t sext(uint64_t v, int bits) { uint64_t m = 1ull << (bits - 1); return (int64_t)((v ^ m) - m); }
 
 int a64_exec_run(const uint32_t *words, int nwords, uint32_t gpr[8], uint64_t max_steps, A64ExecResult *out) {
+    return a64_exec_run_mem(words, nwords, gpr, NULL, max_steps, out);
+}
+int a64_exec_run_mem(const uint32_t *words, int nwords, uint32_t gpr[8], const A64GuestMem *gm, uint64_t max_steps, A64ExecResult *out) {
     A64Sim s; memset(&s, 0, sizeof(s));
     if (out) memset(out, 0, sizeof(*out));
     if (!words || nwords <= 0 || !gpr) { if (out) out->rc = -5; return -5; }
     if ((size_t)nwords > VG_A64_STACK_SIZE / 4) { if (out) out->rc = -5; return -5; }
     uint8_t *stack = (uint8_t *)calloc(1, VG_A64_STACK_SIZE); /* 64 KiB private stack per call (thread-safe, off the small iOS thread stacks) */
     if (!stack) { if (out) out->rc = -5; return -5; }
-    s.gpr = gpr; s.stack = stack;
-    s.x[0] = VG_A64_CTX_BASE; s.x[30] = VG_A64_RET_SENTINEL;
+    s.gpr = gpr; s.stack = stack; s.gm = gm;
+    s.x[0] = VG_A64_CTX_BASE; s.x[1] = gm ? A64_GUEST_BASE : 0; s.x[30] = VG_A64_RET_SENTINEL;
     s.sp = VG_A64_STACK_BASE + VG_A64_STACK_SIZE - 0x100; /* 16-byte aligned */
     if (max_steps == 0) max_steps = 50000000ull;
     int pc = 0, rc = 0;
@@ -200,13 +225,13 @@ int a64_exec_run(const uint32_t *words, int nwords, uint32_t gpr[8], uint64_t ma
             if (op == 0x6A000000u) { sim_flags_nz(&s, r); s.c = 0; s.v = 0; }
             continue;
         }
-        if ((w & 0x7FE0FC00u) == 0x1B000000u) { /* MADD/MUL Wd,Wn,Wm,Wa */
+        if ((w & 0xFFE00000u) == 0x1B000000u && ((w >> 15) & 1) == 0) { /* MADD/MUL Wd,Wn,Wm,Wa (bit15=0: MADD) */
             int rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31, ra = (w >> 10) & 31;
             uint32_t r = (uint32_t)rreg(&s, rn) * (uint32_t)rreg(&s, rm) + (uint32_t)rreg(&s, ra);
             if (rd != 31) s.x[rd] = r;
             continue;
         }
-        if ((w & 0x7FE0FC00u) == 0x1AC00000u) { /* UDIV/SDIV/LSLV/LSRV/ASRV Wd,Wn,Wm */
+        if ((w & 0xFFE00000u) == 0x1AC00000u) { /* UDIV/SDIV/LSLV/LSRV/ASRV Wd,Wn,Wm */
             int rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
             uint32_t a = (uint32_t)rreg(&s, rn), b = (uint32_t)rreg(&s, rm), r = 0;
             switch ((w >> 10) & 0x3F) {
@@ -215,10 +240,42 @@ int a64_exec_run(const uint32_t *words, int nwords, uint32_t gpr[8], uint64_t ma
             case 0x08: r = a << (b & 31); break;                       /* LSLV */
             case 0x09: r = a >> (b & 31); break;                       /* LSRV */
             case 0x0A: r = (uint32_t)((int32_t)a >> (b & 31)); break;  /* ASRV */
+            case 0x0B: { uint32_t sh = b & 31u; r = sh ? ((a >> sh) | (a << (32u - sh))) : a; break; } /* RORV */
             default: s.fault = "dp2 opcode not emitted"; rc = -1; s.bad_pc = (uint32_t)cur; s.bad_insn = w; break;
             }
             if (rc) break;
             if (rd != 31) s.x[rd] = r;
+            continue;
+        }
+        /* --- R12: high multiply, bitfield extend, register-offset guest memory --- */
+        if ((w & 0xFFE0FC00u) == 0x9BC00000u) { /* UMULH Wd,Wn,Wm */
+            int rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
+            uint64_t r = ((uint64_t)(uint32_t)rreg(&s, rn) * (uint64_t)(uint32_t)rreg(&s, rm)) >> 32;
+            if (rd != 31) s.x[rd] = (uint32_t)r; continue;
+        }
+        if ((w & 0xFFE0FC00u) == 0x9B400000u) { /* SMULH Wd,Wn,Wm */
+            int rd = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31;
+            int64_t p = (int64_t)(int32_t)(uint32_t)rreg(&s, rn) * (int64_t)(int32_t)(uint32_t)rreg(&s, rm);
+            if (rd != 31) s.x[rd] = (uint32_t)((uint64_t)p >> 32); continue;
+        }
+        if ((w & 0xFFC00000u) == 0x53000000u || (w & 0xFFC00000u) == 0x13000000u) { /* UBFM / SBFM (immr==0, imms<31) */
+            int rd = w & 31, rn = (w >> 5) & 31, immr = (w >> 16) & 0x3F, imms = (w >> 10) & 0x3F;
+            int sg = ((w & 0xFFC00000u) == 0x13000000u);
+            uint32_t src = (uint32_t)rreg(&s, rn), r = 0;
+            if (immr != 0 || imms >= 31) { s.fault = "bitfield form not emitted"; rc = -1; s.bad_pc = (uint32_t)cur; s.bad_insn = w; break; }
+            int width = imms + 1;
+            if (sg) { int sh = 32 - width; r = (uint32_t)(((int32_t)src << sh) >> sh); }
+            else r = src & ((1u << width) - 1u);
+            if (rd != 31) s.x[rd] = r; continue;
+        }
+        if ((w & 0xFFE06C00u) == 0xB8604800u || (w & 0xFFE06C00u) == 0xB8204800u || (w & 0xFFE06C00u) == 0x38604800u || (w & 0xFFE06C00u) == 0x38204800u || (w & 0xFFE06C00u) == 0x78604800u || (w & 0xFFE06C00u) == 0x78204800u) {
+            /* LDR/STR {W,B,H} Wt,[Xn,Wm,UXTW] (guest memory: base register + zero-extended 32-bit index) */
+            int rt = w & 31, rn = (w >> 5) & 31, rm = (w >> 16) & 31; uint32_t m = w & 0xFFE06C00u;
+            uint64_t addr = rregsp(&s, rn) + (uint64_t)(uint32_t)rreg(&s, rm);
+            int sz = (m == 0x38604800u || m == 0x38204800u) ? 1 : (m == 0x78604800u || m == 0x78204800u) ? 2 : 4;
+            int load = (m == 0xB8604800u || m == 0x38604800u || m == 0x78604800u);
+            if (load) { uint64_t v = 0; if (sim_rd(&s, addr, sz, &v)) { rc = -2; s.bad_pc = (uint32_t)cur; break; } if (rt != 31) s.x[rt] = sz == 4 ? (uint32_t)v : (sz == 2 ? (v & 0xFFFFu) : (v & 0xFFu)); }
+            else { if (sim_wr(&s, addr, sz, (uint32_t)rreg(&s, rt))) { rc = -2; s.bad_pc = (uint32_t)cur; break; } }
             continue;
         }
         if ((w & 0xFFC00000u) == 0xB9400000u || (w & 0xFFC00000u) == 0xB9000000u) { /* LDR/STR Wt,[Xn,#off] */

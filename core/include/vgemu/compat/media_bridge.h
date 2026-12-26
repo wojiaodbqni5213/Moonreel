@@ -132,6 +132,29 @@ typedef struct VgWavInfo {
 } VgWavInfo;
 /* Parses RIFF/WAVE with PCM(1) or IEEE float(3) fmt and a `data` chunk. Returns 0 ok, negative on malformed input. */
 int vg_wav_parse(const uint8_t *data, size_t len, VgWavInfo *out);
+
+/* ---------------- R12: C4 ring -> AVAudioEngine pull source ---------------- */
+/* Pull facade for host audio engines (iOS: AVAudioEngine + AVAudioSourceNode; Windows: offline tests / WAV dump).
+ * Every pull renders the C4 software mixer (active sample voices + the streaming PCM ring fed by
+ * vg_audio_host_ring_write) as interleaved stereo frames at the host output rate. */
+typedef struct VgAudioHost {
+    VgAudioMixer mixer;
+    int stream, stream_open;
+    uint32_t out_rate;
+    int16_t *clip[VG_MIX_MAX_VOICES]; /* heap copies of clips queued through vg_audio_host_play_pcm */
+    uint64_t pulls, frames_pulled;
+    uint32_t peak_abs;
+} VgAudioHost;
+VgAudioHost *vg_audio_host_create(uint32_t out_rate);
+void vg_audio_host_destroy(VgAudioHost *h);
+/* Queue a mono int16 clip (copied); returns the mixer voice index (>=0) or -1. */
+int  vg_audio_host_play_pcm(VgAudioHost *h, const int16_t *mono, uint32_t frames, uint32_t src_rate, int loop, int gain_q8, int pan_q8);
+/* Write PCM into the C4 ring stream (opens one on first use); returns samples accepted. */
+uint32_t vg_audio_host_ring_write(VgAudioHost *h, const int16_t *mono, uint32_t n);
+/* Pull `frames` stereo interleaved frames: int16 (offline / export) or float [-1,1] (AVAudioSourceNode render block). */
+uint32_t vg_audio_host_pull_s16(VgAudioHost *h, int16_t *out_stereo, uint32_t frames);
+uint32_t vg_audio_host_pull_f32(VgAudioHost *h, float *out_interleaved, uint32_t frames);
+void vg_audio_host_stats(const VgAudioHost *h, uint64_t *pulls, uint64_t *frames, uint32_t *active_voices, uint32_t *peak_abs);
 #ifdef __cplusplus
 }
 #endif

@@ -46,6 +46,37 @@ struct SilkyPlusArchiveStat {
     std::string first_magic;
 };
 
+// R12: MES stack VM reconstructed from fuyukuru.exe.
+//   Dispatch: main loop fetches a byte; 0x81..0x9f / 0xe0..0xef + control
+//   0x0a/0x0b/0x1c are inline CP932 text (one VM "step" = one glyph / text
+//   run); otherwise the opcode (0x00..0xff) is mapped through a 0x44-byte
+//   remap table at 0x457214 into a 48-entry handler table at 0x457154
+//   (opcodes 0x1d..0x31 share one "unused" handler). 0xfa returns, 0xfb..0xff
+//   have a 5-entry sub table at 0x457258.  Operand-bearing ops verified from
+//   the handlers: 0x32 imm32 BE, 0x33 cstr, 0x14/0x15/0x16/0x19/0x1a/0x1b
+//   u32 BE.  File layout: u32 n_entries, u32 flags, n_entries*u32 offsets
+//   (relative to code base), code base = 8 + 4*n + 4*flags, jumps relative
+//   to code base.  59/59 scripts (incl. LIBLARY.LIB, _SAMPLE.MES) validate.
+//   Engine behaviour: title (AKB) -> body pages produced by executing
+//   FK001.MES on the VM (no longer harvested text) -> info.  data.arc
+//   semantics wired: .AREA -> pointer hit-testable page regions (advance /
+//   option), .HLG -> button help strings, .VO -> voice descriptor shown with
+//   the current page.  AKB+ remains unobserved (0 entries) -> not claimed.
+struct SilkyPlusAreaRec { int id = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0; };
+struct SilkyPlusMesStats {
+    int files = 0, valid = 0, with_text = 0;
+    uint64_t insns = 0, text_runs = 0, text_chars = 0;
+    int op_distinct = 0;
+    int dispatch_handlers = 48;
+    int run_steps = 0, run_pages = 0, run_insns = 0;
+    int run_branches = 0, run_taken = 0, run_not_taken = 0;
+    int run_jmps = 0, run_calls = 0, run_msgs = 0, run_text_runs = 0;
+    int run_max_stack = 0, run_errors = 0;
+    std::string run_script;
+    std::vector<std::string> pages;   // VM-executed text pages (UTF-8)
+    std::string note;
+};
+
 struct SilkyPlusStats {
     std::string title;
     int xml_archives = 0;
@@ -86,6 +117,16 @@ struct SilkyPlusStats {
     std::vector<std::string> vo_names;        // sample target AKB names from .VO
     std::vector<std::string> data_sample_names;
     std::string area_shape;                   // chosen record interpretation
+    // --- R12 additions: MES VM + data.arc semantics wired into behaviour ---
+    SilkyPlusMesStats mes;
+    int area_clickable = 0;          // AREA records wired to pointer hit-test
+    int area_hits = 0;               // pointer hits on an AREA record (option/advance)
+    int last_area_id = -1;           // id of the last hit AREA record
+    int help_entries = 0;            // HLG help strings split out
+    std::string help_sample;         // first help string (UTF-8)
+    int vo_pages_linked = 0;         // pages shown with a VO descriptor name
+    std::string cur_vo_name;         // VO target shown for current page
+    std::string cur_help;            // HLG help shown for current page
     std::vector<SilkyPlusArchiveStat> arcs;
     std::vector<std::string> sample_names;
     std::string note;
@@ -115,10 +156,21 @@ public:
     // R10 helpers for harness/selftest.
     const std::vector<std::string>& debug_body_lines() const;
     std::string debug_decode_text(const std::string& arc_entry) const;
+    // R12: MES VM stats + helpers.
+    const SilkyPlusMesStats& mes_stats() const;
+    const std::vector<SilkyPlusAreaRec>& debug_areas() const;   // data.arc .AREA records (page regions)
+    // Re-run the VM on one decoded script (page cap), returns pages produced.
+    std::vector<std::string> debug_vm_run(const std::string& script, int max_steps, int seed_slot, int seed_value, int* steps_out = nullptr, int* taken_out = nullptr);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> p_;
 };
+
+// R12 selftest / debug helper: run the MES VM on an in-memory MES image.
+// Returns the text pages the VM produced (UTF-8). seed_slot >= 0 seeds variable
+// bank A[seed_slot] = seed_value before the run (to steer conditional branches).
+std::vector<std::string> silkyplus_mes_run_image(const std::vector<uint8_t>& image, int max_steps, int seed_slot, int seed_value,
+                                                 int* steps_out = nullptr, int* taken_out = nullptr, int* err_out = nullptr);
 
 }  // namespace vgemu

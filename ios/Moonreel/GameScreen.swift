@@ -52,6 +52,11 @@ final class GameController: NSObject, ObservableObject {
     private var mp1AudioRate = 0
     private var mp1AudioChannels = 0
     private var mp1AudioCursor = 0
+    // R12（R12-14）：WebM A_OPUS 音轨（core libopus 后台解码 → 按 player.playbackWall 墙钟节拍喂 AudioOutput）
+    private var webmAudioData: Data?
+    private var webmAudioRate = 0
+    private var webmAudioChannels = 0
+    private var webmAudioCursor = 0
 
     @Published var failed = false
     @Published var errorText = ""
@@ -203,7 +208,34 @@ final class GameController: NSObject, ObservableObject {
                 self?.finishActiveVideo()
             }
             webmPlayer = player
-            VGLog.write("video.frames: webm/vt codec=\(player.codecName) \(player.width)x\(player.height) fps=\(player.frameRate) name=\(url.lastPathComponent)")
+            webmAudioData = nil
+            webmAudioRate = 0
+            webmAudioChannels = 0
+            webmAudioCursor = 0
+            VGLog.write("video.frames: webm/vt codec=\(player.codecName) \(player.width)x\(player.height) fps=\(player.frameRate) audio=\(player.audioCodec)/\(player.audioSampleRate) name=\(url.lastPathComponent)")
+            // R12：A_OPUS 音轨 → 后台用独立 demuxer 整段 libopus 解码（静音请求或非 A_OPUS 轨跳过）
+            if !muted && player.hasOpusAudio {
+                let audioPath = url.path
+                let playerRef = player
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    var rate: Int32 = 0
+                    var ch: Int32 = 0
+                    var aerr: NSString?
+                    let data = VGDecodeWebMAudioAtPath(audioPath, &rate, &ch, &aerr)
+                    DispatchQueue.main.async {
+                        guard let self = self, self.framePumpToken == token, self.webmPlayer === playerRef else { return }
+                        if let d = data, rate > 0, ch > 0 {
+                            self.webmAudioData = d as Data
+                            self.webmAudioRate = Int(rate)
+                            self.webmAudioChannels = Int(ch)
+                            self.webmAudioCursor = 0
+                            VGLog.write("video.audio: webm opus ready sr=\(rate) ch=\(ch) bytes=\(d.count)")
+                        } else {
+                            VGLog.write("video.audio: webm opus decode failed: " + ((aerr as String?) ?? ""))
+                        }
+                    }
+                }
+            }
             return
         }
         if probe.container == .mpegPS && probe.codec == "MPEG-1" {
@@ -257,6 +289,10 @@ final class GameController: NSObject, ObservableObject {
         mp1AudioRate = 0
         mp1AudioChannels = 0
         mp1AudioCursor = 0
+        webmAudioData = nil
+        webmAudioRate = 0
+        webmAudioChannels = 0
+        webmAudioCursor = 0
         framePumpDue = 0
     }
 
@@ -265,6 +301,7 @@ final class GameController: NSObject, ObservableObject {
         if framePumpLoop {
             if let wp = webmPlayer {
                 wp.rewind()
+                webmAudioCursor = 0
                 VGLog.write("video.frames: webm loop")
                 return
             }
@@ -286,6 +323,7 @@ final class GameController: NSObject, ObservableObject {
         if let wp = webmPlayer {
             metrics.throttle.noteVisualActivity()
             wp.pump(now: now, maxSubmits: 2)
+            pumpWebMAudio(now: now, startWall: wp.playbackWall)
             return
         }
         guard let sv = softwareVideo else { return }
@@ -337,6 +375,31 @@ final class GameController: NSObject, ObservableObject {
         mp1AudioCursor += count
     }
 
+    /// R12：WebM A_OPUS 音轨按播放墙钟对拍：每 tick 把已到时间的 PCM 推入 AudioOutput（后台解码未就绪时跳过）。
+    /// 单 tick 最多补 0.25s（解码晚到/切回前台不瞬间灌满环形缓冲；AudioOutput 自身也按积压上限裁旧帧保同步）。
+    private func pumpWebMAudio(now: CFTimeInterval, startWall: CFTimeInterval) {
+        guard startWall > 0, let data = webmAudioData, webmAudioRate > 0, webmAudioChannels > 0 else { return }
+        let ch = webmAudioChannels
+        let totalSamples = data.count / 2
+        guard webmAudioCursor < totalSamples else { return }
+        let elapsed = now - startWall
+        guard elapsed > 0 else { return }
+        let target = min(totalSamples, (Int(elapsed * Double(webmAudioRate)) * ch / ch) * ch)
+        var count = target - webmAudioCursor
+        if count <= 0 { return }
+        let maxChunk = max(ch, (webmAudioRate / 4) * ch)
+        if count > maxChunk { count = maxChunk }
+        count = (count / ch) * ch
+        guard count > 0 else { return }
+        let cursor = webmAudioCursor
+        let rate = webmAudioRate
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.bindMemory(to: Int16.self).baseAddress else { return }
+            audio.push(pcm: base + cursor, count: count, sampleRate: rate, channels: ch)
+        }
+        webmAudioCursor += count
+    }
+
     /// @internal GameMTKView.layoutSubviews / didMoveToWindow 回传：同步覆盖层尺寸（全屏视图 bounds）
     func videoViewDidLayout(_ bounds: CGRect) {
         guard bounds.width > 0, bounds.height > 0 else { return }
@@ -349,6 +412,10 @@ final class GameController: NSObject, ObservableObject {
 
     func start() {
         guard session == nil, !ended else { return }
+        // R12-23：核心引擎日志（QLIE/BlackCyc/Tanuki/Leaf/Silky's PLUS/Moonstone/Krkr/Krkrz 等）内部 log_text()
+        // 的增量完整行 → VGLog.write（vgemu.log）；行前缀为引擎自身行首（[chara] / voice / [save] slot / [load] VGQL2 /
+        // scenario: … overlay= / [vgemu_config] patch-plan: …），供 R12-18 清单 H1/H2/H6 真机日志核对。
+        VGSetEngineLogSink { line in VGLog.write(line) }
         VGLog.write("game.start.begin root=\(root) useCn=\(useCn)")
         VGLog.write("controller.start root=\(root)")
         // R6-10：启动前应用每游戏外置辅助——env 通道（R6-01 约定）与 iOS 字形回退字体；游戏内/配置显式优先

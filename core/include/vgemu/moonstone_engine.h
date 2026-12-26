@@ -146,6 +146,24 @@ struct MoonstoneStats {
     std::string title_png_name, cg_png_name, bg_png_name, win_png_name;
     std::string vm_status;
     int save_roundtrips = 0;
+    // --- R12 additions: bst busts / Ogg-WAV audio / presentation effects ---
+    int bst_refs = 0;             // bst symbols executed by the VM (ＢＳＴ_… / 基本素体…)
+    int bst_resolved = 0;         // refs mapped to a real pic\bst\*.png member
+    int bst_missing = 0;
+    int bst_decoded = 0, bst_failed = 0;
+    int bst_w = 0, bst_h = 0;
+    int bst_anchor = 0;           // -1 left, 0 center, 1 right (from _left/_center/_right suffix)
+    std::string bst_last_symbol, bst_last_member;
+    int bgm_decoded = 0, bgm_failed = 0, bgm_rate = 0, bgm_channels = 0;
+    long long bgm_frames = 0; int bgm_peak = 0;
+    int se_decoded = 0, se_failed = 0, se_peak = 0; long long se_frames = 0;
+    int audio_steps = 0;
+    std::string bgm_member, se_member;
+    int fx_commands = 0;          // effect commands seen by the VM (fade/shake/flash/wait/mask/...)
+    int fx_active = 0;            // effects currently animating on the story frame
+    int fx_rendered_frames = 0;
+    std::string fx_last;
+    std::vector<std::string> fx_seen;
 };
 
 class MoonstoneEngine : public IEngine {
@@ -200,6 +218,13 @@ public:
     bool save_to_slot(int slot);
     bool load_from_slot(int slot);
     bool has_slot(int slot) const;
+    // --- R12: bst busts / audio / effects ----------------------------------
+    const std::vector<std::string>& debug_bst_names() const;            // pic\bst\*.png members
+    bool debug_decode_bst(const std::string& member, int& w, int& h);   // decode a bst PNG (also sets current bust)
+    void debug_set_bust_pose(int anchor, float zoom, bool mirror);      // pos/zoom/mirror for composition
+    bool debug_play_audio(const std::string& member, bool as_bgm);      // Ogg/WAV member -> PCM (loops in step()); false=unsupported
+    void debug_trigger_fx(const std::string& name);                     // fade/shake/flash/wait/mask for tests
+    int debug_audio_steps() const;
 
 private:
     struct Impl;

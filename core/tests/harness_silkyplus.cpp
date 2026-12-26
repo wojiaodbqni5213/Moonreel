@@ -385,6 +385,48 @@ int run_cli(int argc, char** argv) {
         auto dl = eng.debug_body_lines();
 
         check(dl.size() >= 5, "body lines available");
+        const SilkyPlusMesStats& ms = eng.mes_stats();
+        // ================= R12 additions: MES VM + data.arc semantics wired =================
+        check(ms.files == 59 && ms.valid == 59, "R12 all 59 MES/LIB scripts statically decoded & validated (base=8+4n+4*flags)");
+        check(ms.insns > 1000000ULL && ms.text_runs > 50000ULL && ms.text_chars > 500000ULL, "R12 static decode counts (insns>1M, text_runs>50k)");
+        check(ms.op_distinct >= 30 && ms.dispatch_handlers == 48, "R12 opcode set (>=30 distinct ops) + 48-entry exe dispatch table");
+        check(ms.run_script == "FK001.MES" && ms.run_steps > 3000 && ms.run_insns > 1000, "R12 VM executed real script FK001.MES (not harvest)");
+        check(ms.run_pages >= 60 && !ms.pages.empty(), "R12 VM produced >=60 body pages");
+        bool page0_ok = !ms.pages.empty() && ms.pages[0].find("\xE3\x83\x81\xE3\x82\xA7\xE3\x83\x83\xE3\x82\xAF") != std::string::npos;   // "チェック"
+        check(page0_ok, "R12 page[0] is real executed dialogue (contains チェック)");
+        bool page_amu = false; for (const auto& s : ms.pages) if (s.find("\xE3\x82\xA6\xE3\x83\xA0\xE3\x82\xA2\xE3\x83\xA0\xE3\x82\xA2") != std::string::npos) page_amu = true;   // ウムアムア
+        check(page_amu, "R12 later executed page contains ウムアムア (real story order)");
+        check(ms.run_branches >= 100 && ms.run_taken > 0 && ms.run_not_taken > 0, "R12 conditional branches executed (taken & not-taken)");
+        check(ms.run_calls > 100 && ms.run_msgs > 50 && ms.run_max_stack >= 2 && ms.run_max_stack < 4096, "R12 builtin calls / message ids / bounded stack");
+        // synthetic option/branch: if (A[0] == 1) "YES" else "NO"
+        std::vector<uint8_t> simg(8, 0);
+        { const uint8_t code[] = {0x32,0,0,0,0, 0x04, 0x32,0,0,0,1, 0x42, 0x14,0,0,0,0x1b, 0x0a,'Y','E','S',0, 0x15,0,0,0,0x1f, 0x0a,'N','O',0, 0x00}; simg.insert(simg.end(), code, code + sizeof(code)); }
+        int ssteps = 0, staken = 0, serr = 0;
+        auto pyes = silkyplus_mes_run_image(simg, 1000, 0, 1, &ssteps, &staken, &serr);
+        auto pno = silkyplus_mes_run_image(simg, 1000, 0, 0, &ssteps, &staken, &serr);
+        check(pyes.size() == 1 && pyes[0] == "YES" && pno.size() == 1 && pno[0] == "NO", "R12 option branch both ways via variable seed (if A[0]==1 -> YES else NO)");
+        int fsteps = 0, ftaken = 0;
+        auto fk4 = eng.debug_vm_run("FK004C.MES", 30000, -1, 0, &fsteps, &ftaken);
+        check(fk4.size() >= 15 && fsteps > 500, "R12 VM also executes flags=1 script FK004C.MES (code base +4)");
+        check(st.area_clickable == st.area_records_valid && st.area_clickable == 216, "R12 data.arc AREA 216 regions wired as clickable page regions");
+        check(st.help_entries > 0 && !st.help_sample.empty(), "R12 data.arc HLG help strings extracted & attached");
+        check(st.vo_pages_linked >= 1 && !st.cur_vo_name.empty(), "R12 data.arc VO descriptor name shown with current VM page");
+        const auto& areas = eng.debug_areas();
+        int hit_ok = 0;
+        for (const auto& a : areas) if (a.y2 <= 720 && a.x2 > a.x1 && a.y2 > a.y1) {
+            eng.set_pointer((a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2);
+            int before = st.area_hits;
+            eng.input(1, true); eng.input(1, false);
+            if (st.area_hits == before + 1 && st.last_area_id == a.id) hit_ok = 1;
+            break;
+        }
+        check(hit_ok == 1, "R12 pointer hit inside AREA region selects its id (area_hits++ / last_area_id)");
+        Frame fr3; AudioChunk ac3; bool got3 = eng.step(fr3, ac3);
+        check(got3 && eng.phase() == 1 && fr3.width == 1280 && fr3.height == 720, "R12 after area click next VM page renders");
+        bool ay = true; { for (size_t k = 0; k + 3 < fr3.rgba.size(); k += 4) if (fr3.rgba[k] + fr3.rgba[k + 1] + fr3.rgba[k + 2] > 600) { ay = false; break; } }
+        (void)ay;
+        std::printf("R12 RUN mes_valid=%d/%d vm_steps=%d vm_pages=%d branches=%d taken=%d area_hits=%d last_area=%d\n", ms.valid, ms.files, ms.run_steps, ms.run_pages, ms.run_branches, ms.run_taken, st.area_hits, st.last_area_id);
+
         // ================= R11 additions =================
         check(st.data_entries == 214 && st.data_bin == 9 && st.data_area == 15 && st.data_hlg == 8 && st.data_vo == 182, "R11 data.arc semantics inventory BIN/AREA/HLG/VO");
         check(st.data_bin_ok == 9, "R11 all 9 BIN are 1280x720 8-bit maps");
@@ -393,6 +435,13 @@ int run_cli(int argc, char** argv) {
         check(st.data_vo_ok >= 180 && st.vo_named >= 180 && st.data_vo == 182 && st.vo_names.size() >= 4 && st.vo_names[0].find(".akb") != std::string::npos, "R11 VO ~800B descriptors (hdr sane + name -> <name>.akb, 180/182; 2 special)");
         check(st.layer_akb_plain == 1573 && st.akb_plus_entries == 0, "R11 layer.arc census: AKB=1573, AKB+=0 observed (no overclaim)");
         std::printf("R11 RUN data_semantics=%d vo_sample=[%s] area_shape=%s\n", st.data_entries, st.vo_names.empty() ? "" : st.vo_names[0].c_str(), st.area_shape.c_str());
+
+        // ================= R12: MES stack VM + data.arc semantics =================
+        std::printf("R12 MES files=%d valid=%d insns=%llu text_runs=%llu text_chars=%llu ops=%d handlers=%d\n", ms.files, ms.valid, (unsigned long long)ms.insns, (unsigned long long)ms.text_runs, (unsigned long long)ms.text_chars, ms.op_distinct, ms.dispatch_handlers);
+        std::printf("R12 VM script=%s steps=%d insns=%d pages=%d branches=%d taken=%d nottaken=%d jmps=%d calls=%d msgs=%d text_runs=%d max_stack=%d err=%d\n", ms.run_script.c_str(), ms.run_steps, ms.run_insns, ms.run_pages, ms.run_branches, ms.run_taken, ms.run_not_taken, ms.run_jmps, ms.run_calls, ms.run_msgs, ms.run_text_runs, ms.run_max_stack, ms.run_errors);
+        for (size_t i = 0; i < ms.pages.size() && i < 6; ++i) std::printf("R12PAGE %zu [%s]\n", i, ms.pages[i].c_str());
+        std::printf("R12 WIRED areas=%d area_valid=%d hits=%d help_entries=%d help=[%s] vo_desc=%d vo_linked=%d\n", st.area_clickable, st.area_records_valid, st.area_hits, st.help_entries, st.help_sample.c_str(), (int)eng.debug_areas().size(), st.vo_pages_linked);
+
 
 
         std::printf("SELFTEST pass=%d fail=%d\n\n", pass, fail);

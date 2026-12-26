@@ -3,7 +3,7 @@
 """Moonreel IPA 发布审计归档入口（纯标准库；Windows / macOS / Linux / CI runner 均可运行）。
 
 把 tools/audit_ipa.py 的审计接入发布流程：
-  1. 用 R10 期望表（--symbol-profile latest = r9b 21 项 + R10 新增 9 项）审计 IPA；
+  1. 用最新符号期望表（--symbol-profile latest = r11：r9b 21 项 + R10 新增 9 项 + R11 新增 23 项 = 53 项）审计 IPA；
   2. 写出 <out-dir>/audit_<label>.json 与 audit_<label>.txt；
   3. 追加记录到 <out-dir>/release_ledger.json（并刷新 release_ledger.md）；
   4. 记录 git HEAD / dirty 状态 / IPA md5 / 符号命中数，供逐轮追溯；
@@ -102,9 +102,10 @@ def render_ledger_md(ledger: dict) -> str:
     L = ["# Moonreel 发布审计台账（release_ledger）", "",
          "- schema: `%s`" % ledger.get("schema", RELEASE_LEDGER_SCHEMA),
          "- 生成工具: `tools/release_ipa.py`（audit_ipa v%d）" % audit_ipa.AUDIT_VERSION,
-         "- 期望表: `latest` = r9b %d 项 + R10 新增 %d 项 = %d 项；禁止符号 %d 项" % (
+         "- 期望表: `latest` = r9b %d 项 + R10 新增 %d 项 + R11 新增 %d 项 = %d 项；禁止符号 %d 项" % (
              len(audit_ipa.R9B_REQUIRED_SYMBOLS), len(audit_ipa.R10_REQUIRED_SYMBOLS),
-             len(audit_ipa.SYMBOL_PROFILES["latest"]), len(audit_ipa.DEFAULT_FORBIDDEN_SYMBOLS)),
+             len(audit_ipa.R11_REQUIRED_SYMBOLS), len(audit_ipa.SYMBOL_PROFILES["latest"]),
+             len(audit_ipa.DEFAULT_FORBIDDEN_SYMBOLS)),
          "", "| # | 归档时间 (UTC) | label | 来源 | 结论 | PASS/FAIL/WARN | 符号 | IPA 大小 | IPA md5 | 主程序 md5 | git HEAD | 报告 |",
          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for i, r in enumerate(ledger.get("records", []), 1):
@@ -200,6 +201,7 @@ def archive_audit(ipa_path: str, label: str, out_dir: str, symbol_profile: str =
         "missing": sy.get("missing") or [],
         "forbidden_hit": sy.get("forbidden_hit") or [],
         "below_r10_baseline": sy.get("below_r10_baseline") or [],
+        "below_r11_baseline": sy.get("below_r11_baseline") or [],
         "pass": s["pass"], "fail": s["fail"], "warn": s["warn"], "strict": s["strict"],
         "verdict": s["verdict"],
         "git_head": head,
@@ -227,7 +229,8 @@ def _selftest() -> int:
         rec2, rep2, txt2 = archive_audit(bad, "t-bad", out, repo=td, source="selftest")
         tests.append(("good IPA -> PASS", rec1["verdict"] == "PASS" and rec1["required_present"] == len(all_syms) and rec1["fail"] == 0,
                       "verdict=%s symbols=%s/%s" % (rec1["verdict"], rec1["required_present"], rec1["required_total"])))
-        tests.append(("bad IPA -> FAIL (missing R10)", rec2["verdict"] == "FAIL" and set(rec2["missing"]) == set(audit_ipa.R10_REQUIRED_SYMBOLS),
+        tests.append(("bad IPA -> FAIL (missing R10+R11 new)",
+                      rec2["verdict"] == "FAIL" and set(rec2["missing"]) == set(audit_ipa.R10_REQUIRED_SYMBOLS) | set(audit_ipa.R11_REQUIRED_SYMBOLS),
                       "missing=%d verdict=%s" % (len(rec2["missing"]), rec2["verdict"])))
         tests.append(("audit json/txt written", all(os.path.isfile(os.path.join(out, f)) for f in
                                                      ("audit_t-good.json", "audit_t-good.txt", "audit_t-bad.json", "audit_t-bad.txt")), out))

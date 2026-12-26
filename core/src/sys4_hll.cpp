@@ -867,16 +867,63 @@ bool Vm::hll_impl(int libno, int fno) {
                 p.dirty = false;
             }
             if (p.img) {
-                sp.img = p.img;
-                sp.w = p.img->width;
-                sp.h = p.img->height;
+                // Surface area (Rance03): Parts_SetPartsCGSurfaceArea selects the visible
+                // rectangle of a CG part; Parts_SetPartsConstructionSurfaceArea selects the
+                // rectangle of a construction-process-built part. Without this the whole
+                // source image is drawn (e.g. a 128x256 four-frame button strip instead
+                // of its 128x64 frame). Clamped to the source bounds.
+                int ax = 0, ay = 0, aw = 0, ah = 0;
+                if (p.area_w > 0 && p.area_h > 0) { ax = p.area_x; ay = p.area_y; aw = p.area_w; ah = p.area_h; }
+                else if (p.cp_area_w > 0 && p.cp_area_h > 0) { ax = p.cp_area_x; ay = p.cp_area_y; aw = p.cp_area_w; ah = p.cp_area_h; }
+                ax = std::clamp(ax, 0, p.img->width);
+                ay = std::clamp(ay, 0, p.img->height);
+                aw = std::clamp(aw, 0, p.img->width - ax);
+                ah = std::clamp(ah, 0, p.img->height - ay);
+                if (aw > 0 && ah > 0 && (ax != 0 || ay != 0 || aw != p.img->width || ah != p.img->height)) {
+                    auto crop = std::make_shared<Image>();
+                    crop->width = aw; crop->height = ah; crop->has_alpha = p.img->has_alpha;
+                    crop->bgra.resize((size_t)aw * ah * 4);
+                    for (int y = 0; y < ah; y++)
+                        std::memcpy(&crop->bgra[(size_t)y * aw * 4], &p.img->bgra[((size_t)(ay + y) * p.img->width + ax) * 4], (size_t)aw * 4);
+                    sp.img = crop;
+                    sp.w = aw;
+                    sp.h = ah;
+                } else {
+                    sp.img = p.img;
+                    sp.w = p.img->width;
+                    sp.h = p.img->height;
+                }
             } else {
                 sp.img.reset();
             }
             sp.text = p.text;
             sp.text_overlay = !p.text.empty() && (bool)p.img;
-            sp.origin_x = 0;
-            sp.origin_y = 0;
+            // OriginPosMode (PartsEngine numpad layout: 7=top-left 8=top 9=top-right
+            // 4=left 5=center 6=right 1=bottom-left 2=bottom 3=bottom-right; 0 = none).
+            // The renderer places the part at pos - origin.
+            {
+                int ow = 0, oh = 0;
+                if (sp.img) { ow = sp.img->width; oh = sp.img->height; }
+                else if (!p.text.empty()) {
+                    int size = p.font_size > 0 ? p.font_size : 24;
+                    for (uint32_t cp : utf8_codepoints(p.text)) if (cp != '\n' && cp != '\r') ow += (cp < 0x80 ? size / 2 : size) + p.char_space;
+                    oh = size + 4;
+                }
+                int ox = 0, oy = 0;
+                switch (p.origin_mode) {
+                    case 1: ox = 0; oy = oh; break;
+                    case 2: ox = ow / 2; oy = oh; break;
+                    case 3: ox = ow; oy = oh; break;
+                    case 4: ox = 0; oy = oh / 2; break;
+                    case 5: ox = ow / 2; oy = oh / 2; break;
+                    case 6: ox = ow; oy = oh / 2; break;
+                    case 8: ox = ow / 2; oy = 0; break;
+                    case 9: ox = ow; oy = 0; break;
+                    default: break;
+                }
+                sp.origin_x = ox;
+                sp.origin_y = oy;
+            }
             sp.font_size = p.font_size > 0 ? p.font_size : 24;
             sp.font_color = (std::clamp(p.font_r, 0, 255) << 16) | (std::clamp(p.font_g, 0, 255) << 8) | std::clamp(p.font_b, 0, 255);
             sp.font_edge = (std::clamp(p.edge_r, 0, 255) << 16) | (std::clamp(p.edge_g, 0, 255) << 8) | std::clamp(p.edge_b, 0, 255);
@@ -968,7 +1015,7 @@ bool Vm::hll_impl(int libno, int fno) {
             if (f == "SetComponentPosZ") { HllPart& p = getp(A(0)); p.z = (int)std::lround(F(1)); sync(A(0)); ret_void(); return true; }
             if (f == "SetComponentShow") { HllPart& p = getp(A(0)); p.show = A(1) != 0; sync(A(0)); ret_void(); return true; }
             if (f == "SetComponentAlpha") { HllPart& p = getp(A(0)); p.alpha = A(1); sync(A(0)); ret_void(); return true; }
-            if (f == "SetComponentOriginPosMode") { HllPart& p = getp(A(0)); p.origin_mode = A(1); ret_void(); return true; }
+            if (f == "SetComponentOriginPosMode") { HllPart& p = getp(A(0)); p.origin_mode = A(1); sync(A(0)); ret_void(); return true; }
             if (f == "SetComponentMessageWindowShowLink") { HllPart& p = getp(A(0)); p.msg_link = A(1); ret_void(); return true; }
             if (f == "SetComponentAddColor") { HllPart& p = getp(A(0)); p.add_r = A(1); p.add_g = A(2); p.add_b = A(3); ret_void(); return true; }
             if (f == "SetComponentMulColor") { HllPart& p = getp(A(0)); p.mul_r = A(1); p.mul_g = A(2); p.mul_b = A(3); ret_void(); return true; }
@@ -1050,7 +1097,7 @@ bool Vm::hll_impl(int libno, int fno) {
         if (f == "SetClickable") { HllPart& p = getp(A(0)); p.clickable = A(1) != 0; ret_void(); return true; }
         if (f == "SetPassCursor") { HllPart& p = getp(A(0)); p.pass_cursor = A(1) != 0; ret_void(); return true; }
         if (f == "SetDrag") { HllPart& p = getp(A(0)); p.drag = A(1) != 0; ret_void(); return true; }
-        if (f == "SetPartsOriginPosMode") { HllPart& p = getp(A(0)); p.origin_mode = A(1); ret_void(); return true; }
+        if (f == "SetPartsOriginPosMode") { HllPart& p = getp(A(0)); p.origin_mode = A(1); sync(A(0)); ret_void(); return true; }
         if (f == "SetParentPartsNumber") { HllPart& p = getp(A(0)); p.parent = A(1); sync(A(0)); ret_void(); return true; }
         if (f == "GetPartsX") { ret_int(part_exists(A(0)) ? s.parts[A(0)].x : 0); return true; }
         if (f == "GetPartsY") { ret_int(part_exists(A(0)) ? s.parts[A(0)].y : 0); return true; }
@@ -1108,6 +1155,7 @@ bool Vm::hll_impl(int libno, int fno) {
         if (f == "SetPartsCGSurfaceArea") {
             HllPart& p = getp(A(0));
             p.area_x = A(1); p.area_y = A(2); p.area_w = A(3); p.area_h = A(4);
+            sync(A(0));
             ret_bool(true);
             return true;
         }
@@ -1306,12 +1354,22 @@ bool Vm::hll_impl(int libno, int fno) {
         }
         if (f == "AddPartsConstructionProcess") {
             // Batch form used by Rance10 (System4.3): the whole construction script is
-            // queued at once as three typed arrays (int/float/string). Field layout
-            // follows the real PartsEngine command record:
-            //  ints[0]=parts_no [1]=state [2]=type [3]=interp [4..7]=sx,sy,sw,sh
-            //  [8..13]=dx,dy,dx2,dy2,dw,dh [14..17]=r,g,b,a [21]=char_space [22]=line_space
-            //  [23]=font_type [24]=font_size [25..27]=font r,g,b [28..30]=edge r,g,b
-            //  floats[0]=bold_weight [1]=edge_weight ; strings[0]=text [1]=cg_name
+            // queued at once as three typed arrays (int/float/string). The record is the
+            // CASConstructionProcess command buffer filled by its Set* methods (decoded
+            // from CASConstructionProcess@SetCreate/SetFill/SetDrawText/SetCutCG* in
+            // Rance10.ain):
+            //  ints[0]=cmd type: 0 create, 1 create-pixel-only, 2 create-CG, 3 fill,
+            //    4 fill-alpha-color, 5 fill-amap, 6 fill-with-alpha, 7 draw-text(, 8 copy-text,
+            //    9 gradation, 10 draw-rect, 11/12 cut-CG blend/copy, 13/14 cut-CG scale
+            //    blend/copy, 15 gray, 16/17 add/mul filter, 18 draw-line, 19-22 cut-CG
+            //    alpha variants, 23/24 alpha text, 25/26 gradation maps, 27/28 blur,
+            //    29 CG blend
+            //  ints[1]=interp  [2..5]=src x,y,w,h  [6]=x/dx [7]=y/dy [8]=x2 [9]=y2
+            //  ints[10]=w/dw [11]=h/dh [12]=r [13]=g [14]=b [15]=a
+            //  ints[16..18]=grad bottom rgb [19]=bottom/right alpha
+            //  ints[20]=char_space [21]=line_space [22]=font type [23]=font size
+            //  ints[24..26]=text r,g,b [27..29]=edge r,g,b [31]=blur
+            //  floats[0]=bold weight [1]=edge weight ; strings[0]=text [1]=cg name
             int no = A(0);
             Page* ai = hpage(1);
             Page* af = hpage(2);
@@ -1320,40 +1378,61 @@ bool Vm::hll_impl(int libno, int fno) {
             auto I = [&](int k) -> int32_t { return (ai && k < (int)ai->v.size()) ? ai->v[k] : 0; };
             auto Fl = [&](int k) -> float { return (af && k < (int)af->v.size()) ? bits_to_float(af->v[k]) : 0.0f; };
             auto St = [&](int k) -> std::string { return (as && k < (int)as->v.size()) ? decode_native(str(as->v[k])) : std::string(); };
-            int type = I(2);
+            int type = I(0);
             HllCpOp op;
-            op.x = I(8); op.y = I(9); op.w = I(12); op.h = I(13);
-            op.dx = I(8); op.dy = I(9); op.dw = I(12); op.dh = I(13);
-            op.sx = I(4); op.sy = I(5); op.sw = I(6); op.sh = I(7);
-            op.x2 = I(10); op.y2 = I(11);
-            op.r = I(14); op.g = I(15); op.b = I(16); op.a = I(17);
-            op.char_space = I(21); op.line_space = I(22);
-            op.font_type = I(23); op.font_size = I(24) > 0 ? I(24) : 24;
-            op.er = I(28); op.eg = I(29); op.eb = I(30);
+            op.x = I(6); op.y = I(7); op.w = I(10); op.h = I(11);
+            op.dx = I(6); op.dy = I(7); op.dw = I(10); op.dh = I(11);
+            op.x2 = I(8); op.y2 = I(9);
+            op.sx = I(2); op.sy = I(3); op.sw = I(4); op.sh = I(5);
+            op.r = I(12); op.g = I(13); op.b = I(14); op.a = I(15);
+            op.char_space = I(20); op.line_space = I(21);
+            op.font_type = I(22); op.font_size = I(23) > 0 ? I(23) : 24;
+            op.er = I(27); op.eg = I(28); op.eb = I(29);
             op.bold = (int)std::lround(Fl(0) * 10.0f);
             op.edge_w = std::clamp((int)std::lround(Fl(1)), 0, 8);
             bool pushed = true;
             switch (type) {
-            case 0: case 1: op.kind = HllCpOp::CREATE; op.char_space = (type == 1) ? 1 : 0; op.w = I(12); op.h = I(13); break;
+            case 0: case 1: op.kind = HllCpOp::CREATE; op.char_space = (type == 1) ? 1 : 0; op.w = I(10); op.h = I(11); break;
             case 2: op.kind = HllCpOp::CREATE_CG; op.str = St(1); { Image im; pushed = load_cg(op.str, im); } break;
             case 3: op.kind = HllCpOp::FILL; break;
             case 4: op.kind = HllCpOp::FILL_ALPHA; break;
-            case 5: op.kind = HllCpOp::FILL_AMAP; op.a = I(17); break;
+            case 5: op.kind = HllCpOp::FILL_AMAP; op.a = I(15); break;
             case 6: op.kind = HllCpOp::FILL_WITH_ALPHA; break;
-            case 7: case 8:
-                op.kind = type == 7 ? HllCpOp::DRAW_TEXT : HllCpOp::COPY_TEXT;
+            case 7: case 8: case 23: case 24:
+                op.kind = (type == 8 || type == 24) ? HllCpOp::COPY_TEXT : HllCpOp::DRAW_TEXT;
                 op.str = St(0);
-                op.r = I(25); op.g = I(26); op.b = I(27);
+                op.r = I(24); op.g = I(25); op.b = I(26);
                 break;
             case 10: op.kind = HllCpOp::DRAW_RECT; break;
-            case 11: case 12: case 13: case 14:
-                op.kind = (type == 11 || type == 13) ? HllCpOp::DRAW_CUT_CG : HllCpOp::COPY_CUT_CG;
+            case 11: case 12: case 19: case 21:
+                // non-scaled CutCG variants: SrcWidth/Height are stored as DestWidth/Height
+                op.kind = (type == 12 || type == 21) ? HllCpOp::COPY_CUT_CG : HllCpOp::DRAW_CUT_CG;
                 op.str = St(1);
+                op.sx = I(2); op.sy = I(3);
+                op.sw = I(4) > 0 ? I(4) : I(10);
+                op.sh = I(5) > 0 ? I(5) : I(11);
+                op.dx = I(6); op.dy = I(7); op.dw = I(10); op.dh = I(11);
                 { Image im; pushed = load_cg(op.str, im); }
                 break;
-            case 15: pushed = true; break;  // gray filter: not modelled
-            case 18: op.kind = HllCpOp::DRAW_LINE; break;
-            default: pushed = false; break;  // unsupported command: keep queue aligned with reference (ignored)
+            case 13: case 14: case 20: case 22:
+                op.kind = (type == 14 || type == 22) ? HllCpOp::COPY_CUT_CG : HllCpOp::DRAW_CUT_CG;
+                op.str = St(1);
+                op.sx = I(2); op.sy = I(3); op.sw = I(4); op.sh = I(5);
+                op.dx = I(6); op.dy = I(7); op.dw = I(10); op.dh = I(11);
+                { Image im; pushed = load_cg(op.str, im); }
+                break;
+            case 29: {  // CG blend: draw the whole CG at (DestX, DestY)
+                op.kind = HllCpOp::DRAW_CUT_CG; op.str = St(1); op.dx = I(6); op.dy = I(7);
+                Image im;
+                if (load_cg(op.str, im)) { op.sx = 0; op.sy = 0; op.sw = im.width; op.sh = im.height; op.dw = im.width; op.dh = im.height; }
+                else pushed = false;
+                break;
+            }
+            case 18: op.kind = HllCpOp::DRAW_LINE; op.a = std::clamp(I(15), 0, 255); break;
+            case 15: case 16: case 17: case 27: case 28:
+                pushed = true; break;  // gray / add / mul filter, blur: not modelled (no-op)
+            case 9: case 25: case 26:
+            default: pushed = false; break;  // gradations / unknown: keep queue aligned (ignored)
             }
             if (pushed) cp_push(no, op);
             if (std::getenv("VG_SYS4_CPDBG"))
@@ -1496,6 +1575,7 @@ bool Vm::hll_impl(int libno, int fno) {
         if (f == "SetPartsConstructionSurfaceArea") {
             HllPart& p = getp(A(0));
             p.cp_area_x = A(1); p.cp_area_y = A(2); p.cp_area_w = A(3); p.cp_area_h = A(4);
+            sync(A(0));
             ret_bool(true);
             return true;
         }
@@ -3029,6 +3109,26 @@ bool Vm::hll_impl_v11(int libno, int fno) {
             if (et == T_FLOAT) return bits_to_float(a) < bits_to_float(b);
             return a < b;
         };
+        // Two-slot element kinds in generic arrays (`array<T>`): interface and
+        // option values are (object page, offset) handle pairs. AIN v12 indexes
+        // them as flat `index*2` slots of the page (debug::detail::CDebugFPSGraph@GetText:
+        // `PUSH 2; MUL; REFREF`, and ReleaseText resets element i to (-1, 0) at
+        // flat index i*2), so the page vector holds 2 words per element and the
+        // null element is (-1, 0). Allocating only one zero word per element
+        // left m_asText[i] = (0, 0) for every element the constructor did not
+        // fill (Rance10 CDebugFPSGraph@CreateText invalid this=6).
+        auto pair_elem = [](int32_t t) { return t == T_IFACE || t == T_OPTION; };
+        // The page of an `array<ITextParts>` member pre-created by var_init_typed
+        // carries a_type = T_STRUCT + struct_type = 365 (the interface's struct
+        // entry); the CALLHLL generic bind (`gen`, third operand = 89) is the
+        // authoritative element kind. Accept either.
+        auto want_pair = [&](Page* pg) -> bool { return pair_elem(gen) || (pg && pair_elem(pg->a_type)); };
+        auto elem_span = [&](Page* pg) -> int32_t { return want_pair(pg) ? 2 : 1; };
+        if (std::getenv("VG_SYS4_ARDBG") && gen == T_IFACE) {
+            static std::set<int> seen;
+            if (fno != 0 && fno != 17 && fno != 19 && fno != 6 && seen.insert(fno).second)
+                std::fprintf(stderr, "[arr-iface] Array.%s fno=%d not pair-aware\n", fn.c_str(), fno);
+        }
         // Argument layout of the 74 overloads: generic value passed as one raw value.
         switch (fno) {
             case 0: {  // Alloc(self, Numof, Numof2, Numof3, Numof4)
@@ -3039,8 +3139,16 @@ bool Vm::hll_impl_v11(int libno, int fno) {
                 if (n < 0) n = 0;
                 (void)n2;
                 pg->v.clear();
-                pg->v.resize((size_t)n);
-                for (int32_t k = 0; k < n; k++) pg->v[(size_t)k] = elem_default(pg.get());
+                if (want_pair(pg.get())) {
+                    pg->a_type = T_IFACE;  // normalize: 2-slot handle pairs
+                    pg->v.assign((size_t)n * 2, 0);
+                    for (int32_t k = 0; k < n; k++) pg->v[(size_t)k * 2] = -1;  // null handle pair (-1, 0)
+                    if (std::getenv("VG_SYS4_ARDBG"))
+                        std::fprintf(stderr, "[arr-iface alloc] slot=%d n=%d atype=%d vsz=%zu\n", A(0), n, pg->a_type, pg->v.size());
+                } else {
+                    pg->v.resize((size_t)n);
+                    for (int32_t k = 0; k < n; k++) pg->v[(size_t)k] = elem_default(pg.get());
+                }
                 break;
             }
             case 1: {  // Realloc(self, Numof)
@@ -3049,8 +3157,15 @@ bool Vm::hll_impl_v11(int libno, int fno) {
                 int32_t n = A(1);
                 if (n < 0) n = 0;
                 size_t old = pg->v.size();
-                pg->v.resize((size_t)n);
-                for (size_t k = old; k < (size_t)n; k++) pg->v[k] = elem_default(pg.get());
+                if (want_pair(pg.get())) {
+                    pg->a_type = T_IFACE;
+                    size_t newn = (size_t)n * 2;
+                    pg->v.resize(newn, 0);
+                    for (size_t k = old + (old & 1); k + 1 < newn; k += 2) pg->v[k] = -1;
+                } else {
+                    pg->v.resize((size_t)n);
+                    for (size_t k = old; k < (size_t)n; k++) pg->v[k] = elem_default(pg.get());
+                }
                 break;
             }
             case 2: {  // Realloc(self, Numof, Value)
@@ -3059,8 +3174,15 @@ bool Vm::hll_impl_v11(int libno, int fno) {
                 int32_t n = A(1), val = A(2);
                 if (n < 0) n = 0;
                 size_t old = pg->v.size();
-                pg->v.resize((size_t)n);
-                for (size_t k = old; k < (size_t)n; k++) pg->v[k] = gen_elem_copy(val, pg->a_type);
+                if (want_pair(pg.get())) {
+                    pg->a_type = T_IFACE;
+                    size_t newn = (size_t)n * 2;
+                    pg->v.resize(newn, 0);
+                    for (size_t k = old + (old & 1); k + 1 < newn; k += 2) pg->v[k] = -1;
+                } else {
+                    pg->v.resize((size_t)n);
+                    for (size_t k = old; k < (size_t)n; k++) pg->v[k] = gen_elem_copy(val, pg->a_type);
+                }
                 break;
             }
             case 3: {  // Duplicate(self, Src)
@@ -3204,7 +3326,11 @@ bool Vm::hll_impl_v11(int libno, int fno) {
             }
             case 17: {  // Numof(self)
                 Page* pg = page(A(0));
-                ret_int(pg && pg->kind == 3 ? (int32_t)pg->v.size() : 0);
+                if (std::getenv("VG_SYS4_ARDBG") && gen == T_IFACE) {
+                    static int cnt = 0;
+                    if (cnt++ < 12) std::fprintf(stderr, "[arr-iface numof] slot=%d atype=%d vsz=%zu span=%d\n", A(0), pg ? pg->a_type : -1, pg ? pg->v.size() : (size_t)0, elem_span(pg));
+                }
+                ret_int(pg && pg->kind == 3 ? (int32_t)pg->v.size() / elem_span(pg) : 0);
                 break;
             }
             case 18: {  // Numof(self, Func)
@@ -3863,9 +3989,12 @@ bool Vm::hll_impl_v11(int libno, int fno) {
         if (fn == "GetControllerIndex") { ret_int(hint(0) == 0 ? 0 : -1); return true; }
         if (fn == "AddController") { ret_int(0); return true; }
         if (fn == "SetActiveController") { ret_void(); return true; }
-        if (fn == "Parts_BuildPartsConstructionProcess") { ret_bool(true); return true; }
-        if (fn == "Parts_ClearPartsConstructionProcess") { ret_bool(true); return true; }
-        if (fn == "AddPartsConstructionProcess") { ret_bool(true); return true; }
+        // Parts construction process (Rance10): fall through to the shared
+        // PartsEngine implementation in hll_impl (which strips "Parts_"):
+        //   AddPartsConstructionProcess / BuildPartsConstructionProcess /
+        //   ClearPartsConstructionProcess
+        // The old stubs here queued nothing and never built a texture, so every
+        // System4.3 part stayed an empty 0x0 sprite (0% nonblack at 600f..3000f).
         if (fn == "GetComponentType") { ret_int(0); return true; }
         if (fn == "GetComponentPosX" || fn == "GetComponentPosY") { ret_float(0.0f); return true; }
         if (fn == "GetComponentPosZ") { ret_int(0); return true; }

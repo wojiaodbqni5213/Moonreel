@@ -19,11 +19,13 @@ extern "C" {
 enum { VG_A64_MODE_EMULATED = 0, VG_A64_MODE_NATIVE = 1 };
 enum { VG_A64_MAP_RW_RX = 0, VG_A64_MAP_JIT = 1 };
 
-/* Return codes of a64_jit_run_x86 / a64_jit_compile_x86: 0 = ok; negative = not jittable / failed:
+/* Return codes of a64_jit_run_x86[_mem] / a64_jit_compile_x86[_mem]: 0 = ok; negative = not jittable / failed:
  *  -1..-4 = IR builder reject (bad code, CALL/stack, memory operand, unsupported opcode)
+ *  -5 = memory base/index register modified before the access inside the block (unsafe for the page guard)
  *  -10 = IR rejected by flag-exactness / unsupported IR
  *  -11 = code buffer overflow / patch failure
- *  -20 = emitted code execution fault (out->detail has the reason). */
+ *  -20 = emitted code execution fault (out->detail has the reason)
+ *  -30 = guest-memory page guard rejected the block entry (page unmapped or wrong protection -> interpreter). */
 typedef struct A64JitResult {
     int rc;
     int mode;            /* VG_A64_MODE_* actually used for execution */
@@ -33,16 +35,29 @@ typedef struct A64JitResult {
     int ir_live;         /* live IR instructions after optimisation */
     int loops;           /* detected hot loops */
     int opt_changes;     /* total optimisation rewrites */
+    /* R12: block ended with CALL rel32 instead of RET: the block pushed exit_ret to guest [esp-4], esp-=4,
+     * and the caller (JIT hook) must resume at exit_target. exit_call == 0 for normal RET blocks. */
+    int exit_call;
+    uint32_t exit_target;
+    /* R12 trace mode (_mem entries with gm != NULL): the block executed RET/CALL/fall-through itself and returned
+     * the next guest eip in w0: exit_kind 0 = ret (popped [esp]), 1 = call, 2 = fall-through at guest_pc_end. */
+    uint32_t next_eip;
+    int exit_kind;
     char detail[160];
 } A64JitResult;
 
-/* Compile-only: decode/optimise/emit. On success returns number of A64 words (>0) and fills outputs. */
+/* Compile-only: decode/optimise/emit. On success returns number of A64 words (>0) and fills outputs.
+ * The classic entries compile the R10 register-only subset (no memory operands / CALL); the _mem entries with
+ * gm != NULL also accept memory operands and CALL rel32 (caller must pass the same gm to the _mem exec path). */
 int a64_jit_compile_x86(const uint8_t *code, size_t len, uint32_t base_va, A64Code *code_out, IrFunc *func_out, int *opt_changes_out);
+int a64_jit_compile_x86_mem(const uint8_t *code, size_t len, uint32_t base_va, const A64GuestMem *gm, A64Code *code_out, IrFunc *func_out, int *opt_changes_out);
 /* Full path: compile then execute with gpr[8] (eax..edi in IA-32 order); gpr is updated on return.
  * Returns 0 on success; out->mode tells native vs emulated; negative = fallback needed. */
 int a64_jit_run_x86(const uint8_t *code, size_t len, uint32_t base_va, uint32_t gpr[8], uint64_t max_steps, A64JitResult *out);
+int a64_jit_run_x86_mem(const uint8_t *code, size_t len, uint32_t base_va, uint32_t gpr[8], const A64GuestMem *gm, uint64_t max_steps, A64JitResult *out);
 /* Execute already-emitted words with gpr[8]. */
 int a64_jit_exec_words(const uint32_t *words, int nwords, uint32_t gpr[8], uint64_t max_steps, A64JitResult *out);
+int a64_jit_exec_words_mem(const uint32_t *words, int nwords, uint32_t gpr[8], const A64GuestMem *gm, uint64_t max_steps, A64JitResult *out);
 /* Runtime probe of executable-memory capability (does not execute generated code).
  * mode: VG_A64_MAP_RW_RX (mmap RW → mprotect RX) or VG_A64_MAP_JIT (Apple MAP_JIT RWX).
  * Returns 1 ok / 0 fail; *errno_out gets errno on failure (0 on non-Apple MAP_JIT unsupported). */

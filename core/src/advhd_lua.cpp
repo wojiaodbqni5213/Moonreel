@@ -10,12 +10,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
+
+#include "vgemu/advhd_engine.h"
+#include "vgemu/png.h"
+#include "vgemu/soft_surface.h"
 
 extern "C" {
 #include "lua.h"
@@ -90,6 +96,69 @@ AdvhdLuaProbeResult advhd_lua53_probe_list(
 // Host implementation
 // ---------------------------------------------------------------------------
 
+// ---- R12: lua_Layers scene graph -------------------------------------------
+// Geometry / semantics follow the menu framework in Script.arc
+// (VersionInfo.lua Menu class + ui_GaugeBar.lua MenuButton class):
+//   * insertLayer(group, layer, type, arc, file, mode) registers a PNA (700)
+//     or plain-image (701) layer inside a layer group ("titleMenu", ...).
+//   * initSubLayer(group, layer, no, visible) creates a sublayer whose `no`
+//     is the PNA record index: a part record (kind 0) or a group-open record
+//     (kind 1, draws every enclosed part as one composite).
+//   * getSubLayerParam(no, POS|SIZE|COLOR|...) -> 4 values; POS defaults to
+//     the record's canvas rect, COLOR to (1,1,1,0).
+struct AdvhdLuaSub {
+    int no = 0;
+    bool visible = true;
+    bool hit = false;
+    double hit_thresh = 0.0;
+    double pos[4] = {0, 0, 0, 0};     // x, y, w, h
+    double size[4] = {0, 0, 0, 0};
+    double color[4] = {1, 1, 1, 0};   // r, g, b, mode (0 = normal, all-zero = hidden)
+    double rect[4] = {0, 0, 0, 0};
+    double rotate[4] = {0, 0, 0, 0};
+    double scale[4] = {1, 1, 0, 0};
+    double centerz[4] = {0, 0, 0, 0};
+    // PNA resolution (record `no`): single part or group range.
+    bool from_part = false;
+    int group_lo = -1, group_hi = -1;
+    double origin_x = 0, origin_y = 0;
+    int png_off = 0, png_len = 0;
+};
+
+struct AdvhdLuaLayer {
+    std::string name;
+    int type = 700;  // LUA_LAYER_PNA = 700, LUA_LAYER_STD = 701
+    std::string arc, file;
+    int mode = 1;
+    std::vector<AdvhdLuaSub> subs;
+    double pos[4] = {0, 0, 0, 0};
+    double color[4] = {1, 1, 1, 0};
+    double rect[4] = {0, 0, 0, 0};
+    double rotate[4] = {0, 0, 0, 0};
+    double scale[4] = {1, 1, 0, 0};
+    double centerz[4] = {0, 0, 0, 0};
+    // PNA asset cache (raw records, see advhd_pna_parse for the layout).
+    bool asset_tried = false;
+    bool pna_ok = false;
+    std::vector<uint8_t> pna_bytes;
+    std::string pna_member;  // member actually read (after alias/case fallback)
+    int pna_count = 0, pna_cw = 0, pna_ch = 0;
+    std::vector<int> rec_kind, rec_id, rec_x, rec_y, rec_w, rec_h, rec_off, rec_len;
+    std::vector<double> rec_opacity;
+    std::map<int, Image> img_cache;
+    std::set<int> img_bad;
+    bool img_ok = false;
+    Image image;  // LUA_LAYER_STD
+};
+
+struct AdvhdLuaGroup {
+    std::string name;
+    std::vector<AdvhdLuaLayer> layers;
+    double pos[4] = {0, 0, 0, 0};
+    double color[4] = {1, 1, 1, 0};
+    bool visible = true;
+};
+
 struct AdvhdLuaHostImpl {
     lua_State* L = nullptr;
     std::vector<std::pair<std::string, std::vector<uint8_t>>> members;  // original member names
@@ -104,6 +173,17 @@ struct AdvhdLuaHostImpl {
     std::map<std::string, double> variables;  // LegacyGame__lua_* variables
     std::map<std::string, double> flags;      // LegacyGame__lua_* flags
     std::set<std::string> bound_names;
+    // R12 graphics / arc binding + layer graph
+    AdvhdLuaResourceReader reader;
+    std::map<std::string, std::string> aliases;  // lower(logical name) -> member name
+    std::map<std::string, AdvhdLuaGroup> groups;
+    std::vector<std::string> group_order;
+    std::map<std::string, AdvhdLuaGroup> snaps;
+    std::string load_proc;
+    std::vector<std::string> sound_events;
+    std::vector<std::string> interrupt_requests;
+    double clock_ms = 0.0;
+    int cursor_x = 0, cursor_y = 0;
 };
 
 namespace {
@@ -113,6 +193,507 @@ AdvhdLuaHostImpl* host_from(lua_State* L) {
     AdvhdLuaHostImpl* h = (AdvhdLuaHostImpl*)lua_touserdata(L, -1);
     lua_pop(L, 1);
     return h;
+}
+
+// ---- R12 layer graph helpers ----------------------------------------------
+void record_call(AdvhdLuaHostImpl* h, const std::string& name, const std::string& args, bool bound);
+double num_arg(lua_State* L, int idx);
+std::string key_arg(lua_State* L, int idx, bool* is_str);
+
+uint32_t lg_rd32(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+int32_t lg_rdi32(const uint8_t* p) { int32_t v; std::memcpy(&v, p, 4); return v; }
+double lg_rdf64(const uint8_t* p) { double v; std::memcpy(&v, p, 8); return v; }
+
+void lg_ensure_pna(AdvhdLuaHostImpl* h, AdvhdLuaLayer& lay) {
+    if (lay.asset_tried) return;
+    lay.asset_tried = true;
+    if (!h || !h->reader) return;
+    std::vector<uint8_t> bytes;
+    bool got = false;
+    auto it = h->aliases.find(lower_ascii(lay.file));
+    if (it != h->aliases.end()) {
+        got = h->reader(lay.arc, it->second, bytes);
+        if (got) lay.pna_member = it->second;
+    }
+    if (!got) {
+        got = h->reader(lay.arc, lay.file, bytes);
+        if (got) lay.pna_member = lay.file;
+    }
+    if (!got) return;
+    if (lay.type == 701) {  // plain image layer (LUA_LAYER_STD)
+        Image im;
+        if (png_decode(bytes.data(), bytes.size(), im) && im.width > 0 && im.height > 0 && !im.bgra.empty()) {
+            lay.image = std::move(im);
+            lay.img_ok = true;
+        }
+        return;
+    }
+    if (bytes.size() < 20 || std::memcmp(bytes.data(), "PNAP", 4) != 0) return;
+    int cw = (int)lg_rd32(bytes.data() + 8), ch = (int)lg_rd32(bytes.data() + 12);
+    uint32_t count = lg_rd32(bytes.data() + 16);
+    if (count == 0 || count > 65536u || 20ull + (uint64_t)count * 40ull > bytes.size()) return;
+    size_t cursor = 20 + (size_t)count * 40;
+    std::vector<int> kind(count), id(count), rx(count), ry(count), rw(count), rh(count), roff(count, 0), rlen(count, 0);
+    std::vector<double> rop(count, 1.0);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* rec = bytes.data() + 20 + (size_t)i * 40;
+        int32_t kd = lg_rdi32(rec);
+        kind[i] = kd;
+        id[i] = lg_rdi32(rec + 4);
+        rx[i] = lg_rdi32(rec + 8);
+        ry[i] = lg_rdi32(rec + 12);
+        rw[i] = lg_rdi32(rec + 16);
+        rh[i] = lg_rdi32(rec + 20);
+        double op = lg_rdf64(rec + 28);
+        rop[i] = std::isfinite(op) ? op : 1.0;
+        int32_t len = lg_rdi32(rec + 36);
+        if (kd == 0 && len > 0 && cursor + (size_t)len <= bytes.size()) {
+            roff[i] = (int)cursor;
+            rlen[i] = len;
+            cursor += (size_t)len;
+        }
+    }
+    lay.pna_bytes = std::move(bytes);
+    lay.pna_count = (int)count;
+    lay.pna_cw = cw;
+    lay.pna_ch = ch;
+    lay.rec_kind = std::move(kind);
+    lay.rec_id = std::move(id);
+    lay.rec_x = std::move(rx);
+    lay.rec_y = std::move(ry);
+    lay.rec_w = std::move(rw);
+    lay.rec_h = std::move(rh);
+    lay.rec_off = std::move(roff);
+    lay.rec_len = std::move(rlen);
+    lay.rec_opacity = std::move(rop);
+    lay.pna_ok = true;
+}
+
+// Resolve a sublayer's `no` against the layer's PNA record table: part
+// records give their canvas rect + PNG payload, group-open records collect
+// the bbox of every enclosed part (drawn as one composite).
+void lg_init_sub_from_pna(AdvhdLuaHostImpl* h, AdvhdLuaLayer& lay, AdvhdLuaSub& s) {
+    lg_ensure_pna(h, lay);
+    s.from_part = false;
+    s.group_lo = s.group_hi = -1;
+    if (!lay.pna_ok && !lay.img_ok) return;
+    if (lay.type == 701) {
+        if (lay.img_ok) {
+            s.from_part = true;
+            s.pos[0] = 0;
+            s.pos[1] = 0;
+            s.pos[2] = lay.image.width;
+            s.pos[3] = lay.image.height;
+            s.size[0] = lay.image.width;
+            s.size[1] = lay.image.height;
+            s.size[2] = lay.image.width;
+            s.size[3] = lay.image.height;
+        }
+        return;
+    }
+    int no = s.no;
+    if (no < 0 || no >= lay.pna_count) return;
+    int kd = lay.rec_kind[no];
+    if (kd == 0 && lay.rec_len[no] > 0) {
+        s.from_part = true;
+        s.group_lo = s.group_hi = no;
+        s.png_off = lay.rec_off[no];
+        s.png_len = lay.rec_len[no];
+        s.origin_x = lay.rec_x[no];
+        s.origin_y = lay.rec_y[no];
+        s.pos[0] = lay.rec_x[no];
+        s.pos[1] = lay.rec_y[no];
+        s.pos[2] = lay.rec_w[no];
+        s.pos[3] = lay.rec_h[no];
+        s.size[0] = lay.rec_w[no];
+        s.size[1] = lay.rec_h[no];
+        s.size[2] = lay.rec_w[no];
+        s.size[3] = lay.rec_h[no];
+        s.rect[0] = s.pos[0];
+        s.rect[1] = s.pos[1];
+        s.rect[2] = s.pos[2];
+        s.rect[3] = s.pos[3];
+    } else if (kd == 1) {
+        int depth = 1, lo = no + 1, hi = no;
+        int minx = INT_MAX, miny = INT_MAX, maxx = INT_MIN, maxy = INT_MIN;
+        bool any = false;
+        for (int k = no + 1; k < lay.pna_count; ++k) {
+            int kd2 = lay.rec_kind[k];
+            if (kd2 == 1) { ++depth; continue; }
+            if (kd2 == 2) { --depth; if (depth == 0) { hi = k; break; } continue; }
+            if (kd2 == 0 && lay.rec_len[k] > 0) {
+                any = true;
+                hi = k;
+                minx = std::min(minx, lay.rec_x[k]);
+                miny = std::min(miny, lay.rec_y[k]);
+                maxx = std::max(maxx, lay.rec_x[k] + lay.rec_w[k]);
+                maxy = std::max(maxy, lay.rec_y[k] + lay.rec_h[k]);
+            }
+        }
+        if (hi < lo) hi = lo - 1;
+        s.group_lo = lo;
+        s.group_hi = hi;
+        if (any) {
+            s.from_part = true;
+            s.origin_x = minx;
+            s.origin_y = miny;
+            s.pos[0] = minx;
+            s.pos[1] = miny;
+            s.pos[2] = maxx - minx;
+            s.pos[3] = maxy - miny;
+            s.size[0] = s.pos[2];
+            s.size[1] = s.pos[3];
+            s.size[2] = s.pos[2];
+            s.size[3] = s.pos[3];
+            s.rect[0] = s.pos[0];
+            s.rect[1] = s.pos[1];
+            s.rect[2] = s.pos[2];
+            s.rect[3] = s.pos[3];
+        }
+    }
+}
+
+AdvhdLuaGroup* lg_group(AdvhdLuaHostImpl* h, const std::string& name) {
+    auto it = h->groups.find(name);
+    return it == h->groups.end() ? nullptr : &it->second;
+}
+AdvhdLuaGroup& lg_ensure_group(AdvhdLuaHostImpl* h, const std::string& name) {
+    auto it = h->groups.find(name);
+    if (it != h->groups.end()) return it->second;
+    AdvhdLuaGroup g;
+    g.name = name;
+    h->group_order.push_back(name);
+    return h->groups.emplace(name, std::move(g)).first->second;
+}
+AdvhdLuaLayer* lg_layer(AdvhdLuaHostImpl* h, const std::string& group, const std::string& lay) {
+    AdvhdLuaGroup* g = lg_group(h, group);
+    if (!g) return nullptr;
+    for (auto& l : g->layers)
+        if (l.name == lay) return &l;
+    return nullptr;
+}
+AdvhdLuaSub* lg_sub(AdvhdLuaLayer& l, int no) {
+    for (auto& s : l.subs)
+        if (s.no == no) return &s;
+    return nullptr;
+}
+
+double* lg_param_ptr(AdvhdLuaLayer& l, int param) {
+    switch (param) {
+        case 300: return l.centerz;
+        case 301: return l.color;
+        case 302: return l.pos;
+        case 303: return l.rect;
+        case 304: return l.rotate;
+        case 305: return l.scale;
+        case 306: return l.scale;  // SIZE on a whole layer: reported separately
+        default: return nullptr;
+    }
+}
+double* lg_sub_param_ptr(AdvhdLuaLayer& l, AdvhdLuaSub& s, int param) {
+    (void)l;
+    switch (param) {
+        case 300: return s.centerz;
+        case 301: return s.color;
+        case 302: return s.pos;
+        case 303: return s.rect;
+        case 304: return s.rotate;
+        case 305: return s.scale;
+        case 306: return s.size;
+        default: return nullptr;
+    }
+}
+
+// Lua method dispatch for cclass.lua_Layers. Returns true when handled.
+int lua_layers_method(lua_State* L, AdvhdLuaHostImpl* h, const std::string& method, const std::string& full,
+                      const std::string& args, bool& handled) {
+    handled = true;
+    auto S = [&](int idx) -> std::string {
+        if (lua_type(L, idx) == LUA_TSTRING) {
+            size_t n = 0;
+            const char* p = lua_tolstring(L, idx, &n);
+            return std::string(p ? p : "", n);
+        }
+        return key_arg(L, idx, nullptr);
+    };
+    auto N = [&](int idx) -> double { return num_arg(L, idx); };
+    auto P4 = [&](int first) {
+        for (int k = 0; k < 4; ++k) {
+            if (first + k <= lua_gettop(L) && lua_isnumber(L, first + k)) lua_pushnumber(L, N(first + k));
+            else lua_pushnumber(L, 0.0);
+        }
+        return 4;
+    };
+
+    if (method == "add") {
+        std::string g = S(2);
+        bool created = h->groups.find(g) == h->groups.end();
+        lg_ensure_group(h, g);
+        record_call(h, full, args, true);
+        lua_pushboolean(L, 1);
+        (void)created;
+        return 1;
+    }
+    if (method == "addLayer" || method == "insertLayer") {
+        // insertLayer(group, layer, type, arc, file, mode)
+        std::string g = S(2), name = S(3);
+        int type = (int)N(4);
+        std::string arc = S(5), file = S(6);
+        int mode = (int)N(7);
+        AdvhdLuaGroup& grp = lg_ensure_group(h, g);
+        AdvhdLuaLayer* existing = nullptr;
+        for (auto& l : grp.layers)
+            if (l.name == name) existing = &l;
+        if (existing) {
+            existing->type = type;
+            existing->arc = arc;
+            existing->file = file;
+            existing->mode = mode;
+            existing->asset_tried = false;
+            existing->pna_ok = false;
+            existing->img_ok = false;
+            existing->img_cache.clear();
+            existing->img_bad.clear();
+            for (auto& s : existing->subs) lg_init_sub_from_pna(h, *existing, s);
+        } else {
+            AdvhdLuaLayer l;
+            l.name = name;
+            l.type = type;
+            l.arc = arc;
+            l.file = file;
+            l.mode = mode;
+            grp.layers.push_back(std::move(l));
+        }
+        record_call(h, full, args, true);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (method == "removeLayer") {
+        std::string g = S(2), name = S(3);
+        AdvhdLuaGroup* grp = lg_group(h, g);
+        if (grp) {
+            grp->layers.erase(std::remove_if(grp->layers.begin(), grp->layers.end(),
+                                             [&](const AdvhdLuaLayer& l) { return l.name == name; }),
+                              grp->layers.end());
+        }
+        record_call(h, full, args, true);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (method == "initSubLayer") {
+        std::string g = S(2), layname = S(3);
+        int no = (int)N(4);
+        bool vis = lua_isboolean(L, 5) ? lua_toboolean(L, 5) != 0 : N(5) != 0.0;
+        record_call(h, full, args, true);
+        AdvhdLuaLayer* lay = lg_layer(h, g, layname);
+        if (!lay) {
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+        AdvhdLuaSub* s = lg_sub(*lay, no);
+        if (!s) {
+            AdvhdLuaSub ns;
+            ns.no = no;
+            lay->subs.push_back(ns);
+            s = &lay->subs.back();
+            s->visible = vis;
+            lg_init_sub_from_pna(h, *lay, *s);
+        } else {
+            s->visible = vis;
+            if (!s->from_part && s->group_lo < 0) lg_init_sub_from_pna(h, *lay, *s);
+        }
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (method == "getSubLayerParam") {
+        std::string g = S(2), layname = S(3);
+        int no = (int)N(4);
+        int param = (int)N(5);
+        record_call(h, full, args, true);
+        AdvhdLuaLayer* lay = lg_layer(h, g, layname);
+        AdvhdLuaSub* s = lay ? lg_sub(*lay, no) : nullptr;
+        if (!s) return P4(6);
+        double* p = lg_sub_param_ptr(*lay, *s, param);
+        if (param == 302 && (!s->from_part)) {
+            // sublayer never resolved from the PNA: echo raw pos slots
+            for (int k = 0; k < 4; ++k) lua_pushnumber(L, s->pos[k]);
+            return 4;
+        }
+        if (!p) return P4(6);
+        for (int k = 0; k < 4; ++k) lua_pushnumber(L, p[k]);
+        return 4;
+    }
+    if (method == "setSubLayerParam") {
+        std::string g = S(2), layname = S(3);
+        int no = (int)N(4);
+        int param = (int)N(5);
+        record_call(h, full, args, true);
+        AdvhdLuaLayer* lay = lg_layer(h, g, layname);
+        if (!lay) return 0;
+        AdvhdLuaSub* s = lg_sub(*lay, no);
+        if (!s) {
+            AdvhdLuaSub ns;
+            ns.no = no;
+            lay->subs.push_back(ns);
+            s = &lay->subs.back();
+            lg_init_sub_from_pna(h, *lay, *s);
+        }
+        double* p = lg_sub_param_ptr(*lay, *s, param);
+        if (!p) return 0;
+        if (param == 302) {
+            // setSubLayerParam(POS, x, y, 0, 0): only x/y are meaningful; keep w/h.
+            p[0] = N(6);
+            p[1] = N(7);
+            double c = (int)lua_gettop(L) >= 9 ? N(8) : 0.0;
+            double d = (int)lua_gettop(L) >= 10 ? N(9) : 0.0;
+            if (c != 0.0 || d != 0.0) {
+                p[2] = c;
+                p[3] = d;
+            }
+        } else {
+            p[0] = N(6);
+            p[1] = N(7);
+            p[2] = (int)lua_gettop(L) >= 9 ? N(8) : 0.0;
+            p[3] = (int)lua_gettop(L) >= 10 ? N(9) : 0.0;
+        }
+        return 0;
+    }
+    if (method == "setSubLayerVisible") {
+        std::string g = S(2), layname = S(3);
+        int no = (int)N(4);
+        bool vis = lua_isboolean(L, 5) ? lua_toboolean(L, 5) != 0 : N(5) != 0.0;
+        record_call(h, full, args, true);
+        AdvhdLuaLayer* lay = lg_layer(h, g, layname);
+        if (lay) {
+            AdvhdLuaSub* s = lg_sub(*lay, no);
+            if (s) s->visible = vis;
+        }
+        return 0;
+    }
+    if (method == "setSubLayerHitTest") {
+        std::string g = S(2), layname = S(3);
+        int no = (int)N(4);
+        record_call(h, full, args, true);
+        AdvhdLuaLayer* lay = lg_layer(h, g, layname);
+        if (lay) {
+            AdvhdLuaSub* s = lg_sub(*lay, no);
+            if (s) {
+                s->hit = lua_isboolean(L, 5) ? lua_toboolean(L, 5) != 0 : N(5) != 0.0;
+                s->hit_thresh = N(6);
+            }
+        }
+        return 0;
+    }
+    if (method == "getParam" || method == "GetLayerRect" || method == "getLayerRect") {
+        std::string g = S(2), layname = S(3);
+        int param = (int)N(4);
+        record_call(h, full, args, true);
+        AdvhdLuaLayer* lay = lg_layer(h, g, layname);
+        if (!lay) return P4(5);
+        if (param == 306) {  // SIZE: canvas w/h (or real image size)
+            double w = lay->pna_ok ? (double)lay->pna_cw : (lay->img_ok ? (double)lay->image.width : 0.0);
+            double hh = lay->pna_ok ? (double)lay->pna_ch : (lay->img_ok ? (double)lay->image.height : 0.0);
+            lua_pushnumber(L, lay->pos[0]);
+            lua_pushnumber(L, lay->pos[1]);
+            lua_pushnumber(L, w);
+            lua_pushnumber(L, hh);
+            return 4;
+        }
+        if (param == 302) {
+            double w = lay->pna_ok ? (double)lay->pna_cw : (lay->img_ok ? (double)lay->image.width : 0.0);
+            double hh = lay->pna_ok ? (double)lay->pna_ch : (lay->img_ok ? (double)lay->image.height : 0.0);
+            lua_pushnumber(L, lay->pos[0]);
+            lua_pushnumber(L, lay->pos[1]);
+            lua_pushnumber(L, w);
+            lua_pushnumber(L, hh);
+            return 4;
+        }
+        double* p = lg_param_ptr(*lay, param);
+        if (!p) return P4(5);
+        for (int k = 0; k < 4; ++k) lua_pushnumber(L, p[k]);
+        return 4;
+    }
+    if (method == "setParam") {
+        std::string g = S(2), layname = S(3);
+        int param = (int)N(4);
+        record_call(h, full, args, true);
+        AdvhdLuaLayer* lay = lg_layer(h, g, layname);
+        if (!lay) return 0;
+        double* p = lg_param_ptr(*lay, param);
+        if (p && param != 306) {
+            p[0] = N(5);
+            p[1] = N(6);
+            p[2] = (int)lua_gettop(L) >= 9 ? N(7) : 0.0;
+            p[3] = (int)lua_gettop(L) >= 10 ? N(8) : 0.0;
+        }
+        return 0;
+    }
+    if (method == "setSnap") {
+        std::string g = S(2);
+        bool on = lua_isboolean(L, 3) ? lua_toboolean(L, 3) != 0 : N(3) != 0.0;
+        record_call(h, full, args, true);
+        if (on) {
+            AdvhdLuaGroup* grp = lg_group(h, g);
+            if (grp) h->snaps[g] = *grp;
+        } else {
+            h->snaps.erase(g);
+        }
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (method == "copySnap") {
+        std::string dst = S(2), src = S(3);
+        record_call(h, full, args, true);
+        // Visual state copy, not identity: openTitle does
+        // setSnap('system', true); copySnap('titleMenu', 'system') so the
+        // title screen starts from the system snapshot. The destination's own
+        // layers must survive (they are the title screen being shown).
+        AdvhdLuaGroup* sg = nullptr;
+        auto it = h->snaps.find(src);
+        if (it != h->snaps.end()) sg = &it->second;
+        else sg = lg_group(h, src);
+        AdvhdLuaGroup* dg = lg_group(h, dst);
+        if (sg && !dg && !sg->layers.empty()) {
+            AdvhdLuaGroup copy = *sg;
+            copy.name = dst;
+            h->group_order.push_back(dst);
+            h->groups[dst] = std::move(copy);
+        } else if (sg && dg) {
+            for (auto& dl : dg->layers) {
+                for (auto& sl : sg->layers) {
+                    if (sl.name != dl.name) continue;
+                    std::memcpy(dl.pos, sl.pos, sizeof(dl.pos));
+                    std::memcpy(dl.color, sl.color, sizeof(dl.color));
+                    std::memcpy(dl.scale, sl.scale, sizeof(dl.scale));
+                    std::memcpy(dl.rotate, sl.rotate, sizeof(dl.rotate));
+                    for (auto& ds : dl.subs) {
+                        for (auto& ss : sl.subs) {
+                            if (ss.no != ds.no) continue;
+                            ds.visible = ss.visible;
+                            std::memcpy(ds.pos, ss.pos, sizeof(ds.pos));
+                            std::memcpy(ds.color, ss.color, sizeof(ds.color));
+                        }
+                    }
+                }
+            }
+        }
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (method == "removeSnap") {
+        h->snaps.erase(S(2));
+        record_call(h, full, args, true);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (method == "startTransition" || method == "setEffect" || method == "startEffect" || method == "clearHitTestAll" ||
+        method == "forwardLayerOrder" || method == "insertTextLayer" || method == "delete" || method == "Delete") {
+        record_call(h, full, args, true);
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    handled = false;
+    return 0;
 }
 
 std::string render_args(lua_State* L, int first) {
@@ -368,27 +949,67 @@ int l_obj_method(lua_State* L) {
         return 1;
     }
 
-    // --- lua_Layers: parameter getters return multiple numeric values -----
+    // --- R12: lua_Layers scene graph (real PNA/PNG layer model) ------------
     if (cname == "lua_Layers") {
-        if (method == "getParam" || method == "getSubLayerParam" || method == "getLayerParam" ||
-            method == "getSubLayerRect" || method == "getLayerRect" || method == "GetLayerRect") {
+        bool handled = false;
+        int n = lua_layers_method(L, h, method, full, args, handled);
+        if (handled) return n;
+        // remaining helpers: sub-rect getters -> 4 zeros; cursor -> (x, y)
+        if (method == "getSubLayerRect" || method == "getLayerParam") {
             record_call(h, full, args, true);
             for (int k = 0; k < 4; ++k) lua_pushinteger(L, 0);
             return 4;
         }
         if (method == "GetCursorPos" || method == "getCursorPos") {
             record_call(h, full, args, true);
-            lua_pushinteger(L, 0);
-            lua_pushinteger(L, 0);
+            lua_pushinteger(L, h->cursor_x);
+            lua_pushinteger(L, h->cursor_y);
             return 2;
         }
     }
 
+    // --- R12: lua_Sounds / lua_AutoCursor / lua_MeasureTime ----------------
+    if (cname == "lua_Sounds") {
+        record_call(h, full, args, true);
+        if (method == "BgmPlay" || method == "PlaySe" || method == "SePlay" || method == "PlayVoice" ||
+            method == "PlaySystemSe" || method == "SystemSePlay" || method == "PlayBgm") {
+            size_t len = args.size() > 160 ? 160 : args.size();
+            h->sound_events.push_back(method + "(" + args.substr(0, len) + ")");
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+        if (method == "BgmStop" || method == "Stop" || method == "SeStop" || method == "VoiceStop" || method == "delete" ||
+            method == "Delete") {
+            h->sound_events.push_back(method + "(" + args.substr(0, 80) + ")");
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    if (cname == "lua_AutoCursor") {
+        record_call(h, full, args, true);
+        if (method == "SetCursor") {
+            h->cursor_x = (int)num_arg(L, 2);
+            h->cursor_y = (int)num_arg(L, 3);
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+        if (method == "delete" || method == "Delete") return 0;
+        lua_pushboolean(L, 0);
+        return 1;
+    }
     if (cname == "lua_MeasureTime") {
         if (method == "diff" || method == "Diff" || method == "GetTime") {
             record_call(h, full, args, true);
-            lua_pushinteger(L, 16);
+            double d = h->clock_ms > 0.0 ? h->clock_ms : 16.0;
+            h->clock_ms = 0.0;
+            lua_pushnumber(L, d);
             return 1;
+        }
+        if (method == "delete" || method == "Delete") {
+            record_call(h, full, args, true);
+            return 0;
         }
     }
     if (method == "GetCursorPos" || method == "getCursorPos") {
@@ -435,6 +1056,21 @@ int l_cfunc_call(lua_State* L) {
     if (name == "LegacyGame__lua_SetVariable") {
         h->variables[arg_key(1)] = num_arg(L, 2);
         return 0;
+    }
+    // R12: CASTOFF hooks. initLegacyGame() registers the load proc
+    // "CastOffCall"; LUA_PROCESS_* handlers request it through NeedInterrupt.
+    if (name == "LegacyGame__lua_SetLoadProc") {
+        h->load_proc = arg_key(1);
+        return 0;
+    }
+    if (name == "LegacyGame__lua_NeedInterrupt") {
+        std::string req = arg_key(1);
+        if (h->interrupt_requests.empty() || h->interrupt_requests.back() != req) h->interrupt_requests.push_back(req);
+        return 0;
+    }
+    if (name == "GetPatchFlag") {
+        lua_pushinteger(L, 0);
+        return 1;
     }
     if (name == "LegacyGame__lua_GetVariable") {
         auto it = h->variables.find(arg_key(1));
@@ -849,6 +1485,14 @@ bool AdvhdLuaHost::start(std::string* err) {
     h->variables.clear();
     h->flags.clear();
     h->bound_names.clear();
+    h->groups.clear();
+    h->group_order.clear();
+    h->snaps.clear();
+    h->load_proc.clear();
+    h->sound_events.clear();
+    h->interrupt_requests.clear();
+    h->clock_ms = 0.0;
+    h->cursor_x = h->cursor_y = 0;
     init_registry_defaults(h);
 
     lua_State* L = luaL_newstate();
@@ -1100,6 +1744,148 @@ bool AdvhdLuaHost::get_string_global(const std::string& name, std::string* out) 
     }
     lua_pop(L, 2);
     return ok;
+}
+
+void AdvhdLuaHost::set_resource_reader(AdvhdLuaResourceReader reader) {
+    if (impl_) impl_->reader = std::move(reader);
+}
+
+void AdvhdLuaHost::add_asset_alias(const std::string& from, const std::string& to) {
+    if (impl_) impl_->aliases[lower_ascii(from)] = to;
+}
+
+const std::string& AdvhdLuaHost::load_proc() const { return impl_->load_proc; }
+const std::vector<std::string>& AdvhdLuaHost::sound_events() const { return impl_->sound_events; }
+const std::vector<std::string>& AdvhdLuaHost::interrupt_requests() const { return impl_->interrupt_requests; }
+
+std::string AdvhdLuaHost::layer_report() const {
+    AdvhdLuaHostImpl* h = impl_;
+    std::string out;
+    char buf[320];
+    for (const auto& gn : h->group_order) {
+        auto it = h->groups.find(gn);
+        if (it == h->groups.end()) continue;
+        const AdvhdLuaGroup& g = it->second;
+        std::snprintf(buf, sizeof(buf), "GROUP %s layers=%zu visible=%d\n", g.name.c_str(), g.layers.size(), g.visible ? 1 : 0);
+        out += buf;
+        for (const auto& l : g.layers) {
+            std::snprintf(buf, sizeof(buf),
+                          "  LAYER %s type=%d arc=%s file=%s asset=%s pna_member=%s canvas=%dx%d records=%d subs=%zu\n",
+                          l.name.c_str(), l.type, l.arc.c_str(), l.file.c_str(),
+                          l.pna_ok || l.img_ok ? "ok" : "unresolved", l.pna_member.c_str(), l.pna_cw, l.pna_ch,
+                          l.pna_count, l.subs.size());
+            out += buf;
+            for (const auto& s : l.subs) {
+                std::snprintf(buf, sizeof(buf),
+                              "    SUB no=%d vis=%d hit=%d part=%d rect=(%.0f,%.0f,%.0f,%.0f) color=(%.2f,%.2f,%.2f,%.2f)\n",
+                              s.no, s.visible ? 1 : 0, s.hit ? 1 : 0, s.from_part ? 1 : 0, s.pos[0], s.pos[1], s.pos[2],
+                              s.pos[3], s.color[0], s.color[1], s.color[2], s.color[3]);
+                out += buf;
+            }
+        }
+    }
+    return out;
+}
+
+bool AdvhdLuaHost::render_layers(int width, int height, std::vector<uint8_t>& rgba, AdvhdLuaLayerStats* stats,
+                                 std::string* info) {
+    AdvhdLuaHostImpl* h = impl_;
+    AdvhdLuaLayerStats st;
+    if (!h || width <= 0 || height <= 0) {
+        if (stats) *stats = st;
+        return false;
+    }
+    SoftSurface surf;
+    surf.reset(width, height);
+    surf.clear(0, 0, 0, 0);
+    auto sub_visible = [](const AdvhdLuaSub& s) {
+        return s.visible && !(s.color[0] == 0.0 && s.color[1] == 0.0 && s.color[2] == 0.0 && s.color[3] == 0.0);
+    };
+    st.groups = (int)h->group_order.size();
+    for (const auto& gn : h->group_order) {
+        auto git = h->groups.find(gn);
+        if (git == h->groups.end()) continue;
+        AdvhdLuaGroup& g = git->second;
+        if (!g.visible) continue;
+        for (auto& lay : g.layers) {
+            ++st.layers;
+            lg_ensure_pna(h, lay);
+            if (lay.type == 701) {
+                if (!lay.img_ok) {
+                    if (!lay.subs.empty()) ++st.missing_assets;
+                    continue;
+                }
+                for (auto& s : lay.subs) {
+                    ++st.sublayers;
+                    if (!sub_visible(s)) continue;
+                    ++st.sublayers_visible;
+                    int dw = s.size[0] > 0 ? (int)std::lround(s.size[0]) : lay.image.width;
+                    int dh = s.size[1] > 0 ? (int)std::lround(s.size[1]) : lay.image.height;
+                    int dx = (int)std::lround(s.pos[0] + lay.pos[0]);
+                    int dy = (int)std::lround(s.pos[1] + lay.pos[1]);
+                    if (dw == lay.image.width && dh == lay.image.height) surf.blit_bgra(lay.image, dx, dy, 255);
+                    else surf.blit_bgra_scaled(lay.image, dx, dy, dw, dh, 255);
+                    ++st.drawn;
+                }
+                continue;
+            }
+            if (!lay.pna_ok) {
+                if (!lay.subs.empty()) ++st.missing_assets;
+                for (auto& s : lay.subs) ++st.sublayers;
+                continue;
+            }
+            auto decode_part = [&](int k) -> const Image* {
+                auto it = lay.img_cache.find(k);
+                if (it != lay.img_cache.end()) return &it->second;
+                if (lay.img_bad.count(k)) return nullptr;
+                Image im;
+                if (lay.rec_off[k] <= 0 || lay.rec_len[k] <= 0 ||
+                    !png_decode(lay.pna_bytes.data() + lay.rec_off[k], (size_t)lay.rec_len[k], im) || im.width <= 0 ||
+                    im.height <= 0 || im.bgra.empty()) {
+                    lay.img_bad.insert(k);
+                    return nullptr;
+                }
+                return &lay.img_cache.emplace(k, std::move(im)).first->second;
+            };
+            int group_lo_guard = 0;
+            (void)group_lo_guard;
+            for (auto& s : lay.subs) {
+                ++st.sublayers;
+                if (!sub_visible(s)) continue;
+                ++st.sublayers_visible;
+                if (!s.from_part || s.group_lo < 0) continue;
+                int lo = std::max(0, s.group_lo), hi = std::min(lay.pna_count - 1, s.group_hi);
+                if (hi < lo) hi = lo;
+                int base_x = (int)std::lround(s.pos[0] - s.origin_x + lay.pos[0]);
+                int base_y = (int)std::lround(s.pos[1] - s.origin_y + lay.pos[1]);
+                for (int k = lo; k <= hi; ++k) {
+                    if (lay.rec_kind[k] != 0 || lay.rec_len[k] <= 0) continue;
+                    const Image* im = decode_part(k);
+                    if (!im) continue;
+                    int dx = base_x + lay.rec_x[k];
+                    int dy = base_y + lay.rec_y[k];
+                    double opd = std::max(0.0, std::min(1.0, lay.rec_opacity[k]));
+                    if (opd <= 0.001) continue;
+                    surf.blit_bgra(*im, dx, dy, (uint8_t)std::lround(opd * 255.0));
+                    ++st.drawn;
+                }
+            }
+        }
+    }
+    int nonzero = 0;
+    for (size_t i = 3; i < surf.rgba.size(); i += 4)
+        if (surf.rgba[i] != 0) ++nonzero;
+    st.drawn_pixels = nonzero;
+    rgba = surf.rgba;
+    if (stats) *stats = st;
+    if (info) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "groups=%d layers=%d sublayers=%d visible=%d drawn=%d missing_assets=%d pixels=%d", st.groups,
+                      st.layers, st.sublayers, st.sublayers_visible, st.drawn, st.missing_assets, st.drawn_pixels);
+        *info = buf;
+    }
+    return true;
 }
 
 const std::vector<AdvhdLuaChunkRun>& AdvhdLuaHost::chunk_runs() const { return impl_->runs; }

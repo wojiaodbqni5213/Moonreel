@@ -6,7 +6,7 @@
 （job conclusion 全是 cancelled），或排队超时。本脚本把 lead 的 gha_watch.sh 与 Codemagic 手动流程合为一条状态机：
 
     GHA 轮询 ──success──▶ 下载 artifact(zip→ipa) ─┐
-       │                                           ├─▶ tools/release_ipa.archive_audit（R10 期望表）
+       │                                           ├─▶ tools/release_ipa.archive_audit（最新符号期望表：R12 起 latest = r11）
        ├─ 排队超时(--gha-queue-timeout) / job 全 cancelled ─▶ 回退 Codemagic ─▶ 下载 ipa ─┘
        └─ 真实失败（failure/timed_out，非排队） ─▶ 退出码 2（不触发 Codemagic，避免掩盖真错误）
 
@@ -18,9 +18,9 @@
 
 用法：
   # 一条命令：自动选 GHA → 排队超时/取消回退 Codemagic → 下载 → 审计 → 归档台账
-  py -3 tools/ci_release_watch.py --label r11-cm --sha b27964d --out-dir G:/VGEmuTmp/r11/R11-06/release
-  py -3 tools/ci_release_watch.py --label r11-cm --codemagic-only --out-dir <dir>
-  py -3 tools/ci_release_watch.py --pipeline-test-ipa G:/VGEmuTmp/lead/Moonreel-unsigned.r10-cm.ipa --label r10-replay --out-dir <dir>
+  py -3 tools/ci_release_watch.py --label r12-cm --sha ede666c --out-dir G:/VGEmuTmp/r12/R12-04/release
+  py -3 tools/ci_release_watch.py --label r12-cm --codemagic-only --out-dir <dir>
+  py -3 tools/ci_release_watch.py --pipeline-test-ipa G:/VGEmuTmp/lead/Moonreel-unsigned.r11-cm.ipa --label r11-replay --out-dir <dir>
   py -3 tools/ci_release_watch.py --selftest        # 离线状态机自测（假 HTTP + 合成 IPA，无网络、无真实密钥）
 
 退出码：0 = IPA 已下载且审计 PASS；1 = 审计 FAIL；2 = GHA 真实构建失败 / 参数或密钥错误；3 = Codemagic 失败/超时；
@@ -779,8 +779,9 @@ def _selftest() -> int:
         rc, w, http, logtxt = run_case("badipa", h_bad_ipa, sec, tmp, gha_queue_timeout=25)
         with open(os.path.join(tmp, "out", "release_ledger.json"), encoding="utf-8") as fh:
             led = json.load(fh)
-        tests.append(("S7 audit FAIL on downloaded IPA -> exit 1 + ledger FAIL + missing R10",
-                      rc == 1 and led["records"][-1]["verdict"] == "FAIL" and len(led["records"][-1]["missing"]) == len(audit_ipa.R10_REQUIRED_SYMBOLS)
+        tests.append(("S7 audit FAIL on downloaded IPA -> exit 1 + ledger FAIL + missing R10+R11 new",
+                      rc == 1 and led["records"][-1]["verdict"] == "FAIL"
+                      and len(led["records"][-1]["missing"]) == len(audit_ipa.R10_REQUIRED_SYMBOLS) + len(audit_ipa.R11_REQUIRED_SYMBOLS)
                       and "AUDIT verdict=FAIL" in logtxt, "rc=%d missing=%d" % (rc, len(led["records"][-1]["missing"]))))
 
     # 场景 8：--codemagic-only（不碰 GHA）

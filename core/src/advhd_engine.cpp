@@ -777,6 +777,117 @@ bool advhd_ccst_parse(const uint8_t* data, size_t size, AdvhdCcstSave& out, std:
 }
 
 // ---------------------------------------------------------------------------
+// R12: CCST-family native save ring WRITER (the R10 chain was read-only).
+// Byte layout written here is exactly what advhd_ccst_parse() reads back:
+//   +0x00 magic[4]  +0x04 u32 tick  +0x08 12 zero bytes
+//   +0x14 u32 text_len (UTF-16 code units)  +0x18 UTF-16LE text
+//   ...  runtime object graph (scene token as UTF-16LE behind a 0x40 marker)
+// Physical block 0 is the newest state; 1..N-1 hold history oldest->newest.
+// ---------------------------------------------------------------------------
+namespace {
+void ccst_put_u32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back((uint8_t)x);
+    v.push_back((uint8_t)(x >> 8));
+    v.push_back((uint8_t)(x >> 16));
+    v.push_back((uint8_t)(x >> 24));
+}
+void ccst_put_u16(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back((uint8_t)x);
+    v.push_back((uint8_t)(x >> 8));
+}
+std::vector<uint16_t> ccst_utf8_to_utf16(const std::string& s) {
+    std::vector<uint16_t> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i];
+        uint32_t cp = 0xFFFD;
+        size_t n = 1;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = ((uint32_t)(c & 0x1F) << 6) | (s[i + 1] & 0x3F); n = 2; }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+            n = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3F) << 12) | ((uint32_t)(s[i + 2] & 0x3F) << 6) |
+                 (s[i + 3] & 0x3F);
+            n = 4;
+        }
+        i += n;
+        if (cp <= 0xFFFF) {
+            if (cp != 0) out.push_back((uint16_t)cp);
+        } else {
+            cp -= 0x10000;
+            out.push_back((uint16_t)(0xD800 + (cp >> 10)));
+            out.push_back((uint16_t)(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    return out;
+}
+}  // namespace
+
+// Writes `save.blocks` in the given physical order (block 0 = newest). `scene`
+// is stored in each block's object-graph area so the scene token round-trips.
+bool advhd_ccst_write(const AdvhdCcstSave& save, const std::string& magic, const std::string& scene,
+                      std::vector<uint8_t>& out, std::string* err) {
+    out.clear();
+    auto fail = [&](const std::string& m) {
+        if (err) *err = m;
+        return false;
+    };
+    std::string m = magic.empty() ? std::string("CCST") : magic;
+    if (m.size() != 4) return fail("ccst write: magic must be 4 characters");
+    for (char ch : m)
+        if ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7E) return fail("ccst write: non-printable magic");
+    if (save.blocks.empty()) return fail("ccst write: no blocks");
+    std::vector<uint16_t> sc;
+    if (!scene.empty()) sc = ccst_utf8_to_utf16(scene);
+    for (const auto& b : save.blocks) {
+        out.insert(out.end(), m.begin(), m.end());
+        ccst_put_u32(out, b.tick);
+        for (int k = 0; k < 12; ++k) out.push_back(0);
+        std::vector<uint16_t> t = ccst_utf8_to_utf16(b.text);
+        if (t.size() > 100000u) return fail("ccst write: text too long");
+        ccst_put_u32(out, (uint32_t)t.size());
+        for (uint16_t u : t) ccst_put_u16(out, u);
+        // object graph: scene token behind a 0x40 marker (non-aligned, as native)
+        if (!sc.empty()) {
+            out.push_back(0);
+            out.push_back(0x40);
+            out.push_back(0x40);
+            for (uint16_t u : sc) ccst_put_u16(out, u);
+            out.push_back(0);
+            out.push_back(0);
+        }
+    }
+    if (err) err->clear();
+    return true;
+}
+
+// Appends a new newest state to a parsed ring (write-back of a loaded save):
+// new physical order = [new, old.block0, old.block1, ..., old.blockN-1],
+// trimming history to `max_blocks` (<= 0 keeps every old block).
+bool advhd_ccst_ring_append(const AdvhdCcstSave& old, const std::string& new_text_utf8, uint32_t new_tick,
+                            const std::string& scene, int max_blocks, std::vector<uint8_t>& out, std::string* err) {
+    if (!old.ok) {
+        if (err) *err = "ccst append: source ring invalid";
+        return false;
+    }
+    AdvhdCcstSave tmp;
+    tmp.blocks.push_back(AdvhdCcstBlock{0, 0, new_tick, 0, true, new_text_utf8});
+    // History in oldest -> newest ring order: old physical blocks 1..N-1
+    // are already oldest->newest; old block 0 (the previous newest) goes last.
+    std::vector<AdvhdCcstBlock> hist;
+    for (size_t i = 1; i < old.blocks.size(); ++i) hist.push_back(old.blocks[i]);
+    if (!old.blocks.empty()) hist.push_back(old.blocks[0]);
+    size_t keep = hist.size();
+    if (max_blocks > 0 && keep > (size_t)(max_blocks - 1)) keep = (size_t)(max_blocks - 1);
+    for (size_t i = hist.size() - keep; i < hist.size(); ++i) tmp.blocks.push_back(hist[i]);
+    std::string m = old.magic.empty() ? std::string("CCST") : old.magic;
+    std::string sc = scene.empty() ? old.latest_scene : scene;
+    return advhd_ccst_write(tmp, m, sc, out, err);
+}
+
+// ---------------------------------------------------------------------------
 // Engine implementation
 // ---------------------------------------------------------------------------
 struct AdvhdEngine::ArcLayer {

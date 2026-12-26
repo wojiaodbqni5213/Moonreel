@@ -170,6 +170,7 @@ void vg_gfx_exec_free(VgGfxExecutor *ex) {
     if (!ex) return;
     vg_gfx_surface_free(&ex->surf);
     for (int i = 0; i < VG_GFX_MAX_TEXTURES; i++) { free(ex->tex[i].px); ex->tex[i].px = NULL; ex->tex[i].w = ex->tex[i].h = 0; ex->tex[i].present = 0; }
+    free(ex->last_frame); ex->last_frame = NULL; ex->last_frame_w = ex->last_frame_h = ex->last_frame_hash = ex->last_frame_seq = 0;
     ex->has_surface = 0;
 }
 int vg_gfx_exec_stage_texture(VgGfxExecutor *ex, uint32_t tex_id, const uint32_t *px, uint32_t w, uint32_t h) {
@@ -237,7 +238,8 @@ static uint32_t exec_draw(VgGfxExecutor *ex, const VgGfxCmd *c, VgGfxTex *t, uin
     }
     return written;
 }
-int vg_gfx_exec_run(VgGfxExecutor *ex, const VgGfxPlan *plan) {
+int vg_gfx_exec_run(VgGfxExecutor *ex, const VgGfxPlan *plan) { return vg_gfx_exec_run_sink(ex, plan, NULL); }
+int vg_gfx_exec_run_sink(VgGfxExecutor *ex, const VgGfxPlan *plan, VgGfxPresentSink *sink) {
     if (!ex || !plan) return -1;
     int ran = 0;
     for (int i = 0; i < plan->ncmds; i++) {
@@ -278,7 +280,29 @@ int vg_gfx_exec_run(VgGfxExecutor *ex, const VgGfxPlan *plan) {
             if (ex->stats.presents == 0) ex->stats.first_hash = h;
             ex->stats.last_hash = h;
             ex->stats.hash_chain = (ex->stats.hash_chain ^ h) * 16777619u;
-            ex->stats.presents++; break; }
+            ex->stats.presents++;
+            /* R12: snapshot the presented BGRA frame for the Metal texture upload path (hash fingerprint kept). */
+            uint32_t npx = ex->surf.w * ex->surf.h;
+            if (npx) {
+                if (!ex->last_frame || ex->last_frame_w != ex->surf.w || ex->last_frame_h != ex->surf.h) {
+                    uint32_t *nf = (uint32_t *)realloc(ex->last_frame, (size_t)npx * 4u);
+                    if (nf) { ex->last_frame = nf; ex->last_frame_w = ex->surf.w; ex->last_frame_h = ex->surf.h; }
+                    else { ex->last_frame_w = ex->last_frame_h = 0; }
+                }
+                if (ex->last_frame && ex->last_frame_w == ex->surf.w && ex->last_frame_h == ex->surf.h) {
+                    memcpy(ex->last_frame, ex->surf.px, (size_t)npx * 4u);
+                    ex->last_frame_hash = h; ex->last_frame_seq++;
+                }
+            }
+            if (sink) {
+                sink->frames_seen++;
+                sink->last_w = ex->surf.w; sink->last_h = ex->surf.h; sink->last_hash = h; sink->last_seq = ex->last_frame_seq;
+                if (sink->upload && ex->last_frame) {
+                    sink->upload(sink->user, ex->last_frame, ex->surf.w, ex->surf.h, h);
+                    sink->uploads++; sink->upload_bytes += (uint64_t)npx * 4u;
+                }
+            }
+            break; }
         default: ex->stats.skipped_cmds++; continue;
         }
         ex->stats.cmds_run++; ran++;
@@ -291,3 +315,125 @@ int vg_gfx_exec_describe(const VgGfxExecutor *ex, char *out, size_t cap) {
         ex->surf.w, ex->surf.h, ex->stats.cmds_run, ex->stats.draws, ex->stats.stretch_draws, ex->stats.clears, ex->stats.fills, ex->stats.scissor_sets, ex->stats.skipped_cmds,
         (unsigned long long)ex->stats.pixel_writes, (unsigned long long)ex->stats.blend_writes, (unsigned long long)ex->stats.key_skips, ex->stats.presents, ex->stats.last_hash, ex->stats.first_hash, ex->stats.hash_chain);
 }
+
+/* ================= R12: present -> Metal upload sink + SoftGlyphRaster-compatible text ================= */
+void vg_gfx_sink_init(VgGfxPresentSink *s, VgGfxMetalUploadFn fn, void *user) { if (!s) return; memset(s, 0, sizeof(*s)); s->upload = fn; s->user = user; }
+uint32_t vg_gfx_exec_last_frame(const VgGfxExecutor *ex, uint32_t *dst, uint32_t max_px) {
+    if (!ex || !dst || !ex->last_frame) return 0;
+    uint32_t n = ex->last_frame_w * ex->last_frame_h; if (n > max_px) n = max_px;
+    memcpy(dst, ex->last_frame, (size_t)n * 4u);
+    return n;
+}
+
+/* 5x7 ASCII bitmap font for the C SoftGlyphRaster: 7 rows per glyph, bits 4..0 = columns left..right. */
+typedef struct VgGlyphDef { uint8_t ch; uint8_t rows[7]; } VgGlyphDef;
+static const VgGlyphDef g_font[] = {
+    { 'A', { 0x0E,0x11,0x11,0x1F,0x11,0x11,0x11 } }, { 'B', { 0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E } },
+    { 'C', { 0x0E,0x11,0x10,0x10,0x10,0x11,0x0E } }, { 'D', { 0x1E,0x11,0x11,0x11,0x11,0x11,0x1E } },
+    { 'E', { 0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F } }, { 'F', { 0x1F,0x10,0x10,0x1E,0x10,0x10,0x10 } },
+    { 'G', { 0x0E,0x11,0x10,0x17,0x11,0x11,0x0F } }, { 'H', { 0x11,0x11,0x11,0x1F,0x11,0x11,0x11 } },
+    { 'I', { 0x0E,0x04,0x04,0x04,0x04,0x04,0x0E } }, { 'J', { 0x07,0x02,0x02,0x02,0x02,0x12,0x0C } },
+    { 'K', { 0x11,0x12,0x14,0x18,0x14,0x12,0x11 } }, { 'L', { 0x10,0x10,0x10,0x10,0x10,0x10,0x1F } },
+    { 'M', { 0x11,0x1B,0x15,0x15,0x11,0x11,0x11 } }, { 'N', { 0x11,0x19,0x15,0x13,0x11,0x11,0x11 } },
+    { 'O', { 0x0E,0x11,0x11,0x11,0x11,0x11,0x0E } }, { 'P', { 0x1E,0x11,0x11,0x1E,0x10,0x10,0x10 } },
+    { 'Q', { 0x0E,0x11,0x11,0x11,0x15,0x12,0x0D } }, { 'R', { 0x1E,0x11,0x11,0x1E,0x14,0x12,0x11 } },
+    { 'S', { 0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E } }, { 'T', { 0x1F,0x04,0x04,0x04,0x04,0x04,0x04 } },
+    { 'U', { 0x11,0x11,0x11,0x11,0x11,0x11,0x0E } }, { 'V', { 0x11,0x11,0x11,0x11,0x11,0x0A,0x04 } },
+    { 'W', { 0x11,0x11,0x11,0x15,0x15,0x15,0x0A } }, { 'X', { 0x11,0x11,0x0A,0x04,0x0A,0x11,0x11 } },
+    { 'Y', { 0x11,0x11,0x0A,0x04,0x04,0x04,0x04 } }, { 'Z', { 0x1F,0x01,0x02,0x04,0x08,0x10,0x1F } },
+    { '0', { 0x0E,0x11,0x13,0x15,0x19,0x11,0x0E } }, { '1', { 0x04,0x0C,0x04,0x04,0x04,0x04,0x0E } },
+    { '2', { 0x0E,0x11,0x01,0x02,0x04,0x08,0x1F } }, { '3', { 0x1F,0x02,0x04,0x02,0x01,0x11,0x0E } },
+    { '4', { 0x02,0x06,0x0A,0x12,0x1F,0x02,0x02 } }, { '5', { 0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E } },
+    { '6', { 0x06,0x08,0x10,0x1E,0x11,0x11,0x0E } }, { '7', { 0x1F,0x01,0x02,0x04,0x08,0x08,0x08 } },
+    { '8', { 0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E } }, { '9', { 0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C } },
+    { '.', { 0x00,0x00,0x00,0x00,0x00,0x0C,0x0C } }, { ',', { 0x00,0x00,0x00,0x00,0x0C,0x04,0x08 } },
+    { '!', { 0x04,0x04,0x04,0x04,0x04,0x00,0x04 } }, { '?', { 0x0E,0x11,0x01,0x02,0x04,0x00,0x04 } },
+    { ':', { 0x00,0x04,0x04,0x00,0x04,0x04,0x00 } }, { '-', { 0x00,0x00,0x00,0x1F,0x00,0x00,0x00 } },
+    { '_', { 0x00,0x00,0x00,0x00,0x00,0x00,0x1F } }, { '/', { 0x01,0x02,0x02,0x04,0x08,0x08,0x10 } },
+    { '(', { 0x02,0x04,0x08,0x08,0x08,0x04,0x02 } }, { ')', { 0x08,0x04,0x02,0x02,0x02,0x04,0x08 } },
+    { '+', { 0x00,0x04,0x04,0x1F,0x04,0x04,0x00 } }, { '=', { 0x00,0x00,0x1F,0x00,0x1F,0x00,0x00 } },
+    { '*', { 0x00,0x15,0x0E,0x1F,0x0E,0x15,0x00 } }, { '%', { 0x19,0x1A,0x02,0x04,0x08,0x0B,0x13 } },
+    { '#', { 0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A } }, { '$', { 0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04 } },
+    { '&', { 0x0C,0x12,0x14,0x08,0x15,0x12,0x0D } }, { '@', { 0x0E,0x11,0x17,0x15,0x17,0x10,0x0E } },
+    { '>', { 0x10,0x08,0x04,0x02,0x04,0x08,0x10 } }, { '<', { 0x01,0x02,0x04,0x08,0x04,0x02,0x01 } },
+    { '\'', { 0x04,0x04,0x00,0x00,0x00,0x00,0x00 } }, { '"', { 0x0A,0x0A,0x00,0x00,0x00,0x00,0x00 } },
+    { ';', { 0x00,0x04,0x04,0x00,0x04,0x04,0x08 } }, { '[', { 0x0E,0x08,0x08,0x08,0x08,0x08,0x0E } },
+    { ']', { 0x0E,0x02,0x02,0x02,0x02,0x02,0x0E } }, { '^', { 0x04,0x0A,0x11,0x00,0x00,0x00,0x00 } },
+    { '`', { 0x08,0x04,0x00,0x00,0x00,0x00,0x00 } }, { '|', { 0x04,0x04,0x04,0x04,0x04,0x04,0x04 } },
+    { '~', { 0x00,0x00,0x08,0x15,0x02,0x00,0x00 } },
+};
+static void glyph_box_rows(uint8_t rows[7]) { static const uint8_t box[7] = { 0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F }; memcpy(rows, box, 7); }
+int vg_gfx_softglyph_raster(uint32_t codepoint, int size, VgSoftGlyph *out) {
+    if (!out) return 0;
+    out->width = 0; out->height = 0; memset(out->alpha, 0, sizeof(out->alpha));
+    if (codepoint < 0x20 || codepoint > 0xFFFF) return 0;
+    int scale = (size > 0 ? size : 16) / 8; if (scale < 1) scale = 1; if (scale > 6) scale = 6; /* 5*6=30 <= VG_SOFTGLYPH_MAX */
+    uint8_t rows[7]; memset(rows, 0, sizeof(rows));
+    if (codepoint == ' ') { /* blank advance glyph */ }
+    else {
+        uint32_t cp = codepoint; if (cp >= 'a' && cp <= 'z') cp = cp - 'a' + 'A';
+        int found = 0; for (int i = 0; i < (int)(sizeof(g_font) / sizeof(g_font[0])); i++) if ((uint32_t)g_font[i].ch == cp) { memcpy(rows, g_font[i].rows, 7); found = 1; break; }
+        if (!found) glyph_box_rows(rows);
+    }
+    out->width = 5 * scale; out->height = 7 * scale;
+    for (int gy = 0; gy < 7; gy++) for (int gx = 0; gx < 5; gx++) {
+        uint8_t cov = (rows[gy] & (1u << (4 - gx))) ? 255 : 0;
+        for (int sy = 0; sy < scale; sy++) for (int sx = 0; sx < scale; sx++) out->alpha[(gy * scale + sy) * out->width + (gx * scale + sx)] = cov;
+    }
+    return 1;
+}
+int vg_gfx_draw_softglyph(VgGfxSurface *s, const VgSoftGlyph *g, int x, int y, uint32_t argb) {
+    if (!surf_ok(s) || !g || g->width <= 0 || g->height <= 0 || g->width > VG_SOFTGLYPH_MAX || g->height > VG_SOFTGLYPH_MAX) return 0;
+    uint32_t sa = (argb >> 24) & 0xFFu; int written = 0; if (!sa) return 0;
+    for (int gy = 0; gy < g->height; gy++) for (int gx = 0; gx < g->width; gx++) {
+        uint8_t cov = g->alpha[gy * g->width + gx]; if (!cov) continue;
+        int px = x + gx, py = y + gy; if (px < 0 || py < 0 || (uint32_t)px >= s->w || (uint32_t)py >= s->h) continue;
+        uint32_t sp = (argb & 0x00FFFFFFu) | ((((sa * (uint32_t)cov) + 127u) / 255u) << 24);
+        s->px[(uint32_t)py * s->w + (uint32_t)px] = blend_px(s->px[(uint32_t)py * s->w + (uint32_t)px], sp, VG_GFX_FLAG_ALPHA);
+        written++;
+    }
+    return written;
+}
+static int text_glyph_space(int size) { int sp = (size > 0 ? size : 16) / 8; return sp < 1 ? 1 : sp; }
+int vg_gfx_text_measure(const char *text, int n, int size, VgSoftGlyphRasterFn raster) {
+    if (!text || !raster) return -1;
+    int len = n > 0 ? n : (int)strlen(text); int pen = 0; VgSoftGlyph g;
+    for (int i = 0; i < len; i++) {
+        uint32_t cp = (uint8_t)text[i];
+        if (raster(cp, size, &g) && g.width > 0) pen += g.width + text_glyph_space(size); else pen += (size > 0 ? size : 16) / 2;
+    }
+    return pen;
+}
+int vg_gfx_draw_text_raster(VgGfxSurface *s, const char *text, int n, int x, int y, int size, uint32_t argb, VgSoftGlyphRasterFn raster) {
+    if (!surf_ok(s) || !text || !raster) return -1;
+    int len = n > 0 ? n : (int)strlen(text); int pen = 0; VgSoftGlyph g;
+    for (int i = 0; i < len; i++) {
+        uint32_t cp = (uint8_t)text[i];
+        if (raster(cp, size, &g) && g.width > 0) { vg_gfx_draw_softglyph(s, &g, x + pen, y, argb); pen += g.width + text_glyph_space(size); }
+        else pen += (size > 0 ? size : 16) / 2;
+    }
+    return pen;
+}
+
+
+int vg_gfx_metal_sink_selftest(VgGfxMetalUploadFn fn, void *user, uint32_t *out_px, uint32_t out_cap,
+                               uint32_t *out_w, uint32_t *out_h, uint32_t *out_hash, uint32_t *out_uploads, uint64_t *out_bytes) {
+    VgGfxExecutor ex; vg_gfx_exec_init(&ex);
+    uint32_t tile[4] = { 0xFF112233u, 0xFF445566u, 0xFF778899u, 0xFFAABBCCu };
+    vg_gfx_exec_stage_texture(&ex, 1, tile, 2, 2);
+    VgGfxPlan p; vg_gfx_plan_init(&p, VG_GFX_GDI, VG_BACKEND_SOFT_RASTER);
+    vg_gfx_emit_create_surface(&p, 8, 8);
+    vg_gfx_emit_upload_texture(&p, 2, 2);
+    vg_gfx_emit_clear(&p, 0xFF000000u);
+    vg_gfx_emit_fill_rect(&p, 0, 0, 8, 4, 0xFF204060u);
+    vg_gfx_emit_stretch_dibits(&p, 1, 0, 0, 2, 2, 4, 4, 4, 4);
+    vg_gfx_emit_present(&p);
+    VgGfxPresentSink sink; vg_gfx_sink_init(&sink, fn, user);
+    int ran = vg_gfx_exec_run_sink(&ex, &p, &sink);
+    if (out_w) *out_w = ex.surf.w; if (out_h) *out_h = ex.surf.h; if (out_hash) *out_hash = sink.last_hash;
+    if (out_uploads) *out_uploads = sink.uploads; if (out_bytes) *out_bytes = sink.upload_bytes;
+    if (out_px && out_cap) (void)vg_gfx_exec_last_frame(&ex, out_px, out_cap);
+    vg_gfx_exec_free(&ex);
+    return ran;
+}
+

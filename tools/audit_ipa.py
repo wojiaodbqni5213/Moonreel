@@ -17,11 +17,15 @@
   python tools/audit_ipa.py Moonreel-unsigned.ipa --extra-symbols FooEngine,BarEngine
   python tools/audit_ipa.py Moonreel-unsigned.ipa --symbols FileLeftEngineShell --strict
   python tools/audit_ipa.py Moonreel-unsigned.ipa --symbol-profile r9b     # 复现 R9b 旧基线期望表
+  python tools/audit_ipa.py Moonreel-unsigned.ipa --symbol-profile r10     # R10 档（30 项）
   python tools/audit_ipa.py --list-symbols                                  # 打印各档期望表
   python tools/audit_ipa.py --selftest                                      # 离线自测（合成 IPA，正负样例）
 退出码：0 = PASS（允许 WARN，除非 --strict）；1 = FAIL；2 = 文件不可读/损坏/参数错误。
 
 R11-06：新增 R10 符号期望表（SYMBOL_PROFILES：r9b / r10 / latest）；默认档 latest = r10，只增不减。
+R12-04：新增 R11 符号期望表（SYMBOL_PROFILES：r9b / r10 / r11 / latest）；默认档 latest = r11 = 30 + 23 = 53 项，
+        R11_BASELINE_COUNTS 记录 R11 IPA（md5 8e172a0fdf29b793c3345bae06e6c4e4）实测 strings 子串计数；只增不减：
+        r9b ⊂ r10 ⊂ r11 = latest；用 r10 档审 R11 IPA 仍 PASS（旧档不被收紧）。
 发布流程统一入口见 tools/release_ipa.py（审计 + 归档 json/txt + release_ledger.json）。
 """
 from __future__ import annotations
@@ -100,11 +104,46 @@ R10_REQUIRED_SYMBOLS = [
     "CuNNy",                  # R10-16 CuNNy（自训练风格版）
 ]
 
+# R11 新增（R12-04；R11 IPA `Moonreel-unsigned.r11-cm.ipa` 6,106,156 B md5 8e172a0fdf29b793c3345bae06e6c4e4
+# 主程序 19,859,376 B md5 d6a2f8b464225ef5d13f236af38be37b 实测 strings 命中才收；括号内为 R11 实测子串计数，
+# 同表写入 R11_BASELINE_COUNTS；每条均核对 R10 IPA 计数：除 VGPatchManager（R10 x6，任务点名候选，R11 扩到 x184）外
+# R10 均为 0，即确为 R11 新符号）。
+R11_REQUIRED_SYMBOLS = [
+    # R11-13 iOS 媒体桥接（CoreBridge.h/.mm、mpeg_video.cpp、webm_demux.cpp、WebMVideoPlayer.swift）
+    "VGSoftwareVideo",          # x27   MPEG-1 PS 软解帧源（pl_mpeg，BGRA8 零拷贝）
+    "VGWebMDemuxer",            # x32   WebM/Matroska EBML 解复用桥（vpC/av1C 配置）
+    "VGDecodeAudioFileAtPath",  # x1    decode_audio_file_auto → 交错 int16 PCM 桥
+    "VGWebMHardwarePlayer",     # x49   VideoToolbox VP9/AV1 硬解播放器
+    "WebMVideoPlayer",          # x3    源文件名（Swift 调试串）
+    "decodeNextFrameWithError", # x3    ObjC selector；R11 Swift 调用名修正 c58a87d（不是 decodeNextFrame(withError:)）
+    "readNextVideoPacket",      # x3    VGWebMDemuxer 视频包读取
+    "readNextAudioPacket",      # x2    VGWebMDemuxer 音频包读取
+    "decode_audio_file_auto",   # x2    core 音频解码自动派发（WAV/Ogg/MIDI/AAC）
+    "webm_demux",               # x5    core WebM/Matroska 解复用模块
+    # R11-18 神经超分防护（MetalNeuralGuard.swift，离线自测 345/0）
+    "MetalNeuralGuard",         # x121  动态降级冷却/首帧保护
+    "VGNeuralDegradeMode",      # x119  降级档位枚举
+    # R11-17 存读档同步后端（SaveSyncBackends.swift，WebDAV + S3 兼容）
+    "SaveSyncBackends",         # x2    R11 新源文件（Swift 调试串/日志前缀）
+    "VGSyncHTTP",               # x29   同步 HTTP + 同源重定向校验
+    "VGSyncURLCodec",           # x6
+    "VGSyncValidation",         # x12
+    "VGDAVMultistatusParser",   # x38   WebDAV PROPFIND 解析
+    "VGS3Signer",               # x13   S3 SigV4 签名
+    "VGS3ListParser",           # x33   S3 ListObjectsV2 解析
+    "VGS3Object",               # x23
+    "VGS3ListResult",           # x15
+    # R11-19/20 补丁计划（R10 已有 VGPatchManager x6、VGPatchPlan x81，R11 扩到 x184；VGPatchPlan 属 R10 期不收）
+    "VGPatchManager",           # x184  VGEMU_PATCH_PLAN → patch_plan.cpp 导出/消费
+    "patch_plan",               # x11   core 补丁计划（test_patch_plan 53/0、集成 11/0）
+]
+
 SYMBOL_PROFILES = {
     "r9b": list(R9B_REQUIRED_SYMBOLS),
     "r10": list(R9B_REQUIRED_SYMBOLS) + list(R10_REQUIRED_SYMBOLS),
+    "r11": list(R9B_REQUIRED_SYMBOLS) + list(R10_REQUIRED_SYMBOLS) + list(R11_REQUIRED_SYMBOLS),
 }
-SYMBOL_PROFILES["latest"] = list(SYMBOL_PROFILES["r10"])
+SYMBOL_PROFILES["latest"] = list(SYMBOL_PROFILES["r11"])
 DEFAULT_SYMBOL_PROFILE = "latest"
 DEFAULT_REQUIRED_SYMBOLS = list(SYMBOL_PROFILES[DEFAULT_SYMBOL_PROFILE])
 
@@ -113,6 +152,19 @@ R10_BASELINE_COUNTS = {
     "MoonstoneEngine": 19, "System3Engine": 13, "SilkyPlusEngine": 17, "BlackCycEngine": 28,
     "vg_compat": 7, "vg_a64": 1, "CompatRuntimeBridge": 5, "SaveSync": 226, "MetadataSources": 262,
     "ArtCNN": 3, "CuNNy": 3,
+}
+
+# R11 IPA 实测的 strings 子串计数（R12-04；raw 字节子串计数与 ASCII strings 命中串数一致）。
+# 仅留档/对比：below_r11_baseline 只进 JSON/文本备注，不单独判 FAIL；降为 0 由 symbols_required 判 FAIL。
+# 观测方法见 G:/VGEmuTmp/r12/R12-04/work/measure_r11_vs_r10.py（R9b/R10/R11 三包并测）。
+R11_BASELINE_COUNTS = {
+    "VGSoftwareVideo": 27, "VGWebMDemuxer": 32, "VGDecodeAudioFileAtPath": 1, "VGWebMHardwarePlayer": 49,
+    "WebMVideoPlayer": 3, "decodeNextFrameWithError": 3, "readNextVideoPacket": 3, "readNextAudioPacket": 2,
+    "decode_audio_file_auto": 2, "webm_demux": 5,
+    "MetalNeuralGuard": 121, "VGNeuralDegradeMode": 119,
+    "SaveSyncBackends": 2, "VGSyncHTTP": 29, "VGSyncURLCodec": 6, "VGSyncValidation": 12,
+    "VGDAVMultistatusParser": 38, "VGS3Signer": 13, "VGS3ListParser": 33, "VGS3Object": 23, "VGS3ListResult": 15,
+    "VGPatchManager": 184, "patch_plan": 11,
 }
 
 # 桌面专用、iOS target 已排除的符号：不应出现在设备二进制里（Lua 5.3 宿主 loslib.c 用了 iOS 不可用的 system()）。
@@ -709,14 +761,22 @@ def audit_ipa(path: str, label=None, expect_overrides=None, expect_version=None,
             missing.append(sym)
     forb_counts = {sym: exe_bytes.count(sym.encode("utf-8")) for sym in forbidden}
     forb_hit = [sym for sym, c in forb_counts.items() if c > 0]
-    baseline = {sym: R10_BASELINE_COUNTS[sym] for sym in required if sym in R10_BASELINE_COUNTS}
+    baseline_r10 = {sym: R10_BASELINE_COUNTS[sym] for sym in required if sym in R10_BASELINE_COUNTS}
+    baseline_r11 = {sym: R11_BASELINE_COUNTS[sym] for sym in required if sym in R11_BASELINE_COUNTS}
+    # 生效基线 = R11 新符号用 R11 实测基线，R10 期符号沿用 R10 基线（只增不减：旧符号不得低于 R10 计数）。
+    baseline = {}
+    baseline.update(baseline_r10)
+    baseline.update(baseline_r11)
     below = [sym for sym, c in req_counts.items() if sym in baseline and c < baseline[sym]]
+    below_r11 = [sym for sym, c in req_counts.items() if sym in baseline_r11 and c < baseline_r11[sym]]
     result["symbols"] = {
         "profile": profile,
         "required": req_counts, "required_total": len(required), "required_present": len(required) - len(missing),
         "missing": missing,
         "forbidden": forb_counts, "forbidden_hit": forb_hit,
-        "baseline_r10": baseline, "below_r10_baseline": below,
+        "baseline": baseline, "below_baseline": below,
+        "baseline_r10": baseline_r10, "below_r10_baseline": [sym for sym in below if sym in baseline_r10],
+        "baseline_r11": baseline_r11, "below_r11_baseline": below_r11,
     }
     if missing:
         report.add("symbols_required", "FAIL", "缺少发布符号 %d/%d: %s" % (len(missing), len(required), missing))
@@ -806,9 +866,15 @@ def render_text(r: dict) -> str:
     sy = r.get("symbols") or {}
     if sy:
         L.append("symbols req : %d/%d present (profile=%s)" % (sy.get("required_present", 0), sy.get("required_total", 0), sy.get("profile")))
-        base = sy.get("baseline_r10") or {}
+        base = sy.get("baseline") or sy.get("baseline_r10") or {}
+        base_r11 = sy.get("baseline_r11") or {}
         for sym, c in (sy.get("required") or {}).items():
-            extra = (" (R10 baseline x%d)" % base[sym]) if sym in base and c < base[sym] else ""
+            if sym in base and c < base[sym]:
+                extra = " (below %s baseline x%d)" % ("R11" if sym in base_r11 else "R10", base[sym])
+            elif sym in base:
+                extra = " (baseline x%d)" % base[sym]
+            else:
+                extra = ""
             L.append("   [%s] %-28s x%d%s" % ("ok" if c else "MISSING", sym, c, extra))
         L.append("symbols forbidden: %s" % (["%s x%d" % (s, c) for s, c in (sy.get("forbidden") or {}).items()]))
     L.append("--- checks ---")
@@ -856,11 +922,15 @@ def make_synthetic_ipa(path, blob: bytes):
 
 
 def _selftest() -> int:
-    """离线自测：在临时目录合成最小 arm64 Mach-O IPA，验证 R10 期望表 / 分档 / 禁止符号逻辑（无网络、无真实 IPA 依赖）。"""
+    """离线自测：在临时目录合成最小 arm64 Mach-O IPA，验证 R9b/R10/R11 期望表 / 分档 / 只增不减 / 基线 / 禁止符号逻辑
+    （无网络、无真实 IPA 依赖）。"""
     make_ipa = make_synthetic_ipa
 
-    all_syms = SYMBOL_PROFILES["r10"]
+    all_syms = SYMBOL_PROFILES["latest"]          # = r11
+    r11_syms = SYMBOL_PROFILES["r11"]
+    r10_syms = SYMBOL_PROFILES["r10"]
     r9b_syms = SYMBOL_PROFILES["r9b"]
+    r11_only = list(R11_REQUIRED_SYMBOLS)
     cases = []
     with tempfile.TemporaryDirectory(prefix="audit_ipa_selftest_") as td:
         def run(name, blob, **kw):
@@ -871,10 +941,16 @@ def _selftest() -> int:
             return r
 
         blob_all = ("\0".join(all_syms)).encode()
-        run("full_r10_default", blob_all)
-        run("only_r9b_default", ("\0".join(r9b_syms)).encode())            # 应 FAIL：缺 9 个 R10 新符号
-        run("only_r9b_profile_r9b", ("\0".join(r9b_syms)).encode(), symbol_profile="r9b")  # 应 PASS
-        run("forbidden_hit", blob_all + b"\0lua53\0advhd_lua\0")  # 应 FAIL
+        blob_r10 = ("\0".join(r10_syms)).encode()
+        blob_r9b = ("\0".join(r9b_syms)).encode()
+        run("full_r11_default", blob_all)                                     # 应 PASS（latest = r11，53 项）
+        run("r10_blob_default_r11", blob_r10)                                 # 应 FAIL：缺 23 个 R11 新符号（只增）
+        run("full_r11_profile_r10", blob_all, symbol_profile="r10")           # 应 PASS：R11 IPA 用 r10 旧档仍 PASS
+        run("r10_blob_profile_r10", blob_r10, symbol_profile="r10")           # 应 PASS：R10 IPA 复现
+        run("r9b_blob_profile_r9b", blob_r9b, symbol_profile="r9b")           # 应 PASS：R9b 旧基线可复现
+        run("only_r9b_default", blob_r9b)                                     # 应 FAIL：缺 R10+R11 新符号
+        run("r11_minus_metal_guard", ("\0".join(s for s in all_syms if s != "MetalNeuralGuard")).encode())  # 负例：单缺一个 R11 新符号
+        run("forbidden_hit", blob_all + b"\0lua53\0advhd_lua\0")               # 应 FAIL
         run("extra_symbols", blob_all + b"\0FooEngineExtra\0", required_symbols=list(all_syms) + ["FooEngineExtra"])
         run("bad_manifest", blob_all + b"\0", required_symbols=list(all_syms) + ["NoSuchSymbol"], strict=False)
 
@@ -885,14 +961,52 @@ def _selftest() -> int:
         return [c["status"] for c in r["checks"] if c["id"] == cid]
 
     res = {n: r for n, r in cases}
+    full = res["full_r11_default"]["symbols"]
     tests = [
-        ("full_r10_default PASS", verdict(res["full_r10_default"]) == "PASS" and res["full_r10_default"]["symbols"]["required_total"] == len(all_syms),
-         "verdict=%s required=%d/%d" % (verdict(res["full_r10_default"]), res["full_r10_default"]["symbols"]["required_present"], res["full_r10_default"]["symbols"]["required_total"])),
-        ("only_r9b_default FAIL symbols_required", verdict(res["only_r9b_default"]) == "FAIL" and check_by_id(res["only_r9b_default"], "symbols_required") == ["FAIL"]
-         and set(res["only_r9b_default"]["symbols"]["missing"]) == set(R10_REQUIRED_SYMBOLS),
-         "missing=%s" % res["only_r9b_default"]["symbols"]["missing"]),
-        ("only_r9b_profile_r9b PASS", verdict(res["only_r9b_profile_r9b"]) == "PASS",
-         "verdict=%s" % verdict(res["only_r9b_profile_r9b"])),
+        ("full_r11_default PASS", verdict(res["full_r11_default"]) == "PASS" and full["required_total"] == len(all_syms)
+         and full["missing"] == [] and len(all_syms) == len(r9b_syms) + len(R10_REQUIRED_SYMBOLS) + len(r11_only),
+         "verdict=%s required=%d/%d (r9b %d + r10 %d + r11 %d)" % (
+             verdict(res["full_r11_default"]), full["required_present"], full["required_total"],
+             len(r9b_syms), len(R10_REQUIRED_SYMBOLS), len(r11_only))),
+        ("profiles nested r9b < r10 < r11 == latest", r9b_syms == r10_syms[:len(r9b_syms)] and r10_syms == r11_syms[:len(r10_syms)]
+         and SYMBOL_PROFILES["latest"] == r11_syms and len(set(r11_syms)) == len(r11_syms)
+         and set(r11_only).isdisjoint(set(r10_syms)),
+         "sizes r9b=%d r10=%d r11=%d latest=%d" % (len(r9b_syms), len(r10_syms), len(r11_syms), len(SYMBOL_PROFILES["latest"]))),
+        ("r11 baseline table complete & positive", set(R11_BASELINE_COUNTS) == set(r11_only)
+         and all(isinstance(v, int) and v > 0 for v in R11_BASELINE_COUNTS.values()),
+         "R11_BASELINE_COUNTS=%d entries" % len(R11_BASELINE_COUNTS)),
+        ("baseline merged: R11 new uses R11 counts, R10 uses R10 counts",
+         full["baseline"].get("MetalNeuralGuard") == R11_BASELINE_COUNTS["MetalNeuralGuard"]
+         and full["baseline"].get("MoonstoneEngine") == R10_BASELINE_COUNTS["MoonstoneEngine"]
+         and set(full["baseline_r11"]) == set(r11_only) and set(full["baseline_r10"]) == set(R10_BASELINE_COUNTS),
+         "baseline=%d (r10 %d + r11 %d)" % (len(full["baseline"]), len(full["baseline_r10"]), len(full["baseline_r11"]))),
+        ("below-baseline is advisory only (synthetic x1 still PASS)",
+         verdict(res["full_r11_default"]) == "PASS" and "VGSoftwareVideo" in full["below_r11_baseline"]
+         and check_by_id(res["full_r11_default"], "symbols_required") == ["PASS"],
+         "below_r11=%d symbols, verdict=%s" % (len(full["below_r11_baseline"]), verdict(res["full_r11_default"]))),
+        ("r10 blob under latest(r11) FAIL, missing == R11 new 23",
+         verdict(res["r10_blob_default_r11"]) == "FAIL" and check_by_id(res["r10_blob_default_r11"], "symbols_required") == ["FAIL"]
+         and set(res["r10_blob_default_r11"]["symbols"]["missing"]) == set(r11_only)
+         and res["r10_blob_default_r11"]["symbols"]["required_total"] == len(all_syms),
+         "missing=%d/%d" % (len(res["r10_blob_default_r11"]["symbols"]["missing"]), res["r10_blob_default_r11"]["symbols"]["required_total"])),
+        ("R11 blob under r10 profile PASS (old profile not tightened)",
+         verdict(res["full_r11_profile_r10"]) == "PASS" and res["full_r11_profile_r10"]["symbols"]["required_total"] == len(r10_syms)
+         and res["full_r11_profile_r10"]["symbols"]["required_present"] == len(r10_syms),
+         "verdict=%s required=%d/%d" % (verdict(res["full_r11_profile_r10"]), res["full_r11_profile_r10"]["symbols"]["required_present"], res["full_r11_profile_r10"]["symbols"]["required_total"])),
+        ("r10 blob under r10 profile PASS", verdict(res["r10_blob_profile_r10"]) == "PASS"
+         and res["r10_blob_profile_r10"]["symbols"]["required_total"] == len(r10_syms),
+         "verdict=%s required=%d/%d" % (verdict(res["r10_blob_profile_r10"]), res["r10_blob_profile_r10"]["symbols"]["required_present"], res["r10_blob_profile_r10"]["symbols"]["required_total"])),
+        ("r9b blob under r9b profile PASS", verdict(res["r9b_blob_profile_r9b"]) == "PASS"
+         and res["r9b_blob_profile_r9b"]["symbols"]["required_total"] == len(r9b_syms),
+         "verdict=%s required=%d/%d" % (verdict(res["r9b_blob_profile_r9b"]), res["r9b_blob_profile_r9b"]["symbols"]["required_present"], res["r9b_blob_profile_r9b"]["symbols"]["required_total"])),
+        ("only_r9b_default FAIL symbols_required (missing R10+R11 new)",
+         verdict(res["only_r9b_default"]) == "FAIL" and check_by_id(res["only_r9b_default"], "symbols_required") == ["FAIL"]
+         and set(res["only_r9b_default"]["symbols"]["missing"]) == set(R10_REQUIRED_SYMBOLS) | set(r11_only),
+         "missing=%d" % len(res["only_r9b_default"]["symbols"]["missing"])),
+        ("r11 minus MetalNeuralGuard FAIL (single R11 symbol negative)",
+         verdict(res["r11_minus_metal_guard"]) == "FAIL" and check_by_id(res["r11_minus_metal_guard"], "symbols_required") == ["FAIL"]
+         and res["r11_minus_metal_guard"]["symbols"]["missing"] == ["MetalNeuralGuard"],
+         "missing=%s" % res["r11_minus_metal_guard"]["symbols"]["missing"]),
         ("forbidden_hit FAIL symbols_forbidden", verdict(res["forbidden_hit"]) == "FAIL" and check_by_id(res["forbidden_hit"], "symbols_forbidden") == ["FAIL"]
          and set(res["forbidden_hit"]["symbols"]["forbidden_hit"]) == {"lua53", "advhd_lua"},
          "forbidden_hit=%s" % res["forbidden_hit"]["symbols"]["forbidden_hit"]),
@@ -901,10 +1015,10 @@ def _selftest() -> int:
          and res["bad_manifest"]["symbols"]["missing"] == ["NoSuchSymbol"], "missing=%s" % res["bad_manifest"]["symbols"]["missing"]),
     ]
     fails = 0
-    print("audit_ipa selftest (v%d, profile=%s, required=%d: r9b %d + r10 %d)" % (
-        AUDIT_VERSION, DEFAULT_SYMBOL_PROFILE, len(all_syms), len(r9b_syms), len(R10_REQUIRED_SYMBOLS)))
+    print("audit_ipa selftest (v%d, profile=%s, required=%d: r9b %d + r10 %d + r11 %d)" % (
+        AUDIT_VERSION, DEFAULT_SYMBOL_PROFILE, len(all_syms), len(r9b_syms), len(R10_REQUIRED_SYMBOLS), len(r11_only)))
     for name, ok, detail in tests:
-        print("  [%s] %-42s %s" % ("PASS" if ok else "FAIL", name, detail))
+        print("  [%s] %-58s %s" % ("PASS" if ok else "FAIL", name, detail))
         fails += 0 if ok else 1
     print("SELFTEST %s (%d/%d)" % ("PASS" if fails == 0 else "FAIL", len(tests) - fails, len(tests)))
     return 0 if fails == 0 else 1
@@ -915,7 +1029,8 @@ def main(argv=None):
     ap.add_argument("ipa", nargs="?", help="IPA file path")
     ap.add_argument("--label", default=None, help="release label stored in report, e.g. r10-cm")
     ap.add_argument("--symbol-profile", default=DEFAULT_SYMBOL_PROFILE, choices=sorted(SYMBOL_PROFILES.keys()),
-                    help="required-symbol expectation table (default: %s = r9b + R10 new symbols)" % DEFAULT_SYMBOL_PROFILE)
+                    help="required-symbol expectation table (default: %s = r9b + R10 + R11 new symbols = %d)" % (
+                        DEFAULT_SYMBOL_PROFILE, len(DEFAULT_REQUIRED_SYMBOLS)))
     ap.add_argument("--list-symbols", action="store_true", help="print symbol profiles and exit")
     ap.add_argument("--selftest", action="store_true", help="run offline synthetic-IPA selftest and exit")
     ap.add_argument("--json", dest="json_out", default=None, help="write full JSON report to this path")
@@ -931,12 +1046,17 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.list_symbols:
-        for prof in ("r9b", "r10", "latest"):
+        for prof in ("r9b", "r10", "r11", "latest"):
             syms = SYMBOL_PROFILES[prof]
             print("profile %-6s: %d symbols" % (prof, len(syms)))
             for s in syms:
-                b = R10_BASELINE_COUNTS.get(s)
-                print("   %-28s%s" % (s, ("  (R10 baseline x%d)" % b) if b is not None else ""))
+                if s in R11_BASELINE_COUNTS:
+                    note = "  (R11 baseline x%d)" % R11_BASELINE_COUNTS[s]
+                elif s in R10_BASELINE_COUNTS:
+                    note = "  (R10 baseline x%d)" % R10_BASELINE_COUNTS[s]
+                else:
+                    note = ""
+                print("   %-28s%s" % (s, note))
         print("forbidden: %s" % ", ".join(DEFAULT_FORBIDDEN_SYMBOLS))
         return 0
     if args.selftest:

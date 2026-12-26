@@ -2057,7 +2057,7 @@ struct SiglusEngine::Impl {
                 double sx = scale_x > 0 ? scale_x / 1000.0 : 1.0;
                 double sy = scale_y > 0 ? scale_y / 1000.0 : 1.0;
                 // 脚本 x,y 多为“中心点”坐标：将其换算成左上角
-                int base_dw = dw, base_dh = dh;
+                int base_dw = dw;
                 dw = int(dw * std::clamp(sx, 0.05, 8.0));
                 dh = int(dh * std::clamp(sy, 0.05, 8.0));
                 px = x - (dw - base_dw) / 2 - dw / 2;

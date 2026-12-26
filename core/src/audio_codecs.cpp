@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "vgemu/webm_demux.h"
 #include "vgemu/wmv_mf.h"
 
 #ifdef _WIN32
@@ -551,6 +552,20 @@ bool decode_audio_file_auto(const std::string& path, OggPcm& out, std::string* e
     if (e == "mid" || e == "midi" || e == "rmi") return decode_midi_file(path, out);
     if (e == "m4a" || e == "aac" || e == "alac" || e == "mp4" || e == "wma" || e == "caf" || e == "mp3")
         return decode_aac_file(path, out, err);
+    if (e == "webm" || e == "mkv") {
+        // R12：WebM/Matroska → 只取 A_OPUS 音轨（libopus 解码，48000Hz 交错 int16）
+        WebmDemuxer dm;
+        std::string werr;
+        if (!dm.open_file(path, &werr)) {
+            if (err) *err = "webm audio: " + werr;
+            return false;
+        }
+        if (!webm_decode_opus(dm, 0, out, 0.0, &werr)) {
+            if (err) *err = werr;
+            return false;
+        }
+        return true;
+    }
     // 扩展名未知/缺失：按文件头魔数判断
     uint8_t h[16] = {0};
     const size_t hn = read_head_bytes(path, h, sizeof(h));
@@ -558,6 +573,15 @@ bool decode_audio_file_auto(const std::string& path, OggPcm& out, std::string* e
     if (hn >= 4 && std::memcmp(h, "OggS", 4) == 0) return decode_ogg_file(path, out);
     if (hn >= 4 && std::memcmp(h, "MThd", 4) == 0) return decode_midi_file(path, out);
     if (hn >= 12 && std::memcmp(h + 4, "ftyp", 4) == 0) return decode_aac_file(path, out, err);
+    if (hn >= 4 && h[0] == 0x1A && h[1] == 0x45 && h[2] == 0xDF && h[3] == 0xA3) {
+        WebmDemuxer dm;
+        std::string werr;
+        if (!dm.open_file(path, &werr) || !webm_decode_opus(dm, 0, out, 0.0, &werr)) {
+            if (err) *err = werr.empty() ? "webm audio: unrecognized" : werr;
+            return false;
+        }
+        return true;
+    }
     if (err) *err = "auto: unrecognized audio file: " + path;
     return false;
 }

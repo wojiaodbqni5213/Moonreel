@@ -173,7 +173,7 @@ targets:
     # Moonreel/Info.plist（.gitignore 已忽略，不入库）。生成结果的必查字段（第七轮 IPA 实测一致）：
     #   CFBundleIdentifier = com.moonreel.app（取自下方 PRODUCT_BUNDLE_IDENTIFIER）
     #   CFBundleName       = Moonreel（显式写出；默认即为 $(PRODUCT_NAME)）
-    #   CFBundleShortVersionString = 0.1.0，CFBundleVersion = 1
+    #   CFBundleShortVersionString = 0.2.0，CFBundleVersion = 2（R12-05 起；R7–R11 为 0.1.0 / build 1）
     #   MinimumOSVersion   = 16.0（Xcode 由 options.deploymentTarget.iOS 写入；并带
     #                        UIRequiredDeviceCapabilities = [arm64]、UIDeviceFamily = [1, 2]）
     #   CFBundleDevelopmentRegion = zh-Hans，CFBundleLocalizations = [zh-Hans]
@@ -182,8 +182,9 @@ targets:
       properties:
         CFBundleName: Moonreel
         CFBundleDisplayName: Moonreel
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        # R12-05：0.1.0(1) → 0.2.0(2)（下一个 IPA 生效；R11 IPA 仍是 0.1.0/1）
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "2"
         # 应用与系统 UI（文件选择器 / 分享面板 / 系统按钮）默认简体中文
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations:
@@ -203,6 +204,10 @@ targets:
         UIApplicationSupportsIndirectInputEvents: true
         GCSupportsControllerUserInteraction: true
         UIRequiresFullScreen: true
+        # R12-19 SaveSync LAN：Bonjour 发现（_moonreel._sync._tcp）+ 本地网络权限说明
+        NSLocalNetworkUsageDescription: 用于在同一 Wi-Fi 下与你的其他设备直连同步加密存档
+        NSBonjourServices:
+          - _moonreel._sync._tcp
         CFBundleDocumentTypes:
           - CFBundleTypeName: Archive
             LSHandlerRank: Alternate

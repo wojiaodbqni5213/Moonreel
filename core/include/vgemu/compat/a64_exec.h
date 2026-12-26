@@ -20,10 +20,24 @@ typedef struct A64ExecResult {
     uint32_t bad_insn;
 } A64ExecResult;
 
+/* R12: guest memory descriptor for JIT blocks with memory operands. `base` is the host pointer of the flat
+ * 4 GiB guest address space (guest VA v -> base[v]); `committed` is the 1-bit-per-4KiB-page committed bitmap
+ * and `prot` the per-page protection byte (bit0 read, bit1 write, bit2 exec — same as X86_PROT_*). */
+typedef struct A64GuestMem {
+    uint8_t *base;
+    const uint8_t *committed;
+    const uint8_t *prot;
+    uint32_t pages;
+} A64GuestMem;
+
 /* Execute words[0..nwords) with x0 pointing at a simulated 8-entry guest register file (uint32_t gpr[8]).
  * Entry x0 = ctx base, context loads/stores map to gpr[]; x30 = RET sentinel; SP = private host stack.
+ * R12: entry x1 = guest base register (0 when `gm` is NULL; otherwise the mapped guest region starts at
+ * A64_GUEST_BASE and every guest load/store is range- and permission-checked against gm).
  * Returns 0 on success (out->rc also 0); negative on failure (out->rc carries the detail when out != NULL). */
+#define A64_GUEST_BASE 0x40000000ull
 int a64_exec_run(const uint32_t *words, int nwords, uint32_t gpr[8], uint64_t max_steps, A64ExecResult *out);
+int a64_exec_run_mem(const uint32_t *words, int nwords, uint32_t gpr[8], const A64GuestMem *gm, uint64_t max_steps, A64ExecResult *out);
 
 /* 1 when the process is compiled for AArch64 (native execution path compiled in), else 0. */
 int a64_exec_native_available(void);

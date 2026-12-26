@@ -27,6 +27,12 @@ NSString *_Nullable VGDecodeGameText(NSString *gameRoot, NSData *data,
 NSDictionary<NSString *, id> *VGInspectOverlay(NSString *gameRoot);
 // 按相对路径解析外部数据层中的只读文件绝对路径；未命中返回 nil（调用方回退原游戏目录）。
 NSString *_Nullable VGResolveOverlayPath(NSString *gameRoot, NSString *relativePath);
+// R12-23：核心引擎日志转发（引擎内部 log_text() 的增量完整行 → App 日志）。
+//   sink 为 nil 时仅 NSLog(@"[vgemu.engine:<id>] ...")；设置后每条原始日志行（不加前缀）同时交给 sink
+//   （Swift 侧设为 VGLog.write → vgemu.log）。行前缀即引擎自己的行首（如 [chara] / voice / [save] slot /
+//   [load] VGQL2 / scenario: … overlay= / [vgemu_config] patch-plan: …），与桌面 harness 打印一致。
+//   增量游标由 VGGameSession 维护：startGame 成功后与每次 stepFrame 后转发；krkr / krkrz 的 log_text() 按值构造，节流每 30 帧一次。
+void VGSetEngineLogSink(void (^ _Nullable sink)(NSString *line));
 #ifdef __cplusplus
 }
 #endif
@@ -88,9 +94,16 @@ NSString *_Nullable VGResolveOverlayPath(NSString *gameRoot, NSString *relativeP
 //      由 GameController 在 tick 内按 frameRate 节拍取帧 → GameScreen.pushVideoFrame。
 //   3) VGWebMDemuxer：core WebM/Matroska 解复用（EBML，零第三方）；输出视频压缩包 + 编解码配置
 //      （vpcC / av1C），供 WebMVideoPlayer（VideoToolbox VTDecompressionSession VP9/AV1）构造 format description。
+//      R12：解复用改为 core 流式 open_file（索引驻内存，载荷按需读），并新增 4) VGDecodeWebMAudioAtPath：
+//      WebM 的 A_OPUS 音轨经 core webm_decode_opus（libopus，third_party/opus，BSD）解码 → 交错 int16 PCM
+//      （48000Hz，OpusHead pre-skip/DiscardPadding 已处理）；在后台线程独立打开一份 demuxer，不与主线程播放竞争。
 // 说明：以上仅 ObjC++ 桥接 + core 逻辑（Windows 侧 core 由 harness_media 实测）；Swift/VideoToolbox 侧未 Xcode 实编。
 // ---------------------------------------------------------------------------
 NSData *_Nullable VGDecodeAudioFileAtPath(NSString *path, int *_Nullable sampleRateOut, int *_Nullable channelsOut,
+                                          NSString *_Nullable *_Nullable errorOut);
+// R12：WebM/Matroska 的 A_OPUS 音轨 → 交错 int16 PCM（48000Hz，声道数按 OpusHead，通常 2）。
+//   无 A_OPUS 轨/非 OpusHead CodecPrivate/解码失败返回 nil 并置中文 errorOut。线程安全（每次独立 WebmDemuxer）。
+NSData *_Nullable VGDecodeWebMAudioAtPath(NSString *path, int *_Nullable sampleRateOut, int *_Nullable channelsOut,
                                           NSString *_Nullable *_Nullable errorOut);
 
 @interface VGSoftwareVideo : NSObject
@@ -121,6 +134,10 @@ NSData *_Nullable VGDecodeAudioFileAtPath(NSString *path, int *_Nullable sampleR
 @property (nonatomic, readonly) double videoDefaultDurationMs;   // 0 = 未知
 @property (nonatomic, readonly) NSUInteger videoPacketCount;
 @property (nonatomic, readonly) NSUInteger videoKeyframeCount;
+// R12：流式解复用诊断（真机日志用）——isStreaming=1 表示索引驻内存、载荷按需读；bufferedBytes=demuxer 持有载荷缓冲字节
+@property (nonatomic, readonly) BOOL isStreaming;
+@property (nonatomic, readonly) NSUInteger bufferedBytes;
+@property (nonatomic, readonly) NSUInteger indexBytes;
 // 视频编解码配置记录：VP9 = vpcC 负载（version/flags + record，12B+）；AV1 = av1C 负载；其他编码 / 无视频轨为 nil
 @property (nonatomic, copy, readonly) NSData *_Nullable videoCodecConfig;
 @property (nonatomic, readonly) int audioSampleRate;

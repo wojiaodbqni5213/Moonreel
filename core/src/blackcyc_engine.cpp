@@ -4,6 +4,7 @@
 #include "vgemu/blackcyc_engine.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <sstream>
 
 #include "vgemu/audio.h"
+#include "vgemu/audio_codecs.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/game_store.h"
 #include "vgemu/jpeg.h"
@@ -228,6 +230,29 @@ bool spt_text_candidate(const uint8_t* p, size_t n, std::string& utf8) {
     return true;
 }
 
+// R12: SPT tagged-word statement walk (data layer, not execution).
+// Word stream from +0x80: statements are [len][kind][...]; kind = 0x6666_0007 (command,
+// next word 0x3333_00NN = command id), 0x6666_0002 (control, next word 0x5556_000N =
+// keyword), 0x6666_0005/0006/0001/0003/0004 = expressions/data.  Verified from the exe
+// comparisons: 0x5556_0005/06/0a/0b/0c/0e/13/15/16, 0x2222_0001..6, 0x3333_00NN (dispatch
+// around 0x411a83 / 0x413847 / 0x413ad2 in SaDisticBlooD.exe), 0x1111_0001.
+void census_spt_statements(const std::vector<uint8_t>& raw, BlackCycStats& st) {
+    std::vector<uint8_t> dec(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) dec[i] = (uint8_t)(raw[i] ^ 0xff);
+    if (dec.size() < 0x84) return;
+    size_t nw = (dec.size() - 0x80) / 4;
+    size_t p = 0; int recs = 0, cmd = 0, ctrl = 0;
+    while (p + 2 <= nw) {
+        uint32_t L = rd32le(&dec[0x80 + p * 4]);
+        if (L < 2 || L > 4096 || p + L > nw) break;
+        uint32_t k = rd32le(&dec[0x80 + (p + 1) * 4]);
+        if ((k >> 16) == 0x6666 && (k & 0xffff) == 7) ++cmd;
+        else if ((k >> 16) == 0x6666 && (k & 0xffff) == 2) ++ctrl;
+        ++recs; p += L;
+    }
+    st.spt_stmt_records += recs; st.spt_stmt_cmd += cmd; st.spt_stmt_ctrl += ctrl;
+}
+
 void harvest_spt_strings(const std::vector<uint8_t>& raw, std::vector<std::string>& out) {
     std::vector<uint8_t> dec(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) dec[i] = (uint8_t)(raw[i] ^ 0xff);
@@ -274,8 +299,19 @@ struct BlackCycEngine::Impl {
     std::vector<std::string> cg_small_names;
     GameStore store;
     std::string save_dir;
+    // ---- R12: wgq/mml BGM, vaw SE, ta0 tachie bust ----
+    OggPcm wgq_bgm, vaw_se; size_t wgq_pos = 0, se_pos = 0; bool have_wgq = false, have_se = false;
+    Image bust_img; bool have_bust = false;
 
     void addlog(const std::string& s) { log += s; log += "\n"; }
+    bool decode_vaw_file(const std::string& rel, OggPcm& pcm, std::string* why = nullptr) {
+        std::vector<uint8_t> raw;
+        if (!src.read_file("vaw/" + rel, raw) || raw.size() < 0x50) { if (why) *why = "short/missing"; return false; }
+        size_t p0 = 0; bool found = false;
+        for (size_t k = 0; k + 4 <= raw.size() && k < 0x100; ++k) if (memcmp(&raw[k], "RIFF", 4) == 0) { p0 = k; found = true; break; }
+        if (!found || !decode_wav(raw.data() + p0, raw.size() - p0, pcm) || pcm.pcm.empty()) { if (why) *why = "not RIFF/WAVE"; return false; }
+        return true;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -699,6 +735,84 @@ bool BlackCycEngine::start(const GameSource& src, std::string* err) {
         p_->stats.spt_note = "SPT XOR-0xFF decoded; SDB_S01.spt string heap harvested: " + std::to_string(p_->stats.story_lines) +
                              " story strings / " + std::to_string(chars) + " chars; opcode dispatcher VM not executed -> PARTIAL (text layer only)";
         p_->addlog(p_->stats.spt_note);
+        // R12: tagged-word statement census (SDB_S01.spt)
+        if (p_->src.read_file("spt/SDB_S01.spt", buf) && !buf.empty()) census_spt_statements(buf, p_->stats);
+    }
+
+    // ---- R12: wgq/mml BGM, vaw SE, ta0 tachie bust ----
+    p_->have_wgq = false; p_->wgq_bgm = OggPcm(); p_->wgq_pos = 0; p_->have_se = false; p_->vaw_se = OggPcm(); p_->se_pos = 0;
+    p_->have_bust = false; p_->bust_img = Image();
+    p_->stats.mml_playlist.clear();
+    {
+        std::vector<DirEntry> wl;
+        if (list_dir_utf8(src.root + "/wgq", wl)) {
+            std::vector<std::string> wgqs, mmls;
+            for (const auto& d : wl) {
+                if (d.is_dir) continue;
+                std::string lo = lower_ascii(d.name);
+                if (str_ends_with(lo, ".wgq")) wgqs.push_back(d.name);
+                else if (str_ends_with(lo, ".mml")) mmls.push_back(d.name);
+            }
+            std::sort(wgqs.begin(), wgqs.end()); std::sort(mmls.begin(), mmls.end());
+            p_->stats.wgq_files = (int)wgqs.size(); p_->stats.mml_files = (int)mmls.size();
+            if (!mmls.empty()) {
+                std::vector<uint8_t> mb;
+                if (src.read_file("wgq/" + mmls[0], mb) && !mb.empty()) {
+                    p_->stats.mml_first = mmls[0];
+                    std::string s((const char*)mb.data(), mb.size());
+                    std::string cur;
+                    for (size_t i = 0; i <= s.size(); ++i) {
+                        char c = i < s.size() ? s[i] : ' ';
+                        if (std::isalnum((unsigned char)c) || c == '_') cur.push_back(c);
+                        else { if (cur.size() >= 3) p_->stats.mml_playlist.push_back(cur); cur.clear(); }
+                    }
+                }
+            }
+            if (!wgqs.empty()) {
+                std::vector<uint8_t> wb;
+                if (src.read_file("wgq/" + wgqs[0], wb) && wb.size() > 0x40) {
+                    size_t p0 = 0;
+                    for (size_t k = 0; k + 4 <= wb.size() && k < 0x100; ++k) if (memcmp(&wb[k], "OggS", 4) == 0) { p0 = k; break; }
+                    OggPcm pcm;
+                    if (p0 && decode_ogg(wb.data() + p0, wb.size() - p0, pcm) && !pcm.pcm.empty()) {
+                        int peak = 0; for (int16_t v : pcm.pcm) peak = std::max(peak, abs((int)v));
+                        p_->wgq_bgm = pcm; p_->have_wgq = true; ++p_->stats.wgq_decoded;
+                        p_->stats.wgq_rate = pcm.sample_rate; p_->stats.wgq_channels = pcm.channels; p_->stats.wgq_frames = (long long)pcm.frames(); p_->stats.wgq_peak = peak;
+                        p_->stats.bgm_name = "wgq/" + wgqs[0] + "@" + std::to_string(p0);
+                    } else ++p_->stats.wgq_failed;
+                } else ++p_->stats.wgq_failed;
+            }
+        }
+        std::vector<DirEntry> vl;
+        if (list_dir_utf8(src.root + "/vaw/se", vl)) {
+            std::vector<std::string> vs;
+            for (const auto& d : vl) if (!d.is_dir && str_ends_with(lower_ascii(d.name), ".vaw")) vs.push_back(d.name);
+            std::sort(vs.begin(), vs.end());
+            p_->stats.vaw_files = (int)vs.size();
+            OggPcm pcm;
+            if (!vs.empty() && p_->decode_vaw_file("se/" + vs[0], pcm)) {
+                int peak = 0; for (int16_t v : pcm.pcm) peak = std::max(peak, abs((int)v));
+                p_->vaw_se = pcm; p_->have_se = true; p_->se_pos = 0;
+                p_->stats.vaw_wav_ok = 1; p_->stats.vaw_peak = peak; p_->stats.vaw_frames = (long long)pcm.frames(); p_->stats.vaw_sample = "se/" + vs[0];
+            } else ++p_->stats.vaw_wav_failed;
+        }
+        // ta0.gpk = 立ち絵 (tachie/bust) pack; decode a 01-character bust with DWQ (PACKTYPE=8A -> PNG)
+        int bidx = -1;
+        for (int i = 0; i < (int)ta0_idx.names.size(); ++i) if (ta0_idx.names[(size_t)i] == "ta01_000000n") { bidx = i; break; }
+        if (bidx < 0) for (int i = 0; i < (int)ta0_idx.names.size(); ++i) if (ta0_idx.names[(size_t)i].rfind("ta01_", 0) == 0) { bidx = i; break; }
+        if (bidx >= 0) {
+            std::vector<uint8_t> raw; Image img; std::string e;
+            if (gpk_read_member(src.root, "ta0", (size_t)bidx, raw) && decode_dwq_payload(raw.data(), raw.size(), img, nullptr, &e)) {
+                p_->bust_img = img; p_->have_bust = true; ++p_->stats.ta0_decoded;
+                p_->stats.bust_member = ta0_idx.names[(size_t)bidx]; p_->stats.bust_w = img.width; p_->stats.bust_h = img.height;
+            } else ++p_->stats.ta0_failed;
+        }
+        p_->addlog("r12 wgq=" + std::to_string(p_->stats.wgq_files) + " decoded=" + std::to_string(p_->stats.wgq_decoded) + " frames=" + std::to_string(p_->stats.wgq_frames) + " peak=" + std::to_string(p_->stats.wgq_peak) +
+                   " mml=" + std::to_string(p_->stats.mml_files) + " playlist=" + std::to_string(p_->stats.mml_playlist.size()) +
+                   " vaw=" + std::to_string(p_->stats.vaw_files) + " se=" + p_->stats.vaw_sample + " peak=" + std::to_string(p_->stats.vaw_peak) +
+                   " ta0_bust=" + p_->stats.bust_member + " " + std::to_string(p_->stats.bust_w) + "x" + std::to_string(p_->stats.bust_h) +
+                   " spt_stmts=" + std::to_string(p_->stats.spt_stmt_records) + " cmd=" + std::to_string(p_->stats.spt_stmt_cmd) + " ctrl=" + std::to_string(p_->stats.spt_stmt_ctrl));
+        p_->stats.r12_note = "R12: wgq (PACKTYPE=6 banner + Ogg Vorbis) BGM decoded; mml playlist parsed; vaw (banner + RIFF WAVE) SE decoded; ta0.gpk tachie bust decoded; SPT tagged-word statement census (no VM execution)";
     }
     p_->started = true;
     p_->stats.probe_score = 100;
@@ -835,6 +949,47 @@ bool BlackCycEngine::load_from_slot(int slot) {
 }
 bool BlackCycEngine::has_slot(int slot) const { return p_->store.has_slot("blackcyc", slot); }
 
+// ===========================================================================
+// R12: wgq/mml BGM, vaw SE, ta0 tachie busts
+// ===========================================================================
+bool BlackCycEngine::debug_decode_bust(const std::string& member, int& w, int& h) {
+    std::vector<uint8_t> raw; Image img; std::string e;
+    // member may be a name ("ta01_000000n") or an index in decimal
+    size_t idx = std::string::npos;
+    std::vector<uint8_t> gtb;
+    if (p_->src.read_file("dwq/ta0.gtb", gtb)) {
+        GtbIndex gi;
+        if (parse_gtb(gtb, gi)) for (size_t i = 0; i < gi.names.size(); ++i) if (lower_ascii(gi.names[i]) == lower_ascii(member)) { idx = i; break; }
+    }
+    if (idx == std::string::npos) { ++p_->stats.ta0_failed; return false; }
+    if (!gpk_read_member(p_->src.root, "ta0", idx, raw) || !decode_dwq_payload(raw.data(), raw.size(), img, nullptr, &e)) { ++p_->stats.ta0_failed; return false; }
+    p_->bust_img = img; p_->have_bust = true; ++p_->stats.ta0_decoded;
+    p_->stats.bust_member = member; p_->stats.bust_w = img.width; p_->stats.bust_h = img.height;
+    w = img.width; h = img.height;
+    return true;
+}
+bool BlackCycEngine::debug_play_wgq(const std::string& wgq_name, std::string* err) {
+    std::vector<uint8_t> wb;
+    if (!p_->src.read_file("wgq/" + wgq_name, wb) || wb.size() < 0x40) { if (err) *err = "missing/short wgq"; ++p_->stats.wgq_failed; return false; }
+    size_t p0 = 0; for (size_t k = 0; k + 4 <= wb.size() && k < 0x100; ++k) if (memcmp(&wb[k], "OggS", 4) == 0) { p0 = k; break; }
+    OggPcm pcm;
+    if (!p0 || !decode_ogg(wb.data() + p0, wb.size() - p0, pcm) || pcm.pcm.empty()) { if (err) *err = "not an Ogg stream after banner"; ++p_->stats.wgq_failed; return false; }
+    int peak = 0; for (int16_t v : pcm.pcm) peak = std::max(peak, abs((int)v));
+    p_->wgq_bgm = pcm; p_->wgq_pos = 0; p_->have_wgq = true; ++p_->stats.wgq_decoded;
+    p_->stats.wgq_rate = pcm.sample_rate; p_->stats.wgq_channels = pcm.channels; p_->stats.wgq_frames = (long long)pcm.frames(); p_->stats.wgq_peak = peak;
+    p_->stats.bgm_name = "wgq/" + wgq_name + "@" + std::to_string(p0);
+    return true;
+}
+bool BlackCycEngine::debug_play_vaw(const std::string& rel_under_vaw, std::string* err) {
+    OggPcm pcm;
+    if (!p_->decode_vaw_file(rel_under_vaw, pcm, err)) { ++p_->stats.vaw_wav_failed; return false; }
+    int peak = 0; for (int16_t v : pcm.pcm) peak = std::max(peak, abs((int)v));
+    p_->vaw_se = pcm; p_->se_pos = 0; p_->have_se = true;
+    ++p_->stats.vaw_wav_ok; p_->stats.vaw_peak = peak; p_->stats.vaw_frames = (long long)pcm.frames(); p_->stats.vaw_sample = rel_under_vaw;
+    return true;
+}
+const std::vector<std::string>& BlackCycEngine::debug_mml_playlist() const { return p_->stats.mml_playlist; }
+
 void BlackCycEngine::input(int key, bool down) {
     if (!down) return;
     // key codes follow harness: 13/0x0d Enter, 27 Esc, 32 Space, 67/'C' CG viewer
@@ -864,7 +1019,20 @@ bool BlackCycEngine::step(Frame& frame, AudioChunk& audio) {
     ++p_->frames;
     ++p_->stats.frames;
     audio = AudioChunk();
-    if (p_->have_bgm && !p_->bgm.pcm.empty()) {
+    // R12: prefer wgq BGM (PACKTYPE=6 banner + Ogg Vorbis), else R10 vpk BGM
+    if (p_->have_wgq && !p_->wgq_bgm.pcm.empty()) {
+        int ch = p_->wgq_bgm.channels > 0 ? p_->wgq_bgm.channels : 1;
+        size_t total_frames = p_->wgq_bgm.frames();
+        const size_t chunk_frames = 2205;
+        audio.sample_rate = p_->wgq_bgm.sample_rate; audio.channels = ch;
+        audio.pcm.assign(chunk_frames * (size_t)ch, 0);
+        for (size_t i = 0; i < chunk_frames; ++i) {
+            size_t srcf = (p_->wgq_pos + i) % total_frames;
+            for (int c = 0; c < ch; ++c) audio.pcm[i * ch + c] = p_->wgq_bgm.pcm[srcf * ch + c];
+        }
+        p_->wgq_pos = (p_->wgq_pos + chunk_frames) % total_frames;
+        ++p_->stats.audio_steps;
+    } else if (p_->have_bgm && !p_->bgm.pcm.empty()) {
         int ch = p_->bgm.channels > 0 ? p_->bgm.channels : 1;
         size_t total_frames = p_->bgm.frames();
         // loop the BGM
@@ -878,6 +1046,21 @@ bool BlackCycEngine::step(Frame& frame, AudioChunk& audio) {
         }
         p_->bgm_pos = (p_->bgm_pos + chunk_frames) % total_frames;
         ++p_->stats.audio_steps;
+    }
+    // R12: one-shot vaw SE (banner + RIFF WAVE) mixed on top
+    if (p_->have_se && !p_->vaw_se.pcm.empty()) {
+        int ch = p_->vaw_se.channels > 0 ? p_->vaw_se.channels : 1;
+        size_t total = p_->vaw_se.frames();
+        if (audio.pcm.empty()) { audio.sample_rate = p_->vaw_se.sample_rate; audio.channels = ch; audio.pcm.assign(2205 * (size_t)ch, 0); }
+        size_t n = std::min<size_t>(2205, total - p_->se_pos);
+        int ach = audio.channels > 0 ? audio.channels : 1;
+        for (size_t i = 0; i < n; ++i) for (int c = 0; c < ach; ++c) {
+            int mix = audio.pcm[i * ach + c] + p_->vaw_se.pcm[(p_->se_pos + i) * ch + std::min(c, ch - 1)];
+            audio.pcm[i * ach + c] = (int16_t)std::max(-32768, std::min(32767, mix));
+        }
+        p_->se_pos += n;
+        ++p_->stats.se_steps;
+        if (p_->se_pos >= total) { p_->have_se = false; p_->se_pos = 0; }
     }
 
     SoftSurface s;
@@ -912,6 +1095,12 @@ bool BlackCycEngine::step(Frame& frame, AudioChunk& audio) {
         }
     } else if (p_->phase == 2) {
         s.clear(10, 8, 12, 255);
+        // R12: ta0.gpk tachie (bust) composited at the right side of the story page
+        if (p_->have_bust && p_->bust_img.width > 0 && !p_->bust_img.bgra.empty()) {
+            int dh = 560, dw = (int)((int64_t)p_->bust_img.width * dh / p_->bust_img.height);
+            if (dw > 520) { dw = 520; dh = (int)((int64_t)p_->bust_img.height * dw / p_->bust_img.width); }
+            s.blit_bgra_scaled(p_->bust_img, kScreenW - dw - 16, kScreenH - dh - 6, dw, dh, 170);
+        }
         s.fill_rect(0, 0, kScreenW, 64, 56, 14, 18, 255);
         s.fill_rect(48, 82, kScreenW - 96, 2, 200, 70, 70, 255);
         if (p_->glyph) {
@@ -980,6 +1169,11 @@ bool BlackCycEngine::step(Frame& frame, AudioChunk& audio) {
             os << "R11 vars=" << p_->stats.var_names << " cmds=" << p_->stats.command_defs << " funcs=" << p_->stats.function_defs
                << " | GPK ev0=" << p_->stats.ev0_members << " sc0=" << p_->stats.sc0_members << " sm0=" << p_->stats.sm0_members
                << " bg0=" << p_->stats.bg0_members << " ta0=" << p_->stats.ta0_members << " cg_decoded=" << p_->stats.cg_decoded << "\n";
+            os << "R12: wgq=" << p_->stats.wgq_files << " decoded=" << p_->stats.wgq_decoded << " frames=" << p_->stats.wgq_frames << " peak=" << p_->stats.wgq_peak
+               << " | mml=" << p_->stats.mml_files << " playlist=" << p_->stats.mml_playlist.size()
+               << " | vaw=" << p_->stats.vaw_files << " se=" << p_->stats.vaw_sample << " peak=" << p_->stats.vaw_peak
+               << " | ta0_bust=" << p_->stats.bust_member << " " << p_->stats.bust_w << "x" << p_->stats.bust_h
+               << " | spt_stmts=" << p_->stats.spt_stmt_records << " cmd=" << p_->stats.spt_stmt_cmd << " ctrl=" << p_->stats.spt_stmt_ctrl << "\n";
             os << "[C] CG viewer  Esc: back to title";
             soft_draw_text(s, p_->glyph, os.str(), 84, 150, kScreenW - 180, st, 12);
         }

@@ -145,6 +145,11 @@ void print_stats(const vgemu::BgiEngine& engine, const char* tag) {
                 tag, s.cfg_present ? 1 : 0, s.cfg_encoding.c_str(), s.cfg_encoding_source.c_str(), s.cfg_decode_override,
                 s.cfg_decode_fallback, s.cfg_font_source.c_str(), s.cfg_font_path.c_str(), s.cfg_font_applied ? 1 : 0,
                 s.external_raster ? 1 : 0);
+    std::printf("%s_R12 bp_title_frames=%d bp_title_executed=%d bp_title_bitmaps=%d bp_title_blits=%d bp_title_sprites=%d bp_title_windows=%d bp_title_items=%d bp_title_polls=%d bp_title_events=%d bp_title_clicks=%d bp_title_start_hits=%d bp_title_visible=%d movies_played=%d movie_frames=%d movie=%s movie_size=%dx%d\n",
+                tag, s.bp_title_frames, s.bp_title_executed, s.bp_title_bitmaps, s.bp_title_blits, s.bp_title_sprites,
+                s.bp_title_windows, s.bp_title_items, s.bp_title_polls, s.bp_title_events, s.bp_title_clicks,
+                s.bp_title_start_hits, s.bp_title_visible ? 1 : 0, s.movies_played, s.movie_frames, s.movie_name.c_str(),
+                s.movie_width, s.movie_height);
 }
 void print_zone(const char* tag, const vgemu::BgiHotZone* z) {
     if (!z) { std::printf("%s MISSING\n", tag); return; }
@@ -185,6 +190,10 @@ int main(int argc, char** argv) {
     int demo_count = 0;
     bool save_test = false, demo_all = false, disk_write = false, disk_load = false, no_auto_next = false, no_shots = false;
     bool disk3_write = false, disk3_load = false;
+    bool title_flow = false;
+    std::string title_flow_dir, movie_test, movie_dir;
+    int title_flow_frames = 3, movie_frames = 45, movie_every = 10;
+    int auto_play_frames = 0, auto_play_movie_frames = 30;
     std::vector<std::string> inspect;
     std::vector<std::pair<std::string, std::string>> dump_images;
     std::vector<std::pair<std::string, std::string>> extracts;
@@ -214,6 +223,14 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--disk3-load") == 0) disk3_load = true;
         else if (std::strcmp(argv[i], "--no-auto-next") == 0) no_auto_next = true;
         else if (std::strcmp(argv[i], "--no-shots") == 0) no_shots = true;
+        else if (std::strcmp(argv[i], "--title-flow") == 0) { title_flow = true; if (i + 1 < argc && argv[i + 1][0] != '-') title_flow_dir = arg_utf8(argv[++i]); }
+        else if (std::strcmp(argv[i], "--title-flow-frames") == 0 && i + 1 < argc) title_flow_frames = std::max(0, std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--movie-test") == 0 && i + 1 < argc) movie_test = arg_utf8(argv[++i]);
+        else if (std::strcmp(argv[i], "--movie-frames") == 0 && i + 1 < argc) movie_frames = std::max(1, std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--movie-every") == 0 && i + 1 < argc) movie_every = std::max(0, std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--movie-dir") == 0 && i + 1 < argc) movie_dir = arg_utf8(argv[++i]);
+        else if (std::strcmp(argv[i], "--auto-play") == 0 && i + 1 < argc) auto_play_frames = std::max(0, std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--auto-play-movie-frames") == 0 && i + 1 < argc) auto_play_movie_frames = std::max(1, std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--bp-inspect") == 0 && i + 1 < argc) {
             std::string name = arg_utf8(argv[++i]); int budget = 20000; bool exec = false;
             if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') budget = std::atoi(argv[++i]);
@@ -282,6 +299,129 @@ int main(int argc, char** argv) {
         if (!engine.read_resource(item.first, raw, &origin)) { std::printf("EXTRACT %s status=MISS\n", item.first.c_str()); continue; }
         const bool ok = vgemu::write_file_utf8(item.second, raw.data(), raw.size());
         std::printf("EXTRACT %s status=%s bytes=%zu layer=%s path=%s\n", item.first.c_str(), ok ? "OK" : "WRITE_FAIL", raw.size(), origin.layer.c_str(), item.second.c_str());
+    }
+    if (auto_play_frames > 0) {
+        // Round 12: auto player — click START on the title, advance scenario messages,
+        // and let scenario-triggered MPEG-1 movies run N frames before skipping.
+        vgemu::Frame frame; vgemu::AudioChunk audio;
+        if (!movie_dir.empty()) vgemu::ensure_dir_utf8(movie_dir);
+        bool started_story = false, in_movie = false;
+        int shown_movie_frames = 0, movie_start_count = 0, last_msg = -1, frames_run = 0;
+        for (int f = 0; f < auto_play_frames; ++f) {
+            const bool ok = engine.step(frame, audio);
+            if (!ok) break;
+            ++frames_run;
+            if (f == 0) {
+                auto zones = engine.hotzones();
+                const vgemu::BgiHotZone* zs = find_zone(zones, "menu:start");
+                if (zs) engine.set_pointer(zs->x + zs->w / 2, zs->y + zs->h / 2);
+            }
+            if (f == 1) engine.input(0, true);
+            if (f == 2) engine.input(0, false);
+            if (f == 3) {
+                started_story = engine.in_story();
+                std::printf("AUTOPLAY start_click in_story=%d title_bp_visible=%d status=%s\n", started_story ? 1 : 0, engine.title_bp_visible() ? 1 : 0, engine.status_text().c_str());
+            }
+            if (f <= 3) continue;
+            if (engine.movie_active()) {
+                if (!in_movie) { in_movie = true; ++movie_start_count; shown_movie_frames = 0; std::printf("AUTOPLAY movie_begin n=%d resource=%s at_frame=%d\n", movie_start_count, engine.stats().movie_name.c_str(), f); }
+                ++shown_movie_frames;
+                if (shown_movie_frames == 1 || shown_movie_frames % 10 == 0) {
+                    int w = 0, h = 0, dec = 0; engine.movie_frame_info(w, h, dec);
+                    size_t nb = 0; const size_t npx = (size_t)frame.width * (size_t)frame.height;
+                    for (size_t p = 0; p < npx; ++p) { const uint8_t* px = &frame.rgba[p * 4]; if (px[0] || px[1] || px[2]) ++nb; }
+                    std::printf("AUTOPLAY movie_frame n=%d shown=%d src=%dx%d decoded=%d nonblack=%.4f status=%s\n", movie_start_count, shown_movie_frames, w, h, dec, (double)nb / (double)std::max<size_t>(1, npx), engine.status_text().c_str());
+                    if (!movie_dir.empty()) { char nm[64]; std::snprintf(nm, sizeof nm, "story_movie%d_%03d.png", movie_start_count, shown_movie_frames); save_frame(movie_dir + "/" + nm, frame); }
+                }
+                if (shown_movie_frames >= auto_play_movie_frames) { engine.input(0, true); engine.input(0, false); std::printf("AUTOPLAY movie_skip_click n=%d at_shown=%d\n", movie_start_count, shown_movie_frames); }
+            } else {
+                if (in_movie) {
+                    in_movie = false;
+                    std::printf("AUTOPLAY movie_end n=%d shown_frames=%d stats_movie_frames=%d stats_movies_played=%d messages=%d\n", movie_start_count, shown_movie_frames, engine.stats().movie_frames, engine.stats().movies_played, engine.stats().messages);
+                }
+                if (engine.in_story()) { engine.input(0, true); engine.input(0, false); }
+                const int m = engine.stats().messages;
+                if (m != last_msg) { last_msg = m; std::printf("AUTOPLAY msg n=%d speaker=[%s] text=[%s]\n", m, engine.current_speaker().c_str(), engine.current_message().c_str()); }
+            }
+        }
+        if (!movie_dir.empty()) save_frame(movie_dir + "/autoplay_last.png", frame);
+        print_stats(engine, "AUTOPLAY_STATS");
+        std::printf("AUTOPLAY_SUMMARY frames_run=%d in_story=%d messages=%d movies_played=%d movie_frames=%d movie_starts=%d game_movies_skipped=%d\n",
+                    frames_run, engine.in_story() ? 1 : 0, engine.stats().messages, engine.stats().movies_played, engine.stats().movie_frames, movie_start_count, engine.stats().movies_skipped);
+        return 0;
+    }
+    if (title_flow) {
+        // Round 12: title._bp live flow — live BP title VM -> visible title from its own
+        // window/sprite graph -> click on its icon-input item -> story正文.
+        vgemu::Frame frame; vgemu::AudioChunk audio;
+        engine.set_pointer(0, 0);
+        bool ok = engine.step(frame, audio);
+        std::printf("TITLE_BP %s\n", engine.title_bp_summary().c_str());
+        std::printf("TITLE_VISIBLE_FROM_BP %d stepped=%d status=%s\n", engine.title_bp_visible() ? 1 : 0, ok ? 1 : 0, engine.status_text().c_str());
+        auto zones = engine.hotzones();
+        std::printf("TITLE_ZONES count=%zu source=adapter_layout (title._bp icon-input items parsed=%d; their rects reference unallocated internal bitmap slots 0x4xx)\n",
+                    zones.size(), engine.stats().bp_title_items);
+        for (const auto& z : zones) std::printf("TITLE_ZONE id=%s x=%d y=%d w=%d h=%d\n", z.id.c_str(), z.x, z.y, z.w, z.h);
+        if (!title_flow_dir.empty()) { vgemu::ensure_dir_utf8(title_flow_dir); save_frame(title_flow_dir + "/title_bp_before_click.png", frame); }
+        const vgemu::BgiHotZone* zs = find_zone(zones, "menu:start");
+        if (!zs) { std::printf("TITLE_FLOW FAIL no menu:start zone in title._bp item table\n"); return 1; }
+        const int cx = zs->x + zs->w / 2, cy = zs->y + zs->h / 2;
+        engine.set_pointer(cx, cy);
+        engine.step(frame, audio);
+        if (!title_flow_dir.empty()) save_frame(title_flow_dir + "/title_bp_hover_start.png", frame);
+        engine.input(0, true);
+        engine.input(0, false);
+        const bool stepped = engine.step(frame, audio);
+        if (!title_flow_dir.empty()) save_frame(title_flow_dir + "/title_bp_after_click.png", frame);
+        std::printf("TITLE_CLICK at=%d,%d stepped=%d in_story=%d status=%s speaker=[%s] text=[%s]\n", cx, cy, stepped ? 1 : 0,
+                    engine.in_story() ? 1 : 0, engine.status_text().c_str(), engine.current_speaker().c_str(), engine.current_message().c_str());
+        for (int i = 0; i < title_flow_frames && engine.in_story(); ++i) {
+            engine.input(0, true); engine.input(0, false); engine.step(frame, audio);
+            const int idx = engine.message_log().empty() ? -1 : engine.message_log().back().index;
+            std::printf("TITLE_STORY msg=%d speaker=[%s] text=[%s]\n", idx, engine.current_speaker().c_str(), engine.current_message().c_str());
+        }
+        if (!title_flow_dir.empty()) save_frame(title_flow_dir + "/title_bp_story.png", frame);
+        std::printf("TITLE_BP_AFTER %s\n", engine.title_bp_summary().c_str());
+        print_stats(engine, "TITLE_FLOW_STATS");
+        std::printf("TITLE_FLOW_RESULT in_story=%d messages=%d localized=%d bp_title_visible=%d clicks=%d start_hits=%d\n",
+                    engine.in_story() ? 1 : 0, engine.stats().messages, engine.stats().text_localized, engine.title_bp_visible() ? 1 : 0,
+                    engine.stats().bp_title_clicks, engine.stats().bp_title_start_hits);
+        return engine.in_story() ? 0 : 1;
+    }
+    if (movie_test.empty() && !movie_dir.empty() && false) {}
+    if (!movie_test.empty()) {
+        // Round 12: MPEG-1 Program Stream from the overlay through core mpeg_video
+        // (pl_mpeg). Each engine frame advances the source at fps/30 and blits BGRA.
+        vgemu::Frame frame; vgemu::AudioChunk audio;
+        if (!movie_dir.empty()) vgemu::ensure_dir_utf8(movie_dir);
+        const bool started = engine.play_movie(movie_test);
+        std::printf("MOVIE_START resource=%s ok=%d movie_active=%d\n", movie_test.c_str(), started ? 1 : 0, engine.movie_active() ? 1 : 0);
+        if (!started) { print_stats(engine, "MOVIE_STATS"); return 1; }
+        int shown = 0, last_decoded = 0, max_w = 0, max_h = 0, nonblack_frames = 0;
+        uint64_t distinct = 1469598103934665603ULL;
+        for (int i = 0; i < movie_frames && engine.movie_active(); ++i) {
+            if (!engine.step(frame, audio)) break;
+            ++shown;
+            uint64_t dh = 1469598103934665603ULL;
+            size_t nb = 0;
+            const size_t npx = (size_t)frame.width * (size_t)frame.height;
+            for (size_t p = 0; p < npx; ++p) { const uint8_t* px = &frame.rgba[p * 4]; if (px[0] || px[1] || px[2]) ++nb; }
+            for (uint8_t byte : frame.rgba) { dh ^= byte; dh *= 1099511628211ULL; distinct ^= byte; distinct *= 1099511628211ULL; }
+            int w = 0, h = 0, dec = 0;
+            const bool info = engine.movie_frame_info(w, h, dec);
+            if (info) { max_w = std::max(max_w, w); max_h = std::max(max_h, h); last_decoded = dec; }
+            const bool nonblack = nb > npx / 100;
+            if (nonblack) ++nonblack_frames;
+            if (i == 0 || (movie_every > 0 && (i % movie_every) == 0) || !engine.movie_active()) {
+                std::printf("MOVIE frame=%d size=%dx%d src=%dx%d decoded=%d nonblack=%.4f frame_hash=%016llx status=%s\n", i, frame.width, frame.height,
+                            w, h, dec, (double)nb / (double)std::max<size_t>(1, npx), (unsigned long long)dh, engine.status_text().c_str());
+                if (!movie_dir.empty()) { char nm[64]; std::snprintf(nm, sizeof nm, "movie_%04d.png", i); save_frame(movie_dir + "/" + nm, frame); }
+            }
+        }
+        print_stats(engine, "MOVIE_STATS");
+        std::printf("MOVIE_SUMMARY resource=%s played=1 shown_frames=%d src_frames_decoded=%d src_size=%dx%d nonblack_frames=%d distinct=%016llx still_active=%d\n",
+                    movie_test.c_str(), shown, last_decoded, max_w, max_h, nonblack_frames, (unsigned long long)distinct, engine.movie_active() ? 1 : 0);
+        return (shown > 0 && nonblack_frames > 0) ? 0 : 1;
     }
     if (disk3_write || disk3_load) {
         // Round 7: 3-slot disk save round trip (slot 0/1/2 saved at messages

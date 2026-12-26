@@ -1015,7 +1015,7 @@ bool KrkrzEngine::step(Frame& frame, AudioChunk& audio) {
     }
 
     // 消息窗（底部半透明黑条）
-    int mw_y0 = win_h_ - 220, mw_h = 200;
+    int mw_y0 = win_h_ - 220;
     for (int y = mw_y0; y < win_h_; ++y) {
         uint8_t* row = &frame.rgba[(size_t)y * win_w_ * 4];
         for (int x = 0; x < win_w_; ++x) {

@@ -1501,7 +1501,7 @@ struct Sv20Vm::Impl {
     }
     std::shared_ptr<Image> load_image_named(const std::string& name, PacImageInfo* meta_out = nullptr) {
         if (!res_loader_ || name.empty()) return nullptr;
-        if (name[0] == '#' || name.rfind("BK_", 0) == 0 && name == "BK_BLACK") { /* try real asset first, fallback handled by caller */ }
+        if (name[0] == '#' || (name.rfind("BK_", 0) == 0 && name == "BK_BLACK")) { /* try real asset first, fallback handled by caller */ }
         std::vector<std::string> cands;
         std::string up = name; for (char& c : up) if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
         if (up.size() >= 4 && up.substr(up.size() - 4) == ".PGD") cands.push_back(up);
@@ -1657,12 +1657,17 @@ struct Sv20Vm::Impl {
     }
     std::vector<uint32_t> point_values;
 
+    // R12-08: Mem.dat was already stripped of its 16-byte "$MEM_LIST___****" header in load_table()
+    // and decrypted, so M6[idx] is payload word idx (same indexing Point.dat uses).  The old
+    // `0x10 + 4*idx` skipped a second 16 bytes: the TITLE_FORM.CSV button table at M6[1594..]
+    // (key->callback pairs, 0->12, 1->13, 2->14, ... 52->32, -1) was read 4 words late, so
+    // record "0" (continue) never matched and the title menu registered zero buttons.
     uint32_t memd_read(uint32_t idx) const {
-        const size_t off = 0x10u + 4u * (size_t)idx;
+        const size_t off = 4u * (size_t)idx;
         return off + 4 <= memd.size() ? sv20_rd32(memd, off) : 0;
     }
     void memd_write(uint32_t idx, uint32_t v) {
-        const size_t off = 0x10u + 4u * (size_t)idx;
+        const size_t off = 4u * (size_t)idx;
         if (off + 4 > memd.size()) {
             if (off > 64u * 1024u * 1024u) return;
             memd.resize(off + 4, 0);
@@ -1721,6 +1726,12 @@ struct Sv20Vm::Impl {
     std::vector<uint32_t>* text_shown_ids_ = nullptr;
     const std::vector<std::string>* texts_ = nullptr;
 
+    // R12-08: original-Text.dat record header offset -> record id, used only when a loose CN
+    // Text.dat was extracted from a fan-patch exe that re-packed the records at different
+    // offsets (RE:D / 刹那).  The script's compiled TEXT values are offsets into the ORIGINAL
+    // table; those are mapped to the record id and the translated string is taken by id.
+    std::unordered_map<uint32_t, uint32_t> orig_text_offsets;
+
     // TEXT values passed to the `text` extcall (0x020002) are byte offsets into the live
     // Text.dat buffer, which still carries its 16-byte header: the record starts at
     // value - 0x10 in the decrypted payload. 0x0FFFFFFF means "no value".
@@ -1729,6 +1740,13 @@ struct Sv20Vm::Impl {
         if (!texts_ || !text_dec_) return std::string();
         if (v >= 16) {
             const uint32_t off = v - 16;
+            if (!orig_text_offsets.empty()) {
+                // Loose CN table re-packed at foreign offsets: the script values are offsets into
+                // the original table, so resolve through the original header map first (a loose
+                // record boundary may sit at the same byte offset under a different id).
+                auto it = orig_text_offsets.find(off);
+                if (it != orig_text_offsets.end() && it->second < texts_->size()) return (*texts_)[it->second];
+            }
             if ((size_t)off + 4 <= text_dec_->size()) {
                 const uint32_t id = sv20_rd32(*text_dec_, off);
                 if (id < texts_->size()) return (*texts_)[id];
@@ -1909,7 +1927,8 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
         case 0x070005: { vars[param] = 1; if (interactive) { if (in_thread) thread_wait_req = 1; else { blocked = true; block_reason = "sync_step"; } } return; }  // wait_sync_step (pops 0; yields one frame)
         case 0x070007: { (void)pop(); ++n_wait_clicks;
             if (in_thread) { thread_wait_req = 3; vars[param] = 1; return; }
-            if (wait_click_pending_) *wait_click_pending_ = true; tick += 16u; vars[param] = 1; return; }  // wait_click_no_anim
+            if (wait_click_pending_) *wait_click_pending_ = true;
+            tick += 16u; vars[param] = 1; return; }  // wait_click_no_anim
         case 0x070008: { vars[param] = wait_sync_begin_ms ? (int32_t)(tick - wait_sync_begin_ms) : (int32_t)tick; return; }  // wait_sync_get_time
         case 0x070009: { wait_time_stack.push_back(tick); vars[param] = 1; return; }                                  // wait_time_push
         case 0x07000a: { uint32_t t0 = wait_time_stack.empty() ? tick : wait_time_stack.back(); if (!wait_time_stack.empty()) wait_time_stack.pop_back(); vars[param] = tick - t0; return; }  // wait_time_pop
@@ -2030,6 +2049,34 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             if (g < 0) { locked_groups.clear(); group_push_index.clear(); } else { locked_groups.erase(std::remove(locked_groups.begin(), locked_groups.end(), g), locked_groups.end()); group_push_index.erase(g); }
             vars[param] = 1; return;
         }
+        case 0x080029: {  // R12-08 btn_register_frame: table-driven button constructor (13 args; softpal-rs button ext index 41)
+            // RE:D / 刹那 TITLE_FORM.CSV reader (0xbbaf8 / 0xc2d08) registers every title-menu button here:
+            // pop order a[0]=group, a[1]=index, a[2]=name (dynamic string), a[3]=callback point,
+            // a[4]/a[5]=hover callbacks, a[6]=entry flag, a[7..12]=x, y, w, h, offset w, offset h (cell size).
+            const auto a = take(13);
+            BtnState b;
+            b.group = (int)a[0]; b.index = (int)a[1];
+            b.name = resolve_resource_name(a[2]);
+            b.callback = a[3];
+            b.seq = btn_seq++;
+            const int gx = (int)a[7], gy = (int)a[8];
+            const int gw = (int)a[9], gh = (int)a[10];
+            const int cw = (int)a[11], ch = (int)a[12];
+            PacImageInfo binfo;
+            b.img = load_image_named(b.name, &binfo);
+            if (b.img) { b.w = b.img->width; b.h = b.img->height; }
+            b.x = (gx >= -20000 && gx < 60000) ? gx : 0;
+            b.y = (gy >= -20000 && gy < 60000) ? gy : 0;
+            // The CSV "offset w / offset h" columns are the button cell (hit) size; "w / h" are the
+            // whole strip image dimensions (e.g. 346x244 strip of 4 state rows => 346x61 cell).
+            if (cw > 0 && cw <= 4096) b.w = cw; else if (b.w <= 0 || b.w > 4096) b.w = gw > 0 ? gw : 0;
+            if (ch > 0 && ch <= 4096) b.h = ch; else if (b.h <= 0 || b.h > 4096) b.h = gh > 0 ? gh : 0;
+            const auto key = std::make_pair(b.group, b.index);
+            buttons[key] = b;
+            if (resource_names_) resource_names_->push_back("btn_frame group=" + std::to_string(b.group) + " index=" + std::to_string(b.index) + " name=" + b.name + " cb=" + std::to_string(b.callback) + " rect=" + std::to_string(b.x) + "," + std::to_string(b.y) + "," + std::to_string(b.w) + "," + std::to_string(b.h));
+            if (std::getenv("VG_PAC_DBG_BTN")) std::fprintf(stderr, "[btn_frame] group=%d index=%d name=%s cb=%u rect=%d,%d,%d,%d img=%d\n", b.group, b.index, b.name.c_str(), b.callback, b.x, b.y, b.w, b.h, b.img ? 1 : 0);
+            vars[param] = 1; return;
+        }
         case 0x080003: {  // btn_set(flag2, flag1, flag0, callback, name, index, group) in pop order
             const auto a = take(7);
             BtnState b;
@@ -2110,6 +2157,17 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
         case 0x080014: {  // btn_unlock(group)
             const int g = (int)pop();
             if (g == -1) locked_groups.clear(); else locked_groups.erase(std::remove(locked_groups.begin(), locked_groups.end(), g), locked_groups.end());
+            vars[param] = 1; return;
+        }
+        case 0x08000e: {  // R12-08 btn_get_pos(group, index, x_slot, y_slot): writes the button position into absolute temp slots
+            // (softpal-rs ext_btn_get_pos).  The 刹那 YES/NO dialog reads the coords of the just-registered
+            // POP_YES/POP_NO buttons through slots 0/1 and offsets from them; leaving the slots stale placed
+            // both dialog buttons at garbage coordinates so the confirm click could never hit them.
+            const auto a = take(4);
+            auto it = buttons.find(std::make_pair((int)a[0], (int)a[1]));
+            if (it == buttons.end()) { vars[param] = 0; return; }
+            temp_write(a[2], (uint32_t)it->second.x);
+            temp_write(a[3], (uint32_t)it->second.y);
             vars[param] = 1; return;
         }
         case 0x080015: {  // btn_set_anim(group,index,anim_resource,play_flag)
@@ -2434,7 +2492,7 @@ void Sv20Vm::Impl::invoke(uint32_t c) {
             const std::string def = resolve_str(a[2]);
             std::string val = def;
             const std::string file = resolve_str(a[4]);
-            if (file.empty() || lower_ascii_str(file).size() >= 4 && lower_ascii_str(file).substr(lower_ascii_str(file).size() - 4) == ".ini") {
+            if (file.empty() || (lower_ascii_str(file).size() >= 4 && lower_ascii_str(file).substr(lower_ascii_str(file).size() - 4) == ".ini")) {
                 std::string found; if (ini_lookup(resolve_str(a[0]), resolve_str(a[1]), &found)) val = found;
             }
             uint32_t out = 0;
@@ -2537,6 +2595,7 @@ bool Sv20Vm::load(const OverlaySource& ov) {
     if (have_text && traw.size() >= 16) {
         text_decrypted.assign(traw.begin() + 16, traw.end());
         pac_sv20_decrypt(text_decrypted.data(), text_decrypted.size());
+        impl_->orig_text_offsets.clear();
         // Red Moon CHS.TBL: 61,440 little-endian u16 entries. ASCII bytes pass through;
         // non-ASCII text is stored as big-endian 2-byte custom codes that index this table;
         // each entry is the GBK code (2 bytes BE, or 1 ASCII byte) of the Chinese glyph.
@@ -2608,6 +2667,28 @@ bool Sv20Vm::load(const OverlaySource& ov) {
             if (pos < n) ++pos;
         }
         stats_.text_entries = parsed;
+        // R12-08: optional original table beside a loose CN Text.dat (TEXT_ORIG.DAT in the loose
+        // patch dir) -> header offset to record id map.  Fan-patch Text.dat tables (RE:D / 刹那)
+        // were re-packed at different offsets while the script still carries offsets into the
+        // original table; mapping offset->id keeps names and bodies resolved against the
+        // translated strings by id.  Absent file = previous behaviour (loose tables aligned to
+        // their own script, e.g. 白刃 / 红月 / 伊吕波).
+        if (text_loose) {
+            std::vector<uint8_t> oraw;
+            if (read("TEXT_ORIG.DAT", oraw) && oraw.size() >= 16) {
+                std::vector<uint8_t> odec(oraw.begin() + 16, oraw.end());
+                pac_sv20_decrypt(odec.data(), odec.size());
+                const size_t on = odec.size(); size_t opos = 0; int64_t olast = -1;
+                while (opos + 4 <= on) {
+                    const uint32_t oid = sv20_rd32(odec, opos);
+                    if (!(olast < 0 ? oid == 0 : (oid > (uint32_t)olast && oid <= (uint32_t)olast + 64))) { ++opos; continue; }
+                    impl_->orig_text_offsets[(uint32_t)opos] = oid;
+                    opos += 4; while (opos < on && odec[opos] != 0) ++opos; if (opos < on) ++opos;
+                    olast = (int64_t)oid;
+                }
+                if (std::getenv("VG_PAC_DBG_TEXT")) std::fprintf(stderr, "[text] orig offset map entries=%zu\n", impl_->orig_text_offsets.size());
+            }
+        }
         // count entries whose raw bytes differ from the original archive Text.dat (loose patch coverage)
         std::vector<uint8_t> orig; OverlayReadProvenance op;
         if (text_loose && ov.read_file("archive:data.pac/Text.dat", orig, &op, nullptr)) {

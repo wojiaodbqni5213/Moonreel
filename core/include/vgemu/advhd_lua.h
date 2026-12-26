@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -99,6 +100,29 @@ struct AdvhdLuaHostStats {
 
 struct AdvhdLuaHostImpl;
 
+// ---------------------------------------------------------------------------
+// R12: Lua-driven layer graph (lua_Layers) + resource binding + pixel render
+// ---------------------------------------------------------------------------
+// The Script.arc menu framework builds its screens through `lua_Layers`
+// (add / insertLayer / initSubLayer / setSubLayerParam / getSubLayerParam /
+// setSubLayerVisible / setSubLayerHitTest / getParam / setParam / setSnap /
+// copySnap / startTransition / removeLayer). The host keeps that scene graph
+// and can rasterise it with real assets read through a resource callback.
+// `arc` is the archive name the scripts computed (getGraphicsArcFileName),
+// `file` is the member (PNA/PNG) name.
+using AdvhdLuaResourceReader =
+    std::function<bool(const std::string& arc, const std::string& file, std::vector<uint8_t>& out)>;
+
+struct AdvhdLuaLayerStats {
+    int groups = 0;
+    int layers = 0;
+    int sublayers = 0;
+    int sublayers_visible = 0;
+    int drawn = 0;            // PNA/PNG parts blitted
+    int missing_assets = 0;   // layers whose asset could not be read/decoded
+    int drawn_pixels = 0;     // non-transparent pixels written
+};
+
 class AdvhdLuaHost {
 public:
     AdvhdLuaHost();
@@ -110,6 +134,21 @@ public:
     // include list decides the load order; any remaining chunks are appended.
     bool set_members(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& members,
                      std::string* err = nullptr);
+
+    // R12: graphics/arc resource binding. reader is used when a PNA layer is
+    // initialised / rendered; aliases map logical PNA names ("Sys_Title.pna")
+    // to the member that actually holds them ("sys_nms.pna"). Set before start().
+    void set_resource_reader(AdvhdLuaResourceReader reader);
+    void add_asset_alias(const std::string& from, const std::string& to);
+
+    // R12: rasterise the lua_Layers scene graph into RGBA8 (transparent bg).
+    // Requires a resource reader for PNA/PNG layers; stateless w.r.t. host state.
+    bool render_layers(int width, int height, std::vector<uint8_t>& rgba, AdvhdLuaLayerStats* stats = nullptr,
+                       std::string* info = nullptr);
+    std::string layer_report() const;  // text dump of groups/layers/sublayers
+    const std::string& load_proc() const;  // LegacyGame__lua_SetLoadProc() argument
+    const std::vector<std::string>& sound_events() const;  // lua_Sounds BgmPlay/PlaySe log
+    const std::vector<std::string>& interrupt_requests() const;  // LegacyGame__lua_NeedInterrupt log
 
     // Create the Lua state, register the engine API bindings and run every chunk.
     bool start(std::string* err = nullptr);

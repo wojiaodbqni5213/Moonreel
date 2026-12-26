@@ -1,9 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Moonreel 统一回归门禁（R10-22；R11-21 扩容至 35 个 harness）。
+"""Moonreel 统一回归门禁（R10-22；R11-21 扩容至 35 个 harness；R12-02 补 R11-19 测试与 compat 新 3 项）。
 
 一处运行全部 harness selftest + vgtest engines + tools/engine_detect.py --selftest
-+ iOS static_check，输出 pass/fail 表（可选写 Markdown / JSON / 逐项日志）。
++ iOS static_check + R11-19 patch_plan 测试，输出 pass/fail 表（可选写 Markdown / JSON / 逐项日志）。
+
+R12-02 新增（默认启用；--no-extras 只关 extras 组）:
+  extras 组（带 extras 时运行）:
+    harness_compat_bridge2       SUMMARY harness_compat_bridge2 PASS=61 FAIL=0（C3 软光栅/ROP + C4 混音/DS 环/DI/WAV）
+    harness_compat_win32_ext     SUMMARY harness_compat_win32_ext PASS=47 FAIL=0（kernel 360 / crt 196）
+    compat_jit_bench             SUMMARY compat_jit_bench …（退出 0；真实 PE 经 --compat-jit-sample / VGEMU_COMPAT_JIT_SAMPLE
+                                 传入，缺省由工具自身落到本机默认样本或跳过 real_pe 子项）
+  core-tests 组（始终运行）:
+    test_patch_plan.exe          R11-19 patch_plan 单元测试（≥53 checks；scratch=<gate-workdir>/patch_plan_scratch）
+    test_patch_plan_krkr.exe     R11-19 KrkrEngine 集成测试（≥11 checks；fixture 经 --patch-plan-fixture /
+                                 VGEMU_PATCH_PLAN_FIXTURE，缺省找 <repo 上级>/VGEmuTmp/r11/R11-19/krkr_fixture；缺失 → SKIP）
+    两个测试 exe 不在 make all（make all 仍 35 exe）：<build> 下缺 exe 时门禁自动
+    `make -C core -j4 BUILD=<build> test_patch_plan.exe test_patch_plan_krkr.exe`（等价 `make … unit_tests`）；
+    --no-autobuild-tests 关闭自动构建（缺 exe → SKIP）。
+  注：harness_silkyplus / harness_blackcyc / harness_moonstone 的 --selftest 需要真实样本目录（无样本时只打印 usage
+  并 rc=2），无法无样本运行，故保持为样本项（--silkyplus / --blackcyc / --moonstone），不纳入无样本 extras。
 
 用法（Git Bash / PowerShell 均可，build 目录先用 make 编好）:
     PATH="/g/dev/w64devkit/bin:$PATH" make -C core -j8 BUILD=/path/to/build all
@@ -51,7 +67,10 @@ R11-21 新增（合成自测无需样本；样本项缺省 SKIP）:
     --offs64-workdir DIR   offs64 合成大文件工作目录（默认 <build>/_gate_offs64）
     --gate-workdir DIR     R11 harness 临时输出目录（默认 <build>/_gate_work）
     --timeout SEC       单项超时（默认 1800）
-    --no-extras         跳过附加项（compat 5 项 + engine_coverage --check + compat_scan --selftest）
+    --no-extras         跳过附加项（extras 组：compat 8 项 + engine_coverage --check + compat_scan --selftest）
+    --patch-plan-fixture DIR / VGEMU_PATCH_PLAN_FIXTURE   R12-02 test_patch_plan_krkr fixture（缺省 VGEmuTmp/r11/R11-19/krkr_fixture）
+    --compat-jit-sample FILE / VGEMU_COMPAT_JIT_SAMPLE    R12-02 compat_jit_bench 真实 PE 样本（可选）
+    --no-autobuild-tests                                   R12-02 不自动 make test_patch_plan*.exe（缺 exe 时 SKIP）
 
 退出码: 0=全部 PASS；1=有 FAIL；2=无 FAIL 但有 SKIP。
 """
@@ -61,6 +80,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -178,6 +198,44 @@ class Gate:
         if not p.exists():
             return "missing executable: %s" % p
         return None
+
+    # R12-02: 不在 make all 的测试 exe（test_patch_plan*）在门禁内按需自动构建
+    _TOOL_HINT_DIRS = ("G:/dev/w64devkit/bin", "/g/dev/w64devkit/bin", "C:/msys64/usr/bin", "/usr/bin")
+
+    def _tool_env(self):
+        env = dict(os.environ)
+        extra = [d for d in self._TOOL_HINT_DIRS if Path(d).is_dir()]
+        if extra:
+            env["PATH"] = os.pathsep.join(extra + ([env["PATH"]] if env.get("PATH") else []))
+        return env
+
+    def ensure_test_exe(self, name):
+        """Return (path, skip_reason, build_error). 缺 exe 时 `make -C core BUILD=<build> <name>.exe`。"""
+        p = self.exe(name)
+        if p.exists():
+            return p, None, None
+        if getattr(self.args, "no_autobuild_tests", False):
+            return None, "missing executable: %s (--no-autobuild-tests)" % p, None
+        env = self._tool_env()
+        make = shutil.which("make", path=env.get("PATH"))
+        if not make:
+            return None, "missing executable: %s (make not found; auto-build unavailable)" % p, None
+        goal = p.as_posix()  # = $(BUILD)/<name>.exe（make 目标按 POSIX 斜杠匹配）
+        cmd = [make, "-C", str(self.repo / "core"), "-j4", "BUILD=%s" % self.build.as_posix(), goal]
+        try:
+            cp = subprocess.run(cmd, cwd=str(self.repo), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=self.args.timeout, env=env)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return None, None, "auto-build %s error: %s" % (name, e)
+        out = strip_ansi(to_text(cp.stdout))
+        if self.log_dir:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            (self.log_dir / ("autobuild_%s.log" % name)).write_text(
+                "# cmd: %s\n# rc: %s\n" % (" ".join(cmd), cp.returncode) + out, encoding="utf-8", errors="replace")
+        if cp.returncode != 0 or not p.exists():
+            tail = " | ".join(out.strip().splitlines()[-4:])
+            return None, None, "auto-build %s failed rc=%s: %s" % (name, cp.returncode, tail[:300])
+        return p, None, None
 
     # ---------------------------------------------------------------- parsers
     @staticmethod
@@ -652,6 +710,51 @@ class Gate:
         ok = (rc == 0 and verdict and (not m or m[-1][0] == m[-1][1]))
         return ok, "%s verdict=%s warns=%d" % (base, "PASS" if verdict else "FAIL", warns)
 
+    # ---------------------------------------------------------------- R12-02 core tests (R11-19 patch_plan)
+    def check_core_tests(self):
+        """R12-02：R11-19 的 patch_plan 单元测试 + KrkrEngine 集成测试（不在 make all；门禁按需自动构建）。"""
+        g = "core-tests"
+        self.work.mkdir(parents=True, exist_ok=True)
+
+        # 1) test_patch_plan：纯合成（scratch 走 --gate-workdir；无样本）
+        p, skip, err = self.ensure_test_exe("test_patch_plan")
+        if err:
+            self.results.append(Result("patch_plan_unit", g, "test_patch_plan (R11-19 unit)", "FAIL", err))
+        else:
+            scratch = self.work / "patch_plan_scratch"
+            self.add("patch_plan_unit", g, "test_patch_plan (R11-19 unit)",
+                     [p or self.exe("test_patch_plan"), scratch],
+                     lambda rc, o: self._parse_checks_summary(rc, o, 53), skip=skip)
+
+        # 2) test_patch_plan_krkr：需要合成 fixture 目录（--patch-plan-fixture / VGEMU_PATCH_PLAN_FIXTURE；
+        #    缺省找 <repo 上级>/VGEmuTmp/r11/R11-19/krkr_fixture）；缺 fixture → SKIP
+        fixture = self._arg(getattr(self.args, "patch_plan_fixture", None), "VGEMU_PATCH_PLAN_FIXTURE")
+        if not fixture or not Path(fixture).is_dir():
+            cand = self.repo.parent / "VGEmuTmp" / "r11" / "R11-19" / "krkr_fixture"
+            if cand.is_dir():
+                fixture = str(cand)
+        if not fixture or not Path(fixture).is_dir():
+            self.results.append(Result("patch_plan_krkr", g, "test_patch_plan_krkr (R11-19 KrkrEngine)", "SKIP",
+                                       "no patch_plan fixture dir (--patch-plan-fixture / VGEMU_PATCH_PLAN_FIXTURE)"))
+            return
+        p, skip, err = self.ensure_test_exe("test_patch_plan_krkr")
+        if err:
+            self.results.append(Result("patch_plan_krkr", g, "test_patch_plan_krkr (R11-19 KrkrEngine)", "FAIL", err))
+        else:
+            scratch = self.work / "krkr_plan_scratch"
+            self.add("patch_plan_krkr", g, "test_patch_plan_krkr (R11-19 KrkrEngine)",
+                     [p or self.exe("test_patch_plan_krkr"), fixture, scratch],
+                     lambda rc, o: self._parse_checks_summary(rc, o, 11), skip=skip)
+
+    @staticmethod
+    def _parse_checks_summary(rc, out, min_checks):
+        m = re.findall(r"SUMMARY: (\d+) checks, (\d+) failed", out)
+        if not m:
+            return False, "no SUMMARY: N checks, M failed (rc=%s)" % rc
+        n, f = map(int, m[-1])
+        ok = rc == 0 and f == 0 and n >= min_checks
+        return ok, "checks=%d failed=%d (min %d)" % (n, f, min_checks)
+
     # ---------------------------------------------------------------- extras
     def check_extras(self):
         g = "extras"
@@ -660,6 +763,9 @@ class Gate:
             ("x86_selftest", "compat_x86_selftest", "x86_selftest", r"SUMMARY x86_selftest PASS=(\d+) FAIL=(\d+)"),
             ("harness_compat_jit", "compat_jit_selftest", "harness_compat_jit", r"SUMMARY harness_a64_jit PASS=(\d+) FAIL=(\d+)"),
             ("harness_compat_bridge", "compat_bridge_selftest", "harness_compat_bridge", r"SUMMARY harness_bridge PASS=(\d+) FAIL=(\d+)"),
+            # R12-02: R11-14 新增 2 个 compat 自测（make all 已有）
+            ("harness_compat_bridge2", "compat_bridge2_selftest", "harness_compat_bridge2", r"SUMMARY harness_compat_bridge2 PASS=(\d+) FAIL=(\d+)"),
+            ("harness_compat_win32_ext", "compat_win32_ext_selftest", "harness_compat_win32_ext", r"SUMMARY harness_compat_win32_ext PASS=(\d+) FAIL=(\d+)"),
         ):
             miss = self.need_exe(exe)
             self.add(cid, g, title, [self.exe(exe)],
@@ -671,6 +777,13 @@ class Gate:
         self.add("compat_runtime_selftest", g, "harness_compat_runtime", argv,
                  lambda rc, o: self.p_named_pass_fail(rc, o, r"SUMMARY harness_compat_runtime PASS=(\d+) FAIL=(\d+)"), skip=miss)
 
+        # R12-02: compat_jit_bench（R11-14；真实 PE 经 --compat-jit-sample / VGEMU_COMPAT_JIT_SAMPLE，可选）
+        miss = self.need_exe("compat_jit_bench")
+        jsample = self._arg(getattr(self.args, "compat_jit_sample", None), "VGEMU_COMPAT_JIT_SAMPLE")
+        jargv = [self.exe("compat_jit_bench")] + ([jsample] if jsample else [])
+        self.add("compat_jit_bench", g, "compat_jit_bench (JIT bench; real PE optional)", jargv,
+                 self._parse_jit_bench, skip=miss)
+
         cov = self.tools / "engine_coverage.py"
         self.add("engine_coverage_check", g, "engine_coverage.py --check", [sys.executable, cov, "--check"],
                  self._parse_coverage, skip=None if cov.exists() else "missing tools/engine_coverage.py")
@@ -678,6 +791,20 @@ class Gate:
         cs = self.tools / "compat_scan.py"
         self.add("compat_scan_selftest", g, "compat_scan.py --selftest", [sys.executable, cs, "--selftest"],
                  self._parse_compat_scan, skip=None if cs.exists() else "missing tools/compat_scan.py")
+
+    @staticmethod
+    def _parse_jit_bench(rc, out):
+        m = re.search(r"^SUMMARY compat_jit_bench host=(\S+) native_compiled=(\d+) interp_Minsn_s=([\d.]+) "
+                      r"interp_ns_per_x86_insn=([\d.]+) a64_steps_per_x86_insn=([\d.]+) jit_emulated_ns_per_step=([\d.]+)",
+                      out, re.M)
+        if not m:
+            return False, "no SUMMARY compat_jit_bench line (rc=%s)" % rc
+        same = "real_pe identical exit code" in out
+        skipped = "real_pe skipped" in out
+        det = "host=%s native_compiled=%s interp_ns/x86_insn=%s a64_steps/x86_insn=%s jit_ns/step=%s%s" % (
+            m.group(1), m.group(2), m.group(4), m.group(5), m.group(6),
+            " real_pe=tiers-identical" if same else (" real_pe=skipped(no sample)" if skipped else ""))
+        return rc == 0, det
 
     @staticmethod
     def _parse_coverage(rc, out):
@@ -742,13 +869,14 @@ class Gate:
         self.check_harnesses()
         self.check_r11_harnesses()
         self.check_engines_tools()
+        self.check_core_tests()
         if not self.args.no_extras:
             self.check_extras()
         return self.render()
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Moonreel unified regression gate (R10-22; R11-21 harness expansion)")
+    ap = argparse.ArgumentParser(description="Moonreel unified regression gate (R10-22; R11-21 harness expansion; R12-02 patch_plan tests + compat extras)")
     ap.add_argument("--build", default=os.environ.get("VGEMU_BUILD", ""), help="make BUILD 目录（含 vgtest.exe / harness_*.exe）")
     ap.add_argument("--repo-root", default=str(Path(__file__).resolve().parent.parent))
     ap.add_argument("--tanuki", default=None)
@@ -760,6 +888,12 @@ def main(argv=None):
     ap.add_argument("--haison", default=None)
     ap.add_argument("--advhd-lua-arc", dest="advhd_lua_arc", default=None)
     ap.add_argument("--compat-runtime-sample", dest="compat_runtime_sample", default=None)
+    ap.add_argument("--compat-jit-sample", dest="compat_jit_sample", default=None,
+                    help="R12-02: compat_jit_bench 的真实 PE 样本（可选；/ VGEMU_COMPAT_JIT_SAMPLE）")
+    ap.add_argument("--patch-plan-fixture", dest="patch_plan_fixture", default=None,
+                    help="R12-02: test_patch_plan_krkr 的合成 fixture 目录（/ VGEMU_PATCH_PLAN_FIXTURE；缺省找 VGEmuTmp/r11/R11-19/krkr_fixture）")
+    ap.add_argument("--no-autobuild-tests", dest="no_autobuild_tests", action="store_true",
+                    help="R12-02: 不自动 make test_patch_plan*.exe（缺 exe 时 SKIP）")
     ap.add_argument("--ios-static-check", dest="ios_static_check", default=None)
     ap.add_argument("--offs64-workdir", dest="offs64_workdir", default=None)
     # R11-21 新增样本/输出选项（全部可选；缺省对应项 SKIP）

@@ -266,6 +266,46 @@ static int VGTextKeyForAction(int action) {
     }
 }
 
+// ---- R12-23：核心引擎日志转发（引擎内部 log_text() → NSLog + App 日志 vgemu.log）----
+// 背景：qlie / blackcyc / tanuki / leaf / silkyplus / moonstone / krkr… 的 log_line() 只把行追加到内存缓冲，
+//       桌面 harness 直接打印 log_text()，iOS 侧此前无人读取 → 真机 vgemu.log 没有任何引擎日志行
+//       （R12-18 清单 H1/H2/H6 预期的 [chara] / voice / [save] slot / [load] VGQL2 / scenario: … overlay= /
+//        [vgemu_config] patch-plan: 等行不会出现）。这里在 startGame 之后与每次 stepFrame 之后把新增的完整行转发出去。
+static void (^gVGEngineLogSink)(NSString *line) = nil;
+
+void VGSetEngineLogSink(void (^sink)(NSString *line)) {
+    gVGEngineLogSink = sink ? [sink copy] : nil;
+}
+
+// 只转发以 '\n' 结尾的完整行；游标停在本轮最后一条完整行末尾（半行留到下次，避免重复/截断）。
+// 日志被引擎裁剪（size < cursor，如 KrkrHost 的 2000 行 / KrkrzEngine 的 512 行上限）→ 游标对齐到当前长度，本轮不重放旧行。
+// 单次最多转发 maxLines 行（余下由后续调用续传），防止长会话一次性灌满 vgemu.log。
+static void VGDrainEngineLog(const char *tag, const std::string &log, size_t &cursor, size_t maxLines) {
+    if (log.size() < cursor) { cursor = log.size(); return; }
+    if (log.size() == cursor) return;
+    const size_t lastNl = log.rfind('\n');
+    if (lastNl == std::string::npos || lastNl < cursor) return;
+    const size_t stop = lastNl + 1;
+    NSString *nsTag = [NSString stringWithUTF8String:tag] ?: @"engine";
+    size_t pos = cursor;
+    size_t emitted = 0;
+    while (pos < stop && emitted < maxLines) {
+        size_t nl = log.find('\n', pos);
+        if (nl == std::string::npos || nl >= stop) nl = stop - 1;
+        std::string line = log.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) {
+            NSString *s = VGStringFromUTF8(line);
+            NSLog(@"[vgemu.engine:%@] %@", nsTag, s);
+            void (^sink)(NSString *) = gVGEngineLogSink;
+            if (sink) sink(s);
+            ++emitted;
+        }
+        pos = nl + 1;
+    }
+    cursor = pos;
+}
+
 extern "C" void VGApplyFontSettings(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSString *font = [defaults stringForKey:@"vgemu.setting.chineseFont"];
@@ -303,6 +343,26 @@ extern "C" void VGApplyFontSettings(void) {
     LeafEngine *_leaf;
     SilkyPlusEngine *_silkyplus;
     MoonstoneEngine *_moonstone;
+    // R12-23：引擎日志转发游标（各引擎 log_text() 已转发的字节数；alloc 时零初始化，从 0 开始）
+    size_t _krkrLogSent;
+    size_t _krkrzLogSent;
+    size_t _genericLogSent;
+    size_t _cs2LogSent;
+    size_t _onsLogSent;
+    size_t _tyranoLogSent;
+    size_t _artemisLogSent;
+    size_t _bgiLogSent;
+    size_t _pacLogSent;
+    size_t _advhdLogSent;
+    size_t _yurisLogSent;
+    size_t _renpyLogSent;
+    size_t _haisonLogSent;
+    size_t _qlieLogSent;
+    size_t _blackcycLogSent;
+    size_t _tanukiLogSent;
+    size_t _leafLogSent;
+    size_t _silkyplusLogSent;
+    size_t _moonstoneLogSent;
     std::string _root;
     Frame _frame;
     AudioChunk _audio;
@@ -441,6 +501,34 @@ extern "C" void VGApplyFontSettings(void) {
     return self;
 }
 
+// R12-23：把各核心引擎 log_text() 的新增完整行转发到 NSLog + App 日志（VGSetEngineLogSink）。
+//   增量：每引擎一个游标，只发上次之后新增的行；startGame 成功后立即发一次（force:YES，最多 2000 行/引擎），
+//   之后每次 stepFrame 发一次（最多 200 行/引擎）。krkr / krkrz 的 log_text() 每次按值重建整段字符串，
+//   只在 force 或每 30 帧调用一次。CMVS / Siglus / Sys35 / Sys4 无 log_text() 接口，不在此列。
+- (void)forwardEngineLogs:(BOOL)force {
+    const size_t cap = force ? 2000 : 200;
+    const BOOL slowDue = force || (_serial % 30) == 0;
+    if (slowDue && _krkr) { std::string t = _krkr->log_text(); VGDrainEngineLog("krkr", t, _krkrLogSent, cap); }
+    if (slowDue && _krkrz) { std::string t = _krkrz->log_text(); VGDrainEngineLog("krkrz", t, _krkrzLogSent, cap); }
+    if (_generic) VGDrainEngineLog("generic", _generic->log_text(), _genericLogSent, cap);
+    if (_cs2) VGDrainEngineLog("cs2", _cs2->log_text(), _cs2LogSent, cap);
+    if (_ons) VGDrainEngineLog("ons", _ons->log_text(), _onsLogSent, cap);
+    if (_tyrano) VGDrainEngineLog("tyrano", _tyrano->log_text(), _tyranoLogSent, cap);
+    if (_artemis) VGDrainEngineLog("artemis", _artemis->log_text(), _artemisLogSent, cap);
+    if (_bgi) VGDrainEngineLog("bgi", _bgi->log_text(), _bgiLogSent, cap);
+    if (_pac) VGDrainEngineLog("pac", _pac->log_text(), _pacLogSent, cap);
+    if (_advhd) VGDrainEngineLog("advhd", _advhd->log_text(), _advhdLogSent, cap);
+    if (_yuris) VGDrainEngineLog("yuris", _yuris->log_text(), _yurisLogSent, cap);
+    if (_renpy) VGDrainEngineLog("renpy", _renpy->log_text(), _renpyLogSent, cap);
+    if (_haison) VGDrainEngineLog("haison", _haison->log_text(), _haisonLogSent, cap);
+    if (_qlie) VGDrainEngineLog("qlie", _qlie->log_text(), _qlieLogSent, cap);
+    if (_blackcyc) VGDrainEngineLog("blackcyc", _blackcyc->log_text(), _blackcycLogSent, cap);
+    if (_tanuki) VGDrainEngineLog("tanuki", _tanuki->log_text(), _tanukiLogSent, cap);
+    if (_leaf) VGDrainEngineLog("leaf", _leaf->log_text(), _leafLogSent, cap);
+    if (_silkyplus) VGDrainEngineLog("silkyplus", _silkyplus->log_text(), _silkyplusLogSent, cap);
+    if (_moonstone) VGDrainEngineLog("moonstone", _moonstone->log_text(), _moonstoneLogSent, cap);
+}
+
 - (BOOL)startGame:(NSString * _Nullable * _Nullable)errorOut {
     if (!_holder) {
         if (errorOut) *errorOut = @"游戏引擎未创建";
@@ -502,6 +590,8 @@ extern "C" void VGApplyFontSettings(void) {
             _lastError = VGStringFromUTF8(err);
             if (_lastError.length == 0) _lastError = @"游戏启动失败";
             if (errorOut) *errorOut = _lastError;
+            // R12-23：启动失败前引擎已写的日志（[config]/scenario/vm/title/… 诊断）也转发出来
+            @autoreleasepool { [self forwardEngineLogs:YES]; }
             return NO;
         }
         // 真实交互：关闭自动点击
@@ -521,6 +611,8 @@ extern "C" void VGApplyFontSettings(void) {
             _artemis->set_wait_skippable(true);  // 交互式触屏：点击可跳过计时等待（与桌面默认一致）
         }
         _lastError = @"";
+        // R12-23：start() 期间的引擎日志（[config] / scenario: … overlay= / vm: loaded … / title / [chara] / …）立即转发
+        @autoreleasepool { [self forwardEngineLogs:YES]; }
         return YES;
     } catch (const std::exception &e) {
         _lastError = [NSString stringWithFormat:@"游戏启动异常：%s", e.what()];
@@ -542,6 +634,8 @@ extern "C" void VGApplyFontSettings(void) {
             std::string e = _holder->last_error();
             _lastError = VGStringFromUTF8(e);
             if (_lastError.length == 0) _lastError = @"游戏运行失败";
+            // R12-23：步进失败时把引擎刚写的诊断行转发出来
+            @autoreleasepool { [self forwardEngineLogs:NO]; }
             return NO;
         }
     } catch (const std::exception &e) {
@@ -554,6 +648,8 @@ extern "C" void VGApplyFontSettings(void) {
     if (rateOut) *rateOut = _audio.sample_rate > 0 ? _audio.sample_rate : 44100;
     if (channelsOut) *channelsOut = _audio.channels > 0 ? _audio.channels : 2;
     ++_serial;
+    // R12-23：转发本帧新增的引擎日志（增量；krkr / krkrz 每 30 帧一次）
+    @autoreleasepool { [self forwardEngineLogs:NO]; }
     return YES;
 }
 
@@ -908,6 +1004,35 @@ NSData * _Nullable VGDecodeAudioFileAtPath(NSString *path, int * _Nullable sampl
     }
 }
 
+// R12：WebM/Matroska A_OPUS 音轨 → libopus 解码 → 交错 int16 PCM（48000Hz）。
+// 独立打开一份流式 WebmDemuxer（不触碰主线程播放中的 VGWebMDemuxer），供后台线程调用。
+NSData * _Nullable VGDecodeWebMAudioAtPath(NSString *path, int * _Nullable sampleRateOut, int * _Nullable channelsOut,
+                                           NSString * _Nullable * _Nullable errorOut) {
+    if (!path || path.length == 0) {
+        if (errorOut) *errorOut = @"WebM 音频解码失败：路径为空";
+        return nil;
+    }
+    @autoreleasepool {
+        vgemu::WebmDemuxer dm;
+        std::string err;
+        const std::string p(path.UTF8String ?: "");
+        if (!dm.open_file(p, &err)) {
+            if (errorOut) *errorOut = err.empty() ? @"WebM 打开失败" : VGStringFromUTF8(err);
+            return nil;
+        }
+        vgemu::OggPcm pcm;
+        if (!vgemu::webm_decode_opus(dm, 0, pcm, 0.0, &err) || pcm.pcm.empty() || pcm.sample_rate <= 0 || pcm.channels <= 0) {
+            if (errorOut) *errorOut = err.empty() ? @"WebM 无 A_OPUS 音轨或解码失败" : VGStringFromUTF8(err);
+            return nil;
+        }
+        if (sampleRateOut) *sampleRateOut = pcm.sample_rate;
+        if (channelsOut) *channelsOut = pcm.channels;
+        NSLog(@"[vgemu.audio] decode webm path=%@ codec=A_OPUS sr=%d ch=%d frames=%zu", path.lastPathComponent,
+              pcm.sample_rate, pcm.channels, pcm.frames());
+        return [NSData dataWithBytes:pcm.pcm.data() length:pcm.pcm.size() * sizeof(int16_t)];
+    }
+}
+
 @implementation VGSoftwareVideo {
     std::unique_ptr<vgemu::MpegVideoFile> _mpeg;
     int _decoded;
@@ -1024,6 +1149,9 @@ static const vgemu::WebmTrackInfo *VGWebmTrackOf(const std::unique_ptr<vgemu::We
 
 - (NSUInteger)videoPacketCount { return (_dm && _vnum) ? (NSUInteger)_dm->packet_count((uint32_t)_vnum) : 0; }
 - (NSUInteger)videoKeyframeCount { return (_dm && _vnum) ? (NSUInteger)_dm->keyframe_count((uint32_t)_vnum) : 0; }
+- (BOOL)isStreaming { return (_dm && _dm->is_streaming()) ? YES : NO; }
+- (NSUInteger)bufferedBytes { return _dm ? (NSUInteger)_dm->buffered_bytes() : 0; }
+- (NSUInteger)indexBytes { return _dm ? (NSUInteger)_dm->index_bytes() : 0; }
 
 - (NSData * _Nullable)videoCodecConfig {
     const vgemu::WebmTrackInfo *t = VGWebmTrackOf(_dm, _vnum);

@@ -94,7 +94,15 @@ struct BlackCycStats {
     std::vector<std::string> cg_names;
     // Save / load (GameStore slots, prefix "blackcyc")
     int save_roundtrips = 0;
-    std::string r11_note;
+    // --- R12 additions: wgq/mml BGM, vaw SE, ta0 tachie busts, SPT tagged-word statement census ---
+    int wgq_files = 0, wgq_decoded = 0, wgq_failed = 0;
+    int wgq_rate = 0, wgq_channels = 0; long long wgq_frames = 0; int wgq_peak = 0;
+    int mml_files = 0; std::string mml_first; std::vector<std::string> mml_playlist;
+    int vaw_files = 0, vaw_wav_ok = 0, vaw_wav_failed = 0; int vaw_peak = 0; long long vaw_frames = 0; std::string vaw_sample;
+    int ta0_decoded = 0, ta0_failed = 0; int bust_w = 0, bust_h = 0; std::string bust_member;
+    int se_steps = 0;
+    int spt_stmt_records = 0, spt_stmt_cmd = 0, spt_stmt_ctrl = 0;   // tagged-word statement walk (SDB_S01)
+    std::string r12_note;
 };
 
 class BlackCycEngine : public IEngine {
@@ -136,6 +144,11 @@ public:
     bool save_to_slot(int slot);
     bool load_from_slot(int slot);
     bool has_slot(int slot) const;
+    // --- R12: wgq/mml BGM, vaw SE, ta0 tachie busts ---
+    bool debug_decode_bust(const std::string& member, int& w, int& h);   // ta0.gpk tachie member -> Image
+    bool debug_play_wgq(const std::string& wgq_name, std::string* err = nullptr);   // wgq/*.wgq -> Ogg Vorbis PCM
+    bool debug_play_vaw(const std::string& rel_under_vaw, std::string* err = nullptr);  // vaw/se|sys/*.vaw -> WAV PCM
+    const std::vector<std::string>& debug_mml_playlist() const;
 
 private:
     struct Impl;

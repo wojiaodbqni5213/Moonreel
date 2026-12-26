@@ -28,6 +28,7 @@ bool decode_midi(const uint8_t* data, size_t size, OggPcm& out, double max_secon
 bool decode_midi_file(const std::string& path, OggPcm& out, double max_seconds = 0.0);
 
 // R11：按扩展名 + 魔数自动选解码器（WAV / Ogg Vorbis / MIDI / AAC(.m4a/.aac/.alac) / MP3 / WMA(仅 Win MF)）。
+//   R12：.webm/.mkv（及 EBML 魔数 1A 45 DF A3）→ WebmDemuxer 流式打开 → A_OPUS 轨经 libopus 解码（webm_decode_opus）。
 //   供 CoreBridge.decodeAudioFileAtPath 与引擎 BGM/语音按路径加载使用；返回交错 int16 PCM。
 bool decode_audio_file_auto(const std::string& path, OggPcm& out, std::string* err = nullptr);
 

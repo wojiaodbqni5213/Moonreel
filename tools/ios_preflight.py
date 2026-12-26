@@ -27,6 +27,19 @@
                                 （会把 `_pthread_jit_write_protect_supported_np` 写进 N_UNDF 导入表，设备不导出即 dyld 闪退）；
                                 R11-05 起 CompatRuntimeView.swift 已改为 dlsym(RTLD_DEFAULT, ...)，命中即 WARN、不阻塞。
 
+R12-04（R11 实编在 Codemagic 暴露的 3 类 Swift/ObjC 桥接坑，提交 c58a87d）：
+  C09  swift_objc_with_error_selector  ObjC 头里声明 `- (ret)xxxWithError:(OutType *)errorOut`（Out 类型不是 NSError）时，
+                                Swift 导入名是 `xxxWithError(_:)`（整段驼峰保留、参数无标签）；Swift 写成 `xxx(withError: &err)`
+                                或 `xxx(error:)` 等拆分标签形式 → FAIL（R11 实例：GameScreen.swift `sv.decodeNextFrame(withError:)`
+                                → `value of type 'VGSoftwareVideo' has no member 'decodeNextFrame'`）。
+  C10  swift_urlrequest_setvalue  URLRequest 没有 `setValue(_:forKey:)`（那是 KVC/UserDefaults 的 `set(_:forKey:)`）；
+                                `request.setValue(value, forKey: key)` → FAIL，应为 `request.setValue(value, forHTTPHeaderField: key)`
+                                （R11 实例：SaveSyncBackends.swift `incorrect argument label in call (have '_:forKey:', expected '_:forHTTPHeaderField:')`）。
+  C11  vt_ios17_availability    `kVTVideoDecoderSpecification_*`（如 EnableHardwareAcceleratedVideoDecoder）仅 iOS 17.0+ 可用；
+                                出现在 `if #available(iOS 17.x, *) { ... }` / `@available(iOS 17.x, *)` / `guard #available(iOS 17.x, *) else {...}`
+                                之外（含 `#available(iOS 16...)` 等过低守卫）→ FAIL（R11 实例：WebMVideoPlayer.swift
+                                `'kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder' is only available in iOS 17.0 or newer`）。
+
 用法：
   py -3 tools/ios_preflight.py                 # 扫描仓库（默认脚本上级目录）
   py -3 tools/ios_preflight.py --root G:/VGEmu --json out.json --text out.txt
@@ -42,7 +55,7 @@ import re
 import sys
 import tempfile
 
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 
 C_EXTS = (".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hpp", ".hh")
 SWIFT_EXTS = (".swift",)
@@ -719,6 +732,261 @@ def check_swift_silgen(root, res: Result):
         res.add("swift_silgen_pthread_jit", "PASS", "无 Swift @_silgen_name 引用 pthread_jit_*")
 
 
+# ---------------------------------------------------------------------------
+# R12-04：C09–C11（R11 实编 c58a87d 的 3 类题库）
+# ---------------------------------------------------------------------------
+# ObjC 方法声明 `- (ret)xxxWithError:(OutType *)out`（OutType 非 NSError/CFErrorRef）
+_OBJC_WITH_ERROR_RE = re.compile(r"^[ \t]*[-+][ \t]*\([^)\n]*\)[ \t]*([A-Za-z_]\w*)WithError[ \t]*:[ \t]*\(([^)\n]*)\)", re.M)
+
+
+def _objc_with_error_selectors(root):
+    """扫描 ios/ 下 ObjC 头/源，返回 [(base, selector, rel)]：`-xxxWithError:` 形式的声明（非 NSError 出参）。"""
+    cfiles = list_sources(root, ["ios"], C_EXTS)
+    out = []
+    seen = set()
+    for rel, text in sorted(cfiles.items()):
+        code = "\n".join(strip_comments(text.splitlines()))
+        for m in _OBJC_WITH_ERROR_RE.finditer(code):
+            base, ptype = m.group(1), m.group(2)
+            if base in ("init", "new") or base.endswith("With"):
+                continue  # init...WithError: 导入为 throws；其它非常规命名不在此规则内
+            if re.search(r"NSError|CFError", ptype):
+                continue  # NSError** 出参由 Clang 导入为 `throws`，Swift 侧为 `xxx(...) throws`
+            if base in seen:
+                continue
+            seen.add(base)
+            line = code.count("\n", 0, m.start()) + 1
+            out.append((base, base + "WithError", rel, line))
+    return out
+
+
+def check_swift_objc_with_error_selector(root, res: Result):
+    """C09：ObjC `-xxxWithError:` ↔ Swift 调用名（应 `xxxWithError(&err)`，不是 `xxx(withError: &err)`）。"""
+    selectors = _objc_with_error_selectors(root)
+    files = list_sources(root, ["ios"], SWIFT_EXTS)
+    cleaned = {rel: _swift_strip_comments_and_strings(text) for rel, text in files.items()}
+    findings = []
+    good = 0
+    for base, swift_name, objc_rel, objc_line in selectors:
+        wrong_call = re.compile(r"(?<![A-Za-z0-9_])%s\s*\(\s*(?:withError|WithError|with|forError|error)\s*:" % re.escape(base))
+        wrong_label = re.compile(r"(?<![A-Za-z0-9_])%s\s*\(\s*[A-Za-z_]\w*\s*:(?!\s*\))" % re.escape(swift_name))
+        right_call = re.compile(r"(?<![A-Za-z0-9_])%s\s*\(" % re.escape(swift_name))
+        for rel, cl in sorted(cleaned.items()):
+            for i, ln in enumerate(cl.splitlines(), 1):
+                for m in wrong_call.finditer(ln):
+                    findings.append({"file": rel, "line": i,
+                                     "message": "`%s` 是 ObjC `-%s`（%s:%d）的 Swift 名不匹配：该 selector 导入为 `%s(_:)`（WithError 不拆成参数标签）；R11 c58a87d 实例 `sv.decodeNextFrame(withError: &errOut)` → 改为 `sv.decodeNextFrameWithError(&errOut)`" % (
+                                         m.group(0).rstrip(": ") + ": ...", base + "WithError:", objc_rel, objc_line, swift_name)})
+                    break
+                else:
+                    for m in wrong_label.finditer(ln):
+                        findings.append({"file": rel, "line": i,
+                                         "message": "`%s(...)` 的参数不应带标签（ObjC `-%s` 导入为 `%s(_:)`，R11 c58a87d 同型）；写成 `%s(&errOut)`" % (
+                                             swift_name, base + "WithError:", swift_name, swift_name)})
+                        break
+                    else:
+                        good += len(right_call.findall(ln))
+    if findings:
+        res.add("swift_objc_with_error_selector", "FAIL", "发现 %d 处 ObjC -xxxWithError: ↔ Swift 调用名不匹配：%s" % (
+            len(findings), ", ".join("%s:%d" % (f["file"], f["line"]) for f in findings[:8])), findings)
+    elif selectors:
+        res.add("swift_objc_with_error_selector", "PASS", "ObjC `-xxxWithError:` 声明 %d 个（%s）；Swift 正确调用 `xxxWithError(...)` %d 处，无 `xxx(withError:)` 误写" % (
+            len(selectors), ", ".join("%s (%s:%d)" % (s[1] + ":", s[2], s[3]) for s in selectors[:6]), good))
+    else:
+        res.add("swift_objc_with_error_selector", "PASS", "未发现 `-xxxWithError:`（非 NSError 出参）形式的 ObjC 声明；无同型风险")
+
+
+def _swift_call_args(text: str, open_paren: int):
+    """text[open_paren] == '('；返回 (args_top_level, close_index)：顶层逗号分隔的各参数文本与匹配右括号位置。"""
+    depth = 0
+    args = []
+    cur = []
+    i = open_paren
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in "([{":
+            depth += 1
+            if depth > 1:
+                cur.append(c)
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append("".join(cur))
+                return args, i
+            cur.append(c)
+        elif c == "," and depth == 1:
+            args.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    args.append("".join(cur))
+    return args, n
+
+
+_URLREQ_CALL_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_]\w*)\s*(?:\?|!)?\s*\.\s*(setValue|addValue)\s*\(")
+
+
+def check_swift_urlrequest_setvalue(root, res: Result):
+    """C10：URLRequest.setValue(_:forKey:)/addValue(_:forKey:) 误用（应为 forHTTPHeaderField:）。"""
+    files = list_sources(root, ["ios"], SWIFT_EXTS)
+    findings = []
+    checked = 0
+    ok_calls = 0
+    for rel, text in sorted(files.items()):
+        cl = _swift_strip_comments_and_strings(text)
+        if "URLRequest" not in cl:
+            continue
+        names = set()
+        if "URLRequest" in cl:
+            names.update({"request", "req", "urlRequest", "mutableRequest", "httpRequest"})
+        for rx in (
+            re.compile(r"\b(?:var|let)\s+([A-Za-z_]\w*)\s*(?::\s*(?:Foundation\.)?URLRequest\b|=\s*(?:Foundation\.)?URLRequest\s*\()"),
+            re.compile(r"\b([A-Za-z_]\w*)\s*:\s*(?:inout\s+)?(?:Foundation\.)?URLRequest\b"),
+            re.compile(r"\b([A-Za-z_]\w*)\s*=\s*(?:Foundation\.)?URLRequest\s*\("),
+        ):
+            names.update(rx.findall(cl))
+        for m in _URLREQ_CALL_RE.finditer(cl):
+            receiver, method = m.group(1), m.group(2)
+            if receiver not in names:
+                continue
+            checked += 1
+            args, _close = _swift_call_args(cl, m.end() - 1)
+            labels = []
+            for a in args[1:]:
+                lm = re.match(r"\s*([A-Za-z_]\w*)\s*:", a)
+                labels.append(lm.group(1) if lm else "")
+            if "forHTTPHeaderField" in labels:
+                ok_calls += 1
+                continue
+            if "forKey" in labels:
+                line = cl.count("\n", 0, m.start()) + 1
+                findings.append({"file": rel, "line": line,
+                                 "message": "`%s.%s(..., forKey: ...)`：URLRequest 没有 forKey: 标签，应为 `%s.%s(..., forHTTPHeaderField: ...)`（R11 c58a87d SaveSyncBackends.swift 实例：incorrect argument label in call (have '_:forKey:', expected '_:forHTTPHeaderField:')）" % (
+                                     receiver, method, receiver, method)})
+    if findings:
+        res.add("swift_urlrequest_setvalue", "FAIL", "发现 %d 处 URLRequest 头字段调用标签误用：%s" % (
+            len(findings), ", ".join("%s:%d" % (f["file"], f["line"]) for f in findings[:8])), findings)
+    else:
+        res.add("swift_urlrequest_setvalue", "PASS", "扫描 %d 个 Swift 文件：URLRequest setValue/addValue 调用 %d 处（forHTTPHeaderField %d 处），无 forKey: 误用" % (
+            len(files), checked, ok_calls))
+
+
+_IOS17_SYMBOL_RE = re.compile(r"\bkVTVideoDecoderSpecification_\w+")
+_SWIFT_AVAIL_RE = re.compile(r"#available\s*\(([^)\n]*)\)")
+_SWIFT_UNAVAIL_RE = re.compile(r"#unavailable\s*\(([^)\n]*)\)")
+_SWIFT_AT_AVAIL_RE = re.compile(r"@available\s*\(([^)\n]*)\)")
+_IOS_VER_RE = re.compile(r"\b(iOS|iOSApplicationExtension)\s*(\d+)(?:\.(\d+))?")
+
+
+def _avail_list_covers_ios17(cond: str) -> bool:
+    """`#available(...)`/`@available(...)` 的平台列表是否覆盖 iOS 17.0+（必须显式列 iOS ≥ 17；`*` 不算）。"""
+    for plat, major, _minor in _IOS_VER_RE.findall(cond or ""):
+        if int(major) >= 17:
+            return True
+    return False
+
+
+def _swift_avail_intervals(code: str):
+    """返回 Swift 清理后源码中被「iOS ≥ 17 可用性守卫」覆盖的区间列表 [(start, end)]。
+
+    支持：`if #available(iOS 17.0, *) { ... }`、`guard #available(iOS 17.0, *) else { ... }`（其后同层语句）、
+    `@available(iOS 17.0, *)` 修饰的声明块。`#available(iOS 16...)` / `#unavailable(...)` 不算覆盖。
+    """
+    intervals = []
+    stack = []  # {"kind": "block"|"if"|"at"|"guard_else"|"guard_tail", "depth", "covers", "start", "guard_covers"}
+    depth = 0
+    pending = None
+    n = len(code)
+    i = 0
+
+    def close(ent, pos):
+        if ent.get("covers") and ent.get("start") is not None:
+            intervals.append((ent["start"], pos))
+
+    while i < n:
+        c = code[i]
+        if c == "#":
+            m = _SWIFT_AVAIL_RE.match(code, i)
+            if m:
+                kw = re.search(r"\b(if|guard)\b[\s,()]*$", code[max(0, i - 48):i])
+                kind = kw.group(1) if kw else "if"
+                pending = {"kind": kind, "covers": _avail_list_covers_ios17(m.group(1))}
+                i = m.end()
+                continue
+            m = _SWIFT_UNAVAIL_RE.match(code, i)
+            if m:
+                pending = {"kind": "if", "covers": False}
+                i = m.end()
+                continue
+        elif c == "@":
+            m = _SWIFT_AT_AVAIL_RE.match(code, i)
+            if m:
+                pending = {"kind": "at", "covers": _avail_list_covers_ios17(m.group(1))}
+                i = m.end()
+                continue
+        elif c == "{":
+            depth += 1
+            ent = {"kind": "block", "depth": depth, "covers": False, "start": None}
+            if pending is not None:
+                if pending["kind"] == "guard":
+                    ent = {"kind": "guard_else", "depth": depth, "covers": False, "start": None,
+                           "guard_covers": pending["covers"]}
+                else:
+                    ent = {"kind": pending["kind"], "depth": depth, "covers": pending["covers"], "start": i + 1}
+                pending = None
+            stack.append(ent)
+            i += 1
+            continue
+        elif c == "}":
+            if stack:
+                ent = stack.pop()
+                close(ent, i)
+                depth = max(0, depth - 1)
+                if ent["kind"] == "guard_else":
+                    stack.append({"kind": "guard_tail", "depth": depth, "covers": ent.get("guard_covers", False), "start": i + 1})
+            i += 1
+            while stack and stack[-1]["depth"] > depth:
+                close(stack.pop(), i)
+            continue
+        elif c == ";":
+            pending = None
+        i += 1
+    while stack:
+        close(stack.pop(), n)
+    return intervals
+
+
+def check_vt_ios17_availability(root, res: Result):
+    """C11：kVTVideoDecoderSpecification_* 仅 iOS 17.0+，必须在 #available(iOS 17.x)/@available 守卫内。"""
+    files = list_sources(root, ["ios"], SWIFT_EXTS)
+    findings = []
+    refs = 0
+    guarded = 0
+    for rel, text in sorted(files.items()):
+        cl = _swift_strip_comments_and_strings(text)
+        matches = list(_IOS17_SYMBOL_RE.finditer(cl))
+        if not matches:
+            continue
+        cov = _swift_avail_intervals(cl)
+        for m in matches:
+            refs += 1
+            pos = m.start()
+            if any(s <= pos < e for s, e in cov):
+                guarded += 1
+                continue
+            line = cl.count("\n", 0, pos) + 1
+            findings.append({"file": rel, "line": line,
+                             "message": "`%s` 仅 iOS 17.0+ 可用：放进 `if #available(iOS 17.0, *) { ... }`（或 `@available(iOS 17.0, *)`）内，低版本用默认解码器选择（R11 c58a87d WebMVideoPlayer.swift 实例：only available in iOS 17.0 or newer）" % m.group(0)})
+    if findings:
+        res.add("vt_ios17_availability", "FAIL", "发现 %d 处 kVTVideoDecoderSpecification_* 缺 iOS 17 可用性守卫：%s" % (
+            len(findings), ", ".join("%s:%d" % (f["file"], f["line"]) for f in findings[:8])), findings)
+    else:
+        res.add("vt_ios17_availability", "PASS", "扫描 %d 个 Swift 文件：kVTVideoDecoderSpecification_* 引用 %d 处，其中 %d 处在 iOS 17+ #available/@available 守卫内，无未守卫引用" % (
+            len(files), refs, guarded) if refs else "扫描 %d 个 Swift 文件：无 kVTVideoDecoderSpecification_* 引用" % len(files))
+
+
 def run_preflight(root: str) -> dict:
     res = Result()
     check_swift_optional_binding(root, res)
@@ -729,6 +997,9 @@ def run_preflight(root: str) -> dict:
     check_project_excludes(root, res)
     check_ci_wiring(root, res)
     check_swift_silgen(root, res)
+    check_swift_objc_with_error_selector(root, res)
+    check_swift_urlrequest_setvalue(root, res)
+    check_vt_ios17_availability(root, res)
     counts = {"PASS": 0, "FAIL": 0, "WARN": 0}
     for c in res.checks:
         counts[c["status"]] += 1
@@ -836,7 +1107,8 @@ def _selftest() -> int:
         "core/src/audio_codecs.cpp": "#if defined(__APPLE__)\n#include <AudioToolbox/AudioToolbox.h>\n#include <CoreFoundation/CoreFoundation.h>\nvoid dec(const char* p) {\n  CFURLRef u = 0; ExtAudioFileRef e = 0; CFRelease(u); ExtAudioFileDispose(e);\n}\n#endif\n",
         "ios/Moonreel/CompatRuntimeView.swift": "import Foundation\n@_silgen_name(\"pthread_jit_write_protect_supported_np\")\nprivate func vgCompatJITWriteProtectSupported() -> Int32\n",
     }), {"swift_optional_binding": "PASS", "osx_only_pthread_jit": "PASS", "condition_scope": "PASS", "apple_icache": "PASS",
-          "link_frameworks": "PASS", "project_ios_excludes": "PASS", "ci_wiring": "PASS", "swift_silgen_pthread_jit": "WARN"})
+          "link_frameworks": "PASS", "project_ios_excludes": "PASS", "ci_wiring": "PASS", "swift_silgen_pthread_jit": "WARN",
+          "swift_objc_with_error_selector": "PASS", "swift_urlrequest_setvalue": "PASS", "vt_ios17_availability": "PASS"})
 
     # R10 accff24：if let s = localizedString(...) 非 Optional 绑定
     case("F1 R10 accff24 Swift non-Optional binding", dict(base, **{
@@ -908,6 +1180,82 @@ def _selftest() -> int:
         "core/src/compat/a64_jit.c": _GOOD_A64,
         "ios/Moonreel/CompatRuntimeView.swift": "import Foundation\n@_silgen_name(\"pthread_jit_write_protect_supported_np\")\nprivate func vgCompatJITWriteProtectSupported() -> Int32\n",
     }), {"swift_silgen_pthread_jit": "WARN", "osx_only_pthread_jit": "PASS"})
+
+    # ---- R12-04：C09–C11（R11 实编 c58a87d 三类坑）正/负样例 ----
+    _objc_hdr = (
+        "#import <Foundation/Foundation.h>\n"
+        "@interface VGSoftwareVideo : NSObject\n"
+        "- (nullable instancetype)initWithPath:(NSString *)path error:(NSError **)errorOut;\n"
+        "- (const void *_Nullable)decodeNextFrameWithError:(NSString *_Nullable *_Nullable)errorOut;\n"
+        "- (void)rewind;\n"
+        "@end\n"
+    )
+    _good_with_error = "import Foundation\nfunc pump(_ sv: VGSoftwareVideo) {\n    var errOut: NSString?\n    guard let p = sv.decodeNextFrameWithError(&errOut) else { return }\n    _ = p\n}\n"
+    _bad_with_error = "import Foundation\nfunc pump(_ sv: VGSoftwareVideo) {\n    var errOut: NSString?\n    guard let p = sv.decodeNextFrame(withError: &errOut) else { return }\n    _ = p\n}\n"
+
+    # F9a 正例：ObjC -decodeNextFrameWithError: ↔ Swift decodeNextFrameWithError(&errOut) → PASS
+    case("F9a R11 c58a87d good ObjC -xxxWithError: -> Swift xxxWithError(&err)", dict(base, **{
+        "ios/Moonreel/CoreBridge.h": _objc_hdr,
+        "ios/Moonreel/GameScreen.swift": _good_with_error,
+    }), {"swift_objc_with_error_selector": "PASS", "swift_optional_binding": "PASS"})
+    # F9b 反例：R11 c58a87d 原错写法 sv.decodeNextFrame(withError: &errOut)
+    case("F9b R11 c58a87d bad sv.decodeNextFrame(withError: &errOut)", dict(base, **{
+        "ios/Moonreel/CoreBridge.h": _objc_hdr,
+        "ios/Moonreel/GameScreen.swift": _bad_with_error,
+    }), {"swift_objc_with_error_selector": "FAIL"})
+    # F9c 反例：参数带标签 sv.decodeNextFrameWithError(error: &errOut)（应为无标签）
+    case("F9c bad labeled decodeNextFrameWithError(error: &errOut)", dict(base, **{
+        "ios/Moonreel/CoreBridge.h": _objc_hdr,
+        "ios/Moonreel/GameScreen.swift": _good_with_error.replace("decodeNextFrameWithError(&errOut)", "decodeNextFrameWithError(error: &errOut)"),
+    }), {"swift_objc_with_error_selector": "FAIL"})
+    # F9d 不误报：NSError** 出参的 initWithPath:error: 由 Swift 导入为 throws，不属本规则
+    case("F9d NSError** init...error: not flagged", dict(base, **{
+        "ios/Moonreel/CoreBridge.h": _objc_hdr,
+        "ios/Moonreel/GameScreen.swift": "import Foundation\nfunc open(_ sv: VGSoftwareVideo) {\n    _ = sv.decodeNextFrameWithError(&nil)\n}\n",
+    }), {"swift_objc_with_error_selector": "PASS"})
+
+    _urlreq_bad = "import Foundation\nfunc send(url: URL, headers: [String: String]) {\n    var request = URLRequest(url: url)\n    request.httpMethod = \"PUT\"\n    for (key, value) in headers {\n        request.setValue(value, forKey: key)\n    }\n}\n"
+    _urlreq_good = _urlreq_bad.replace("forKey: key", "forHTTPHeaderField: key")
+    # F10a 正例：request.setValue(value, forHTTPHeaderField: key) → PASS
+    case("F10a R11 c58a87d good URLRequest setValue(forHTTPHeaderField:)", dict(base, **{
+        "ios/Moonreel/SaveSyncBackends.swift": _urlreq_good,
+    }), {"swift_urlrequest_setvalue": "PASS"})
+    # F10b 反例：R11 c58a87d 原错写法 request.setValue(value, forKey: key)
+    case("F10b R11 c58a87d bad request.setValue(value, forKey: key)", dict(base, **{
+        "ios/Moonreel/SaveSyncBackends.swift": _urlreq_bad,
+    }), {"swift_urlrequest_setvalue": "FAIL"})
+    # F10c 反例变体：多行调用 addValue(_:forKey:) 且首参含嵌套括号
+    case("F10c bad multiline addValue(f(x), forKey: k)", dict(base, **{
+        "ios/Moonreel/SaveSyncBackends.swift": "import Foundation\nfunc send(_ request: inout URLRequest, _ k: String) {\n    request.addValue(encode(k, k.lowercased()),\n                     forKey: k)\n}\n",
+    }), {"swift_urlrequest_setvalue": "FAIL"})
+    # F10d 不误报：UserDefaults.set(_:forKey:) / NSObject KVC 非 URLRequest 接收者
+    case("F10d UserDefaults.set(forKey:) not flagged", dict(base, **{
+        "ios/Moonreel/Settings.swift": "import Foundation\nfunc save(_ d: UserDefaults, _ v: Int, _ k: String) {\n    d.set(v, forKey: k)\n}\n",
+    }), {"swift_urlrequest_setvalue": "PASS"})
+
+    _vt_unguarded = "import VideoToolbox\nfunc mk() -> [CFString: Any] {\n    let spec: [CFString: Any] = [\n        kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true,\n    ]\n    return spec\n}\n"
+    _vt_guarded17 = "import VideoToolbox\nfunc mk() -> [CFString: Any] {\n    var spec: [CFString: Any] = [:]\n    if #available(iOS 17.0, *) {\n        spec[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder] = true\n    }\n    return spec\n}\n"
+    # F11a 正例：if #available(iOS 17.0, *) 内引用 → PASS
+    case("F11a R11 c58a87d good kVTVideoDecoderSpecification_ in #available(iOS 17.0, *)", dict(base, **{
+        "ios/Moonreel/WebMVideoPlayer.swift": _vt_guarded17,
+    }), {"vt_ios17_availability": "PASS"})
+    # F11b 反例：R11 c58a87d 原错写法（无守卫）
+    case("F11b R11 c58a87d bad kVTVideoDecoderSpecification_ unguarded", dict(base, **{
+        "ios/Moonreel/WebMVideoPlayer.swift": _vt_unguarded,
+    }), {"vt_ios17_availability": "FAIL"})
+    # F11c 反例：守卫过低 #available(iOS 16.0, *) 不覆盖 iOS 17 API
+    case("F11c bad kVTVideoDecoderSpecification_ under #available(iOS 16.0, *)", dict(base, **{
+        "ios/Moonreel/WebMVideoPlayer.swift": _vt_guarded17.replace("iOS 17.0", "iOS 16.0"),
+    }), {"vt_ios17_availability": "FAIL"})
+    # F11d 正例变体：@available(iOS 17.0, *) 修饰声明 与 guard #available(iOS 17.0, *) else {...} 之后
+    case("F11d good @available(iOS 17.0, *) + guard #available tail", dict(base, **{
+        "ios/Moonreel/WebMVideoPlayer.swift": _vt_unguarded.replace("func mk()", "@available(iOS 17.0, *)\nfunc mk()"),
+        "ios/Moonreel/WebMVideoPlayer2.swift": "import VideoToolbox\nfunc mk2() -> Bool {\n    guard #available(iOS 17.0, *) else { return false }\n    let spec: [CFString: Any] = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true]\n    _ = spec\n    return true\n}\n",
+    }), {"vt_ios17_availability": "PASS"})
+    # F11e 反例：注释里的符号不算（注释已剥）；#unavailable 块内不算通过
+    case("F11e bad kVTVideoDecoderSpecification_ inside #unavailable block", dict(base, **{
+        "ios/Moonreel/WebMVideoPlayer.swift": "import VideoToolbox\nfunc mk() -> [CFString: Any] {\n    if #unavailable(iOS 17.0) {\n        let spec: [CFString: Any] = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true]\n        return spec\n    }\n    return [:]\n}\n",
+    }), {"vt_ios17_availability": "FAIL"})
 
     fails = 0
     print("ios_preflight selftest (v%s)" % TOOL_VERSION)

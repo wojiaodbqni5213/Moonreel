@@ -110,7 +110,7 @@ std::wstring parse_font_family_name(const std::vector<uint8_t>& d) {
     for (uint32_t i = 0; i < count && i < 512; ++i) {
         size_t rec = name_off + 6 + (size_t)i * 12;
         if (rec + 12 > end) break;
-        uint32_t platform = u16(rec), enc = u16(rec + 2), lang = u16(rec + 4), nid = u16(rec + 6);
+        uint32_t platform = u16(rec), lang = u16(rec + 4), nid = u16(rec + 6);
         uint32_t len = u16(rec + 8), off = u16(rec + 10);
         if (nid != 1 && nid != 16) continue;
         size_t s = str_base + off;

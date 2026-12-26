@@ -64,6 +64,13 @@ public:
     std::string page_text() const;  // 当前文本窗内容（验收/调试）
 
     // R10-13: 通用存档槽/设置（显式保存目录；空 = 仅内存模式，不写游戏目录）
+    // 槽文件 <savedir>/tyrano_slot{0,1,2}.vgsv = "VGSLOT1 <metaLen>\n<meta><fnv64hex><blob>"。
+    // blob（serialize_state / restore_state）：
+    //   TYR10（R11-15 起默认）：magic "TYR10"(5B) + TYR9 主体 + 尾部 [macro] 定义表（macros_ 按 key 排序，
+    //         含 Script::tokens 全量）。宏帧（__macro_*）内跨进程读档 PASS。
+    //   TYR9 旧档（R10 及更早，magic "TYR9"(4B)，无宏表）：仍可读；普通场景/call 帧跨进程 OK。
+    //         若读档点在宏帧内：同进程可读（宏已在 macros_）；跨进程 macros_ 为空 → 预期
+    //         `[load] slot N FAIL: state script missing`（不改状态）。新档请写 TYR10。
     void set_save_dir(const std::string& dir);
     const std::string& save_dir() const { return save_dir_; }
     bool save_slot(int slot);

@@ -19,7 +19,7 @@ extern int pthread_jit_write_protect_supported_np(void);
 #endif
 
 static VgCompatLogFn g_log = NULL;
-#define VG_SELFTEST_CASES 10 /* R11: 5 (R10) + 5 (mem store / stack / call-ret / unsigned cmp loop / bitwise ops); keep in sync with g_guest_cases */
+#define VG_SELFTEST_CASES 13 /* R12: 5 (R10) + 5 (R11) + 3 (R12: short-imm/mul/shift/rot, fixed-base memory loop, MUL/IMUL hi:lo); keep in sync with g_guest_cases */
 static void *g_log_user = NULL;
 static int g_enabled = 0, g_jit = 0, g_tier = VG_COMPAT_TIER_AUTO;
 
@@ -103,36 +103,43 @@ static int jit_hook(X86Cpu *c, void *ctx) {
     VgJitState *st = (VgJitState *)ctx;
     if (!vg_compat_jit_active()) return 0;
     if (c->eip >= c->thunk_base) return 0; /* thunks are interpreter/API territory */
+    if (!c->mem) return 0; /* trace-mode JIT needs the guest memory descriptor */
     uint32_t pc = c->eip;
     if (st->has_fail && st->fail_pc == pc) return 0;
     unsigned slot = vg_jit_reject_slot(pc);
     if (st->reject_valid[slot] && st->reject_pc[slot] == pc) return 0; /* negative cache: known non-jittable block */
-    uint8_t buf[128]; int n = 0;
+    uint8_t buf[640]; int n = 0; /* R12: was 128 bytes; extended so blocks with memory operands/CALL are not cut off mid-instruction */
     for (; n < (int)sizeof(buf); n++) { if (!x86mem_is_mapped(c->mem, pc + (uint32_t)n, 1)) break; buf[n] = c->mem->base[pc + (uint32_t)n]; }
     uint32_t gpr[8]; memcpy(gpr, c->r, sizeof(gpr));
     A64JitResult jr; memset(&jr, 0, sizeof(jr));
-    int rc = (n >= 2) ? a64_jit_run_x86(buf, (size_t)n, pc, gpr, 20000000ull, &jr) : -1;
+    /* R12: attach the guest memory descriptor so the JIT can compile/execute memory operands and CALL rel32
+     * (the page guard in a64_jit_run_x86_mem validates every access before the block runs). */
+    A64GuestMem gm; memset(&gm, 0, sizeof(gm));
+    if (c->mem) { gm.base = c->mem->base; gm.committed = c->mem->committed; gm.prot = c->mem->prot; gm.pages = c->mem->page_count; }
+    int rc = (n >= 2) ? a64_jit_run_x86_mem(buf, (size_t)n, pc, gpr, c->mem ? &gm : NULL, 20000000ull, &jr) : -1;
     if (rc != 0) {
         st->has_fail = 1; st->fail_pc = pc; c->jit_fallbacks++; c->jit_last_pc = pc;
-        st->reject_valid[slot] = 1; st->reject_pc[slot] = pc;
+        if (rc != -30) { st->reject_valid[slot] = 1; st->reject_pc[slot] = pc; } /* page-guard rejections are retried after mapping changes */
         snprintf(c->jit_last_detail, sizeof(c->jit_last_detail), "%s", jr.detail[0] ? jr.detail : "ir-decode-reject fallback=interpreter");
-        if (getenv("VG_COMPAT_TRACE_JIT")) vg_compat_logf("compat.exec.jitfallback pc=0x%08x reason=%s", pc, c->jit_last_detail);
+        if (getenv("VG_COMPAT_TRACE_JIT")) {
+            uint32_t rpc = 0; uint8_t rop = 0; int rr = 0; ir_last_reject(&rpc, &rop, &rr);
+            vg_compat_logf("compat.exec.jitfallback pc=0x%08x reason=%s reject_pc=0x%08x op=%02x bytes=%02x %02x %02x %02x %02x %02x %02x %02x", pc, c->jit_last_detail, rpc, (unsigned)rop, buf[0], n > 1 ? buf[1] : 0, n > 2 ? buf[2] : 0, n > 3 ? buf[3] : 0, n > 4 ? buf[4] : 0, n > 5 ? buf[5] : 0, n > 6 ? buf[6] : 0, n > 7 ? buf[7] : 0);
+        }
         return 0;
     }
-    /* the compiled block ends in x86 RET: pop the guest return address like the interpreter does */
-    uint32_t esp = gpr[4], ret = 0;
-    if (x86mem_read(c->mem, esp, &ret, 4) != 0) {
-        st->has_fail = 1; st->fail_pc = pc; c->jit_fallbacks++; snprintf(c->jit_last_detail, sizeof(c->jit_last_detail), "ret-pop-unmapped");
-        return 0;
-    }
-    gpr[4] = esp + 4;
+    /* R12 trace protocol (guest memory attached): the compiled block executed its RET (guest pop [esp], esp+=4),
+     * CALL (guest push [esp-4], esp-=4) or fall-through exit itself; w0 returned the next guest eip and gpr[]
+     * holds the final guest register file. */
     memcpy(c->r, gpr, sizeof(gpr));
-    c->eip = ret;
+    c->eip = jr.next_eip;
     c->jit_blocks++; c->jit_steps += jr.steps; c->insns += jr.steps;
     c->jit_last_mode = (jr.mode == VG_A64_MODE_NATIVE) ? 2 : 1;
     c->jit_last_pc = pc;
-    snprintf(c->jit_last_detail, sizeof(c->jit_last_detail), "words=%d steps=%llu mode=%s", jr.words, (unsigned long long)jr.steps, jr.mode == VG_A64_MODE_NATIVE ? "native" : "emulated");
-    if (getenv("VG_COMPAT_TRACE_JIT")) vg_compat_logf("compat.exec.jitblock pc=0x%08x words=%d steps=%llu mode=%s eax=%u", pc, jr.words, (unsigned long long)jr.steps, jr.mode == VG_A64_MODE_NATIVE ? "native" : "emulated", gpr[0]);
+    {
+        const char *kind = jr.exit_kind == 1 ? "call" : jr.exit_kind == 2 ? "fall" : "ret";
+        snprintf(c->jit_last_detail, sizeof(c->jit_last_detail), "words=%d steps=%llu mode=%s exit=%s next=0x%08x", jr.words, (unsigned long long)jr.steps, jr.mode == VG_A64_MODE_NATIVE ? "native" : "emulated", kind, (unsigned)jr.next_eip);
+        if (getenv("VG_COMPAT_TRACE_JIT")) vg_compat_logf("compat.exec.jitblock pc=0x%08x words=%d steps=%llu mode=%s exit=%s next=0x%08x eax=%u", pc, jr.words, (unsigned long long)jr.steps, jr.mode == VG_A64_MODE_NATIVE ? "native" : "emulated", kind, (unsigned)jr.next_eip, gpr[0]);
+    }
     return 1;
 }
 
@@ -178,18 +185,32 @@ static const uint8_t g_case_call[] = { 0xB8,0x05,0x00,0x00,0x00, 0xE8,0x06,0x00,
 static const uint8_t g_case_ucmp[] = { 0xB8,0x00,0x00,0x00,0x00, 0xB9,0x0A,0x00,0x00,0x00, 0x01,0xC8, 0x49, 0x83,0xF9,0x03, 0x73,0xF8, 0xC3 };
 /* R11 bitwise_ops: mov eax,0xF0F0; mov ecx,0x0FF0; and eax,ecx; or eax,3; xor eax,0x55; mov ebx,eax; ret -> 0xF0F0&0x0FF0=0xF0 |3=0xF3 ^0x55=0xA6 */
 static const uint8_t g_case_bits[] = { 0xB8,0xF0,0xF0,0x00,0x00, 0xB9,0xF0,0x0F,0x00,0x00, 0x21,0xC8, 0x83,0xC8,0x03, 0x35,0x55,0x00,0x00,0x00, 0x89,0xC3, 0xC3 };
+/* R12 additions ---------------------------------------------------------------------------------------------------- */
+/* R12 short_imm_mul_shift_rot: mov eax,3; add eax,0x10; sub eax,4; and eax,0x1F; imul eax,eax,7; shl eax,2; rol eax,3;
+ * ror eax,5; mov ebx,eax; mov ecx,0x11223344; movzx edx,cl; add eax,edx; xor eax,0x80000001; mov ebx,eax; ret
+ * -> eax = ebx = 0x800000AC (short accumulator immediates + MUL/IMUL + SHL/ROL/ROR + MOVZX, all JIT-compiled, 0 fallback) */
+static const uint8_t g_case_short[] = { 0xB8,0x03,0x00,0x00,0x00, 0x05,0x10,0x00,0x00,0x00, 0x2D,0x04,0x00,0x00,0x00, 0x25,0x1F,0x00,0x00,0x00, 0x6B,0xC0,0x07, 0xC1,0xE0,0x02, 0xC1,0xC0,0x03, 0xC1,0xC8,0x05, 0x89,0xC3, 0xB9,0x44,0x33,0x22,0x11, 0x0F,0xB6,0xD1, 0x01,0xD0, 0x35,0x01,0x00,0x00,0x80, 0x89,0xC3, 0xC3 };
+/* R12 mem_loop_fixed_base: xor edx,edx; mov ecx,5; L: add edx,[eax]; dec ecx; jnz L; mov eax,edx; ret
+ * with eax = ptr to dword 0x11223344 -> eax = 5 * 0x11223344 = 0x55AB0054 (memory operand inside a lowered loop; 1 block) */
+static const uint8_t g_case_memloop[] = { 0x31,0xD2, 0xB9,0x05,0x00,0x00,0x00, 0x03,0x10, 0x49, 0x75,0xFB, 0x89,0xD0, 0xC3 };
+/* R12 mul_imul_hi_lo: mov ebx,eax; mov eax,0x12345678; mul ebx; xor eax,edx; mov ebx,eax; mov eax,-7; mov ecx,5;
+ * imul ecx; xor eax,edx; ret  (eax = 0x402000 data ptr -> ebx = lo^hi = 0x28CB8F5C; eax = 0xFFFFFFDD ^ 0xFFFFFFFF = 0x22) */
+static const uint8_t g_case_mul[] = { 0x89,0xC3, 0xB8,0x78,0x56,0x34,0x12, 0xF7,0xE3, 0x31,0xD0, 0x89,0xC3, 0xB8,0xF9,0xFF,0xFF,0xFF, 0xB9,0x05,0x00,0x00,0x00, 0xF7,0xE9, 0x31,0xD0, 0xC3 };
 
 static const VgGuestCase g_guest_cases[] = {
     { "loop_sum_1_100", g_case_loop, sizeof(g_case_loop), 5050u, 0u, 1, 0 },
     { "linear_constfold", g_case_linear, sizeof(g_case_linear), 7u, 0u, 1, 0 },
     { "div_fallback", g_case_div, sizeof(g_case_div), 148u, 0u, 0, 0 },
-    { "mem_operand_fallback", g_case_mem, sizeof(g_case_mem), 0x11223344u, 0u, 0, 1 },
+    { "mem_operand_fallback", g_case_mem, sizeof(g_case_mem), 0x11223344u, 0u, 1, 1 },
     { "signed_loop_jg", g_case_signed, sizeof(g_case_signed), 15u, 0u, 1, 0 },
-    { "mem_store_load_fallback", g_case_mem_store, sizeof(g_case_mem_store), 0xCAFEBABEu, 0xCAFEBABEu, 0, 1 },
+    { "mem_store_load_fallback", g_case_mem_store, sizeof(g_case_mem_store), 0xCAFEBABEu, 0xCAFEBABEu, 1, 1 },
     { "stack_push_pop_fallback", g_case_stack, sizeof(g_case_stack), 0x1234u, 0x1234u, 0, 0 },
-    { "call_ret_nested_fallback", g_case_call, sizeof(g_case_call), 12u, 0u, 0, 0 },
+    { "call_ret_nested_fallback", g_case_call, sizeof(g_case_call), 12u, 0u, 1, 0 },
     { "unsigned_cmp_jae_loop", g_case_ucmp, sizeof(g_case_ucmp), 52u, 0u, 1, 0 },
     { "bitwise_and_or_xor", g_case_bits, sizeof(g_case_bits), 0xA6u, 0xA6u, 1, 0 },
+    { "short_imm_mul_shift_rot", g_case_short, sizeof(g_case_short), 0x800000ACu, 0x800000ACu, 1, 0 },
+    { "mem_loop_fixed_base", g_case_memloop, sizeof(g_case_memloop), 0x55AB0054u, 0u, 1, 1 },
+    { "mul_imul_hi_lo", g_case_mul, sizeof(g_case_mul), 0x22u, 0x28CB8F5Cu, 1, 1 },
 };
 
 static int run_guest_case(const VgGuestCase *tc, int with_jit, uint32_t *eax_out, uint32_t *ebx_out, uint64_t *insns, uint64_t *blocks, uint64_t *steps, uint64_t *fb, int *mode_out, char *detail, size_t dcap) {

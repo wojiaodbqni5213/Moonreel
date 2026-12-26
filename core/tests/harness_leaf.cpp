@@ -1,6 +1,12 @@
-// Standalone TanukiSoft TArc harness (read-only).
+// WHITE ALBUM (Leaf/AQUAPLUS) harness: data layer + R12-17 minimal script VM (WA1 MES / WA2 LSCR).
 // Usage: harness_leaf.exe <game_dir> [--frames N] [--shots f1,f2] [--dump-prefix P]
-//        [--out-dir DIR] [--click-at F] [--selftest] [--quiet-log]
+//        [--out-dir DIR] [--click-at F] [--click F ...] [--auto] [--savedir DIR]
+//        [--save-at F:SLOT] [--load-at F:SLOT] [--script N] [--selftest] [--quiet-log]
+//   --click-at F / --click F : press Enter (advance VM dialogue) at frame F (legacy --click-at kept)
+//   --auto                   : auto-advance VM dialogue every 24 frames
+//   --save-at F:SLOT / --load-at F:SLOT : save/load slot 0..2 at frame F
+//   --savedir DIR            : GameStore dir for leaf_slot{0,1,2}.vgsv (omitted = in-memory slots)
+//   --script N               : WA2 LSCR script index (default 0 = 1001.txt)
 #include "vgemu/leaf_engine.h"
 
 #include <algorithm>
@@ -66,17 +72,31 @@ vgemu::SoftGlyphRaster make_glyph_raster() {
 
 int run_cli(int argc, char** argv) {
     using namespace vgemu;
-    std::string root, out_dir, prefix = "shot";
-    int frames = 30, click_at = -1; bool selftest = false, quiet = false;
-    std::vector<int> shot_frames;
+    std::string root, out_dir, prefix = "shot", save_dir;
+    int frames = 30, click_at = -1, script_sel = -1; bool selftest = false, quiet = false, auto_click = false;
+    std::vector<int> shot_frames, click_frames;
+    std::vector<std::pair<int, int>> save_at, load_at;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        auto pair_fs = [](const std::string& s, int& f, int& sl) { return std::sscanf(s.c_str(), "%d:%d", &f, &sl) == 2; };
         if (a == "--frames") frames = atoi(next().c_str());
-        else if (a == "--shots") { std::string s = next(); size_t p = 0; while (p < s.size()) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); shot_frames.push_back(atoi(s.substr(p, q - p).c_str())); p = q + 1; } }
+        else if (a.rfind("--frames=", 0) == 0) frames = atoi(a.c_str() + 9);
+        else if (a == "--shots" || a.rfind("--shots=", 0) == 0) { std::string s = a == "--shots" ? next() : a.substr(8); size_t p = 0; while (p < s.size()) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); shot_frames.push_back(atoi(s.substr(p, q - p).c_str())); p = q + 1; } }
         else if (a == "--click-at") click_at = atoi(next().c_str());
+        else if (a == "--click") click_frames.push_back(atoi(next().c_str()));
+        else if (a.rfind("--click=", 0) == 0) click_frames.push_back(atoi(a.c_str() + 8));
+        else if (a == "--auto") auto_click = true;
+        else if (a == "--savedir") save_dir = next();
+        else if (a.rfind("--savedir=", 0) == 0) save_dir = a.substr(10);
+        else if (a == "--save-at" || a.rfind("--save-at=", 0) == 0) { int f = 0, sl = 0; if (pair_fs(a == "--save-at" ? next() : a.substr(10), f, sl)) save_at.push_back({f, sl}); }
+        else if (a == "--load-at" || a.rfind("--load-at=", 0) == 0) { int f = 0, sl = 0; if (pair_fs(a == "--load-at" ? next() : a.substr(10), f, sl)) load_at.push_back({f, sl}); }
+        else if (a == "--script") script_sel = atoi(next().c_str());
+        else if (a.rfind("--script=", 0) == 0) script_sel = atoi(a.c_str() + 9);
         else if (a == "--dump-prefix") prefix = next();
+        else if (a.rfind("--dump-prefix=", 0) == 0) prefix = a.substr(14);
         else if (a == "--out-dir") out_dir = next();
+        else if (a.rfind("--out-dir=", 0) == 0) out_dir = a.substr(10);
         else if (a == "--selftest") selftest = true;
         else if (a == "--quiet-log") quiet = true;
         else if (root.empty() && !a.empty() && a[0] != '-') root = a;
@@ -84,20 +104,26 @@ int run_cli(int argc, char** argv) {
     if (root.empty()) { std::printf("usage: harness_leaf <game_dir> [--frames N] ...\n"); return 2; }
     if (!out_dir.empty()) vgemu::ensure_dir_utf8(out_dir);
     LeafEngine eng; eng.set_glyph_raster(make_glyph_raster());
+    if (!save_dir.empty()) eng.set_save_dir(save_dir);
     GameSource src = make_dir_source(root);
     int probe = eng.probe(src);
     std::printf("PROBE=%d\n", probe);
     std::string err;
     if (!eng.start(src, &err)) { std::printf("START_FAIL %s\n", err.c_str()); return 1; }
+    if (script_sel >= 0) eng.set_script(script_sel);
     const LeafStats& st = eng.stats();
     std::printf("START_OK mode=[%s] title=[%s] encoding=[%s]\n", st.mode.c_str(), st.title.c_str(), st.encoding.c_str());
     std::printf("STATS containers=%d entries=%d script_entries=%d text_entries=%d text_lines=%d text_chars=%d decode_failed=%d tga=%d audio=%d movies=%d\n",
                 st.containers, st.entries, st.script_entries, st.text_entries, st.text_lines, st.text_chars, st.decode_failed, st.tga_headers, st.audio_entries, st.movie_files);
+    std::printf("VM scripts=%d nodes=%d status=[%s]\n", st.vm_scripts, st.vm_nodes, eng.status_text().c_str());
     for (size_t i = 0; i < st.text_sample.size() && i < 6; ++i) std::printf("SAMPLE %zu [%s]\n", i, st.text_sample[i].c_str());
     if (!quiet) std::printf("%s", eng.log_text().c_str());
+    size_t log_printed = quiet ? eng.log_text().size() : eng.log_text().size();
+    if (auto_click) eng.set_auto_click(true);
     if (selftest) {
         int pass = 0, fail = 0;
         auto check = [&](bool ok, const char* what) { if (ok) ++pass; else { ++fail; std::printf("FAIL %s\n", what); } };
+        auto has_wide = [](const std::string& s) { for (unsigned char c : s) if (c >= 0x80) return true; return false; };
         check(probe == 100, "probe 100");
         bool wa2 = st.mode == "WA2";
         check(st.containers >= (wa2 ? 4 : 4), "containers parsed");
@@ -108,20 +134,46 @@ int run_cli(int argc, char** argv) {
         check(got && fr.width == 1280 && fr.height == 720, "frame 1280x720");
         bool nonblack = false; for (size_t k = 0; k + 3 < fr.rgba.size(); k += 4) if (fr.rgba[k] + fr.rgba[k + 1] + fr.rgba[k + 2] > 30) { nonblack = true; break; }
         check(nonblack, "frame non-black");
+        // ---- R12-17: minimal script VM checks (WA1 MES / WA2 LSCR) ----
+        check(wa2 ? st.vm_scripts >= 100 : st.vm_scripts >= 400, "vm scripts");
+        check(wa2 ? st.vm_nodes >= 1000 : st.vm_nodes >= 10000, "vm text nodes indexed");
+        std::string t0 = eng.current_text();
+        check(!t0.empty() && has_wide(t0), "vm first text non-empty");
+        int i0 = eng.vm_index();
+        eng.input(13, true); eng.input(13, false);
+        Frame f2; AudioChunk a2; bool g2 = eng.step(f2, a2);
+        check(g2 && f2.width == 1280 && f2.height == 720, "vm frame after advance");
+        std::string t1 = eng.current_text();
+        check(t1 != t0 || eng.vm_index() != i0, "vm advance changes text");
+        // save -> advance -> load roundtrip (in-memory slot when no savedir)
+        std::string saved_text = t1; int saved_idx = eng.vm_index(); int saved_page = eng.stats().vm_advances;
+        bool sok = eng.save_slot(0);
+        eng.input(13, true); eng.input(13, false); eng.step(f2, a2);
+        eng.input(13, true); eng.input(13, false); eng.step(f2, a2);
+        bool lok = eng.load_slot(0);
+        std::string t2 = eng.current_text();
+        check(sok && lok, "vm save/load ok");
+        check(t2 == saved_text && eng.vm_index() == saved_idx && eng.stats().vm_advances == saved_page, "vm load restores text/position");
+        check(st.vm_saves >= 1 && st.vm_loads >= 1, "vm save/load counters");
         std::printf("SELFTEST pass=%d fail=%d\n", pass, fail);
         return fail == 0 ? 0 : 1;
     }
     int distinct = 0; uint32_t last_h = 0; int audio_steps = 0; int peak = 0;
     for (int f = 0; f < frames; ++f) {
         if (click_at == f) { eng.input(13, true); eng.input(13, false); }
+        for (int cf : click_frames) if (cf == f) { eng.input(13, true); eng.input(13, false); }
+        for (const auto& sv : save_at) if (sv.first == f) eng.save_slot(sv.second);
+        for (const auto& ld : load_at) if (ld.first == f) eng.load_slot(ld.second);
         Frame fr; AudioChunk ac; bool got = eng.step(fr, ac);
         if (!ac.pcm.empty()) { ++audio_steps; for (int16_t s : ac.pcm) peak = std::max(peak, abs((int)s)); }
         if (got) {
             uint32_t h = frame_hash(fr); if (h != last_h) { ++distinct; last_h = h; }
             for (int sf : shot_frames) if (sf == f) { std::string path = (out_dir.empty() ? "" : out_dir + "/") + prefix + "_" + std::to_string(f) + ".png"; save_rgba_png(path, fr.width, fr.height, fr.rgba.data()); std::printf("SHOT %d %s hash=%08x phase=%d\n", f, path.c_str(), h, eng.phase()); }
         }
+        const std::string& lg = eng.log_text();
+        if (lg.size() > log_printed) { std::printf("%s", lg.c_str() + log_printed); log_printed = lg.size(); }
     }
-    std::printf("FRAMES=%d DISTINCT=%d AUDIO_STEPS=%d AUDIO_PEAK=%d PHASE=%d\n", frames, distinct, audio_steps, peak, eng.phase());
+    std::printf("FRAMES=%d DISTINCT=%d AUDIO_STEPS=%d AUDIO_PEAK=%d PHASE=%d VM=[%s]\n", frames, distinct, audio_steps, peak, eng.phase(), eng.status_text().c_str());
     return 0;
 }
 

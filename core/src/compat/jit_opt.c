@@ -5,7 +5,8 @@
 static int is_pure(IrOp op) {
     switch (op) {
     case IR_NOP: case IR_CONST: case IR_MOV: case IR_ADD: case IR_SUB: case IR_AND: case IR_OR: case IR_XOR:
-    case IR_SHL: case IR_SHR: case IR_SAR: case IR_MUL: case IR_PHI: return 1;
+    case IR_SHL: case IR_SHR: case IR_SAR: case IR_MUL: case IR_PHI:
+    case IR_LEA: case IR_ZX8: case IR_ZX16: case IR_SXT8: case IR_SXT16: case IR_UMULH: case IR_SMULH: case IR_ROL: case IR_ROR: return 1;
     default: return 0;
     }
 }
@@ -24,7 +25,7 @@ int ir_const_fold(IrFunc *f) {
             if (x->hot) { if (x->dst >= 0) known[x->dst] = 0; continue; } /* loop-carried values: no cross-iteration folding */
             int a_known = 0, b_known = 0; int64_t a = 0, b = 0;
             if (x->src1 >= 0) { if (known[x->src1]) { a_known = 1; a = val[x->src1]; } }
-            if (x->src2 >= 0) { if (known[x->src2]) { b_known = 1; b = val[x->src2]; } else { b_known = 1; b = x->imm; } }
+            if (x->src2 >= 0) { if (known[x->src2]) { b_known = 1; b = val[x->src2]; } }
             else if (x->imm != 0 && x->op != IR_CONST) { b_known = 1; b = x->imm; }
             int folded = 0; int64_t r = 0;
             switch (x->op) {
@@ -42,6 +43,21 @@ int ir_const_fold(IrFunc *f) {
                     if (x->op == IR_SHL) ur = ua << sh; else if (x->op == IR_SHR) ur = ua >> sh; else ur = (uint32_t)((int32_t)ua >> sh);
                     r = sext32(ur); folded = 1; }
                 break;
+            /* R12 subset extension folds */
+            case IR_LEA: {
+                int bk = x->src1 < 0 || known[x->src1], ik = x->src2 < 0 || known[x->src2];
+                if (bk && ik) { uint32_t ub = x->src1 >= 0 ? (uint32_t)val[x->src1] : 0u; uint32_t ui = x->src2 >= 0 ? ((uint32_t)val[x->src2] << (x->scale & 3)) : 0u;
+                    r = sext32(ub + ui + (uint32_t)x->imm); folded = 1; }
+                break; }
+            case IR_ZX8: case IR_ZX16: if (a_known) { r = (int64_t)(mask32((uint64_t)a) & (x->op == IR_ZX8 ? 0xFFu : 0xFFFFu)); folded = 1; } break;
+            case IR_SXT8: case IR_SXT16: if (a_known) { uint32_t ua = mask32((uint64_t)a);
+                    r = sext32(x->op == IR_SXT8 ? (uint32_t)(int32_t)(int8_t)ua : (uint32_t)(int32_t)(int16_t)ua); folded = 1; } break;
+            case IR_UMULH: if (a_known && b_known) { uint64_t p = (uint64_t)mask32((uint64_t)a) * (uint64_t)mask32((uint64_t)b); r = sext32((uint32_t)(p >> 32)); folded = 1; } break;
+            case IR_ROL: case IR_ROR: if (a_known && b_known) { uint32_t ua = mask32((uint64_t)a), sh = (uint32_t)b & 31u;
+                    if (x->op == IR_ROL) r = sext32(sh ? ((ua << sh) | (ua >> (32u - sh))) : ua);
+                    else r = sext32(sh ? ((ua >> sh) | (ua << (32u - sh))) : ua);
+                    folded = 1; } break;
+            case IR_SMULH: if (a_known && b_known) { int64_t p = (int64_t)(int32_t)mask32((uint64_t)a) * (int64_t)(int32_t)mask32((uint64_t)b); r = sext32((uint32_t)((uint64_t)p >> 32)); folded = 1; } break;
             default: break;
             }
             if (folded && x->dst >= 0) {
@@ -58,11 +74,11 @@ int ir_copy_propagate(IrFunc *f) {
     int alias[IR_MAX_VREG]; for (int i = 0; i < IR_MAX_VREG; i++) alias[i] = i;
     int total = 0;
     for (int i = 0; i < f->n; i++) {
-        IrInsn *x = &f->ins[i]; if (x->dead) continue;
+        IrInsn *x = &f->ins[i]; if (x->dead || x->hot) continue; /* R12: loop-lowered slots are mutable: never alias them */
         if (x->op == IR_MOV && x->src1 >= 0 && x->dst >= 0) { alias[x->dst] = alias[x->src1]; }
     }
     for (int i = 0; i < f->n; i++) {
-        IrInsn *x = &f->ins[i]; if (x->dead || x->op == IR_LABEL) continue;
+        IrInsn *x = &f->ins[i]; if (x->dead || x->op == IR_LABEL || x->hot) continue;
         if (x->src1 >= 0 && alias[x->src1] != x->src1) { x->src1 = alias[x->src1]; total++; }
         if (x->src2 >= 0 && alias[x->src2] != x->src2) { x->src2 = alias[x->src2]; total++; }
     }

@@ -940,7 +940,10 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
                        f.name == "Joystick_ClearCaptureFlag" || f.name == "SYSTEM_SetReadMessageSkipping" ||
                        f.name == "Mouse_GetWheel" || f.name == "TRANS_Update" || f.name == "Update" || f.name == "Mouse_GetPos" ||
                        f.name == "Mouse_ClearWheel";
-    if ((trace_hll || std::getenv("VG_SYS4_XLOG")) && !trace_noise) {
+    // VG_SYS4_XFILTER="Lib.Func,Lib.Func2": log only the listed HLL calls (exact names).
+    static const std::string xfilter = std::getenv("VG_SYS4_XFILTER") ? (std::string(",") + std::getenv("VG_SYS4_XFILTER") + ",") : std::string();
+    const bool xf_match = !xfilter.empty() && xfilter.find("," + lib.name + "." + f.name + ",") != std::string::npos;
+    if ((trace_hll || std::getenv("VG_SYS4_XLOG") || xf_match) && (!trace_noise || xf_match)) {
         std::string line = lib.name + "." + f.name + "(";
         for (size_t i = 0; i < hargs.size(); i++) {
             if (i) line += ", ";
@@ -986,7 +989,7 @@ void Vm::hll_call(int32_t libno, int32_t fno) {
             }
         }
         line += ")";
-        if (std::getenv("VG_SYS4_XLOG")) {
+        if (std::getenv("VG_SYS4_XLOG") || xf_match) {
             std::fprintf(stderr, "[hll %llu] %s\n", (unsigned long long)insn_count, line.c_str());
         } else {
             trace_tail.push_back(line);
@@ -1574,6 +1577,14 @@ void Vm::execute_op(uint16_t opcode) {
             jumped = true;
             if (no >= 0 && no < (int32_t)ain.switches.size()) {
                 const SwitchDef& sw = ain.switches[no];
+                if (std::getenv("VG_SYS4_SWDBG")) {
+                    static std::set<int> dumped;
+                    if (dumped.insert(no).second) {
+                        std::fprintf(stderr, "[switch %d] fn=%s default=%d cases:", no, cur_func_name().c_str(), sw.default_addr);
+                        for (auto& c : sw.cases) std::fprintf(stderr, " %d->%d", c.first, c.second);
+                        std::fprintf(stderr, " (val=%d)\n", val);
+                    }
+                }
                 for (auto& c : sw.cases)
                     if (c.first == val) { ip = c.second; break; }
                 if (ip == next && sw.default_addr > 0) ip = sw.default_addr;
@@ -2010,8 +2021,6 @@ void Vm::execute_op(uint16_t opcode) {
             }
             if (ain.version > 1) pop();
             int32_t rval = pop(), lval = pop();
-            Page* rp = page(rval);
-            Page* lp = page(lval);
             if (rval > 0 && rval < (int32_t)heap.size() && lval > 0 && lval < (int32_t)heap.size() && heap[rval].page) {
                 auto copy = copy_page(heap[rval].page);
                 heap[lval].page = copy;
@@ -2759,8 +2768,29 @@ void Vm::execute_op(uint16_t opcode) {
         case OP_FUNC: break;
         case OP_ENDFUNC:
         case OP_EOF_:
-        case OP_CHECKUDO:
             break;
+        case OP_CHECKUDO: {
+            // "check undefined object": ainc emits `PUSH <page>; PUSH k; REF; CHECKUDO`
+            // before initialising a reference-typed variable (type 21 `ref struct`):
+            // it inspects the current value of the temporary and discards it. It MUST
+            // consume that value — the destination var-pair (global page + global no)
+            // sits right below it on the stack for the trailing
+            // `NEW; ASSIGN; DUP; SP_INC; ASSIGN` which writes the new object back:
+            //   PUSHGLOBALPAGE; PUSH gno; DUP2; REF; DEL;        // delete old g[gno]
+            //   PUSHLOCALPAGE; PUSH k; REF; CHECKUDO;            // check tmp (pop)
+            //   PUSHLOCALPAGE; PUSH k; PUSH st; NEW; ASSIGN;     // tmp = new st
+            //   DUP; SP_INC; ASSIGN; POP;                        // g[gno] = tmp
+            // Leaving the value on the stack made the trailing ASSIGN resolve its
+            // destination from (page=gno, var=tmp_value), so the new object was never
+            // stored into the type-21 global (Rance03 g_partsMotionManager stayed -1).
+            // Reference behaviour (xsystem4 vm.c: `case CHECKUDO: case DELETE:`) also
+            // releases the popped slot when it is not -1. Our heap has no real refcounts
+            // (sys4_slot_shared is a heuristic), and destroying here killed objects still
+            // in use by Rance01 (CASTimerManager handle error / 0% at 300f), so only the
+            // stack effect is modelled: pop the checked value, keep the object alive.
+            pop();
+            break;
+        }
         case OP_SR_REFREF: {
             int32_t* p = pop_var();
             push(p[0]);

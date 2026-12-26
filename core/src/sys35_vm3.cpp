@@ -756,10 +756,16 @@ void Sys35Engine::Impl::cmd_2f(int sub) {
     case 0x13: cv(); cv(); cv(); cv(); break;
     case 0x14: break;
     case 0x15: { cv(); uint16_t* a = cali_var(); uint16_t* b = cali_var(); uint16_t* c = cali_var();
-        if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; break; }
+        if (a) *a = 0;
+        if (b) *b = 0;
+        if (c) *c = 0;
+        break; }
     case 0x16: cv(); cv(); cv(); break;
     case 0x17: { uint16_t* a = cali_var(); uint16_t* b = cali_var(); uint16_t* c = cali_var();
-        if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; break; }
+        if (a) *a = 0;
+        if (b) *b = 0;
+        if (c) *c = 0;
+        break; }
     case 0x18: cv(); cv(); cv(); cv(); cv(); break;
     case 0x19: { cv(); uint16_t* v = cali_var(); if (v) *v = 0; break; }
     case 0x1a: cv(); break;

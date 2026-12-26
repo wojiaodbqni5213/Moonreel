@@ -11,6 +11,8 @@
 #include <memory>
 #include <sstream>
 
+#include "vgemu/audio.h"
+#include "vgemu/audio_codecs.h"
 #include "vgemu/fsutil.h"
 #include "vgemu/game_store.h"
 #include "vgemu/png.h"
@@ -449,6 +451,19 @@ struct MoonstoneEngine::Impl {
     GameStore store;
     std::string save_dir;
 
+    // ---- R12: bst busts / audio / presentation effects ----
+    std::vector<std::string> bst_names;                 // lowercase member names pic\bst\*.png (overlay first? base only)
+    std::shared_ptr<Image> bust_img;
+    std::string bust_member;
+    float bust_zoom = 1.0f;
+    bool bust_mirror = false;
+    int bust_anchor = 0;                                // -1 left, 0 center, 1 right
+    OggPcm bgm_pcm, se_pcm;
+    size_t bgm_pos = 0, se_pos = 0;
+    bool have_bgm = false, have_se = false;
+    struct Fx { std::string name; int frames = 0; int dur = 0; int a = 0; };
+    std::vector<Fx> fx;
+
     int next_rand() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (int)(rng & 0x7fffffff); }
 
     void reset_vm() {
@@ -510,7 +525,7 @@ struct MoonstoneEngine::Impl {
         }
         if (name == kTokBlack) { cur_screen_png = "black.png"; cur_bg_png.clear(); cur_evt_png.clear(); ++V.named_symbols; return; }
         if (name == kTokWhite) { cur_screen_png.clear(); cur_bg_png.clear(); cur_evt_png.clear(); ++V.named_symbols; return; }
-        if (starts_with(name, kTokBst) || starts_with(name, kTokBaseBody)) { ++V.bst_refs; return; }
+        if (starts_with(name, kTokBst) || starts_with(name, kTokBaseBody)) { ++V.bst_refs; map_bst_symbol(name); return; }
         std::string mem = "pic\\evt\\" + name + ".png";
         if (has_member(mem)) { cur_evt_png = mem; ++V.evt_resolved; return; }
         ++V.named_symbols;
@@ -622,6 +637,7 @@ struct MoonstoneEngine::Impl {
         // Everything else: engine command without VM effect (rendering/audio/timers/effects),
         // or a resource-symbol command (#bg_07..., #ao_01b, ...).
         ++V.engine_noops;
+        if (fx_name(n)) push_fx(n);   // R12: record presentation effects (fade/shake/flash/wait/mask/...)
         exec_symbol(n, V);
     }
 
@@ -650,6 +666,96 @@ struct MoonstoneEngine::Impl {
             }
         }
         if (steps >= max_steps && wait_ == 0) { ++V.step_limit_hits; V.last_error = "step limit"; wait_ = 4; }  // 4 = stuck/wait-loop (no input)
+    }
+
+    // ------------------------------------------------------------------
+    // R12: Ogg/WAV audio, bst bust mapping, presentation effects
+    // ------------------------------------------------------------------
+    bool decode_pcm_member(const std::string& member, OggPcm& out, bool* was_ogg = nullptr, std::string* why = nullptr) {
+        int ix = find_member(member);
+        if (ix < 0) { if (why) *why = "no member " + member; return false; }
+        std::vector<uint8_t> raw;
+        if (!read_member(ix, raw) || raw.size() < 16) { if (why) *why = "short member"; return false; }
+        if (memcmp(raw.data(), "OggS", 4) == 0) { if (was_ogg) *was_ogg = true; return decode_ogg(raw.data(), raw.size(), out); }
+        if (memcmp(raw.data(), "RIFF", 4) == 0) { if (was_ogg) *was_ogg = false; return decode_wav(raw.data(), raw.size(), out); }
+        if (why) *why = "not OggS/RIFF";
+        return false;
+    }
+    bool load_audio(const std::string& member, bool as_bgm) {
+        OggPcm pcm; bool ogg = false; std::string why;
+        if (decode_pcm_member(member, pcm, &ogg, &why) && !pcm.pcm.empty()) {
+            int peak = 0; for (int16_t v : pcm.pcm) { int a = std::abs((int)v); if (a > peak) peak = a; }
+            if (as_bgm) {
+                bgm_pcm = std::move(pcm); bgm_pos = 0; have_bgm = true; ++stats.bgm_decoded;
+                stats.bgm_rate = bgm_pcm.sample_rate; stats.bgm_channels = bgm_pcm.channels; stats.bgm_frames = (long long)bgm_pcm.frames();
+                stats.bgm_peak = peak; stats.bgm_member = member;
+            } else {
+                se_pcm = std::move(pcm); se_pos = 0; have_se = true; ++stats.se_decoded;
+                stats.se_frames = (long long)se_pcm.frames(); stats.se_peak = peak; stats.se_member = member;
+            }
+            return true;
+        }
+        if (as_bgm) ++stats.bgm_failed; else ++stats.se_failed;
+        return false;
+    }
+    static bool fx_name(const std::string& n) {
+        static const char* kFx[] = {"FADE", "FADEOUT", "FADEIN", "FADEINOUT", "CROSS_FADE", "SYSTEM_CROSS_FADE", "SHAKE", "SHAKE2", "QUAKE",
+                                    "FLASH", "FLASH_WHITE", "WAIT", "WAIT_TIME", "WAIT_KEY", "INIT_WAIT", "END_WAIT", "EFFECT_SWITCH", "MASK", "LOADMASK",
+                                    "MES_SPEED", "MES_SPEED2", "TEXT_COL", "TEXTSPEED"};
+        for (const char* k : kFx) if (n == k) return true;
+        return false;
+    }
+    void push_fx(const std::string& n) {
+        Fx f; f.name = n;
+        if (n == "FADE" || n == "FADEOUT" || n == "FADEIN" || n == "FADEINOUT" || n == "CROSS_FADE" || n == "SYSTEM_CROSS_FADE") f.dur = 24;
+        else if (n == "SHAKE" || n == "SHAKE2" || n == "QUAKE") f.dur = 16;
+        else if (n == "WAIT" || n == "WAIT_TIME" || n == "INIT_WAIT" || n == "END_WAIT") f.dur = 12;
+        else f.dur = 10;
+        fx.push_back(f);
+        ++stats.fx_commands; stats.fx_last = n;
+        bool seen = false; for (const auto& s : stats.fx_seen) if (s == n) { seen = true; break; }
+        if (!seen) stats.fx_seen.push_back(n);
+    }
+    // ＢＳＴ_<chara><NN><outfit>_<expr>_<position>  ->  pic\bst\bst<code><NN><letter><idx>.png
+    // 801 members: codes ao(青井) ch(千尋) em(絵麻) ka(桐李) ki(木之下) mi(三木村/ミッキー)
+    //   oj(おじさん) ry(?) sa(三枝) si(島) to(智久) yu(雪絵); letter a/b/c/x = pose set, idx = frame.
+    void map_bst_symbol(const std::string& sym) {
+        ++stats.bst_refs; stats.bst_last_symbol = sym;
+        if (ends_with(sym, "_left")) { bust_anchor = -1; stats.bst_anchor = -1; }
+        else if (ends_with(sym, "_right")) { bust_anchor = 1; stats.bst_anchor = 1; }
+        else { bust_anchor = 0; stats.bst_anchor = 0; }
+        std::string rest;
+        if (starts_with(sym, kTokBst)) rest = sym.substr(strlen(kTokBst));
+        else if (starts_with(sym, kTokBaseBody)) rest = sym.substr(strlen(kTokBaseBody));
+        else { ++stats.bst_missing; return; }   // 基本素体_<chara>... shares the same bst file pool
+        if (!rest.empty() && rest[0] == '_') rest.erase(0, 1);
+        auto fwdigit = [&](size_t i) -> int {
+            if ((uint8_t)rest[i] == 0xEF && i + 2 < rest.size() && (uint8_t)rest[i + 1] == 0xBC && (uint8_t)rest[i + 2] >= 0x90 && (uint8_t)rest[i + 2] <= 0x99) return (int)((uint8_t)rest[i + 2] - 0x90);
+            if (rest[i] >= '0' && rest[i] <= '9') return rest[i] - '0';
+            return -1;
+        };
+        size_t i = 0;
+        while (i < rest.size() && fwdigit(i) < 0) ++i;
+        std::string cname = rest.substr(0, i);
+        std::string digits;
+        while (i < rest.size() && digits.size() < 2) { int d = fwdigit(i); if (d < 0) break; digits.push_back((char)('0' + d)); i += (rest[i] >= '0' && rest[i] <= '9') ? 1 : 3; }
+        if (digits.size() != 2 || cname.empty()) { ++stats.bst_missing; return; }
+        static const struct { const char* nm; const char* code; } kChara[] = {
+            {"絵麻", "em"}, {"青井", "ao"}, {"千尋", "ch"}, {"雪絵", "yu"}, {"三枝", "sa"}, {"おじさん", "oj"},
+            {"島", "si"}, {"木之下", "ki"}, {"三木村", "mi"}, {"ミッキー", "mi"}, {"智久", "to"}, {"桐李", "ka"}, {"一葉", "ka"},
+        };
+        std::string code;
+        for (const auto& m : kChara) if (cname == m.nm) { code = m.code; break; }
+        if (code.empty()) { ++stats.bst_missing; return; }
+        std::string pref = "pic\\bst\\bst" + code + digits;
+        std::string pick;
+        for (const auto& m : bst_names) if (starts_with(m, pref) && ends_with(m, "a01.png")) { pick = m; break; }
+        if (pick.empty()) for (const auto& m : bst_names) if (starts_with(m, pref)) { pick = m; break; }
+        if (pick.empty()) { ++stats.bst_missing; return; }
+        ++stats.bst_resolved; stats.bst_last_member = pick;
+        auto img = get_png(pick);
+        if (img) { bust_img = img; bust_member = pick; ++stats.bst_decoded; stats.bst_w = img->width; stats.bst_h = img->height; }
+        else { ++stats.bst_failed; }
     }
 };
 
@@ -688,6 +794,8 @@ bool MoonstoneEngine::start(const GameSource& src, std::string* err) {
     p_->arc_files.clear(); p_->members.clear(); p_->member_ix.clear(); p_->script_member.clear();
     p_->png_cache.clear(); p_->png_cache_fail.clear();
     p_->scripts.clear(); p_->labels.clear();
+    p_->bst_names.clear(); p_->bust_img.reset(); p_->bust_member.clear(); p_->bust_zoom = 1.0f; p_->bust_mirror = false; p_->bust_anchor = 0;
+    p_->bgm_pcm = OggPcm(); p_->se_pcm = OggPcm(); p_->bgm_pos = 0; p_->se_pos = 0; p_->have_bgm = false; p_->have_se = false; p_->fx.clear();
     p_->reset_vm();
     p_->root = src.root;
     std::vector<DirEntry> list;
@@ -819,6 +927,9 @@ bool MoonstoneEngine::start(const GameSource& src, std::string* err) {
     // member lookup table: later (overlay) entries override earlier ones
     for (int i = 0; i < (int)p_->members.size(); ++i) p_->member_ix[p_->members[(size_t)i].lname] = i;
 
+    // R12: collect pic\bst\*.png members (801, base archive) for bust mapping
+    for (const auto& m : p_->members) if (!m.overlay && starts_with(m.lname, "pic\\bst\\") && ends_with(m.lname, ".png")) p_->bst_names.push_back(m.name);
+    p_->log += "bst members=" + std::to_string(p_->bst_names.size()) + "\n";
     p_->stats.found_file = p_->stats.arcs[0].file;
     p_->stats.probe_score = 100;
     p_->stats.vm.scripts_indexed = (int)p_->scripts.size();
@@ -849,7 +960,11 @@ bool MoonstoneEngine::start(const GameSource& src, std::string* err) {
                                       " menu=" + std::to_string(p_->menu.size())
                                 : "vm_start failed";
     p_->log += "vm " + p_->stats.vm_status + "\n";
-    p_->stats.note = "R11: DATA$TOP + script DSL VM (504 scripts / 6089 labels) + PNG title/CG composition + save/load; .mts never observed -> not claimed";
+    // R12: decode real BGM (Ogg/WAV from bgm.pak) so frame audio is real from the start.
+    if (!p_->load_audio("bgm\\a6_01004.ogg", true)) p_->load_audio("bgm\\m_01.wav", true);
+    p_->log += "R12 bgm decoded=" + std::to_string(p_->stats.bgm_decoded) + " rate=" + std::to_string(p_->stats.bgm_rate) + " ch=" + std::to_string(p_->stats.bgm_channels) +
+               " frames=" + std::to_string(p_->stats.bgm_frames) + " peak=" + std::to_string(p_->stats.bgm_peak) + " member=" + p_->stats.bgm_member + "\n";
+    p_->stats.note = "R12: DATA$TOP + DSL VM + bst bust mapping/composition (pos/zoom/mirror) + Ogg/WAV BGM/SE + fade/shake/flash/wait effects; .mts never observed -> not claimed";
     p_->log += p_->stats.note + "\n";
     p_->started = true;
     if (err) err->clear();
@@ -1082,9 +1197,56 @@ bool MoonstoneEngine::load_from_slot(int slot) {
 bool MoonstoneEngine::has_slot(int slot) const { return p_->store.has_slot("moonstone", slot); }
 
 // ===========================================================================
+// R12: bst busts / audio / effects — debug + test API
+// ===========================================================================
+const std::vector<std::string>& MoonstoneEngine::debug_bst_names() const { return p_->bst_names; }
+
+bool MoonstoneEngine::debug_decode_bst(const std::string& member, int& w, int& h) {
+    auto img = p_->get_png(member);
+    if (!img) { ++p_->stats.bst_failed; return false; }
+    p_->bust_img = img; p_->bust_member = member; ++p_->stats.bst_decoded;
+    p_->stats.bst_w = img->width; p_->stats.bst_h = img->height; p_->stats.bst_last_member = member;
+    w = img->width; h = img->height;
+    return true;
+}
+
+void MoonstoneEngine::debug_set_bust_pose(int anchor, float zoom, bool mirror) {
+    p_->bust_anchor = anchor < 0 ? -1 : (anchor > 0 ? 1 : 0);
+    p_->bust_zoom = zoom;
+    p_->bust_mirror = mirror;
+    p_->stats.bst_anchor = p_->bust_anchor;
+}
+
+bool MoonstoneEngine::debug_play_audio(const std::string& member, bool as_bgm) { return p_->load_audio(member, as_bgm); }
+
+void MoonstoneEngine::debug_trigger_fx(const std::string& name) { p_->push_fx(name); }
+
+int MoonstoneEngine::debug_audio_steps() const { return p_->stats.audio_steps; }
+
+// ===========================================================================
 // Rendering
 // ===========================================================================
 namespace {
+
+// R12: nearest-neighbour scaled blit with optional horizontal mirror (bst bust composition).
+void blit_scaled_mirror(SoftSurface& s, const Image& img, int dx, int dy, int dw, int dh, bool mirror, uint8_t opacity = 255) {
+    if (img.width <= 0 || img.height <= 0 || dw <= 0 || dh <= 0 || img.bgra.size() < (size_t)img.width * img.height * 4) return;
+    for (int y = 0; y < dh; ++y) {
+        int sy = (int)((int64_t)y * img.height / dh); if (sy >= img.height) sy = img.height - 1;
+        int ty = dy + y; if (ty < 0 || ty >= s.height) continue;
+        for (int x = 0; x < dw; ++x) {
+            int sx = (int)((int64_t)x * img.width / dw); if (sx >= img.width) sx = img.width - 1;
+            if (mirror) sx = img.width - 1 - sx;
+            int tx = dx + x; if (tx < 0 || tx >= s.width) continue;
+            const uint8_t* p = &img.bgra[((size_t)sy * img.width + sx) * 4];
+            uint8_t a = (uint8_t)(p[3] * opacity / 255);
+            if (!a) continue;
+            uint8_t* d = &s.rgba[((size_t)ty * s.width + tx) * 4];
+            if (a == 255) { d[0] = p[2]; d[1] = p[1]; d[2] = p[0]; d[3] = 255; }
+            else { int ia = 255 - a; d[0] = (uint8_t)((p[2] * a + d[0] * ia) / 255); d[1] = (uint8_t)((p[1] * a + d[1] * ia) / 255); d[2] = (uint8_t)((p[0] * a + d[2] * ia) / 255); d[3] = 255; }
+        }
+    }
+}
 
 void fit_blit(SoftSurface& s, const Image& img, int rx, int ry, int rw, int rh, uint8_t opacity = 255) {
     if (img.width <= 0 || img.height <= 0 || rw <= 0 || rh <= 0) return;
@@ -1116,6 +1278,7 @@ void MoonstoneEngine::input(int key, bool down) {
     if (!down) return;
     if (p_->phase == 0) {
         if (key == 13 || key == 10) {
+            p_->load_audio("-select.wav", false);   // R12: real WAV SE on menu confirm
             // Title: answer the VM menu with the hovered entry (default first = Start -> $10=1).
             if (p_->wait_ == 2 && !p_->menu.empty()) {
                 int ix = p_->hover >= 0 && p_->hover < (int)p_->menu.size() ? p_->hover : 0;
@@ -1172,6 +1335,40 @@ bool MoonstoneEngine::step(Frame& frame, AudioChunk& audio) {
     if (!p_->started) return false;
     ++p_->frames;
     audio = AudioChunk();
+    // ---- R12: Ogg/WAV audio out (looped BGM + one-shot SE), presentation effects clock ----
+    if (p_->have_bgm && !p_->bgm_pcm.pcm.empty()) {
+        int ch = p_->bgm_pcm.channels > 0 ? p_->bgm_pcm.channels : 1;
+        size_t total = p_->bgm_pcm.frames();
+        const size_t chunk_frames = 2205;   // ~50ms @44.1k
+        audio.sample_rate = p_->bgm_pcm.sample_rate; audio.channels = ch;
+        audio.pcm.assign(chunk_frames * (size_t)ch, 0);
+        for (size_t i = 0; i < chunk_frames; ++i) {
+            size_t srcf = (p_->bgm_pos + i) % total;
+            for (int c = 0; c < ch; ++c) audio.pcm[i * ch + c] = p_->bgm_pcm.pcm[srcf * ch + c];
+        }
+        p_->bgm_pos = (p_->bgm_pos + chunk_frames) % total;
+        ++p_->stats.audio_steps;
+    }
+    if (p_->have_se && !p_->se_pcm.pcm.empty()) {
+        int ch = p_->se_pcm.channels > 0 ? p_->se_pcm.channels : 1;
+        size_t total = p_->se_pcm.frames();
+        if (audio.pcm.empty()) { audio.sample_rate = p_->se_pcm.sample_rate; audio.channels = ch; audio.pcm.assign(2205 * (size_t)ch, 0); }
+        size_t n = std::min<size_t>(2205, total - p_->se_pos);
+        int ach = audio.channels > 0 ? audio.channels : 1;
+        for (size_t i = 0; i < n; ++i) for (int c = 0; c < ach; ++c) {
+            int mix = audio.pcm[i * ach + c] + p_->se_pcm.pcm[(p_->se_pos + i) * ch + std::min(c, ch - 1)];
+            audio.pcm[i * ach + c] = (int16_t)std::max(-32768, std::min(32767, mix));
+        }
+        p_->se_pos += n;
+        if (p_->se_pos >= total) { p_->have_se = false; p_->se_pos = 0; }
+    }
+    // effect animation clock
+    if (!p_->fx.empty()) {
+        ++p_->stats.fx_rendered_frames;
+        for (auto& f : p_->fx) ++f.frames;
+        p_->fx.erase(std::remove_if(p_->fx.begin(), p_->fx.end(), [](const MoonstoneEngine::Impl::Fx& f) { return f.frames >= f.dur; }), p_->fx.end());
+    }
+    p_->stats.fx_active = (int)p_->fx.size();
     SoftSurface s;
     s.reset(kScreenW, kScreenH);
 
@@ -1219,6 +1416,17 @@ bool MoonstoneEngine::step(Frame& frame, AudioChunk& audio) {
         if (!drew) {
             for (int y = 0; y < kScreenH; ++y) s.fill_rect(0, y, kScreenW, 1, (uint8_t)(12 + y / 12), (uint8_t)(14 + y / 20), (uint8_t)(30 + y / 10), 255);
         }
+        // ---- R12: bst bust composite (anchor left/center/right from symbol suffix, zoom, mirror) ----
+        if (p_->bust_img && p_->bust_img->width > 0 && !p_->bust_img->bgra.empty()) {
+            const Image& bi = *p_->bust_img;
+            float zoom = p_->bust_zoom; if (zoom < 1.0f) zoom = 1.0f; if (zoom > 2.5f) zoom = 2.5f;
+            int dh = (int)(kScreenH * 0.98f * zoom);
+            int dw = (int)((int64_t)bi.width * dh / bi.height);
+            if (dw > kScreenW * 2) { dw = kScreenW * 2; dh = (int)((int64_t)bi.height * dw / bi.width); }
+            int dx = p_->bust_anchor < 0 ? 0 : (p_->bust_anchor > 0 ? kScreenW - dw : (kScreenW - dw) / 2);
+            int dy = kScreenH - dh + 20;
+            blit_scaled_mirror(s, *p_->bust_img, dx, dy, dw, dh, p_->bust_mirror, 255);
+        }
         // message box
         s.fill_rect(36, 430, kScreenW - 72, 252, 8, 8, 24, 190);
         s.fill_rect(36, 430, kScreenW - 72, 2, 170, 150, 220, 200);
@@ -1243,6 +1451,39 @@ bool MoonstoneEngine::step(Frame& frame, AudioChunk& audio) {
             std::string foot = p_->scripts[(size_t)std::max(0, p_->cur_script)].name + "  page " + std::to_string(p_->pages_seen) + "  pc=" + std::to_string(p_->pc) +
                                "  [Enter/Space] next  [Esc] title  wait=" + std::to_string(p_->wait_);
             soft_draw_text(s, p_->glyph, foot, 48, 696, kScreenW - 96, ft, 1);
+        }
+        // ---- R12: presentation effects on the composed story frame (fade / shake / flash / wait) ----
+        {
+            bool shake = false; int fadeA = 0, flashA = 0;
+            for (const auto& f : p_->fx) {
+                float t = (float)f.frames / (float)std::max(1, f.dur);
+                if (f.name == "SHAKE" || f.name == "SHAKE2" || f.name == "QUAKE") shake = true;
+                else if (f.name == "FADEOUT" || f.name == "FADE") fadeA = std::max(fadeA, (int)(210 * t));
+                else if (f.name == "FLASH" || f.name == "FLASH_WHITE") flashA = std::max(flashA, (int)(220 * (1.0f - t)));
+            }
+            if (shake && (int)s.rgba.size() == kScreenW * kScreenH * 4) {
+                std::vector<uint8_t> copy = s.rgba;
+                int dx = ((p_->frames & 1) ? 1 : -1) * 14;
+                for (int y = 0; y < kScreenH; ++y) {
+                    for (int x = 0; x < kScreenW; ++x) {
+                        uint8_t* d = &s.rgba[((size_t)y * kScreenW + x) * 4];
+                        int sx = x - dx;
+                        if (sx < 0 || sx >= kScreenW) { d[0] = d[1] = d[2] = 0; d[3] = 255; continue; }
+                        memcpy(d, &copy[((size_t)y * kScreenW + sx) * 4], 4);
+                    }
+                }
+            }
+            if (fadeA > 0 || flashA > 0) {
+                for (size_t i = 0; i + 3 < s.rgba.size(); i += 4) {
+                    if (fadeA > 0) { s.rgba[i] = (uint8_t)(s.rgba[i] * (255 - fadeA) / 255); s.rgba[i + 1] = (uint8_t)(s.rgba[i + 1] * (255 - fadeA) / 255); s.rgba[i + 2] = (uint8_t)(s.rgba[i + 2] * (255 - fadeA) / 255); }
+                    if (flashA > 0) { s.rgba[i] = (uint8_t)(s.rgba[i] + (255 - s.rgba[i]) * flashA / 255); s.rgba[i + 1] = (uint8_t)(s.rgba[i + 1] + (255 - s.rgba[i + 1]) * flashA / 255); s.rgba[i + 2] = (uint8_t)(s.rgba[i + 2] + (255 - s.rgba[i + 2]) * flashA / 255); }
+                }
+            }
+            if (!p_->fx.empty() && p_->glyph) {
+                SoftTextStyle fxst; fxst.size = 16; fxst.r = 255; fxst.g = 230; fxst.b = 150;
+                std::string nm; for (const auto& f : p_->fx) { if (!nm.empty()) nm += "+"; nm += f.name; }
+                soft_draw_text(s, p_->glyph, "FX: " + nm, 48, 8, kScreenW - 96, fxst, 1);
+            }
         }
         s.to_frame(frame);
         return true;
@@ -1274,6 +1515,11 @@ bool MoonstoneEngine::step(Frame& frame, AudioChunk& audio) {
            << " cg=" << p_->stats.cg_w << "x" << p_->stats.cg_h << " bg=" << p_->stats.bg_w << "x" << p_->stats.bg_h
            << " evt=" << p_->stats.evt_png_members << " bg=" << p_->stats.bg_png_members << " bst=" << p_->stats.bst_png_members << "\n";
         os << "vm: " << p_->stats.vm_status << "  .mts files=" << p_->stats.mts_files << " (not claimed)\n";
+        os << "R12 bst: members=" << p_->bst_names.size() << " refs=" << p_->stats.bst_refs << " resolved=" << p_->stats.bst_resolved << " missing=" << p_->stats.bst_missing
+           << " decoded=" << p_->stats.bst_decoded << " (" << p_->stats.bst_w << "x" << p_->stats.bst_h << ") anchor=" << p_->stats.bst_anchor << " mirror=" << (p_->bust_mirror ? 1 : 0) << "\n";
+        os << "R12 audio: bgm=" << p_->stats.bgm_member << " " << p_->stats.bgm_rate << "Hz ch=" << p_->stats.bgm_channels << " frames=" << p_->stats.bgm_frames
+           << " peak=" << p_->stats.bgm_peak << "  se=" << p_->stats.se_member << " peak=" << p_->stats.se_peak << " steps=" << p_->stats.audio_steps << "\n";
+        os << "R12 fx: commands=" << p_->stats.fx_commands << " active=" << p_->stats.fx_active << " rendered_frames=" << p_->stats.fx_rendered_frames << " last=" << p_->stats.fx_last << "\n";
         os << "\nSample: " << p_->stats.vm_status << "\n\n";
         for (const auto& l : p_->stats.sample_lines) {
             std::string t = l;

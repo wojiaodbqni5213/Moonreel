@@ -88,6 +88,23 @@ struct BgiStats {
     int cfg_decode_override = 0;   // strings decoded through the explicit config encoding
     int cfg_decode_fallback = 0;   // explicit encoding strict failures that used the built-in detector
     bool external_raster = false;  // platform injected set_glyph_raster() before start
+    // ---- round 12: live title BP runtime + MPEG-1 movies ----
+    int bp_title_frames = 0;       // engine frames pumped through the live title._bp VM
+    int bp_title_executed = 0;     // BP instructions executed by the live title VM
+    int bp_title_bitmaps = 0;      // GraphLoadBitmap requests served with real decoded size
+    int bp_title_blits = 0;        // GraphBlitBitmap requests recorded
+    int bp_title_sprites = 0;      // CreateSpriteObject handles live
+    int bp_title_windows = 0;      // CreateWindowObject handles live
+    int bp_title_items = 0;        // icon-input items parsed from 91:BA descriptors
+    int bp_title_polls = 0;        // PopIconInputEvent polls answered
+    int bp_title_events = 0;       // icon-input events popped by title._bp
+    int bp_title_clicks = 0;       // pointer clicks routed through the title BP input model
+    int bp_title_start_hits = 0;   // clicks selecting the START item of title._bp
+    bool bp_title_visible = false; // visible title composed from title._bp's own window/sprite graph
+    int movies_played = 0;         // MPEG-1 movies started (pl_mpeg)
+    int movie_frames = 0;          // frames decoded through the engine movie path
+    std::string movie_name;        // last movie resource
+    int movie_width = 0, movie_height = 0;
 };
 
 struct BgiImage {
@@ -231,6 +248,13 @@ public:
     BgiBpResult bp_inspect(const std::string& script, int budget = 20000, bool execute = true);
     // Synthetic BP core self-test; returns number of failed checks.
     static int bp_self_test(std::string* report = nullptr, int* checks_out = nullptr);
+    // ---- round 12: live title._bp runtime + MPEG-1 movies ----
+    std::string title_bp_summary() const;   // title._bp live VM state (bitmaps/objects/items/events)
+    bool title_bp_visible() const;          // visible title is composed from title._bp's own graph
+    bool title_bp_click_at(int x, int y);   // raw pointer click (returns true if an item was hit and activated)
+    bool play_movie(const std::string& resource);  // start an MPEG-1 PS movie from the overlay (pl_mpeg)
+    bool movie_active() const;              // a movie is currently being presented by step()
+    bool movie_frame_info(int& w, int& h, int& decoded) const;
 
     // ---- round 6: disk saves (custom format, 3 slots), chapters, fonts ----
     bool set_save_dir(const std::string& dir);          // "" = memory-only (default)

@@ -7,6 +7,9 @@ import SwiftUI
 import UIKit
 import Foundation
 import Darwin
+// R12-16 compat 段：C3 present→Metal 纹理上传（MTLTexture bgra8Unorm）+ C4 ring→AVAudioEngine（AVAudioSourceNode）
+import Metal
+import AVFoundation
 
 // MARK: - 配色（Moonreel 暖色）
 
@@ -590,6 +593,8 @@ struct CompatRuntimeView: View {
     @State private var runtimeSelfTestSummary: String? = nil
     // R11-14：core 探测新增字段摘要（原生执行自检 native_exec / 自检用例数 selftest_cases）
     @State private var coreProbeSummary: String? = nil
+    // R12-16：C3 present→Metal 纹理上传 + C4 ring→AVAudioEngine 拉取路径 自检摘要
+    @State private var metalAudioSummary: String? = nil
 
     var body: some View {
         Form {
@@ -597,6 +602,7 @@ struct CompatRuntimeView: View {
             statusSection
             toggleSection
             runtimeExecSection
+            compatGraphicsAudioSection
             guideSection
             samplesSection
             footnoteSection
@@ -801,6 +807,48 @@ struct CompatRuntimeView: View {
         }
     }
 
+    // MARK: R12-16 C3 Metal 上传 + C4 AVAudioEngine 拉取路径（compat 段）
+
+    private var compatGraphicsAudioSection: some View {
+        Section {
+            Button {
+                runMetalUploadSelfTest()
+            } label: {
+                Label("C3 present → Metal 纹理上传自检（bgra8Unorm 8x8，回读逐像素比对）", systemImage: "square.stack.3d.up")
+                    .frame(minHeight: 36)
+            }
+            .accessibilityLabel("运行 C3 present 到 Metal 纹理上传自检")
+            Button {
+                runAudioEngineSelfTest()
+            } label: {
+                Label("C4 ring → AVAudioEngine 拉取路径离线自检（AVAudioSourceNode 拉取 16 帧）", systemImage: "waveform")
+                    .frame(minHeight: 36)
+            }
+            .accessibilityLabel("运行 C4 ring 到 AVAudioEngine 拉取路径离线自检")
+            if let s = metalAudioSummary {
+                Text(s).font(.footnote).foregroundStyle(vgCompatSubInk).fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text("R12 图形/音频桥（C3 Metal 上传 · C4 AVAudioEngine）")
+        } footer: {
+            Text("C3：compat present 钩子把 C3 软光栅呈现帧（BGRA）交给 VGCompatMetalFrameUploader，经 MTLTexture.replace 上传到 bgra8Unorm 纹理并回读逐像素比对，present hash（FNV-1a）仍作为帧指纹记录；C4：VgAudioHost 把 C4 混音器/流式 PCM ring 暴露为拉取源，AVAudioSourceNode 渲染回调调用 vg_audio_host_pull_f32 取立体声 float 帧。自检日志写入 vgemu.log（compat.c3.metal.upload / compat.c4.audio.host）。")
+        }
+    }
+
+    private func runMetalUploadSelfTest() {
+        let r = VGCompatMetalFrameUploader.shared.runSelfTest()
+        VGLog.write("compat.c3.metal.upload selftest ok=\(r.ok ? 1 : 0) detail=\(r.message)")
+        let a = VGCompatAudioEnginePlayer.shared.runOfflineSelfTest()
+        VGLog.write("compat.c4.audio.host offline_selftest ok=\(a ? 1 : 0) detail=\(VGCompatAudioEnginePlayer.shared.selfTestSummary)")
+        metalAudioSummary = r.message + " · " + VGCompatAudioEnginePlayer.shared.selfTestSummary
+    }
+
+    private func runAudioEngineSelfTest() {
+        let ok = VGCompatAudioEnginePlayer.shared.runOfflineSelfTest()
+        VGLog.write("compat.c4.audio.host offline_selftest ok=\(ok ? 1 : 0) detail=\(VGCompatAudioEnginePlayer.shared.selfTestSummary)")
+        metalAudioSummary = VGCompatAudioEnginePlayer.shared.selfTestSummary
+    }
+
     // MARK: 启用指引
 
     private var guideSection: some View {
@@ -1002,3 +1050,243 @@ struct CompatRuntimeView: View {
         VGLog.write("compat.exec.selftest ios_view rc=\(r.rc) pass=\(r.pass) fail=\(r.fail) cases=\(cases) lines=\(r.lines.count)")
     }
 }
+
+// MARK: - R12-16 compat 段：C3 present → Metal 纹理上传（Swift 钩子）
+// 通过 @_silgen_name 直接调用 core/compat 的 C 符号（gfx_bridge.c: vg_gfx_metal_sink_selftest）。
+// C 侧 vg_gfx_present_sink 在每条 PRESENT 指令把呈现帧（BGRA, w*h）交给回调；本类把它 MTLTexture.replace 到
+// bgra8Unorm 纹理（可挂到 CAMetalLayer 的 drawable），并支持 getBytes 回读做逐像素断言。
+
+private typealias VGCompatMetalUploadCb = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt32>?, UInt32, UInt32, UInt32) -> Void
+
+@_silgen_name("vg_gfx_metal_sink_selftest")
+private func vgCompatMetalSinkSelftest(_ fn: VGCompatMetalUploadCb?, _ user: UnsafeMutableRawPointer?,
+                                       _ outPx: UnsafeMutablePointer<UInt32>?, _ outCap: UInt32,
+                                       _ outW: UnsafeMutablePointer<UInt32>?, _ outH: UnsafeMutablePointer<UInt32>?,
+                                       _ outHash: UnsafeMutablePointer<UInt32>?, _ outUploads: UnsafeMutablePointer<UInt32>?,
+                                       _ outBytes: UnsafeMutablePointer<UInt64>?) -> Int32
+
+private func vgCompatMetalUploadCallback(_ user: UnsafeMutableRawPointer?, _ px: UnsafePointer<UInt32>?, _ w: UInt32, _ h: UInt32, _ hash: UInt32) {
+    guard let px = px, w > 0, h > 0 else {
+        if let user = user { user.assumingMemoryBound(to: Bool.self).pointee = false }
+        return
+    }
+    let ok = VGCompatMetalFrameUploader.shared.upload(bgra: px, width: Int(w), height: Int(h), hash: hash)
+    if let user = user { user.assumingMemoryBound(to: Bool.self).pointee = ok }
+}
+
+final class VGCompatMetalFrameUploader {
+    static let shared = VGCompatMetalFrameUploader()
+    private var device: MTLDevice? = MTLCreateSystemDefaultDevice()
+    private var commandQueue: MTLCommandQueue?
+    private var texture: MTLTexture?
+    private(set) var uploads = 0
+    private(set) var lastWidth = 0
+    private(set) var lastHeight = 0
+    private(set) var lastHash: UInt32 = 0
+    private(set) var lastSelfTestOK = false
+
+    /// 把一帧 BGRA 像素（0xAARRGGBB，w*h 个 32-bit 字）上传到 bgra8Unorm 纹理（尺寸变化时重建）。
+    @discardableResult
+    func upload(bgra: UnsafePointer<UInt32>, width: Int, height: Int, hash: UInt32) -> Bool {
+        guard width > 0, height > 0, width <= 4096, height <= 4096 else { return false }
+        let dev = device ?? MTLCreateSystemDefaultDevice()
+        guard let gpu = dev else { return false }
+        device = gpu
+        if commandQueue == nil { commandQueue = gpu.makeCommandQueue() }
+        if texture == nil || texture!.width != width || texture!.height != height {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            desc.usage = [.shaderRead, .renderTarget]
+            desc.storageMode = .shared
+            texture = gpu.makeTexture(descriptor: desc)
+        }
+        guard let tex = texture else { return false }
+        let region = MTLRegionMake2D(0, 0, width, height)
+        tex.replace(region: region, mipmapLevel: 0, withBytes: bgra, bytesPerRow: width * 4)
+        uploads += 1
+        lastWidth = width
+        lastHeight = height
+        lastHash = hash
+        return true
+    }
+
+    /// 从最近上传的纹理读回 BGRA 像素（回读断言 / 调试）。
+    func readBack() -> [UInt32] {
+        guard let tex = texture else { return [] }
+        let w = tex.width, h = tex.height
+        var out = [UInt32](repeating: 0, count: w * h)
+        out.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress {
+                tex.getBytes(base, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            }
+        }
+        return out
+    }
+
+    /// 可选：把上传的纹理 blit 到 CAMetalLayer 的 drawable 并 present（真机接入时的展示路径）。
+    @discardableResult
+    func present(to layer: CAMetalLayer) -> Bool {
+        guard let tex = texture, let queue = commandQueue, let drawable = layer.nextDrawable() else { return false }
+        let dst = drawable.texture
+        guard dst.width == tex.width, dst.height == tex.height, let cmd = queue.makeCommandBuffer(), let blit = cmd.makeBlitCommandEncoder() else { return false }
+        blit.copy(from: tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: MTLSize(width: tex.width, height: tex.height, depth: 1),
+                  to: dst, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blit.endEncoding()
+        cmd.present(drawable)
+        cmd.commit()
+        return true
+    }
+
+    /// 自检：C 侧跑一个 8x8 计划（clear + fill + 2x2→4x4 stretch-blit + PRESENT），钩子把帧上传到 Metal 纹理，
+    /// 再 getBytes 读回与 C 侧给出的像素逐字比对；同时核对 present hash 仍与 C3 统计一致。
+    func runSelfTest() -> (ok: Bool, message: String) {
+        var uploaderOK = true
+        var px = [UInt32](repeating: 0, count: 64)
+        var w: UInt32 = 0, h: UInt32 = 0, hash: UInt32 = 0, uploads: UInt32 = 0
+        var bytes: UInt64 = 0
+        let ran = withUnsafeMutablePointer(to: &uploaderOK) { flagPtr -> Int32 in
+            px.withUnsafeMutableBufferPointer { buf in
+                vgCompatMetalSinkSelftest(vgCompatMetalUploadCallback, UnsafeMutableRawPointer(flagPtr), buf.baseAddress, UInt32(buf.count), &w, &h, &hash, &uploads, &bytes)
+            }
+        }
+        let cOK = ran == 6 && uploaderOK && uploads == 1 && bytes == 256 && w == 8 && h == 8 && self.lastHash == hash && self.lastWidth == 8 && self.lastHeight == 8
+        let rb = (cOK && self.device != nil) ? readBack() : []
+        let rbOK = rb.count == px.count && rb == px
+        let ok = cOK && rbOK
+        lastSelfTestOK = ok
+        let msg = ok
+            ? "C3 present→Metal 上传自检通过：8x8 bgra8Unorm replace + 回读逐像素一致 hash=0x\(String(format: "%08x", hash)) uploads=\(uploads) bytes=\(bytes)"
+            : "C3 present→Metal 上传自检未通过：ran=\(ran) uploaderOK=\(uploaderOK ? 1 : 0) uploads=\(uploads) w=\(w) h=\(h) hash=0x\(String(format: "%08x", hash)) readback=\(rbOK ? 1 : 0) device=\(device != nil ? 1 : 0)"
+        return (ok, msg)
+    }
+}
+
+// MARK: - R12-16 compat 段：C4 ring → AVAudioEngine 播放路径（Swift 侧）
+// VgAudioHost（media_bridge.c）把 C4 混音器 + 流式 PCM ring 暴露为拉取源；AVAudioSourceNode 的渲染回调按
+// AVAudioEngine 的帧数调用 vg_audio_host_pull_f32() 取立体声 float 帧并写入各声道 AudioBuffer。
+
+@_silgen_name("vg_audio_host_create") private func vgCompatAudioHostCreate(_ outRate: UInt32) -> UnsafeMutableRawPointer?
+@_silgen_name("vg_audio_host_destroy") private func vgCompatAudioHostDestroy(_ host: UnsafeMutableRawPointer?)
+@_silgen_name("vg_audio_host_play_pcm") private func vgCompatAudioHostPlayPCM(_ host: UnsafeMutableRawPointer?, _ mono: UnsafePointer<Int16>?, _ frames: UInt32, _ srcRate: UInt32, _ loop: Int32, _ gainQ8: Int32, _ panQ8: Int32) -> Int32
+@_silgen_name("vg_audio_host_ring_write") private func vgCompatAudioHostRingWrite(_ host: UnsafeMutableRawPointer?, _ mono: UnsafePointer<Int16>?, _ n: UInt32) -> UInt32
+@_silgen_name("vg_audio_host_pull_f32") private func vgCompatAudioHostPullF32(_ host: UnsafeMutableRawPointer?, _ outInterleaved: UnsafeMutablePointer<Float>?, _ frames: UInt32) -> UInt32
+@_silgen_name("vg_audio_host_stats") private func vgCompatAudioHostStats(_ host: UnsafeMutableRawPointer?, _ pulls: UnsafeMutablePointer<UInt64>?, _ frames: UnsafeMutablePointer<UInt64>?, _ active: UnsafeMutablePointer<UInt32>?, _ peak: UnsafeMutablePointer<UInt32>?)
+
+final class VGCompatAudioEnginePlayer {
+    static let shared = VGCompatAudioEnginePlayer()
+    private let sampleRate: Double = 48000
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var host: UnsafeMutableRawPointer? // VgAudioHost *
+    private(set) var running = false
+    private(set) var lastError: String?
+    private(set) var pullCallbacks = 0
+    private(set) var selfTestOK = false
+    private(set) var selfTestSummary = "未运行"
+
+    private func ensureHost() -> UnsafeMutableRawPointer? {
+        if host == nil { host = vgCompatAudioHostCreate(UInt32(sampleRate)) }
+        return host
+    }
+
+    /// 启动 AVAudioEngine + AVAudioSourceNode；渲染回调从 C4 混音器/ring 拉取立体声 float 帧。
+    @discardableResult
+    func start() -> Bool {
+        if running { return true }
+        guard let h = ensureHost() else { lastError = "VgAudioHost 创建失败"; return false }
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else { lastError = "AVAudioFormat 创建失败"; return false }
+        let node = AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let frames = Int(frameCount)
+            var pulled = 0
+            if let hostPtr = self?.host {
+                var tmp = [Float](repeating: 0, count: max(frames, 1) * 2) // 原型：渲染回调内分配缓冲（初版接入，非实时安全）
+                pulled = Int(vgCompatAudioHostPullF32(hostPtr, &tmp, UInt32(frames)))
+                tmp.withUnsafeBufferPointer { src in
+                    for (ch, buffer) in abl.enumerated() {
+                        guard let dst = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                        let c = min(ch, 1)
+                        for f in 0..<frames { dst[f] = f < pulled ? src[f * 2 + c] : 0 }
+                    }
+                }
+            } else {
+                for (_, buffer) in abl.enumerated() {
+                    if let dst = buffer.mData?.assumingMemoryBound(to: Float.self) { for f in 0..<frames { dst[f] = 0 } }
+                }
+            }
+            self?.pullCallbacks += 1
+            _ = h
+            return noErr
+        }
+        let eng = AVAudioEngine()
+        eng.attach(node)
+        eng.connect(node, to: eng.mainMixerNode, format: format)
+        eng.prepare()
+        do {
+            try eng.start()
+        } catch {
+            lastError = "AVAudioEngine 启动失败: \(error.localizedDescription)"
+            return false
+        }
+        engine = eng
+        sourceNode = node
+        running = true
+        return true
+    }
+
+    func stop() {
+        engine?.stop()
+        engine = nil
+        sourceNode = nil
+        running = false
+    }
+
+    /// 播放一段单声道 int16 PCM（写入 C4 混音器 voice；pcm 由 C 侧拷贝保存）。
+    @discardableResult
+    func play(mono: [Int16], rate: UInt32 = 48000, loop: Bool = false, gainQ8: Int32 = 256, panQ8: Int32 = 0) -> Int32 {
+        guard let h = ensureHost() else { return -1 }
+        return mono.withUnsafeBufferPointer { buf in
+            vgCompatAudioHostPlayPCM(h, buf.baseAddress, UInt32(mono.count), rate, loop ? 1 : 0, gainQ8, panQ8)
+        }
+    }
+
+    /// 写入 C4 流式 PCM ring（首次写入时打开 ring 声道，AVAudioSourceNode 拉取路径消费它）。
+    @discardableResult
+    func feedRing(mono: [Int16]) -> UInt32 {
+        guard let h = ensureHost() else { return 0 }
+        return mono.withUnsafeBufferPointer { buf in vgCompatAudioHostRingWrite(h, buf.baseAddress, UInt32(mono.count)) }
+    }
+
+    /// 离线自检（不启动 AVAudioEngine）：4 帧循环 PCM 进 C4 混音器，拉取 16 帧 float，验证 L/R、循环与统计；
+    /// 再验证 ring_write → 拉取路径。真机 AVAudioEngine 启动后的回调计数见 pullCallbacks。
+    @discardableResult
+    func runOfflineSelfTest() -> Bool {
+        guard let h = vgCompatAudioHostCreate(48000) else { selfTestOK = false; selfTestSummary = "VgAudioHost 创建失败"; return false }
+        defer { vgCompatAudioHostDestroy(h) }
+        let clip: [Int16] = [1000, -1000, 500, -500]
+        let v = clip.withUnsafeBufferPointer { vgCompatAudioHostPlayPCM(h, $0.baseAddress, 4, 48000, 1, 256, 0) }
+        var out = [Float](repeating: 0, count: 32)
+        let n = Int(vgCompatAudioHostPullF32(h, &out, 16))
+        var pulls: UInt64 = 0, frames: UInt64 = 0, active: UInt32 = 0, peak: UInt32 = 0
+        vgCompatAudioHostStats(h, &pulls, &frames, &active, &peak)
+        let expectL = Float(1000) / 32768.0
+        let mixerOK = v == 0 && n == 16 && abs(out[0] - expectL) < 0.00001 && abs(out[1] - expectL) < 0.00001 && abs(out[8] - expectL) < 0.00001 && out[2] < 0 && peak == 1000 && active == 1 && pulls == 1 && frames == 16
+        let ramp: [Int16] = (0..<32).map { Int16($0 * 10) }
+        let wr = ramp.withUnsafeBufferPointer { vgCompatAudioHostRingWrite(h, $0.baseAddress, UInt32($0.count)) }
+        var ringOut = [Float](repeating: 0, count: 32)
+        let rn = Int(vgCompatAudioHostPullF32(h, &ringOut, 16))
+        let expectR = Float(150) / 32768.0
+        let ringOK = wr == 32 && rn == 16 && abs(ringOut[0]) < 0.00001 && abs(ringOut[30] - expectR) < 0.00001 && abs(ringOut[31] - expectR) < 0.00001
+        let ok = mixerOK && ringOK
+        selfTestOK = ok
+        selfTestSummary = ok
+            ? "C4→AVAudioEngine 拉取自检通过：mixer 4 帧循环→pull_f32 16 帧（L=R=1000/32768, peak=1000）+ ring 32 采样→16 帧（末帧 150/32768）"
+            : "C4→AVAudioEngine 拉取自检未通过：mixerOK=\(mixerOK ? 1 : 0) ringOK=\(ringOK ? 1 : 0) v=\(v) n=\(n) rn=\(rn) peak=\(peak)"
+        return ok
+    }
+
+    deinit {
+        stop()
+        if let h = host { vgCompatAudioHostDestroy(h); host = nil }
+    }
+}
+

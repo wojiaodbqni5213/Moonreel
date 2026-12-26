@@ -384,8 +384,52 @@ void KrkrHost::mix_audio(unsigned elapsed_ms, AudioChunk& audio) {
         audio.sample_rate = krkr_audio_rate;
         audio.channels = 2;
         audio.pcm.resize(mix.size());
+        // R12-03 诊断（env VG_TRACE_CLIP；未设时零额外开销/零输出）：统计混音限幅情况——
+        // under/over = 限幅实际生效的样本数（原始 int64 和超出 int16 范围），at_min/at_max = 恰好落在 -32768/+32767 的样本数。
+        if (std::getenv("VG_TRACE_CLIP")) {
+            struct ClipStats {
+                unsigned long long n = 0, under = 0, over = 0, at_min = 0, at_max = 0, knee = 0;
+                long long raw_min = 0, raw_max = 0;
+            };
+            static ClipStats cs;
+            static bool cs_reg = []() {
+                std::atexit([]() {
+                    std::fprintf(stderr,
+                                 "[clip] samples=%llu under=%llu over=%llu at_min=%llu at_max=%llu knee=%llu raw_min=%lld raw_max=%lld\n",
+                                 cs.n, cs.under, cs.over, cs.at_min, cs.at_max, cs.knee, cs.raw_min, cs.raw_max);
+                });
+                return true;
+            }();
+            (void)cs_reg;
+            unsigned long long u0 = cs.under, o0 = cs.over;
+            for (int64_t raw : mix) {
+                ++cs.n;
+                if (raw < cs.raw_min) cs.raw_min = raw;
+                if (raw > cs.raw_max) cs.raw_max = raw;
+                if (raw < -32768) ++cs.under;
+                else if (raw > 32767) ++cs.over;
+                else if (raw == -32768) ++cs.at_min;
+                else if (raw == 32767) ++cs.at_max;
+                if (raw > 32000 || raw < -32000) ++cs.knee;
+            }
+            if ((cs.under != u0 || cs.over != o0) && cs.under + cs.over <= 16)
+                log_line("[clip.event] t_ms=" + std::to_string((unsigned long long)now_ms_) + " under=" +
+                         std::to_string(cs.under) + " over=" + std::to_string(cs.over) + " raw_min=" +
+                         std::to_string(cs.raw_min) + " raw_max=" + std::to_string(cs.raw_max));
+        }
         std::transform(mix.begin(), mix.end(), audio.pcm.begin(), [](int64_t sample) {
-            return static_cast<int16_t>(std::clamp<int64_t>(sample, -32768, 32767));
+            // R12-03 抗削波：|sum| <= 32000 保持原值（献神/星相町实测原始峰 30017/25888 完全不受影响）；
+            // 超过 32000 的极峰用 tanh 软拐点压入 (32000, 32767)，不再硬截断。
+            // 甘神同机 R10/R12 复现：7,675,518 样本中 2 个负峰原始和 -33018（硬截断为 -32768 → audio_peak=32768）。
+            constexpr double kKnee = 32000.0;
+            constexpr double kHead = 767.0;  // 32767 - 32000
+            if (sample > 32000) {
+                return static_cast<int16_t>(kKnee + kHead * std::tanh(((double)sample - kKnee) / kHead));
+            }
+            if (sample < -32000) {
+                return static_cast<int16_t>(-(kKnee + kHead * std::tanh((-(double)sample - kKnee) / kHead)));
+            }
+            return static_cast<int16_t>(sample);
         });
     }
     perf_mix_ns_ += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -852,7 +896,6 @@ std::string krkr_rewrite_extends(const std::string& line) {
     size_t n = line.size();
     bool expect_base = true;
     while (i < n) {
-        char c = line[i];
         if (expect_base) {
             while (i < n && (line[i] == ' ' || line[i] == '\t')) { out.push_back(line[i]); ++i; }
             if (i < n && (std::isalpha((unsigned char)line[i]) || line[i] == '_')) {
@@ -1485,8 +1528,6 @@ void KrkrHost::fire_event(const std::shared_ptr<Object>& obj, const std::string&
     } catch (tjs2::ThrowSignal& ts) {
         std::string msg = ts.v.asString();
         if (ts.v.isObj()) {
-            bool found = false;
-            Value m;
             if (vm_.get_property(ts.v, "message").isVoid()) {
                 // ignore
             } else {

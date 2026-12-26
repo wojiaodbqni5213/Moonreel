@@ -10,6 +10,15 @@
 static int pass, fail;
 #define OK(cond, name) do { if (cond) { pass++; printf("PASS %s\n", name); } else { fail++; printf("FAIL %s (line %d)\n", name, __LINE__); } } while (0)
 
+/* R12: C3 Metal upload hook recorder (stands in for the Swift MTLTexture.replace hook on the C side) */
+typedef struct { int calls; uint32_t w, h, hash; uint32_t px[16]; uint64_t bytes; } UploadRec;
+static UploadRec g_up;
+static void upload_cb(void *user, const uint32_t *bg, uint32_t w, uint32_t h, uint32_t hash) {
+    UploadRec *u = (UploadRec *)user;
+    u->calls++; u->w = w; u->h = h; u->hash = hash; u->bytes += (uint64_t)w * h * 4u;
+    if (w * h <= 16u && bg) memcpy(u->px, bg, (size_t)w * h * 4u);
+}
+
 static int push_cmd(VgGfxPlan *p, uint32_t kind, uint32_t tex, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh, uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, uint32_t flags, uint32_t color, uint32_t key) {
     VgGfxCmd c; memset(&c, 0, sizeof(c));
     c.kind = kind; c.texture_id = tex; c.src_x = sx; c.src_y = sy; c.src_w = sw; c.src_h = sh; c.dst_x = dx; c.dst_y = dy; c.dst_w = dw; c.dst_h = dh;
@@ -278,6 +287,87 @@ int main(void) {
     }
     { const VgMediaCaps *m = vg_media_caps(VG_MEDIA_DINPUT); OK(m && m->implemented_now == 1 && strstr(m->ios_route, "VgDiState") != NULL, "C4 caps: DirectInput -> VgDiState shared with TouchControls (implemented_now=1)"); }
     { const VgMediaCaps *m = vg_media_caps(VG_MEDIA_DSOUND); OK(m && strstr(m->ios_route, "VgDsBuffer") != NULL && strstr(m->ios_route, "AudioPCM") != NULL, "C4 caps: DirectSound route mentions VgDsBuffer ring + AudioPCM"); }
+
+    /* ================= R12: C3 present -> Metal texture upload hook (hash fingerprint kept) ================= */
+    {
+        VgGfxExecutor exu; vg_gfx_exec_init(&exu);
+        uint32_t t2[4] = { 0xFF102030u, 0xFF405060u, 0xFF708090u, 0xFFA0B0C0u };
+        vg_gfx_exec_stage_texture(&exu, 1, t2, 2, 2);
+        VgGfxPresentSink sink; vg_gfx_sink_init(&sink, upload_cb, &g_up);
+        g_up.calls = 0; g_up.bytes = 0; g_up.w = g_up.h = g_up.hash = 0; memset(g_up.px, 0, sizeof(g_up.px));
+        VgGfxPlan mp; vg_gfx_plan_init(&mp, VG_GFX_GDI, VG_BACKEND_SOFT_RASTER);
+        vg_gfx_emit_create_surface(&mp, 4, 4);
+        vg_gfx_emit_upload_texture(&mp, 2, 2);
+        vg_gfx_emit_clear(&mp, 0xFF000000u);
+        vg_gfx_emit_stretch_dibits(&mp, 1, 0, 0, 2, 2, 0, 0, 4, 4);
+        vg_gfx_emit_present(&mp);
+        int mr = vg_gfx_exec_run_sink(&exu, &mp, &sink);
+        uint32_t h1 = sink.last_hash;
+        OK(mr == 5 && sink.frames_seen == 1 && sink.uploads == 1 && g_up.calls == 1 && sink.upload_bytes == 64 && g_up.bytes == 64 && g_up.w == 4 && g_up.h == 4 && g_up.hash == h1, "R12 C3 Metal sink: PRESENT hands 4x4 BGRA frame (64 B) to the upload hook; hash fingerprint recorded");
+        int px_ok = 1; for (int yy = 0; yy < 4; yy++) for (int xx = 0; xx < 4; xx++) { uint32_t want = t2[(yy / 2) * 2 + (xx / 2)]; if (g_up.px[yy * 4 + xx] != want) px_ok = 0; }
+        OK(px_ok && g_up.px[0] == 0xFF102030u && g_up.px[15] == 0xFFA0B0C0u, "R12 C3 Metal sink: uploaded pixels equal the stretched 2x2->4x4 surface (pixel-exact upload)");
+        vg_gfx_surface_put(&exu.surf, 0, 0, 0xFFABCDEFu);
+        VgGfxPlan mp2; vg_gfx_plan_init(&mp2, VG_GFX_GDI, VG_BACKEND_SOFT_RASTER); vg_gfx_emit_present(&mp2);
+        vg_gfx_exec_run_sink(&exu, &mp2, &sink);
+        OK(sink.frames_seen == 2 && sink.uploads == 2 && g_up.calls == 2 && sink.upload_bytes == 128 && g_up.px[0] == 0xFFABCDEFu && sink.last_hash != h1, "R12 C3 Metal sink: second PRESENT after pixel edit uploads new frame; hash changes (fingerprint + upload kept together)");
+        uint32_t fr[16]; uint32_t fn = vg_gfx_exec_last_frame(&exu, fr, 16);
+        int fr_ok = fn == 16; for (int i = 0; i < 16; i++) if (fr[i] != exu.surf.px[i]) fr_ok = 0;
+        OK(fr_ok && vg_gfx_exec_last_frame(&exu, fr, 5) == 5 && vg_gfx_exec_last_frame(NULL, fr, 16) == 0, "R12 C3 Metal sink: vg_gfx_exec_last_frame returns the presented BGRA snapshot (capacity-capped)");
+        OK(sink.last_hash == exu.stats.last_hash && exu.stats.first_hash == h1 && sink.last_seq == exu.last_frame_seq && exu.stats.presents == 2, "R12 C3: present hash chain / first_hash / frame sequence unchanged (FNV-1a fingerprint tests still green)");
+        VgGfxPlan mp3; vg_gfx_plan_init(&mp3, VG_GFX_GDI, VG_BACKEND_SOFT_RASTER); vg_gfx_emit_present(&mp3);
+        int u0 = sink.uploads; vg_gfx_exec_run(&exu, &mp3);
+        OK(sink.uploads == u0 && exu.stats.presents == 3 && exu.last_frame_seq == 3, "R12 C3: plain vg_gfx_exec_run(Present) advances the frame snapshot without invoking a sink");
+        vg_gfx_exec_free(&exu);
+        OK(exu.last_frame == NULL && exu.last_frame_w == 0, "R12 C3 exec free releases the presented-frame snapshot");
+    }
+    /* ================= R12: SoftGlyphRaster-compatible C glyph raster + text on C3 surface ================= */
+    {
+        VgSoftGlyph g, g2;
+        OK(vg_gfx_softglyph_raster('A', 16, &g) == 1 && g.width == 10 && g.height == 14 && g.alpha[0] == 0 && g.alpha[2] == 255 && g.alpha[6] == 255, "R12 SoftGlyphRaster: 'A' @16px -> 10x14 coverage glyph, scaled 2x, top row = 01110 pattern");
+        OK(vg_gfx_softglyph_raster('a', 16, &g2) == 1 && g2.width == g.width && g2.height == g.height && memcmp(g.alpha, g2.alpha, (size_t)g.width * g.height) == 0, "R12 SoftGlyphRaster: lowercase 'a' maps to the uppercase glyph shape");
+        VgSoftGlyph sp; int spo = vg_gfx_softglyph_raster(' ', 16, &sp); int sp_nonzero = 0; for (int i = 0; i < sp.width * sp.height; i++) if (sp.alpha[i]) sp_nonzero = 1;
+        OK(spo == 1 && sp.width == 10 && sp.height == 14 && sp_nonzero == 0, "R12 SoftGlyphRaster: space -> blank 10x14 advance glyph");
+        VgSoftGlyph bx; OK(vg_gfx_softglyph_raster(0x4E2D, 16, &bx) == 1 && bx.width == 10 && bx.alpha[0] == 255 && bx.alpha[9] == 255 && bx.alpha[22] == 0 && vg_gfx_softglyph_raster(0x01, 16, &g) == 0, "R12 SoftGlyphRaster: non-ASCII printable -> box glyph; control char rejected");
+        VgGfxSurface ts; vg_gfx_surface_init(&ts, 48, 16); vg_gfx_surface_clear(&ts, 0xFF000000u);
+        int adv = vg_gfx_draw_text_raster(&ts, "A", 1, 0, 0, 16, 0xFFFFFFFFu, vg_gfx_softglyph_raster);
+        OK(adv == 12 && vg_gfx_surface_get(&ts, 2, 0) == 0xFFFFFFFFu && vg_gfx_surface_get(&ts, 3, 1) == 0xFFFFFFFFu && vg_gfx_surface_get(&ts, 0, 0) == 0xFF000000u && vg_gfx_surface_get(&ts, 12, 0) == 0xFF000000u, "R12 text draw: 'A' at (0,0) size 16 -> advance 12 px, coverage pixels white, holes stay background");
+        int mw = vg_gfx_text_measure("A B", 3, 16, vg_gfx_softglyph_raster);
+        int adv2 = vg_gfx_draw_text_raster(&ts, "A B", 3, 0, 0, 16, 0xFFFFFFFFu, vg_gfx_softglyph_raster);
+        OK(mw == 36 && adv2 == 36 && vg_gfx_surface_get(&ts, 26, 0) == 0xFFFFFFFFu && vg_gfx_surface_get(&ts, 12 + 2, 0) == 0xFF000000u, "R12 text draw: measure == draw advance for 3 glyphs (14+12+10... = 36 px), space is blank, 'B' lands at x=24");
+        VgGfxSurface t2s; vg_gfx_surface_init(&t2s, 16, 16); vg_gfx_surface_clear(&t2s, 0xFF000000u);
+        vg_gfx_draw_text_raster(&t2s, ".", 1, 0, 0, 16, 0xFFFF0000u, vg_gfx_softglyph_raster);
+        OK(vg_gfx_surface_get(&t2s, 2, 10) == 0xFFFF0000u && vg_gfx_surface_get(&t2s, 5, 13) == 0xFFFF0000u && vg_gfx_surface_get(&t2s, 0, 0) == 0xFF000000u, "R12 text draw: '.' tinted red 0xFFFF0000 lands at bottom rows (x2..5, y10..13)");
+        VgGfxSurface t3s; vg_gfx_surface_init(&t3s, 16, 16); vg_gfx_surface_clear(&t3s, 0xFF000000u);
+        vg_gfx_draw_text_raster(&t3s, ".", 1, 0, 0, 16, 0x80FFFF00u, vg_gfx_softglyph_raster);
+        OK(vg_gfx_surface_get(&t3s, 2, 10) == 0xFF808000u, "R12 text draw: alpha 0x80 yellow over black -> 0xFF808000 (source-over coverage blend)");
+        int neg = vg_gfx_surface_get(&ts, 0, 0) == 0xFF000000u; /* surface untouched outside glyph cells */
+        OK(vg_gfx_draw_text_raster(NULL, "A", 1, 0, 0, 16, 0xFFFFFFFFu, vg_gfx_softglyph_raster) == -1 && vg_gfx_text_measure(NULL, 1, 16, vg_gfx_softglyph_raster) == -1 && neg, "R12 text draw: NULL args rejected (-1)");
+        vg_gfx_surface_free(&ts); vg_gfx_surface_free(&t2s); vg_gfx_surface_free(&t3s);
+    }
+    /* ================= R12: C4 ring/mixer -> AVAudioEngine pull source (VgAudioHost) ================= */
+    {
+        VgAudioHost *h = vg_audio_host_create(48000);
+        OK(h != NULL && h->out_rate == 48000 && vg_audio_host_pull_s16(NULL, NULL, 4) == 0, "R12 C4 host: create 48k pull source; NULL-safe pull");
+        static const int16_t four[4] = { 10, 20, 30, 40 };
+        int v = vg_audio_host_play_pcm(h, four, 4, 48000, 1, 256, 0);
+        float fo[16]; uint32_t fn = vg_audio_host_pull_f32(h, fo, 8);
+        int fo_ok = v == 0 && fn == 8 && fo[0] > 0.00030f && fo[0] < 0.00031f && fo[1] == fo[0] && fo[2] > 0.00060f && fo[8] == fo[0] && fo[14] > 0.00120f;
+        OK(fo_ok, "R12 C4 host: AVAudioSourceNode pull_f32: mono loop 10,20,30,40,10,20,30,40 -> interleaved float L=R=f/32768");
+        uint64_t pulls = 0, frm = 0; uint32_t act = 0, pk = 0; vg_audio_host_stats(h, &pulls, &frm, &act, &pk);
+        OK(pulls == 1 && frm == 8 && act == 1 && pk == 40, "R12 C4 host: stats after one pull (pulls=1 frames=8 active=1 peak=40)");
+        vg_audio_host_destroy(h);
+        VgAudioHost *r = vg_audio_host_create(48000);
+        int16_t ramp64[64]; for (int i = 0; i < 64; i++) ramp64[i] = (int16_t)(i * 10);
+        uint32_t wr = vg_audio_host_ring_write(r, ramp64, 50); /* 48 frames + look-ahead samples for the interpolating stream */
+        int16_t so[64]; uint32_t rn = vg_audio_host_pull_s16(r, so, 32);
+        int rok = wr == 50 && rn == 32; for (int i = 0; i < 32; i++) if (so[i * 2] != ramp64[i] || so[i * 2 + 1] != ramp64[i]) rok = 0;
+        OK(rok, "R12 C4 host: ring_write 50 ramp samples -> pull_s16 32 stereo frames L=R=ramp 0..310 (C4 ring -> pull path)");
+        float ff[64]; uint32_t fn2 = vg_audio_host_pull_f32(r, ff, 16);
+        OK(fn2 == 16 && ff[0] > 0.0097f && ff[0] < 0.0098f && ff[1] == ff[0] && ff[30] > 0.0143f && ff[30] < 0.0144f && ff[31] == ff[30], "R12 C4 host: pull_f32 continues the stream: 16 float frames 320..470 (frame 0 = 320/32768, frame 15 = 470/32768, L=R)");
+        vg_audio_host_stats(r, &pulls, &frm, &act, &pk);
+        OK(frm == 48 && pk == 470 && act == 0, "R12 C4 host: cumulative frames=48 peak=470 from the ring stream (active_voices counts mixer voices only: 0)");
+        vg_audio_host_destroy(r);
+    }
 
     printf("SUMMARY harness_compat_bridge2 PASS=%d FAIL=%d\n", pass, fail);
     return fail ? 1 : 0;

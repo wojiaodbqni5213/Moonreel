@@ -454,7 +454,8 @@ static bool amus_parse_block(AmusSeq& s, size_t i, std::vector<AmusEv>* evs, dou
             s.rests++;
         } else {
             int midi = 12 * (s.oct + 1) + (idx - 1);
-            if (midi < 0) midi = 0; if (midi > 127) midi = 127;
+            if (midi < 0) midi = 0;
+            if (midi > 127) midi = 127;
             if (evs) { AmusEv e; e.t0 = s.t; e.dur = dur_ms; e.midi = midi; e.vel = s.vol; evs->push_back(e); }
             s.notes++;
             if (midi < s.mn) s.mn = midi;

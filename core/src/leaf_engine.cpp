@@ -11,6 +11,7 @@
 #include <sstream>
 
 #include "vgemu/fsutil.h"
+#include "vgemu/game_store.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -271,6 +272,212 @@ bool open_kcap(const std::string& path, KcapArchive& arc) {
     return true;
 }
 
+// ---------------- R12-17: minimal script VM data (see leaf_engine.h) ----------------
+struct Wa1Node {
+    uint16_t id = 0;
+    uint32_t off = 0;   // offset in concatenated P*.MES.BIN stream
+    uint32_t seg = 0;   // index into Wa1Seg
+    std::string text;   // UTF-8, raw control codes (\n / \k kept literal)
+};
+struct Wa1Seg {
+    std::string name;
+    uint32_t start = 0, len = 0;
+};
+struct Wa2Line {
+    std::string speaker;
+    std::string text;   // raw with \n / \k / <R..|..> markup
+    bool dialogue = false;
+};
+struct Wa2Script {
+    std::string name;
+    std::vector<Wa2Line> lines;
+};
+
+bool ends_with_ci2(const std::string& s, const std::string& suf) { return ends_with_ci(s, suf); }
+
+// strict CP932 → UTF-8 for one MES text record (rejects control bytes except \t \r \n)
+bool leaf_cp932_text(const uint8_t* p, size_t n, std::string& out) {
+    if (n == 0 || n > 1500) return false;
+#ifdef _WIN32
+    return cp932_strict_utf8(p, n, out);
+#else
+    (void)p; (void)n; (void)out; return false;
+#endif
+}
+
+// Parse the WA1 MES bytecode stream (P*.MES.BIN concatenated in name order) into
+// text-record nodes. Record header: 0F 00 00 <id_hi> <id_lo> 00 <x> <y> + CP932
+// string + NUL (padded to even). Ids are global and sequential (gaps ≤ 3).
+bool build_wa1_vm(const std::string& path, std::vector<Wa1Node>& nodes, std::vector<Wa1Seg>& segs,
+                  int& out_scripts, std::string* note) {
+    nodes.clear(); segs.clear(); out_scripts = 0;
+    FILE* f = open_file_utf8(path, "rb");
+    if (!f) { if (note) *note = "open failed"; return false; }
+    Wa1Container sc; std::string e;
+    if (!open_wa1(f, path, sc, &e)) { fclose(f); if (note) *note = "parse: " + e; return false; }
+    struct Ent { std::string name; uint32_t off, sz; };
+    std::vector<Ent> es;
+    for (size_t i = 0; i < sc.names.size(); ++i) {
+        const std::string& n = sc.names[i];
+        if (n.size() > 8 && (n[0] == 'P' || n[0] == 'p') && ends_with_ci2(n, ".mes.bin"))
+            es.push_back({n, sc.offsets[i], sc.sizes[i]});
+    }
+    std::sort(es.begin(), es.end(), [](const Ent& a, const Ent& b) { return a.name < b.name; });
+    std::vector<uint8_t> code;
+    code.reserve(768 * 1024);
+    for (const auto& en : es) {
+        std::vector<uint8_t> d(en.sz);
+        if (seek64(f, (int64_t)(sc.pack_pos + en.off)) != 0 || fread(d.data(), 1, d.size(), f) != d.size()) continue;
+        segs.push_back({en.name, (uint32_t)code.size(), en.sz});
+        code.insert(code.end(), d.begin(), d.end());
+    }
+    fclose(f);
+    out_scripts = (int)segs.size();
+    auto seg_of = [&](uint32_t off) -> uint32_t {
+        for (size_t k = 0; k < segs.size(); ++k)
+            if (off >= segs[k].start && off < segs[k].start + segs[k].len) return (uint32_t)k;
+        return 0;
+    };
+    int last_id = -100; bool first = true;
+    for (size_t i = 0; i + 8 <= code.size(); ) {
+        if (code[i] == 0x0f && code[i + 1] == 0 && code[i + 2] == 0 && code[i + 5] == 0) {
+            int id = ((int)code[i + 3] << 8) | (int)code[i + 4];
+            size_t q = i + 8, z = code.size();
+            for (size_t k = q; k < code.size() && k < q + 1500; ++k) if (code[k] == 0) { z = k; break; }
+            std::string u;
+            if (z > q && z < code.size() && z - q <= 1500 && leaf_cp932_text(&code[q], z - q, u)) {
+                if (first || (id > last_id && id <= last_id + 4)) {
+                    nodes.push_back({(uint16_t)id, (uint32_t)i, seg_of((uint32_t)i), u});
+                    last_id = id; first = false; i = z + 1; continue;
+                }
+            }
+        }
+        ++i;
+    }
+    // The very first line of P00110 may carry a 4-byte prefix (`4a 00 08 00`) instead of
+    // the full 8-byte header (id = first header id - 1).
+    if (!nodes.empty() && nodes[0].off >= 8 && code.size() > 8) {
+        size_t z = 0; bool nul = false;
+        for (size_t k = 4; k < code.size() && k < 4 + 1500; ++k) if (code[k] == 0) { z = k; nul = true; break; }
+        std::string u;
+        if (nul && z > 4 && leaf_cp932_text(&code[4], z - 4, u)) {
+            uint16_t pid = (uint16_t)(nodes[0].id - 1);
+            nodes.insert(nodes.begin(), Wa1Node{pid, 0, 0, u});
+        }
+    }
+    if (note) *note = "WA1 MES nodes=" + std::to_string(nodes.size()) + " segments=" + std::to_string(segs.size());
+    return !nodes.empty();
+}
+
+bool wa2_is_ascii(const std::string& s) {
+    for (unsigned char c : s) if (c >= 0x80) return false;
+    return true;
+}
+bool wa2_starts_quote(const std::string& s) { return s.size() >= 3 && (s.compare(0, 3, "\xE3\x80\x8C") == 0 || s.compare(0, 3, "\xE3\x80\x8E") == 0); }
+// speaker candidate: short, no sentence punctuation (allow "？？？" unknown-speaker marker)
+bool wa2_speaker_like(const std::string& s) {
+    if (s.empty() || s.size() > 30) return false;
+    if (s.find("、") != std::string::npos || s.find("。") != std::string::npos || s.find("…") != std::string::npos) return false;
+    if (s.find("！") != std::string::npos || s.find("？") != std::string::npos) {
+        // only allow the pure "？？？" style marker
+        bool all_q = true;
+        for (size_t i = 0; i < s.size();) {
+            if (s.compare(i, 3, "\xEF\xBC\x9F") == 0) { i += 3; continue; }
+            all_q = false; break;
+        }
+        if (!all_q) return false;
+    }
+    if (s.find("\n") != std::string::npos || s.find("　") != std::string::npos) return false;
+    return true;
+}
+
+// Parse WA2 LSCR scripts (KCAP + LZSS .txt, CP932, comma-separated tokens).
+bool build_wa2_vm(const std::string& path, std::vector<Wa2Script>& scripts, std::string* note) {
+    scripts.clear();
+    KcapArchive arc;
+    if (!open_kcap(path, arc)) { if (note) *note = "open KCAP failed: " + path; return false; }
+    FILE* f = open_file_utf8(path, "rb");
+    if (!f) { if (note) *note = "open failed"; return false; }
+    int ntok_total = 0;
+    for (const auto& e : arc.entries) {
+        if (!ends_with_ci2(e.name, ".txt")) continue;
+        std::vector<uint8_t> raw(e.size);
+        bool ok = seek64(f, (int64_t)e.off) == 0 && (e.size == 0 || fread(raw.data(), 1, e.size, f) == e.size);
+        if (!ok || raw.size() < 8) continue;
+        uint32_t hdr_unp = rd32le(raw.data() + 4);
+        std::vector<uint8_t> plain;
+        size_t maxout = hdr_unp > 0 && hdr_unp < 16 * 1024 * 1024 ? hdr_unp : 8 * 1024 * 1024;
+        if (e.packed) { if (!lzss_unpack(raw.data() + 8, raw.size() - 8, plain, maxout)) continue; }
+        else plain.assign(raw.begin() + 8, raw.end());
+        std::string utf8 = cp932_to_utf8(plain.data(), plain.size());
+        Wa2Script sc; sc.name = e.name;
+        std::vector<std::string> toks; size_t pos = 0;
+        while (pos <= utf8.size()) {
+            size_t q = utf8.find(',', pos);
+            if (q == std::string::npos) q = utf8.size();
+            toks.push_back(trim_str(utf8.substr(pos, q - pos)));
+            if (q == utf8.size()) break;
+            pos = q + 1;
+        }
+        std::string pending;
+        for (size_t i = 0; i < toks.size(); ++i) {
+            const std::string& t = toks[i];
+            if (t.empty()) continue;
+            if (wa2_is_ascii(t)) { pending.clear(); continue; }  // command token (mv01 / sepia.AMP / ...)
+            if (!wa2_starts_quote(t) && wa2_speaker_like(t)) {
+                size_t j = i + 1;
+                while (j < toks.size() && toks[j].empty()) ++j;
+                if (j < toks.size() && wa2_starts_quote(toks[j])) { pending = t; i = j - 1; continue; }
+            }
+            Wa2Line l;
+            l.speaker = pending; pending.clear();
+            l.text = t;
+            l.dialogue = wa2_starts_quote(t);
+            sc.lines.push_back(std::move(l));
+            ++ntok_total;
+        }
+        scripts.push_back(std::move(sc));
+    }
+    fclose(f);
+    if (note) *note = "WA2 LSCR scripts=" + std::to_string(scripts.size()) + " text tokens=" + std::to_string(ntok_total);
+    return !scripts.empty();
+}
+
+// Process control codes into display pages.
+//   WA1: \n newline, \k page break, \m ignored.   WA2: <Rbase|ruby> → base, \n, \k.
+std::vector<std::string> leaf_pages(const std::string& raw, bool wa2) {
+    std::string cur, base; bool in_ruby = false;
+    auto flush_page = [&]() { cur.clear(); };
+    std::vector<std::string> out;
+    (void)flush_page;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (wa2 && c == '<' && i + 1 < raw.size() && raw[i + 1] == 'R') {
+            size_t gt = raw.find('>', i + 2);
+            if (gt != std::string::npos) {
+                std::string inner = raw.substr(i + 2, gt - (i + 2));
+                size_t bar = inner.find('|');
+                cur += bar == std::string::npos ? inner : inner.substr(0, bar);
+                i = gt;
+                continue;
+            }
+        }
+        if (c == '\\' && i + 1 < raw.size()) {
+            char n = raw[i + 1];
+            if (n == 'n') { cur += '\n'; ++i; continue; }
+            if (n == 'k') { out.push_back(cur); cur.clear(); ++i; continue; }
+            if (n == 'm') { ++i; continue; }
+            cur += c; continue;
+        }
+        cur += c;
+    }
+    (void)in_ruby; (void)base;
+    out.push_back(cur);
+    while (out.size() > 1 && out.back().empty()) out.pop_back();  // trailing \k: page already complete
+    if (out.empty()) out.push_back(std::string());
+    return out;
+}
+
 }  // namespace
 
 struct LeafEngine::Impl {
@@ -283,6 +490,103 @@ struct LeafEngine::Impl {
     SoftGlyphRaster glyph;
     int phase = 0, frames = 0;
     int pointer_x = 0, pointer_y = 0;
+
+    // ---- R12-17 minimal VM state ----
+    GameStore store;
+    std::string save_dir;
+    std::vector<Wa1Node> w1_nodes;
+    std::vector<Wa1Seg> w1_segs;
+    std::vector<Wa2Script> w2_scripts;
+    int vm_kind = 0;            // 1 = WA1 MES, 2 = WA2 LSCR
+    int w1_idx = 0;
+    int w2_script = 0, w2_line = 0;
+    int page = 0;
+    std::vector<std::string> pages;
+    bool auto_click = false;
+    int auto_interval = 24;
+    int last_auto_frame = -1000;
+    std::map<int, std::pair<std::string, std::string>> mem_slots;
+
+    void log_line(const std::string& s) { log += s; log += "\n"; }
+
+    void enter_line(bool keep_page = false) {
+        if (vm_kind == 1) {
+            if (w1_nodes.empty()) { pages.assign(1, std::string()); stats.vm_speaker.clear(); return; }
+            if (w1_idx < 0) w1_idx = 0;
+            if (w1_idx >= (int)w1_nodes.size()) w1_idx = (int)w1_nodes.size() - 1;
+            const Wa1Node& n = w1_nodes[(size_t)w1_idx];
+            pages = leaf_pages(n.text, false);
+            stats.vm_script = w1_segs.empty() ? std::string() : w1_segs[n.seg].name;
+            stats.vm_speaker.clear();
+        } else if (vm_kind == 2) {
+            if (w2_scripts.empty()) { pages.assign(1, std::string()); stats.vm_speaker.clear(); return; }
+            if (w2_script < 0) w2_script = 0;
+            if (w2_script >= (int)w2_scripts.size()) w2_script = (int)w2_scripts.size() - 1;
+            const Wa2Script& sc = w2_scripts[(size_t)w2_script];
+            if (w2_line < 0) w2_line = 0;
+            if (w2_line >= (int)sc.lines.size()) { w2_script = (w2_script + 1) % (int)w2_scripts.size(); w2_line = 0; }
+            const Wa2Line& l = w2_scripts[(size_t)w2_script].lines[(size_t)w2_line];
+            pages = leaf_pages(l.text, true);
+            stats.vm_script = w2_scripts[(size_t)w2_script].name;
+            stats.vm_speaker = l.speaker;
+        } else {
+            pages.assign(1, std::string());
+            return;
+        }
+        if (!keep_page || page < 0 || page >= (int)pages.size()) page = 0;
+        stats.vm_lines_shown++;
+        std::string cur = pages[(size_t)page];
+        for (auto& ch : cur) if (ch == '\n') ch = ' ';
+        if (vm_kind == 1) {
+            const Wa1Node& n = w1_nodes[(size_t)w1_idx];
+            log_line("[vm] WA1 id=" + std::to_string(n.id) + " idx=" + std::to_string(w1_idx) + " script=" + stats.vm_script +
+                     " text=\"" + cur + "\"");
+        } else if (vm_kind == 2) {
+            log_line("[vm] WA2 script=" + stats.vm_script + " item=" + std::to_string(w2_line) + " speaker=" + stats.vm_speaker +
+                     " text=\"" + cur + "\"");
+        }
+    }
+
+    bool advance() {
+        if (vm_kind == 0) return false;
+        stats.vm_advances++;
+        if (page + 1 < (int)pages.size()) { page++; return true; }
+        if (vm_kind == 1) {
+            if (w1_idx + 1 < (int)w1_nodes.size()) w1_idx++;
+            else { /* stay on last node */ }
+        } else if (vm_kind == 2) {
+            if (w2_scripts.empty()) return true;
+            const Wa2Script& sc = w2_scripts[(size_t)w2_script];
+            if (w2_line + 1 < (int)sc.lines.size()) w2_line++;
+            else { w2_script = (w2_script + 1) % (int)w2_scripts.size(); w2_line = 0; }
+        }
+        enter_line();
+        return true;
+    }
+
+    std::string cur_text() const {
+        if (pages.empty()) return std::string();
+        int p = page < 0 ? 0 : (page >= (int)pages.size() ? (int)pages.size() - 1 : page);
+        return pages[(size_t)p];
+    }
+    int cur_index() const { return vm_kind == 1 ? w1_idx : (vm_kind == 2 ? w2_line : -1); }
+
+    std::string blob() const {
+        std::string b = "LEAFVM1";
+        b.push_back((char)vm_kind);
+        uint32_t f[5] = {0, 0, (uint32_t)page, (uint32_t)stats.vm_advances, 0};
+        if (vm_kind == 1) {
+            f[0] = (uint32_t)w1_idx;
+            f[1] = w1_nodes.empty() ? 0u : (uint32_t)w1_nodes[(size_t)w1_idx].seg;
+            f[4] = w1_nodes.empty() ? 0u : (uint32_t)w1_nodes[(size_t)w1_idx].id;
+        } else if (vm_kind == 2) {
+            f[0] = (uint32_t)w2_script;
+            f[1] = (uint32_t)w2_line;
+            f[4] = w2_scripts.empty() ? 0u : (uint32_t)w2_scripts[(size_t)w2_script].lines.size();
+        }
+        for (uint32_t v : f) for (int k = 0; k < 4; ++k) b.push_back((char)((v >> (8 * k)) & 0xff));
+        return b;
+    }
 };
 
 LeafEngine::LeafEngine() : p_(new Impl()) {}
@@ -383,6 +687,22 @@ bool LeafEngine::start(const GameSource& src, std::string* err) {
             }
         }
         p_->log += "text entries=" + std::to_string(p_->stats.text_entries) + " lines=" + std::to_string(p_->stats.text_lines) + " chars=" + std::to_string(p_->stats.text_chars) + " failed=" + std::to_string(p_->stats.decode_failed) + "\n";
+        // R12-17: minimal LSCR script VM — parse script.pak (preferred) .txt scripts into speaker/text lines
+        {
+            std::string vm_pak = path_exists_utf8(src.root + "/script.pak") ? src.root + "/script.pak" : script_pak;
+            std::string n;
+            if (!vm_pak.empty() && build_wa2_vm(vm_pak, p_->w2_scripts, &n)) {
+                p_->vm_kind = 2;
+                p_->stats.vm_scripts = (int)p_->w2_scripts.size();
+                p_->stats.vm_nodes = 0;
+                for (const auto& s : p_->w2_scripts) p_->stats.vm_nodes += (int)s.lines.size();
+                p_->log += "vm: " + n + " pak=" + vm_pak + " (LSCR, CP932, <R..|..> ruby, \\k page)\n";
+                p_->w1_idx = 0; p_->w2_script = 0; p_->w2_line = 0; p_->page = 0;
+                p_->enter_line();
+            } else {
+                p_->log += "vm: WA2 LSCR build failed: " + n + "\n";
+            }
+        }
     } else {
         // ---- WA1 ("Filename" container) ---------------------------------------
         std::string base = src.root + "/Data/Game";
@@ -439,6 +759,21 @@ bool LeafEngine::start(const GameSource& src, std::string* err) {
         p_->stats.script_entries = mes_total;
         p_->stats.text_entries = mes_decoded;
         p_->log += "MES.BIN=" + std::to_string(mes_total) + " decoded=" + std::to_string(mes_decoded) + " lines=" + std::to_string(p_->stats.text_lines) + " chars=" + std::to_string(p_->stats.text_chars) + " decode_failed=" + std::to_string(p_->stats.decode_failed) + "\n";
+        // R12-17: minimal MES script VM — index text records from Script.sdat (clean CP932; Script_c.sdat
+        // uses a borrowed-glyph CHS mapping that is not decoded), P*.MES.BIN concatenated in name order.
+        {
+            std::string vmpath = path_exists_utf8(base + "/Script.sdat") ? base + "/Script.sdat" : script_path;
+            std::string n;
+            if (build_wa1_vm(vmpath, p_->w1_nodes, p_->w1_segs, p_->stats.vm_scripts, &n)) {
+                p_->vm_kind = 1;
+                p_->stats.vm_nodes = (int)p_->w1_nodes.size();
+                p_->log += "vm: " + n + " container=" + vmpath + " (MES 0F-record stream, \\k page)\n";
+                p_->w1_idx = 0; p_->page = 0;
+                p_->enter_line();
+            } else {
+                p_->log += "vm: WA1 MES build failed: " + n + "\n";
+            }
+        }
     }
     for (size_t i = 0; i < p_->lines.size() && i < 8; ++i) p_->stats.text_sample.push_back(p_->lines[i]);
     p_->started = true;
@@ -455,15 +790,124 @@ std::string LeafEngine::debug_text_report() const {
 
 void LeafEngine::input(int key, bool down) {
     if (!down) return;
+    if (p_->vm_kind != 0) {
+        // VM 模式：点击/Enter/Space 推进；Esc 无效（留给宿主返回）
+        if (key == 0 || key == 13 || key == 32 || key == 10) p_->advance();
+        return;
+    }
     if (key == 13 || key == 32 || key == 10) p_->phase = 1 - p_->phase;
     else if (key == 27) p_->phase = 0;
 }
 void LeafEngine::set_pointer(int x, int y) { p_->pointer_x = x; p_->pointer_y = y; }
 
+// ---------------- R12-17: minimal script VM public controls ----------------
+void LeafEngine::set_save_dir(const std::string& dir) {
+    p_->save_dir = dir;
+    p_->store.set_dir(dir);
+}
+const std::string& LeafEngine::save_dir() const { return p_->save_dir; }
+void LeafEngine::set_auto_click(bool on) { p_->auto_click = on; }
+void LeafEngine::set_script(int index) {
+    if (p_->vm_kind != 2 || p_->w2_scripts.empty()) return;
+    if (index < 0) index = 0;
+    p_->w2_script = index % (int)p_->w2_scripts.size();
+    p_->w2_line = 0; p_->page = 0;
+    p_->enter_line();
+}
+std::string LeafEngine::current_text() const { return p_->cur_text(); }
+int LeafEngine::vm_index() const { return p_->vm_kind == 1 ? p_->w1_idx : (p_->vm_kind == 2 ? p_->w2_line : -1); }
+std::string LeafEngine::status_text() const {
+    std::ostringstream os;
+    if (p_->vm_kind == 0) return std::string("no vm");
+    os << "mode=" << (p_->vm_kind == 1 ? "WA1" : "WA2") << " script=" << p_->stats.vm_script;
+    if (p_->vm_kind == 1) os << " id=" << (p_->w1_nodes.empty() ? 0 : (int)p_->w1_nodes[(size_t)p_->w1_idx].id) << " idx=" << p_->w1_idx;
+    else os << " item=" << p_->w2_line << " speaker=" << p_->stats.vm_speaker;
+    os << " page=" << (p_->page + 1) << "/" << p_->pages.size() << " advances=" << p_->stats.vm_advances
+       << " lines=" << p_->stats.vm_lines_shown << " saves=" << p_->stats.vm_saves << " loads=" << p_->stats.vm_loads;
+    return os.str();
+}
+
+bool LeafEngine::save_slot(int slot) {
+    if (p_->vm_kind == 0) {
+        p_->log_line("[save] slot " + std::to_string(slot) + " FAIL: no vm");
+        return false;
+    }
+    std::string blob = p_->blob();
+    std::string cur = p_->cur_text();
+    for (auto& c : cur) if (c == '\n') c = ' ';
+    std::string meta = (p_->vm_kind == 1 ? "WA1 " : "WA2 ") + p_->stats.vm_script + " " + std::to_string(p_->cur_index()) +
+                       " page=" + std::to_string(p_->page) + " " + cur.substr(0, 120);
+    std::string err;
+    bool ok = false;
+    if (p_->store.enabled()) ok = p_->store.save_slot("leaf", slot, meta, blob, &err);
+    else { p_->mem_slots[slot] = {meta, blob}; ok = true; }
+    if (ok) {
+        p_->stats.vm_saves++;
+        p_->log_line("[save] slot " + std::to_string(slot) + " ok " + meta + (p_->store.enabled() ? "" : " (mem)"));
+    } else {
+        p_->log_line("[save] slot " + std::to_string(slot) + " FAIL: " + err);
+    }
+    return ok;
+}
+
+bool LeafEngine::has_slot(int slot) const {
+    if (p_->store.enabled()) return p_->store.has_slot("leaf", slot);
+    return p_->mem_slots.count(slot) != 0;
+}
+
+bool LeafEngine::load_slot(int slot) {
+    std::string meta, blob, err;
+    bool got = false;
+    if (p_->store.enabled()) got = p_->store.load_slot("leaf", slot, meta, blob, &err);
+    else {
+        auto it = p_->mem_slots.find(slot);
+        if (it != p_->mem_slots.end()) { meta = it->second.first; blob = it->second.second; got = true; }
+        else err = "empty slot";
+    }
+    auto fail = [&](const std::string& why) {
+        p_->stats.vm_errors++;
+        p_->log_line("[load] slot " + std::to_string(slot) + " FAIL: " + why);
+        return false;
+    };
+    if (!got) return fail(err.empty() ? std::string("empty slot") : err);
+    if (blob.size() != 7 + 1 + 20 || blob.compare(0, 7, "LEAFVM1") != 0) return fail("bad state magic");
+    int kind = (unsigned char)blob[7];
+    uint32_t f[5];
+    for (int k = 0; k < 5; ++k) {
+        const unsigned char* q = (const unsigned char*)blob.data() + 8 + k * 4;
+        f[k] = (uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+    }
+    if (kind != p_->vm_kind) return fail("state mode mismatch");
+    if (kind == 1) {
+        if (f[0] >= p_->w1_nodes.size()) return fail("state node out of range");
+        if ((uint32_t)p_->w1_nodes[(size_t)f[0]].id != f[4]) return fail("state id mismatch");
+        p_->w1_idx = (int)f[0];
+    } else if (kind == 2) {
+        if (f[0] >= p_->w2_scripts.size()) return fail("state script out of range");
+        if (f[1] >= p_->w2_scripts[(size_t)f[0]].lines.size()) return fail("state line out of range");
+        p_->w2_script = (int)f[0];
+        p_->w2_line = (int)f[1];
+    } else return fail("bad state kind");
+    p_->page = (int)f[2];
+    p_->stats.vm_advances = f[3];
+    p_->enter_line(true);
+    p_->stats.vm_loads++;
+    std::string cur = p_->cur_text();
+    for (auto& c : cur) if (c == '\n') c = ' ';
+    p_->log_line("[load] slot " + std::to_string(slot) + " ok " + std::string(kind == 1 ? "WA1" : "WA2") + " script=" +
+                 p_->stats.vm_script + " idx=" + std::to_string(p_->cur_index()) + " page=" + std::to_string(p_->page) +
+                 (p_->stats.vm_speaker.empty() ? std::string() : (" speaker=" + p_->stats.vm_speaker)) + " text=\"" + cur + "\"");
+    return true;
+}
+
 bool LeafEngine::step(Frame& frame, AudioChunk& audio) {
     if (!p_->started) return false;
     ++p_->frames;
     audio = AudioChunk();
+    if (p_->vm_kind != 0 && p_->auto_click && p_->frames - p_->last_auto_frame >= p_->auto_interval) {
+        p_->last_auto_frame = p_->frames;
+        p_->advance();
+    }
     SoftSurface s; s.reset(kScreenW, kScreenH);
     // WHITE ALBUM themed gradient-like bands (no art decoder yet)
     s.clear(16, 22, 40, 255);
@@ -471,21 +915,43 @@ bool LeafEngine::step(Frame& frame, AudioChunk& audio) {
     s.fill_rect(64, 110, kScreenW - 128, 2, 220, 226, 240, 255);
     if (p_->glyph) {
         SoftTextStyle h; h.size = 40; h.r = 245; h.g = 248; h.b = 255; h.shadow = true;
-        std::string title = p_->stats.title + "  [" + p_->stats.mode + " / Leaf]";
+        std::string title = p_->stats.title + "  [" + p_->stats.mode + " / Leaf" + (p_->vm_kind ? " VM" : "") + "]";
         soft_draw_text(s, p_->glyph, title, 72, 28, kScreenW - 144, h, 1);
-        SoftTextStyle st; st.size = 24; st.r = 232; st.g = 236; st.b = 245; st.line_height = 38;
-        if (p_->phase == 0) {
-            std::ostringstream os;
-            os << "containers=" << p_->stats.containers << "  entries=" << p_->stats.entries << "  script_entries=" << p_->stats.script_entries << "\n";
-            os << "text_entries=" << p_->stats.text_entries << "  text_lines=" << p_->stats.text_lines << "  chars=" << p_->stats.text_chars << "  decode_failed=" << p_->stats.decode_failed << "\n";
-            os << "tga/BMP images=" << p_->stats.tga_headers << "  audio entries=" << p_->stats.audio_entries << "  movies(.pam)=" << p_->stats.movie_files << "\n\n";
-            for (size_t i = 0; i < p_->lines.size() && i < 4; ++i) { os << p_->lines[i]; os << "\n"; }
-            os << "\nEnter: 正文文本  Esc: 返回";
-            soft_draw_text(s, p_->glyph, os.str(), 72, 140, kScreenW - 144, st, 12);
+        if (p_->vm_kind != 0) {
+            // VM dialogue view: status line + speaker + wrapped pages of the current text record
+            SoftTextStyle sm; sm.size = 20; sm.r = 170; sm.g = 190; sm.b = 220;
+            soft_draw_text(s, p_->glyph, status_text(), 72, 116, kScreenW - 144, sm, 1);
+            soft_draw_text(s, p_->glyph, "nodes=" + std::to_string(p_->stats.vm_nodes) + " scripts=" + std::to_string(p_->stats.vm_scripts) +
+                           "  (click / Enter: next)", 72, 144, kScreenW - 144, sm, 1);
+            s.fill_rect(56, 400, kScreenW - 112, 270, 8, 12, 24, 190);
+            s.fill_rect(56, 400, kScreenW - 112, 2, 200, 210, 230, 255);
+            if (!p_->stats.vm_speaker.empty()) {
+                SoftTextStyle sp; sp.size = 30; sp.r = 255; sp.g = 214; sp.b = 140; sp.shadow = true;
+                soft_draw_text(s, p_->glyph, p_->stats.vm_speaker, 88, 414, kScreenW - 176, sp, 1);
+            }
+            SoftTextStyle st; st.size = 28; st.r = 236; st.g = 240; st.b = 248; st.line_height = 42; st.shadow = true;
+            std::string body = p_->cur_text();
+            soft_draw_text(s, p_->glyph, body, 88, 466, kScreenW - 176, st, 5);
+            SoftTextStyle hint; hint.size = 18; hint.r = 150; hint.g = 170; hint.b = 200;
+            std::string hs = "page " + std::to_string(p_->page + 1) + "/" + std::to_string(p_->pages.size()) +
+                             "   advances=" + std::to_string(p_->stats.vm_advances) +
+                             "   saves=" + std::to_string(p_->stats.vm_saves) + " loads=" + std::to_string(p_->stats.vm_loads);
+            soft_draw_text(s, p_->glyph, hs, 88, 686, kScreenW - 176, hint, 1);
         } else {
-            std::string body;
-            for (size_t i = 0; i < p_->lines.size() && i < 13; ++i) { body += p_->lines[i]; body += "\n"; }
-            soft_draw_text(s, p_->glyph, body, 72, 132, kScreenW - 144, st, 13);
+            SoftTextStyle st; st.size = 24; st.r = 232; st.g = 236; st.b = 245; st.line_height = 38;
+            if (p_->phase == 0) {
+                std::ostringstream os;
+                os << "containers=" << p_->stats.containers << "  entries=" << p_->stats.entries << "  script_entries=" << p_->stats.script_entries << "\n";
+                os << "text_entries=" << p_->stats.text_entries << "  text_lines=" << p_->stats.text_lines << "  chars=" << p_->stats.text_chars << "  decode_failed=" << p_->stats.decode_failed << "\n";
+                os << "tga/BMP images=" << p_->stats.tga_headers << "  audio entries=" << p_->stats.audio_entries << "  movies(.pam)=" << p_->stats.movie_files << "\n\n";
+                for (size_t i = 0; i < p_->lines.size() && i < 4; ++i) { os << p_->lines[i]; os << "\n"; }
+                os << "\nEnter: 正文文本  Esc: 返回";
+                soft_draw_text(s, p_->glyph, os.str(), 72, 140, kScreenW - 144, st, 12);
+            } else {
+                std::string body;
+                for (size_t i = 0; i < p_->lines.size() && i < 13; ++i) { body += p_->lines[i]; body += "\n"; }
+                soft_draw_text(s, p_->glyph, body, 72, 132, kScreenW - 144, st, 13);
+            }
         }
     }
     s.to_frame(frame);

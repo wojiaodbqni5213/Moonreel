@@ -23,6 +23,16 @@
 #include "vgemu/fsutil.h"
 #include "vgemu/overlay.h"
 
+// R12: CCST-family native save ring writer (defined in advhd_engine.cpp; not
+// added to advhd_engine.h to keep the public engine header untouched).
+namespace vgemu {
+bool advhd_ccst_write(const AdvhdCcstSave& save, const std::string& magic, const std::string& scene,
+                      std::vector<uint8_t>& out, std::string* err = nullptr);
+bool advhd_ccst_ring_append(const AdvhdCcstSave& old, const std::string& new_text_utf8, uint32_t new_tick,
+                            const std::string& scene, int max_blocks, std::vector<uint8_t>& out,
+                            std::string* err = nullptr);
+}  // namespace vgemu
+
 namespace {
 
 std::string arg_utf8(const char* s) {
@@ -380,6 +390,63 @@ int run_selftest(const std::string& root) {
                    " distinct=" + std::to_string(sv.distinct_texts) + " latest_tick=" + std::to_string(sv.latest_tick) +
                    " scene=[" + sv.latest_scene + "]" + (ok ? "" : " err=" + cerr));
     }
+    // 9) R12: CCST write-back: build ring -> write -> parse -> compare.
+    {
+        vgemu::AdvhdCcstSave src;
+        src.ok = true;
+        src.magic = "CCST";
+        // physical order: block0 newest (tick 30, "三"), block1 oldest (tick 10, "一"), block2 (tick 20, "二")
+        vgemu::AdvhdCcstBlock b0, b1, b2;
+        b0.tick = 30; b0.text = "\xE4\xB8\x89"; b0.header_zero = true;
+        b1.tick = 10; b1.text = "\xE4\xB8\x80"; b1.header_zero = true;
+        b2.tick = 20; b2.text = "\xE4\xBA\x8C"; b2.header_zero = true;
+        src.blocks = {b0, b1, b2};
+        std::vector<uint8_t> wblob;
+        std::string werr;
+        bool wok = vgemu::advhd_ccst_write(src, "CCST", "S0_23A", wblob, &werr);
+        vgemu::AdvhdCcstSave wsv;
+        std::string perr;
+        bool pok = wok && vgemu::advhd_ccst_parse(wblob.data(), wblob.size(), wsv, &perr);
+        bool match = pok && wsv.magic == "CCST" && wsv.blocks.size() == 3 && wsv.ring_monotonic && wsv.ring_breaks == 0 &&
+                     wsv.header_zero_blocks == 3 && wsv.distinct_texts == 3 && wsv.latest_tick == 30 &&
+                     wsv.latest_text == "\xE4\xB8\x89" && wsv.latest_scene == "S0_23A";
+        report("ccst_chain_write", match,
+               "bytes=" + std::to_string(wblob.size()) + " blocks=" + std::to_string(wsv.blocks.size()) +
+                   " monotonic=" + (wsv.ring_monotonic ? "1" : "0") + " distinct=" + std::to_string(wsv.distinct_texts) +
+                   " latest_tick=" + std::to_string(wsv.latest_tick) + " scene=[" + wsv.latest_scene + "]" +
+                   (wok ? "" : " werr=" + werr) + (pok ? "" : " perr=" + perr));
+        // 10) R12: ring append (write-back of a loaded ring): new newest state prepended to history.
+        std::vector<uint8_t> ring2;
+        std::string e2;
+        vgemu::AdvhdCcstSave r2;
+        bool a1 = pok && vgemu::advhd_ccst_ring_append(wsv, "\xE5\x9B\x9B", 40, "S0_24B", 0, ring2, &e2);
+        std::string pe2;
+        bool p2ok = a1 && vgemu::advhd_ccst_parse(ring2.data(), ring2.size(), r2, &pe2);
+        bool ok2 = p2ok && r2.magic == "CCST" && r2.blocks.size() == 4 && r2.ring_monotonic && r2.ring_breaks == 0 &&
+                   r2.header_zero_blocks == 4 && r2.distinct_texts == 4 && r2.latest_tick == 40 &&
+                   r2.latest_text == "\xE5\x9B\x9B" && r2.latest_scene == "S0_24B" &&
+                   r2.blocks[1].tick == 10 && r2.blocks[2].tick == 20 && r2.blocks[3].tick == 30 &&
+                   r2.blocks[3].text == "\xE4\xB8\x89";
+        report("ccst_ring_append", ok2,
+               "blocks=" + std::to_string(r2.blocks.size()) + " monotonic=" + (r2.ring_monotonic ? "1" : "0") +
+                   " latest_tick=" + std::to_string(r2.latest_tick) + " latest=[" + r2.latest_text + "] scene=[" +
+                   r2.latest_scene + "] hist_tick=" + std::to_string(r2.blocks.size() > 1 ? r2.blocks[1].tick : 0) +
+                   (a1 ? "" : " err=" + e2) + (p2ok ? "" : " perr=" + pe2));
+        // 11) R12: ring history is trimmed to max_blocks (newest always kept).
+        std::vector<uint8_t> ring3;
+        std::string e3;
+        vgemu::AdvhdCcstSave r3;
+        bool t1 = p2ok && vgemu::advhd_ccst_ring_append(r2, "\xE4\xBA\x94", 50, "S0_25C", 3, ring3, &e3);
+        std::string pe3;
+        bool t3ok = t1 && vgemu::advhd_ccst_parse(ring3.data(), ring3.size(), r3, &pe3);
+        bool ok3 = t3ok && r3.blocks.size() == 3 && r3.ring_monotonic && r3.latest_tick == 50 &&
+                   r3.latest_text == "\xE4\xBA\x94" && r3.latest_scene == "S0_25C" && r3.blocks[1].tick == 30 &&
+                   r3.blocks[2].tick == 40;
+        report("ccst_ring_trim", ok3,
+               "blocks=" + std::to_string(r3.blocks.size()) + " monotonic=" + (r3.ring_monotonic ? "1" : "0") +
+                   " latest_tick=" + std::to_string(r3.latest_tick) + " scene=[" + r3.latest_scene + "]" +
+                   (t1 ? "" : " err=" + e3) + (t3ok ? "" : " perr=" + pe3));
+    }
     std::printf("ADVHD_SELFTEST_SUMMARY pass=%d fail=%d\n", pass, fail);
     return fail ? 1 : 0;
 }
@@ -404,6 +471,8 @@ int main(int argc, char** argv) {
 #endif
     std::string root, dump_prefix, out_dir, start_scene, dump_ptf, dump_lng, save_file, load_file;
     std::string savedir, native_savedir, ccst_file, keys_spec, clicks_spec, dump_history;
+    std::string ccst_write, ccst_magic, ccst_text, ccst_scene, save_ccst;
+    int ccst_tick = 30;
     int frames = 1200, auto_click = 0, save_at = 0, load_at = 0, auto_choice = -1;
     std::vector<int> shots, click_frames;
     struct KeyEv { int frame; int key; };
@@ -429,6 +498,12 @@ int main(int argc, char** argv) {
         else if (a == "--savedir") savedir = next();
         else if (a == "--native-savedir") native_savedir = next();
         else if (a == "--ccst") ccst_file = next();
+        else if (a == "--ccst-write") ccst_write = next();
+        else if (a == "--ccst-magic") ccst_magic = next();
+        else if (a == "--ccst-text") ccst_text = next();
+        else if (a == "--ccst-scene") ccst_scene = next();
+        else if (a == "--ccst-tick") ccst_tick = std::atoi(next().c_str());
+        else if (a == "--save-ccst") save_ccst = next();
         else if (a == "--dump-history") dump_history = next();
         else if (a == "--keys") keys_spec = next();
         else if (a == "--clicks") clicks_spec = next();
@@ -461,8 +536,8 @@ int main(int argc, char** argv) {
             return 0;
         } else if (root.empty()) root = a;
     }
-    if (ccst_file.empty()) {
-        // (--ccst mode does not need a game dir)
+    if (ccst_file.empty() && ccst_write.empty()) {
+        // (--ccst / --ccst-write modes do not need a game dir)
     } else if (root.empty()) {
         root = ".";
     }
@@ -507,6 +582,40 @@ int main(int argc, char** argv) {
                     sv.header_zero_blocks, sv.blocks.size(), sv.distinct_texts, sv.latest_tick, sv.latest_scene.c_str(),
                     tokens.c_str(), sv.latest_text.c_str(), err_suffix.c_str());
         return ok ? 0 : 1;
+    }
+    if (!ccst_write.empty()) {
+        // R12: CCST-family write-back (standalone): build a 3-state ring
+        // (newest tick, oldest tick-20, mid tick-10), write it to disk and
+        // verify by re-parsing the bytes exactly like --ccst does.
+        std::string magic = ccst_magic.empty() ? std::string("CCST") : ccst_magic;
+        std::string text = ccst_text.empty() ? std::string("CCST写回测试") : ccst_text;
+        std::string scene = ccst_scene.empty() ? std::string("S0_23A") : ccst_scene;
+        uint32_t tick = ccst_tick > 0 ? (uint32_t)ccst_tick : 30u;
+        vgemu::AdvhdCcstSave sv;
+        sv.ok = true;
+        sv.magic = magic;
+        vgemu::AdvhdCcstBlock newest, oldest, mid;
+        newest.tick = tick; newest.text = text; newest.header_zero = true;
+        oldest.tick = tick >= 20 ? tick - 20 : 0; oldest.text = "old\xE4\xB8\x80"; oldest.header_zero = true;
+        mid.tick = tick >= 10 ? tick - 10 : 0; mid.text = "mid\xE4\xBA\x8C"; mid.header_zero = true;
+        sv.blocks = {newest, oldest, mid};
+        std::vector<uint8_t> wb;
+        std::string werr;
+        bool wok = vgemu::advhd_ccst_write(sv, magic, scene, wb, &werr);
+        bool fok = wok && vgemu::write_file_utf8(ccst_write, wb.data(), wb.size());
+        std::vector<uint8_t> rd;
+        vgemu::AdvhdCcstSave back;
+        std::string perr;
+        bool rok = vgemu::read_file_utf8(ccst_write, rd) && vgemu::advhd_ccst_parse(rd.data(), rd.size(), back, &perr);
+        bool match = rok && back.magic == magic && back.blocks.size() == 3 && back.ring_monotonic && back.ring_breaks == 0 &&
+                     back.header_zero_blocks == 3 && back.distinct_texts == 3 && back.latest_tick == tick &&
+                     back.latest_text == text && back.latest_scene == scene;
+        std::printf("CCST_WRITE ok=%d wrote=%d bytes=%zu magic=%s blocks=%zu monotonic=%d ring_breaks=%d latest_tick=%u "
+                    "latest_scene=[%s] latest_text=[%s] path=%s%s%s\n",
+                    match ? 1 : 0, fok ? 1 : 0, wb.size(), magic.c_str(), back.blocks.size(), back.ring_monotonic ? 1 : 0,
+                    back.ring_breaks, back.latest_tick, back.latest_scene.c_str(), back.latest_text.c_str(),
+                    ccst_write.c_str(), wok ? "" : (" werr=" + werr).c_str(), rok ? "" : (" perr=" + perr).c_str());
+        return match ? 0 : 1;
     }
     std::string out_dir_local = out_dir;
     if (out_dir_local.empty()) out_dir_local = dump_prefix.empty() ? std::string(".") : dump_prefix;
@@ -618,6 +727,58 @@ int main(int argc, char** argv) {
             }
         }
         if (!rc) { exited = true; std::printf("EXITED frame=%d\n", f); break; }
+    }
+    if (!save_ccst.empty()) {
+        // R12: engine-driven CCST write-back: persist the current state as a
+        // native-format block (newest) and, when the file already holds a
+        // valid ring, keep its history (ring append + trim to 8 blocks).
+        std::string magic = ccst_magic.empty() ? std::string("CCST") : ccst_magic;
+        std::string text = !eng.message_text().empty() ? eng.message_text()
+                          : !eng.last_text_log().empty() ? eng.last_text_log()
+                                                          : std::string("VGEmu save");
+        std::string scene = eng.scene().empty() ? std::string("S0_01") : eng.scene();
+        uint32_t tick = (uint32_t)(eng.frame_no() > 0 ? eng.frame_no() : 1);
+        std::vector<uint8_t> old_bytes, wb;
+        vgemu::AdvhdCcstSave old_sv;
+        bool have_old = false;
+        if (vgemu::read_file_utf8(save_ccst, old_bytes) && old_bytes.size() >= 0x1A) {
+            vgemu::advhd_ccst_parse(old_bytes.data(), old_bytes.size(), old_sv);
+            have_old = old_sv.ok;
+        }
+        if (have_old && old_sv.magic == magic) {
+            if (old_sv.latest_tick >= tick) tick = old_sv.latest_tick + 1;
+            if (old_sv.latest_text == text && old_sv.latest_scene == scene) {
+                std::string t2 = text + " ";
+                std::vector<uint8_t> probe;
+                if (vgemu::advhd_ccst_ring_append(old_sv, t2, tick, scene, 8, probe)) text = t2;
+            }
+        }
+        std::string werr;
+        bool wok = false;
+        if (have_old && old_sv.magic == magic) {
+            wok = vgemu::advhd_ccst_ring_append(old_sv, text, tick, scene, 8, wb, &werr);
+        } else {
+            vgemu::AdvhdCcstSave sv;
+            sv.ok = true;
+            sv.magic = magic;
+            vgemu::AdvhdCcstBlock b;
+            b.tick = tick; b.text = text; b.header_zero = true;
+            sv.blocks.push_back(b);
+            wok = vgemu::advhd_ccst_write(sv, magic, scene, wb, &werr);
+        }
+        bool fok = wok && vgemu::write_file_utf8(save_ccst, wb.data(), wb.size());
+        std::vector<uint8_t> rd;
+        vgemu::AdvhdCcstSave back;
+        std::string perr;
+        bool rok = vgemu::read_file_utf8(save_ccst, rd) && vgemu::advhd_ccst_parse(rd.data(), rd.size(), back, &perr);
+        bool match = fok && rok && back.magic == magic && back.ring_monotonic && back.ring_breaks == 0 &&
+                     back.latest_tick == tick && back.latest_text == text && back.latest_scene == scene;
+        std::printf("SAVE_CCST ok=%d appended=%d wrote=%d bytes=%zu magic=%s blocks=%zu monotonic=%d ring_breaks=%d "
+                    "latest_tick=%u latest_scene=[%s] latest_text=[%s] path=%s%s%s\n",
+                    match ? 1 : 0, have_old && old_sv.magic == magic ? 1 : 0, fok ? 1 : 0, wb.size(), magic.c_str(),
+                    back.blocks.size(), back.ring_monotonic ? 1 : 0, back.ring_breaks, back.latest_tick,
+                    back.latest_scene.c_str(), back.latest_text.c_str(), save_ccst.c_str(),
+                    wok ? "" : (" werr=" + werr).c_str(), rok ? "" : (" perr=" + perr).c_str());
     }
     const auto& st = eng.stats();
     std::printf("FRAMES=%d DISTINCT_FRAMES=%d EXITED=%d\n", frames, distinct_frames, exited ? 1 : 0);

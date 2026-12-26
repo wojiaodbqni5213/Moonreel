@@ -400,28 +400,44 @@ void Sys35Engine::Impl::cmd_b(int sub) {
     }
     case 21: { get_cali_value(); uint16_t* x = cali_var(); uint16_t* y = cali_var();
         WinInfo& wi = sel.wininfo[sel.winno & 7];
-        if (x) *x = (uint16_t)wi.x; if (y) *y = (uint16_t)wi.y; break; }
+        if (x) *x = (uint16_t)wi.x;
+        if (y) *y = (uint16_t)wi.y;
+        break; }
     case 22: { get_cali_value(); uint16_t* x = cali_var(); uint16_t* y = cali_var();
         WinInfo& wi = sel.wininfo[sel.winno & 7];
-        if (x) *x = (uint16_t)wi.width; if (y) *y = (uint16_t)wi.height; break; }
+        if (x) *x = (uint16_t)wi.width;
+        if (y) *y = (uint16_t)wi.height;
+        break; }
     case 23: { get_cali_value(); uint16_t* x = cali_var(); uint16_t* y = cali_var();
         WinInfo& wi = msg.wininfo[msg.winno & 7];
-        if (x) *x = (uint16_t)wi.x; if (y) *y = (uint16_t)wi.y; break; }
+        if (x) *x = (uint16_t)wi.x;
+        if (y) *y = (uint16_t)wi.y;
+        break; }
     case 24: { get_cali_value(); uint16_t* x = cali_var(); uint16_t* y = cali_var();
         WinInfo& wi = msg.wininfo[msg.winno & 7];
-        if (x) *x = (uint16_t)wi.width; if (y) *y = (uint16_t)wi.height; break; }
+        if (x) *x = (uint16_t)wi.width;
+        if (y) *y = (uint16_t)wi.height;
+        break; }
     case 31: { int no = get_cali_value(); uint16_t* x = cali_var(); uint16_t* y = cali_var();
         if (no < 0 || no >= 8) break;
-        if (x) *x = (uint16_t)sel.wininfo[no].x; if (y) *y = (uint16_t)sel.wininfo[no].y; break; }
+        if (x) *x = (uint16_t)sel.wininfo[no].x;
+        if (y) *y = (uint16_t)sel.wininfo[no].y;
+        break; }
     case 32: { int no = get_cali_value(); uint16_t* x = cali_var(); uint16_t* y = cali_var();
         if (no < 0 || no >= 8) break;
-        if (x) *x = (uint16_t)sel.wininfo[no].width; if (y) *y = (uint16_t)sel.wininfo[no].height; break; }
+        if (x) *x = (uint16_t)sel.wininfo[no].width;
+        if (y) *y = (uint16_t)sel.wininfo[no].height;
+        break; }
     case 33: { int no = get_cali_value(); uint16_t* x = cali_var(); uint16_t* y = cali_var();
         if (no < 0 || no >= 8) break;
-        if (x) *x = (uint16_t)msg.wininfo[no].x; if (y) *y = (uint16_t)msg.wininfo[no].y; break; }
+        if (x) *x = (uint16_t)msg.wininfo[no].x;
+        if (y) *y = (uint16_t)msg.wininfo[no].y;
+        break; }
     case 34: { int no = get_cali_value(); uint16_t* x = cali_var(); uint16_t* y = cali_var();
         if (no < 0 || no >= 8) break;
-        if (x) *x = (uint16_t)msg.wininfo[no].width; if (y) *y = (uint16_t)msg.wininfo[no].height; break; }
+        if (x) *x = (uint16_t)msg.wininfo[no].width;
+        if (y) *y = (uint16_t)msg.wininfo[no].height;
+        break; }
     default:
         undeferr();
         break;
@@ -613,8 +629,10 @@ void Sys35Engine::Impl::cmd_e(int sub) {
         uint16_t* h = cali_var();
         if (num >= 1 && num <= 100) {
             EItem& e = etbl[num - 1];
-            if (x) *x = (uint16_t)e.x; if (y) *y = (uint16_t)e.y;
-            if (w) *w = (uint16_t)e.w; if (h) *h = (uint16_t)e.h;
+            if (x) *x = (uint16_t)e.x;
+            if (y) *y = (uint16_t)e.y;
+            if (w) *w = (uint16_t)e.w;
+            if (h) *h = (uint16_t)e.h;
         }
         break;
     }

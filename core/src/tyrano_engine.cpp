@@ -1900,6 +1900,16 @@ bool TyranoEngine::restore_state(const std::string& blob, std::string* err) {
     };
     // R11-15: TYR10 = TYR9 + 尾部宏定义表；TYR9 旧档仍按原逻辑读（宏需已在内存注册）。
     // lead 修复：TYR10 魔数是 5 字节（原 compare(0,4,"TYR10") 实比 "TYR1" 恒不等 → 跨进程读档 bad state magic）。
+    //
+    // TYR9 旧档（无宏表）在宏帧内读档的行为（R12-15 文档化，属预期而非 bug）：
+    //   TYR9 blob 只记录 macro_depth_，不包含 [macro] 定义体。若读档点位于宏调用内部
+    //   （cur_script_ 或 call_stack_ 中某帧名为 "__macro_*"），resolve_script 只能查内存 macros_：
+    //     - 同进程读档：宏已在 macros_ 中注册 → 正常恢复（R10-13 已验证）；
+    //     - 跨进程读档：新进程 macros_ 为空 → resolve_script 返回 nullptr →
+    //       返回 "state script missing"（日志 `[load] slot N FAIL: state script missing`），不改动任何状态。
+    //   普通场景 / 非宏 call 帧的 TYR9 旧档跨进程读档不受影响（仍 PASS）。
+    //   新存档一律写 TYR10（带宏定义表），宏帧内跨进程读档 PASS；TYR9 仅保留向后读兼容。
+    //   复现证据：r12/R12-15/logs/r12_ty_old_tyr9_load.log（R11 old_m1/tyrano_slot0.vgsv, 470 B）。
     const bool has_macro_tab = blob.size() >= 5 && blob.compare(0, 5, "TYR10") == 0;
     if (!has_macro_tab && !(blob.size() >= 4 && blob.compare(0, 4, "TYR9") == 0)) return fail("bad state magic");
     Reader r{blob, has_macro_tab ? 5u : 4u};

@@ -249,6 +249,31 @@ int run_cli(int argc, char** argv) {
         std::vector<uint8_t> b3;
         eng.r11_save_state(b3);
         check(loaded && b2 == b3, "R11 slot save/load (GameStore file) round-trip");
+        // ================= R12 additions: wgq/mml BGM, vaw SE, ta0 tachie bust, SPT tagged-word statement census =================
+        std::printf("R12 AUDIO wgq_files=%d wgq_decoded=%d wgq_failed=%d rate=%d ch=%d frames=%lld peak=%d | mml_files=%d mml_first=%s playlist=%d | vaw_files=%d vaw_ok=%d vaw_fail=%d se=%s frames=%lld peak=%d\n",
+                    st.wgq_files, st.wgq_decoded, st.wgq_failed, st.wgq_rate, st.wgq_channels, st.wgq_frames, st.wgq_peak, st.mml_files, st.mml_first.c_str(), (int)eng.debug_mml_playlist().size(),
+                    st.vaw_files, st.vaw_wav_ok, st.vaw_wav_failed, st.vaw_sample.c_str(), st.vaw_frames, st.vaw_peak);
+        std::printf("R12 BUST member=%s %dx%d decoded=%d failed=%d | SPT stmts=%d cmd=%d ctrl=%d\n", st.bust_member.c_str(), st.bust_w, st.bust_h, st.ta0_decoded, st.ta0_failed, st.spt_stmt_records, st.spt_stmt_cmd, st.spt_stmt_ctrl);
+        check(st.wgq_files >= 10 && st.wgq_decoded >= 1 && st.wgq_failed == 0 && st.wgq_peak > 0 && st.wgq_frames > 1000 && st.wgq_rate > 0, "R12 wgq BGM decoded (PACKTYPE=6 banner + Ogg Vorbis) to PCM");
+        check(st.mml_files >= 10 && !st.mml_first.empty() && eng.debug_mml_playlist().size() >= 2 && eng.debug_mml_playlist()[0].find("bgm") != std::string::npos, "R12 mml playlist parsed (e.g. bgm02_1 [0: bgm02_2])");
+        Frame fa; AudioChunk aa; bool ga = eng.step(fa, aa);
+        int ap = 0; for (int16_t s2 : aa.pcm) { int v = s2 < 0 ? -s2 : s2; if (v > ap) ap = v; }
+        check(ga && !aa.pcm.empty() && aa.sample_rate > 0 && aa.channels >= 1 && ap > 0, "R12 wgq BGM emitted as PCM audio chunk in step()");
+        std::string wgq2 = "bgm03_1.wgq";
+        check(eng.debug_play_wgq(wgq2) && st.wgq_decoded >= 2 && st.wgq_frames > 5000, "R12 second wgq (bgm03_1.wgq) decoded on demand");
+        check(st.vaw_files >= 50 && st.vaw_wav_ok >= 1 && st.vaw_wav_failed == 0 && st.vaw_peak > 0 && st.vaw_frames > 100 && !st.vaw_sample.empty(), "R12 vaw SE decoded (banner + RIFF WAVE PCM)");
+        bool se2 = eng.debug_play_vaw(st.vaw_sample);
+        Frame fse; AudioChunk ase; bool gse = eng.step(fse, ase);
+        check(se2 && gse && st.vaw_wav_ok >= 2 && st.se_steps >= 1 && !ase.pcm.empty(), "R12 vaw SE replayed and mixed into step audio");
+        int bw2 = 0, bh2 = 0;
+        check(st.ta0_decoded >= 1 && st.bust_w > 0 && st.bust_h > 0 && !st.bust_member.empty(), "R12 ta0.gpk tachie bust decoded at start (DWQ PACKTYPE=8A -> PNG)");
+        check(eng.debug_decode_bust("ta01_000000n", bw2, bh2) && bw2 > 0 && bh2 > 0 && bw2 == st.bust_w, "R12 debug_decode_bust(ta01_000000n) by name");
+        eng.input(13, true); eng.input(13, false);
+        Frame fst; AudioChunk ast; bool gst = eng.step(fst, ast);
+        check(gst && eng.phase() == 2 && fst.width == 1280 && fst.height == 720, "R12 story page renders with ta0 bust composited");
+        check(st.spt_stmt_records > 10000 && st.spt_stmt_cmd > 1000 && st.spt_stmt_ctrl > 100, "R12 SPT tagged-word statement census (records [len][6666_0007 cmd / 6666_0002 ctrl]; data layer, VM not executed)");
+        std::printf("R12 RUN wgq_decoded=%d wgq_frames=%lld mml_playlist=%d vaw_ok=%d vaw_peak=%d bust=%s %dx%d ta0_decoded=%d spt_stmts=%d\n",
+                    st.wgq_decoded, st.wgq_frames, (int)eng.debug_mml_playlist().size(), st.vaw_wav_ok, st.vaw_peak, st.bust_member.c_str(), st.bust_w, st.bust_h, st.ta0_decoded, st.spt_stmt_records);
         std::printf("R11 RUN vars=%d cg_decoded=%d cg=%dx%d first=%s roundtrips=%d\n", st.var_names, st.cg_decoded, st.cg_w, st.cg_h, st.cg_first_name.c_str(), st.save_roundtrips);
         std::printf("SELFTEST pass=%d fail=%d\n", pass, fail);
         return fail == 0 ? 0 : 1;

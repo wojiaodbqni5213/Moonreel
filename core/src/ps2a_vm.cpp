@@ -1914,7 +1914,7 @@ int Ps2aVm::step() {
                 if (cvns_wait_dbg && !done) {
                     static int d2 = 0;
                     if (d2++ % 100 == 0) {
-                        int nact = 0; uint32_t mind = 0xffffffffu, dur = 0; uint32_t cd = 0;
+                        int nact = 0; uint32_t mind = 0xffffffffu, dur = 0;
                         for (const auto& g : texts[ww].glyphs)
                             if (g.active) { ++nact; if (g.delay_ms < mind) mind = g.delay_ms; dur = g.duration_ms; }
                         std::fprintf(stderr, "[cvns wait512] pc=%#x win=%d glyphs=%zu active=%d min_delay=%u dur=%u delaycfg=%d speed=%u\n",

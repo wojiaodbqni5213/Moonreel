@@ -8,7 +8,9 @@
 //   harness_media mf   <file.wmv|.mpg|.mp4|.webm> [--frames=N] [--down=D] [--shot=F:out.png]
 //   harness_media audio wav|aac|midi|auto <file> [--max-seconds=N]
 //   harness_media bmv  <file.bm>
-//   harness_media webm <file.webm> [--packets=N]             （R11：EBML/WebM 解复用：轨道/帧时间戳/关键帧/编码配置）
+//   harness_media webm <file.webm> [--packets=N] [--in-memory] [--no-audio]
+//                                                            （R11：EBML/WebM 解复用：轨道/帧时间戳/关键帧/编码配置；
+//                                                              R12：默认流式 open_file + A_OPUS→libopus 解码打印 PCM 统计）
 //   harness_media webm-selftest                              （R11：合成 WebM 解复用自测，不计入 selftest 11 项）
 // 返回码：0 成功 / 1 失败 / 2 blocked（平台不支持或容器可读但解码未实现）
 #include <algorithm>
@@ -29,6 +31,8 @@
 #include "vgemu/ogv_video.h"
 #include "vgemu/webm_demux.h"
 #include "vgemu/wmv_mf.h"
+
+#include "opus.h"  // 仅 selftest 的 libopus 编码器（合成 A_OPUS 码流）；解码走 webm_decode_opus
 
 #ifdef _WIN32
 #include <windows.h>
@@ -205,6 +209,194 @@ void put16be(std::vector<uint8_t>& v, uint16_t x) { v.push_back((uint8_t)(x >> 8
 void put32be(std::vector<uint8_t>& v, uint32_t x) {
     v.push_back((uint8_t)(x >> 24)); v.push_back((uint8_t)((x >> 16) & 0xff));
     v.push_back((uint8_t)((x >> 8) & 0xff)); v.push_back((uint8_t)(x & 0xff));
+}
+
+// ============================ R12：合成 WebM 写入（selftest 用；libopus 编码器仅测试用） ============================
+namespace synth {
+
+void put_id(std::vector<uint8_t>& o, uint32_t id) {
+    if (id > 0xFFFFFFu) {
+        o.push_back((uint8_t)(id >> 24)); o.push_back((uint8_t)(id >> 16));
+        o.push_back((uint8_t)(id >> 8)); o.push_back((uint8_t)id);
+    } else if (id > 0xFFFFu) {
+        o.push_back((uint8_t)(id >> 16)); o.push_back((uint8_t)(id >> 8)); o.push_back((uint8_t)id);
+    } else if (id > 0xFFu) {
+        o.push_back((uint8_t)(id >> 8)); o.push_back((uint8_t)id);
+    } else {
+        o.push_back((uint8_t)id);
+    }
+}
+void put_size(std::vector<uint8_t>& o, uint64_t v) {
+    int len = 1;
+    while (len < 8 && v >= ((1ULL << (7 * len)) - 1ULL)) ++len;
+    o.push_back((uint8_t)((0x80u >> (len - 1)) | (uint8_t)(v >> (8 * (len - 1)))));
+    for (int i = len - 2; i >= 0; --i) o.push_back((uint8_t)(v >> (8 * i)));
+}
+void put_vint(std::vector<uint8_t>& o, uint64_t v) { put_size(o, v); }
+void elem(std::vector<uint8_t>& o, uint32_t id, const std::vector<uint8_t>& payload) {
+    put_id(o, id); put_size(o, payload.size()); o.insert(o.end(), payload.begin(), payload.end());
+}
+void uelem(std::vector<uint8_t>& o, uint32_t id, uint64_t v) {
+    std::vector<uint8_t> p;
+    uint8_t b[8]; int n = 0;
+    do { b[n++] = (uint8_t)v; v >>= 8; } while (v && n < 8);
+    for (int i = n - 1; i >= 0; --i) p.push_back(b[i]);
+    elem(o, id, p);
+}
+void felem(std::vector<uint8_t>& o, uint32_t id, double d) {
+    std::vector<uint8_t> p;
+    uint64_t u; std::memcpy(&u, &d, 8);
+    for (int i = 7; i >= 0; --i) p.push_back((uint8_t)(u >> (8 * i)));
+    elem(o, id, p);
+}
+void selem(std::vector<uint8_t>& o, uint32_t id, const std::string& s) {
+    elem(o, id, std::vector<uint8_t>(s.begin(), s.end()));
+}
+void sint64_elem(std::vector<uint8_t>& o, uint32_t id, int64_t v) {
+    std::vector<uint8_t> p(8, 0);
+    const uint64_t u = (uint64_t)v;
+    for (int i = 0; i < 8; ++i) p[(size_t)i] = (uint8_t)(u >> (8 * (7 - i)));
+    elem(o, id, p);
+}
+// SimpleBlock / Block 负载（无 lacing：单帧）：track vint + rel int16 + flags + frame bytes
+std::vector<uint8_t> block_payload(uint32_t track, int rel, uint8_t flags, const std::vector<uint8_t>& frame) {
+    std::vector<uint8_t> p;
+    put_vint(p, track);
+    p.push_back((uint8_t)((uint16_t)rel >> 8));
+    p.push_back((uint8_t)((uint16_t)rel & 0xFF));
+    p.push_back(flags);
+    p.insert(p.end(), frame.begin(), frame.end());
+    return p;
+}
+
+}  // namespace synth
+
+struct SynthOpusTrack {
+    bool ok = false;
+    std::vector<uint8_t> webm;
+    int packets = 0;
+    int samples_per_packet = 960;
+    int pre_skip = 0;
+    int encoded_bytes = 0;
+};
+
+// R12：libopus 编码器合成 frames 个 20ms 48kHz 立体声 440Hz 正弦 Opus 包 → 封装带 A_OPUS 轨的 WebM。
+//   pre_skip 写入 OpusHead；discard_pad_ns != 0 时最后一包写成 BlockGroup(Block+BlockDuration+DiscardPadding)；
+//   av1_track=true 时另加一条 V_AV1 轨（TrackNumber=1，帧负载为占位字节，仅解复用/av1C 自测）。
+SynthOpusTrack synth_opus_webm(int frames, int pre_skip, int64_t discard_pad_ns, bool av1_track = false) {
+    SynthOpusTrack r;
+    r.pre_skip = pre_skip;
+    int oerr = 0;
+    OpusEncoder* enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &oerr);
+    if (!enc || oerr != OPUS_OK) {
+        if (enc) opus_encoder_destroy(enc);
+        return r;
+    }
+    std::vector<std::vector<uint8_t>> pkts;
+    pkts.reserve((size_t)frames);
+    std::vector<int16_t> in(960 * 2);
+    for (int f = 0; f < frames; ++f) {
+        for (int i = 0; i < 960; ++i) {
+            const double t = (double)(f * 960 + i) / 48000.0;
+            const int16_t v = (int16_t)(std::sin(2.0 * 3.14159265358979323846 * 440.0 * t) * 30000.0);
+            in[(size_t)i * 2] = v;
+            in[(size_t)i * 2 + 1] = v;
+        }
+        std::vector<uint8_t> out(4096);
+        const int n = opus_encode(enc, in.data(), 960, out.data(), (opus_int32)out.size());
+        if (n <= 0) {
+            opus_encoder_destroy(enc);
+            return r;
+        }
+        out.resize((size_t)n);
+        r.encoded_bytes += n;
+        pkts.push_back(std::move(out));
+    }
+    opus_encoder_destroy(enc);
+
+    const uint32_t atrack = av1_track ? 2u : 1u;
+    std::vector<uint8_t> info;
+    synth::uelem(info, 0x2AD7B1, 1000000);
+    synth::felem(info, 0x4489, (double)frames * 20.0);
+    synth::selem(info, 0x4D80, "vgemu-synth");
+
+    std::vector<uint8_t> tracks;
+    if (av1_track) {
+        std::vector<uint8_t> te;
+        synth::uelem(te, 0xD7, 1);
+        synth::uelem(te, 0x83, 1);
+        synth::selem(te, 0x86, "V_AV1");
+        synth::elem(te, 0x63A2, std::vector<uint8_t>{0x81, 0x08, 0x0C, 0x00});
+        synth::uelem(te, 0x23E383, 33333333ULL);
+        std::vector<uint8_t> vid;
+        synth::uelem(vid, 0xB0, 1280);
+        synth::uelem(vid, 0xBA, 720);
+        std::vector<uint8_t> col;
+        synth::uelem(col, 0x55B1, 1);
+        synth::uelem(col, 0x55B9, 1);
+        synth::uelem(col, 0x55BA, 1);
+        synth::uelem(col, 0x55BB, 1);
+        synth::elem(vid, 0x55B0, col);
+        synth::elem(te, 0xE0, vid);
+        synth::elem(tracks, 0xAE, te);
+    }
+    {
+        std::vector<uint8_t> head(19, 0);
+        std::memcpy(head.data(), "OpusHead", 8);
+        head[8] = 1;                                 // version
+        head[9] = 2;                                 // channel count
+        head[10] = (uint8_t)(pre_skip & 0xFF);       // pre-skip（LE16）
+        head[11] = (uint8_t)((pre_skip >> 8) & 0xFF);
+        head[12] = 0x80; head[13] = 0xBB;            // input sample rate 48000（LE32）
+        head[14] = 0; head[15] = 0;
+        head[16] = 0; head[17] = 0;                  // output gain（Q7.8）
+        head[18] = 0;                                // mapping family 0
+        std::vector<uint8_t> te;
+        synth::uelem(te, 0xD7, atrack);
+        synth::uelem(te, 0x83, 2);
+        synth::selem(te, 0x86, "A_OPUS");
+        synth::elem(te, 0x63A2, head);
+        synth::uelem(te, 0x23E383, 20000000ULL);
+        std::vector<uint8_t> aud;
+        synth::felem(aud, 0xB5, 48000.0);
+        synth::uelem(aud, 0x9F, 2);
+        synth::elem(te, 0xE1, aud);
+        synth::elem(tracks, 0xAE, te);
+    }
+
+    std::vector<uint8_t> cluster;
+    synth::uelem(cluster, 0xE7, 0);
+    if (av1_track) {
+        // 占位 AV1 关键帧/帧间帧（非真实 AV1 码流；只验证解复用与 av1C 配置）
+        const std::vector<uint8_t> k = {'A', 'V', '1', 'K', 'E', 'Y'};
+        const std::vector<uint8_t> p = {'A', 'V', '1', 'P'};
+        synth::elem(cluster, 0xA3, synth::block_payload(1, 0, 0x80, k));
+        synth::elem(cluster, 0xA3, synth::block_payload(1, 33, 0x00, p));
+    }
+    for (int f = 0; f < frames; ++f) {
+        const int rel = f * 20;
+        if (f == frames - 1 && discard_pad_ns != 0) {
+            std::vector<uint8_t> bg;
+            synth::elem(bg, 0xA1, synth::block_payload(atrack, rel, 0x00, pkts[(size_t)f]));
+            synth::uelem(bg, 0x9B, 20);
+            synth::sint64_elem(bg, 0x75A2, discard_pad_ns);
+            synth::elem(cluster, 0xA0, bg);
+        } else {
+            synth::elem(cluster, 0xA3, synth::block_payload(atrack, rel, 0x80, pkts[(size_t)f]));
+        }
+    }
+
+    std::vector<uint8_t> seg;
+    synth::elem(seg, 0x1549A966, info);
+    synth::elem(seg, 0x1654AE6B, tracks);
+    synth::elem(seg, 0x1F43B675, cluster);
+    std::vector<uint8_t> eb;
+    synth::selem(eb, 0x4282, "webm");
+    synth::elem(r.webm, 0x1A45DFA3, eb);
+    synth::elem(r.webm, 0x18538067, seg);
+    r.packets = frames;
+    r.ok = true;
+    return r;
 }
 
 std::vector<uint8_t> make_wav(uint16_t fmt_tag, uint16_t ch, uint32_t rate, uint16_t bits, uint16_t block_align,
@@ -385,6 +577,44 @@ void run_selftest() {
         PcmStats st = pcm_stats(pcm);
         check(st.frames == 2 && st.peak == 32768.0 && st.clipped == 2, "pcm_stats",
               "frames=" + std::to_string(st.frames) + " peak=" + std::to_string((int)st.peak) + " clipped=" + std::to_string(st.clipped));
+    }
+    // 8) R12：R11 遗留项 A_OPUS 未接（静音）。合成：libopus 编码 440Hz 正弦 → WebM(A_OPUS) → webm_decode_opus → 非零 PCM
+    {
+        SynthOpusTrack so = synth_opus_webm(6, 312, 0, false);
+        WebmDemuxer dm;
+        std::string e;
+        bool ok = so.ok && dm.open(so.webm.data(), so.webm.size(), &e);
+        OggPcm pcm;
+        std::string oerr;
+        bool odec = ok && webm_decode_opus(dm, 0, pcm, 0.0, &oerr);
+        PcmStats st = pcm_stats(pcm);
+        const size_t expect_frames = (size_t)(6 * 960 - 312);
+        size_t nonzero = 0;
+        for (int16_t s : pcm.pcm)
+            if (s != 0) ++nonzero;
+        bool ok8 = odec && pcm.sample_rate == 48000 && pcm.channels == 2 && pcm.frames() == expect_frames &&
+                   st.peak > 8000.0 && st.clipped == 0 && nonzero > pcm.pcm.size() / 2;
+        check(ok8, "opus A_OPUS decode (libopus encode -> webm -> webm_decode_opus, nonzero PCM)",
+              odec ? ("frames=" + std::to_string(pcm.frames()) + " expect=" + std::to_string(expect_frames) +
+                      " peak=" + std::to_string((int)st.peak) + " clipped=" + std::to_string(st.clipped) +
+                      " nonzero=" + std::to_string(nonzero) + "/" + std::to_string(pcm.pcm.size()))
+                   : (so.ok ? oerr : std::string("opus encoder synth failed")));
+        // OpusHead pre-skip 312 + BlockGroup.DiscardPadding：最后一包尾部裁 10ms(480 采样)
+        SynthOpusTrack sp = synth_opus_webm(4, 312, 10000000LL, false);
+        WebmDemuxer dp;
+        OggPcm pp;
+        std::string perr;
+        bool okp = sp.ok && dp.open(sp.webm.data(), sp.webm.size(), nullptr) && webm_decode_opus(dp, 0, pp, 0.0, &perr);
+        check(okp && pp.frames() == (size_t)(4 * 960 - 312 - 480), "opus DiscardPadding tail trim (10ms)",
+              okp ? ("frames=" + std::to_string(pp.frames()) + " expect=" + std::to_string(4 * 960 - 312 - 480)) : perr);
+        // 负 DiscardPadding：最后一包头部裁 5ms(240 采样)
+        SynthOpusTrack sn = synth_opus_webm(4, 312, -5000000LL, false);
+        WebmDemuxer dn;
+        OggPcm pn;
+        std::string nerr;
+        bool okn = sn.ok && dn.open(sn.webm.data(), sn.webm.size(), nullptr) && webm_decode_opus(dn, 0, pn, 0.0, &nerr);
+        check(okn && pn.frames() == (size_t)(4 * 960 - 312 - 240), "opus DiscardPadding head trim (negative 5ms)",
+              okn ? ("frames=" + std::to_string(pn.frames()) + " expect=" + std::to_string(4 * 960 - 312 - 240)) : nerr);
     }
     std::printf("SELFTEST SUMMARY pass=%d fail=%d\n", g_pass, g_fail);
 }
@@ -789,14 +1019,18 @@ std::string hex_preview(const uint8_t* p, size_t n, size_t maxb = 16) {
 int cmd_webm(int argc, char** argv) {
     std::string path = argv[2];
     int show_packets = 8;
+    bool load_all = false;  // R12：默认流式（open_file 按需读）；--in-memory 走 R11 整读行为做对照
+    bool decode_audio = true;  // --no-audio：只解复用不接 libopus（内存对照用）
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a.rfind("--packets=", 0) == 0) show_packets = std::atoi(a.c_str() + 10);
+        else if (a == "--in-memory") load_all = true;
+        else if (a == "--no-audio") decode_audio = false;
     }
     WebmDemuxer dm;
     std::string err;
     double t0 = now_ms();
-    if (!dm.open_file(path, &err)) {
+    if (!dm.open_file(path, &err, load_all)) {
         std::printf("OPEN FAIL: %s\n", err.c_str());
         return 1;
     }
@@ -819,9 +1053,11 @@ int cmd_webm(int argc, char** argv) {
             std::fclose(f);
         }
     }
-    std::printf("OPEN OK doctype=%s format=%s ts_scale=%uns duration_ms=%.1f file_bytes=%llu open_ms=%.1f tracks=%zu packets=%zu\n",
+    std::printf("OPEN OK doctype=%s format=%s ts_scale=%uns duration_ms=%.1f file_bytes=%llu open_ms=%.1f tracks=%zu packets=%zu "
+                "load=%s buffered_bytes=%zu index_bytes=%zu\n",
                 fi.doc_type.c_str(), dm.format().c_str(), fi.timestamp_scale_ns, fi.duration_ms,
-                (unsigned long long)fsz, t_open, fi.tracks.size(), dm.packet_count());
+                (unsigned long long)fsz, t_open, fi.tracks.size(), dm.packet_count(), dm.is_streaming() ? "stream" : "memory",
+                dm.buffered_bytes(), dm.index_bytes());
     for (const auto& t : fi.tracks) {
         std::printf("track #%u type=%u codec=%s", t.number, t.type, t.codec_id.c_str());
         if (t.type == 1) {
@@ -861,6 +1097,37 @@ int cmd_webm(int argc, char** argv) {
                     t.number, n, got, kf, (unsigned long long)dm.frame_bytes(t.number), first_pts / 1e6,
                     first_key_pts < 0 ? -1.0 : first_key_pts / 1e6, last_pts / 1e6, back_steps, zero_size);
     }
+    // R12：A_OPUS 轨 → libopus 解码为 PCM（非零校验）
+    bool opus_ok = true;
+    const WebmTrackInfo* opus_track = nullptr;
+    for (const auto& t : fi.tracks)
+        if (t.codec_id == "A_OPUS") { opus_track = &t; break; }
+    if (opus_track && !decode_audio) {
+        std::printf("audio opus track=#%u skipped (--no-audio)\n", opus_track->number);
+    } else if (opus_track) {
+        OggPcm pcm;
+        std::string oerr;
+        double a0 = now_ms();
+        const bool ok = webm_decode_opus(dm, opus_track->number, pcm, 0.0, &oerr);
+        const double adt = now_ms() - a0;
+        if (ok) {
+            PcmStats st = pcm_stats(pcm);
+            size_t nonzero = 0;
+            for (int16_t s : pcm.pcm)
+                if (s != 0) ++nonzero;
+            std::printf("audio opus track=#%u rate=%d ch=%d frames=%zu sec=%.3f peak=%.1f/32768 clipped=%ld nonzero=%zu/%zu "
+                        "decode_ms=%.1f pcm_nonzero=%d%s\n",
+                        opus_track->number, pcm.sample_rate, pcm.channels, pcm.frames(), st.seconds, st.peak, st.clipped,
+                        nonzero, pcm.pcm.size(), adt, st.peak > 0.0 ? 1 : 0,
+                        st.peak > 0.0 ? "" : " (track decodes to silence)");
+            opus_ok = pcm.frames() > 0;  // 解码成功即可（纯静音轨 PCM 全 0 属正常）
+        } else {
+            std::printf("audio opus FAIL track=#%u: %s\n", opus_track->number, oerr.c_str());
+            opus_ok = false;
+        }
+    } else {
+        std::printf("audio opus: no A_OPUS track\n");
+    }
     // 交错遍历前 N 个包
     dm.rewind();
     WebmPacket p;
@@ -879,6 +1146,7 @@ int cmd_webm(int argc, char** argv) {
                     kp.keyframe ? 1 : 0, kp.pts_ns / 1e6);
         if (!(ok && ok2 && kp.keyframe)) return 1;
     }
+    if (!opus_ok) return 1;
     return 0;
 }
 
@@ -1172,6 +1440,195 @@ void run_webm_selftest() {
         chk(webm_codec_fourcc("V_VP9") == "vp09" && webm_codec_fourcc("V_AV1") == "av01" && webm_codec_fourcc("X").empty(),
             "webm_codec_fourcc", "");
     }
+    // ---- R12：流式 open_file（临时文件；小文件与内存模式逐字节等价 + 1.5MB 大包缓冲上界）----
+    {
+        const std::string tmp = "vgemu_webm_selftest_tmp.webm";
+        bool wr = false;
+        if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+            wr = std::fwrite(file.data(), 1, file.size(), f) == file.size();
+            std::fclose(f);
+        }
+        WebmDemuxer ds, dl;
+        std::string es, el;
+        bool oks = wr && ds.open_file(tmp, &es);
+        bool okl = wr && dl.open_file(tmp, &el, true);
+        bool same = false;
+        if (oks) {
+            ds.rewind_track(1);
+            std::vector<int64_t> pts;
+            std::vector<std::string> payloads;
+            WebmPacket p;
+            while (ds.read_next_track(1, p)) {
+                pts.push_back(p.pts_ns);
+                payloads.push_back(std::string((const char*)p.data, p.size));
+            }
+            ds.rewind_track(2);
+            std::string alast;
+            while (ds.read_next_track(2, p)) alast.assign((const char*)p.data, p.size);
+            same = pts.size() == 9 && pts[0] == 0 && pts[2] == 100000000LL && pts[8] == 180000000LL && payloads.size() == 9 &&
+                   payloads[0] == "K1" && payloads[2] == "Xiph1" && payloads[5] == "FixB" && payloads[6] == "E1" &&
+                   payloads[7] == "Eb22" && payloads[8] == "Em333" && alast == "A2audio";
+        }
+        chk(oks && same && ds.is_streaming() && ds.packet_count() == 11 && ds.index_bytes() > 0,
+            "webm streaming open_file (index only in RAM; payload read on demand, same as memory)",
+            oks ? ("packets=" + std::to_string(ds.packet_count()) + " index=" + std::to_string(ds.index_bytes()) + "B") : es);
+        chk(okl && !dl.is_streaming() && dl.buffered_bytes() >= file.size() && dl.packet_count() == 11,
+            "webm open_file(load_all=true) keeps R11 whole-file semantics",
+            okl ? ("buffered=" + std::to_string(dl.buffered_bytes()) + "B file=" + std::to_string(file.size()) + "B") : el);
+        // 1.5MB 单包视频帧：流式 open 后 buffered 仅读缓存（256KB）；整读 buffered ≥ 1.5MB
+        std::vector<uint8_t> bigseg, cbig, bigpayload(1500000, 0x5A), bigfile, be;
+        synth::elem(bigseg, 0x1549A966, info);
+        synth::elem(bigseg, 0x1654AE6B, tracks);
+        synth::uelem(cbig, 0xE7, 0);
+        synth::elem(cbig, 0xA3, synth::block_payload(1, 0, 0x80, bigpayload));
+        synth::elem(cbig, 0xA3, synth::block_payload(2, 0, 0x80, std::vector<uint8_t>{'A', '1'}));
+        synth::elem(bigseg, 0x1F43B675, cbig);
+        synth::selem(be, 0x4282, "webm");
+        synth::elem(bigfile, 0x1A45DFA3, be);
+        synth::elem(bigfile, 0x18538067, bigseg);
+        wr = false;
+        if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+            wr = std::fwrite(bigfile.data(), 1, bigfile.size(), f) == bigfile.size();
+            std::fclose(f);
+        }
+        WebmDemuxer bs, bl;
+        std::string ebs, ebl;
+        bool okbs = wr && bs.open_file(tmp, &ebs);
+        bool okbl = wr && bl.open_file(tmp, &ebl, true);
+        const size_t stream_at_open = okbs ? bs.buffered_bytes() : 0;
+        const size_t mem_at_open = okbl ? bl.buffered_bytes() : 0;
+        bool payload_ok = false, audio_ok = false;
+        if (okbs) {
+            bs.rewind_track(1);
+            WebmPacket p;
+            bool got = bs.read_next_track(1, p);
+            payload_ok = got && p.size == 1500000 && p.data && p.data[0] == 0x5A && p.data[1499999] == 0x5A && p.keyframe;
+            WebmPacket pa;
+            audio_ok = bs.read_next_track(2, pa) && pa.size == 2 && pa.data && std::memcmp(pa.data, "A1", 2) == 0;
+        }
+        chk(okbs && payload_ok && audio_ok && stream_at_open < bigfile.size() / 4 && okbl && mem_at_open >= bigfile.size(),
+            "webm streaming buffered_bytes bounded on 1.5MB payload (vs whole-file load)",
+            "file=" + std::to_string(bigfile.size()) + "B stream_buffered_at_open=" + std::to_string(stream_at_open) +
+                "B memory_buffered=" + std::to_string(mem_at_open) + "B");
+        // Windows 下打开中的文件无法删除：先关掉全部 demuxer 再删临时文件
+        ds.close();
+        dl.close();
+        bs.close();
+        bl.close();
+        std::remove(tmp.c_str());
+    }
+
+    // ---- R12：A_OPUS → libopus 解码（libopus 编码器合成 440Hz 正弦 → WebM → webm_decode_opus）----
+    {
+        SynthOpusTrack so = synth_opus_webm(6, 312, 0, false);
+        WebmDemuxer dop;
+        std::string e;
+        bool ok = so.ok && dop.open(so.webm.data(), so.webm.size(), &e);
+        OggPcm pcm;
+        std::string oe;
+        bool dec = ok && webm_decode_opus(dop, 0, pcm, 0.0, &oe);
+        PcmStats st = pcm_stats(pcm);
+        size_t nonzero = 0;
+        for (int16_t s : pcm.pcm)
+            if (s != 0) ++nonzero;
+        chk(dec && pcm.sample_rate == 48000 && pcm.channels == 2 && pcm.frames() == (size_t)(6 * 960 - 312) && st.peak > 8000.0 &&
+                st.clipped == 0 && nonzero > pcm.pcm.size() / 2,
+            "webm A_OPUS -> libopus PCM nonzero (synthetic 440Hz sine x6, pre-skip 312)",
+            dec ? ("frames=" + std::to_string(pcm.frames()) + " peak=" + std::to_string((int)st.peak) + " clipped=" +
+                   std::to_string(st.clipped) + " nonzero=" + std::to_string(nonzero) + "/" + std::to_string(pcm.pcm.size()) +
+                   " encoded=" + std::to_string(so.encoded_bytes) + "B")
+                : (so.ok ? oe : std::string("libopus encoder synth failed")));
+        OggPcm pauto;
+        std::string aerr;
+        bool autook = ok && webm_decode_opus(dop, 0, pauto, 0.0, &aerr) && pauto.pcm == pcm.pcm;
+        chk(autook, "webm A_OPUS auto-select track=0 (repeat decode deterministic)", autook ? "ok" : aerr);
+        // 流式 open_file 解码与内存模式逐采样一致
+        {
+            const std::string tmp = "vgemu_webm_selftest_opus.webm";
+            bool wr = false;
+            if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+                wr = std::fwrite(so.webm.data(), 1, so.webm.size(), f) == so.webm.size();
+                std::fclose(f);
+            }
+            WebmDemuxer dsf;
+            OggPcm ps;
+            std::string se;
+            bool oksf = wr && dsf.open_file(tmp, &se) && webm_decode_opus(dsf, 0, ps, 0.0, &se);
+            PcmStats ss = pcm_stats(ps);
+            chk(oksf && dsf.is_streaming() && ps.sample_rate == 48000 && ps.channels == 2 && ps.pcm == pcm.pcm && ss.peak == st.peak,
+                "webm streaming A_OPUS decode bit-identical to memory mode",
+                oksf ? ("frames=" + std::to_string(ps.frames()) + " peak=" + std::to_string((int)ss.peak)) : se);
+            dsf.close();
+            std::remove(tmp.c_str());
+        }
+        // DiscardPadding 解析（正=尾裁 / 负=头裁）
+        SynthOpusTrack sp = synth_opus_webm(4, 312, 10000000LL, false);
+        WebmDemuxer dp;
+        std::string pe;
+        bool okp = sp.ok && dp.open(sp.webm.data(), sp.webm.size(), &pe);
+        std::vector<WebmPacket> pk;
+        if (okp) {
+            dp.rewind_track(1);
+            WebmPacket q;
+            while (dp.read_next_track(1, q)) pk.push_back(q);
+        }
+        bool padfield = pk.size() == 4 && pk[0].discard_padding_ns == 0 && pk[0].keyframe && pk[3].discard_padding_ns == 10000000LL &&
+                        pk[3].keyframe && pk[3].duration_ns == 20000000LL;
+        OggPcm pp;
+        std::string pe2;
+        bool decp = okp && webm_decode_opus(dp, 1, pp, 0.0, &pe2);
+        chk(padfield && decp && pp.frames() == (size_t)(4 * 960 - 312 - 480),
+            "webm BlockGroup.DiscardPadding parse + tail trim (10ms -> 480 samples)",
+            okp ? ("frames=" + std::to_string(pp.frames()) + " expect=" + std::to_string(4 * 960 - 312 - 480) + " pad0=" +
+                   std::to_string(pk.size() == 4 ? pk[0].discard_padding_ns : -1) + " pad3=" +
+                   std::to_string(pk.size() == 4 ? pk[3].discard_padding_ns : -1))
+                : pe);
+        SynthOpusTrack sn = synth_opus_webm(4, 312, -5000000LL, false);
+        WebmDemuxer dn;
+        OggPcm pn;
+        std::string ne;
+        bool okn = sn.ok && dn.open(sn.webm.data(), sn.webm.size(), &ne) && webm_decode_opus(dn, 1, pn, 0.0, &ne);
+        chk(okn && pn.frames() == (size_t)(4 * 960 - 312 - 240), "webm BlockGroup.DiscardPadding negative -> head trim (5ms -> 240 samples)",
+            okn ? ("frames=" + std::to_string(pn.frames()) + " expect=" + std::to_string(4 * 960 - 312 - 240)) : ne);
+        // 非 OpusHead CodecPrivate（变体 A 的 19×0x55 占位）→ 明确拒绝
+        OggPcm pbad;
+        std::string berr;
+        bool bad = dm.valid() ? webm_decode_opus(dm, 2, pbad, 0.0, &berr) : true;
+        chk(!bad && berr.find("OpusHead") != std::string::npos, "webm opus rejects non-OpusHead CodecPrivate with reason", berr);
+    }
+
+    // ---- R12：V_AV1 轨解复用 + av1C 配置（合成；盘上无真实 AV1 样本/无 AV1 解码器 → 不做 AV1 解码，不虚报）----
+    {
+        SynthOpusTrack av = synth_opus_webm(2, 312, 0, true);
+        WebmDemuxer da;
+        std::string ea;
+        bool oka = av.ok && da.open(av.webm.data(), av.webm.size(), &ea);
+        const WebmTrackInfo* vt = oka ? da.find_track(1) : nullptr;
+        std::vector<uint8_t> cfg;
+        bool cfgok = vt && webm_build_av1C(*vt, cfg);
+        const std::vector<uint8_t> exp = {0x81, 0x08, 0x0C, 0x00};
+        WebmPacket v0, v1;
+        if (oka) da.rewind_track(1);
+        bool r0 = oka && da.read_next_track(1, v0);
+        bool v0ok = r0 && v0.keyframe && v0.pts_ns == 0 && v0.size == 6 && v0.data && std::memcmp(v0.data, "AV1KEY", 6) == 0;
+        bool r1 = oka && da.read_next_track(1, v1);
+        bool v1ok = r1 && !v1.keyframe && v1.pts_ns == 33000000LL && v1.size == 4 && v1.data && std::memcmp(v1.data, "AV1P", 4) == 0;
+        chk(oka && vt && vt->type == 1 && vt->codec_id == "V_AV1" && vt->width == 1280 && vt->height == 720 &&
+                webm_codec_fourcc(vt->codec_id) == "av01" && cfgok && cfg == exp && da.packet_count(1) == 2 &&
+                da.keyframe_count(1) == 1 && da.packet_count(2) == 2 && v0ok && v1ok,
+            "webm V_AV1 track demux + av1C (synthetic; no real AV1 sample -> no AV1 decode claimed)",
+            oka ? ("codec=" + vt->codec_id + " " + std::to_string(vt->width) + "x" + std::to_string(vt->height) + " av1C=" +
+                   hex_preview(cfg.data(), cfg.size(), 8) + " vpkts=" + std::to_string(da.packet_count(1)) + " vkeys=" +
+                   std::to_string(da.keyframe_count(1)))
+                : ea);
+        WebmTrackInfo bare;
+        bare.codec_id = "V_AV1";
+        std::vector<uint8_t> dcfg;
+        webm_build_av1C(bare, dcfg);
+        chk(dcfg.size() == 4 && dcfg[0] == 0x81 && dcfg[2] == 0x0C, "webm V_AV1 default av1C when CodecPrivate absent (synthetic)",
+            hex_preview(dcfg.data(), dcfg.size(), 8));
+    }
+
     // ---- 坏输入 ----
     {
         WebmDemuxer d;

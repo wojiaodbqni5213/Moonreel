@@ -93,6 +93,11 @@ SIGLUS_TEST_SRC := tests/harness_siglus.cpp
 SIGLUS_TEST_OBJ := $(BUILD)/harness_siglus.o
 SYS35_TEST_SRC := tests/harness_sys35.cpp
 SYS35_TEST_OBJ := $(BUILD)/harness_sys35.o
+# R12-02: R11-19 patch_plan 单元/集成测试（不在 all，35 exe 不变；make ... unit_tests 或门禁自动构建）
+PATCH_PLAN_TEST_SRC := tests/test_patch_plan.cpp
+PATCH_PLAN_TEST_OBJ := $(BUILD)/test_patch_plan.o
+PATCH_PLAN_KRKR_TEST_SRC := tests/test_patch_plan_krkr.cpp
+PATCH_PLAN_KRKR_TEST_OBJ := $(BUILD)/test_patch_plan_krkr.o
 X86SEL_TEST_OBJ := $(BUILD)/x86_selftest.o
 WIN32SEL_TEST_OBJ := $(BUILD)/win32_selftest.o
 COMPAT_JIT_TEST_OBJ := $(BUILD)/harness_compat_jit.o
@@ -239,6 +244,12 @@ $(SIGLUS_TEST_OBJ): $(SIGLUS_TEST_SRC) $(HDR) | $(BUILD)
 $(SYS35_TEST_OBJ): $(SYS35_TEST_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(PATCH_PLAN_TEST_OBJ): $(PATCH_PLAN_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(PATCH_PLAN_KRKR_TEST_OBJ): $(PATCH_PLAN_KRKR_TEST_SRC) $(HDR) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD)/player_win32.o: $(PLAYER_SRC) $(HDR) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -321,6 +332,15 @@ $(BUILD)/harness_siglus.exe: $(OBJ) $(SIGLUS_TEST_OBJ)
 $(BUILD)/harness_sys35.exe: $(OBJ) $(SYS35_TEST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS)) -lshell32
 
+# ---- R12-02: R11-19 补丁计划测试（ANSI main；不入 all；unit_tests 目标 + regression_gate 自动构建）----
+$(BUILD)/test_patch_plan.exe: $(BUILD)/patch_plan.o $(PATCH_PLAN_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+$(BUILD)/test_patch_plan_krkr.exe: $(OBJ) $(PATCH_PLAN_KRKR_TEST_OBJ)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(filter-out -municode,$(LDFLAGS))
+
+unit_tests: $(BUILD)/test_patch_plan.exe $(BUILD)/test_patch_plan_krkr.exe
+
 # ADVHD Lua 宿主探测：只需 advhd 相关子集 + Lua 5.3（不把 Lua 链进公共目标）
 ADVHD_LUA_DEPS := $(BUILD)/advhd_lua.o $(ADVHD_LUA_TEST_OBJ) $(BUILD)/advhd_engine.o $(BUILD)/engine.o $(BUILD)/overlay.o $(BUILD)/fsutil.o $(BUILD)/soft_surface.o $(BUILD)/png.o $(BUILD)/miniz.o $(BUILD)/audio.o $(BUILD)/stb_vorbis.o $(BUILD)/pb3.o $(BUILD)/game_config.o $(LUA53_OBJ)
 $(BUILD)/harness_advhd_lua.exe: $(ADVHD_LUA_DEPS)
@@ -389,4 +409,4 @@ $(BUILD)/compat_jit_bench.exe: $(COMPAT_OBJ) $(COMPAT_JIT_BENCH_OBJ)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean
+.PHONY: all clean unit_tests

@@ -2,7 +2,9 @@
 //
 // 管线：core webm_demux.cpp（EBML，零第三方）→ VGWebMDemuxer（CoreBridge.mm）→ 本类 VTDecompressionSession
 //       → 解码回调 CVPixelBuffer → VGVideoOutput.pushPixelBuffer（AVSampleBufferDisplayLayer 覆盖层）。
-// 约束：不引 FFmpeg / 任何 GPL；仅系统 VideoToolbox + core 自写解复用；音轨（A_OPUS）本轮未接（静音）。
+// 约束：不引 FFmpeg / 任何 GPL；仅系统 VideoToolbox + core 自写解复用。
+// R12（R12-14）：解复用流式（core open_file 按需读）；A_OPUS 音轨由 core webm_decode_opus（libopus，BSD）解码为
+//       PCM，GameController 在后台调 VGDecodeWebMAudioAtPath（独立 demuxer）后按 playbackWall 墙钟节拍喂 AudioOutput。
 // 状态：Windows 环境无 Xcode / swiftc，本文件仅过 static_check.py 静态句式审查，未实编、未真机验证。
 import CoreMedia
 import CoreVideo
@@ -19,6 +21,11 @@ final class VGWebMHardwarePlayer {
     let height: Int
     let codecName: String
     let frameRate: Double
+    // R12：音轨信息（A_OPUS → core libopus 解码后由 GameController 按 playbackWall 节拍喂 AudioOutput）
+    let audioTrackNumber: Int
+    let audioCodec: String
+    let audioSampleRate: Int
+    let audioChannels: Int
     var onPixelBuffer: ((CVPixelBuffer) -> Void)?
     var onEnded: (() -> Void)?
     var onError: ((String) -> Void)?
@@ -63,10 +70,24 @@ final class VGWebMHardwarePlayer {
         self.width = Int(dm.videoWidth)
         self.height = Int(dm.videoHeight)
         self.codecName = codec
+        self.audioTrackNumber = Int(dm.audioTrackNumber)
+        self.audioCodec = dm.audioCodec
+        self.audioSampleRate = Int(dm.audioSampleRate)
+        self.audioChannels = Int(dm.audioChannels)
         let dms = dm.videoDefaultDurationMs
         self.defaultDurNs = dms > 0.5 ? Int64(dms * 1_000_000.0) : 33_333_333
         self.frameRate = dms > 0.5 ? (1000.0 / dms) : 30.0
+        // R12：流式解复用诊断（真机 checklist W8 观测行）
+        VGLog.write("video.frames: demux open name=" + url.lastPathComponent + " vpkts=\(dm.videoPacketCount) keys=\(dm.videoKeyframeCount) audio=" + dm.audioCodec + "/\(dm.audioSampleRate) stream=\(dm.isStreaming ? 1 : 0) buffered=\(dm.bufferedBytes)B index=\(dm.indexBytes)B")
     }
+
+    /// 是否有可解码的 A_OPUS 音轨（GameController 据此决定是否后台解码并喂 AudioOutput）
+    var hasOpusAudio: Bool {
+        audioTrackNumber != 0 && audioCodec == "A_OPUS" && audioSampleRate > 0 && audioChannels > 0
+    }
+
+    /// 播放墙钟起点（首次 pump 时设定；0=尚未开始；rewind() 复位）。A_OPUS 音轨以它为零点对拍。
+    var playbackWall: CFTimeInterval { startWall }
 
     deinit {
         if let s = session {

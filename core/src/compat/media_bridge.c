@@ -276,3 +276,54 @@ int vg_wav_parse(const uint8_t *data, size_t len, VgWavInfo *out) {
     out->frames = out->data_bytes / out->block_align;
     return 0;
 }
+
+/* ---------------- R12: VgAudioHost (C4 ring/mixer -> AVAudioEngine pull source) ---------------- */
+VgAudioHost *vg_audio_host_create(uint32_t out_rate) {
+    VgAudioHost *h = (VgAudioHost *)calloc(1, sizeof(VgAudioHost)); if (!h) return NULL;
+    h->out_rate = out_rate ? out_rate : 48000u; h->stream = -1; h->stream_open = 0;
+    vg_mix_init(&h->mixer, h->out_rate);
+    return h;
+}
+void vg_audio_host_destroy(VgAudioHost *h) {
+    if (!h) return;
+    for (int i = 0; i < VG_MIX_MAX_VOICES; i++) { free(h->clip[i]); h->clip[i] = NULL; }
+    free(h);
+}
+int vg_audio_host_play_pcm(VgAudioHost *h, const int16_t *mono, uint32_t frames, uint32_t src_rate, int loop, int gain_q8, int pan_q8) {
+    if (!h || !mono || frames == 0) return -1;
+    int16_t *copy = (int16_t *)malloc((size_t)frames * sizeof(int16_t)); if (!copy) return -1;
+    memcpy(copy, mono, (size_t)frames * sizeof(int16_t));
+    int v = vg_mix_play(&h->mixer, copy, frames, src_rate ? src_rate : h->out_rate, loop, gain_q8, pan_q8);
+    if (v < 0 || v >= VG_MIX_MAX_VOICES) { free(copy); return -1; }
+    if (h->clip[v]) free(h->clip[v]);
+    h->clip[v] = copy;
+    return v;
+}
+uint32_t vg_audio_host_ring_write(VgAudioHost *h, const int16_t *mono, uint32_t n) {
+    if (!h || !mono || n == 0) return 0;
+    if (!h->stream_open) { h->stream = vg_mix_stream_open(&h->mixer, h->out_rate, 256, 0); h->stream_open = h->stream >= 0; if (!h->stream_open) return 0; }
+    return vg_mix_stream_write(&h->mixer, mono, n);
+}
+uint32_t vg_audio_host_pull_s16(VgAudioHost *h, int16_t *out_stereo, uint32_t frames) {
+    if (!h || !out_stereo || frames == 0) return 0;
+    uint32_t n = vg_mix_render(&h->mixer, out_stereo, frames);
+    h->pulls++; h->frames_pulled += n;
+    if (h->mixer.peak_abs > (int32_t)h->peak_abs) h->peak_abs = (uint32_t)h->mixer.peak_abs;
+    return n;
+}
+uint32_t vg_audio_host_pull_f32(VgAudioHost *h, float *out_interleaved, uint32_t frames) {
+    if (!h || !out_interleaved || frames == 0) return 0;
+    if (frames > 2048u) frames = 2048u; /* AVAudioSourceNode render quantum is 512 frames; 2048 covers larger buffers */
+    int16_t tmp[4096];
+    uint32_t n = vg_mix_render(&h->mixer, tmp, frames);
+    for (uint32_t i = 0; i < n * 2u; i++) out_interleaved[i] = (float)tmp[i] * (1.0f / 32768.0f);
+    h->pulls++; h->frames_pulled += n;
+    if (h->mixer.peak_abs > (int32_t)h->peak_abs) h->peak_abs = (uint32_t)h->mixer.peak_abs;
+    return n;
+}
+void vg_audio_host_stats(const VgAudioHost *h, uint64_t *pulls, uint64_t *frames, uint32_t *active_voices, uint32_t *peak_abs) {
+    if (!h) { if (pulls) *pulls = 0; if (frames) *frames = 0; if (active_voices) *active_voices = 0; if (peak_abs) *peak_abs = 0; return; }
+    if (pulls) *pulls = h->pulls; if (frames) *frames = h->frames_pulled;
+    if (active_voices) *active_voices = (uint32_t)vg_mix_active_voices(&h->mixer);
+    if (peak_abs) *peak_abs = h->peak_abs;
+}

@@ -27,3 +27,7 @@ save/
 # krkr2 参考源码（MIT，仅本地研究/后续移植用，不入库）
 third_party/krkr2/
 core/build_*/
+
+# R12-06：成员调试截图（如 core/shot_55.png）与本地 .orig 备份不入库
+core/shot_*.png
+/*.orig

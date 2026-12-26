@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""engine_coverage.py -- Moonreel R10-20 / R11-22: 24-engine coverage matrix + detection gap report.
+"""engine_coverage.py -- Moonreel R10-20 / R11-22 / R12-01: 24-engine coverage matrix + detection gap report.
 
 Reads (stdlib only, read-only):
   * tools/engine_detect.py FAMILIES metadata (98 families / 346 markers at R11-16);
@@ -42,8 +42,8 @@ if HERE not in sys.path:
 import engine_detect as ed  # noqa: E402
 
 SCHEMA = "vgemu.engine_coverage/1"
-TOOL_VERSION = "1.1.0"
-BASELINE = "main b27964d (R10, 2026-12-25)"
+TOOL_VERSION = "1.2.0"
+BASELINE = "main ede666c (R11, 2026-12-26)"
 DEFAULT_SCANS = ["G:/VGEmuTmp/detect9/scan_D.json", "G:/VGEmuTmp/detect9/scan_E.json"]
 DEFAULT_EVIDENCE_ROOT = "G:/VGEmuTmp"
 STATUSES = ("PASS", "PARTIAL", "BLOCKED")
@@ -57,45 +57,45 @@ README_END = "<!-- ENGINE_MATRIX:END -->"
 ENGINES = [
     {
         "id": "advhd", "name": "WillPlus/AdvHD", "status": "PARTIAL",
-        "capabilities": "ARC/overlay（zh-CN .lng/NameTable/PTF 字体）、WS2 V1–V3、PNAP、CCST 只读、CASTOFF 映射、VGADV1 存档、桌面 Lua 5.3.6 宿主（14/14 加载）",
+        "capabilities": "ARC/overlay（zh-CN .lng/NameTable/PTF 字体）、WS2 V1–V3、PNAP、CCST 只读、CASTOFF 映射、VGADV1 存档、桌面 Lua 5.3.6 宿主（13 chunk 全载/243 函数/81 表，R11-09 探测）；harness_advhd --selftest 16/0（R10 基线）",
         "representative_games": ["献祭 Nightmare×Sisters", "有少女唱响的爱之恋曲（changxiang）"],
-        "evidence": ["advhd9/SUMMARY.md", "verify9/logs/advhd_lua_script.log", "verify7/advhd_flow1700.log", "verify7/report.md"],
-        "gaps": "Lua API 绑定/菜单执行闭环、原生 CCST 写回、CASTOFF 原生帧、ASF/WMV 解码、changxiang Lua 5.1 未执行（R10-07）",
+        "evidence": ["advhd9/SUMMARY.md", "verify9/logs/advhd_lua_script.log", "verify7/advhd_flow1700.log", "verify7/report.md", "r11/R11-09/SUMMARY.md", "r11/R11-09/logs/probe_gtmenu.log"],
+        "gaps": "Lua 宿主绑定图形/arc 与主循环像素（openTitle 335 调用后死在 getGraphicsArcFileName→string.sub）、CCST 写回、CASTOFF、ASF/WMV 未做；R11-09 仅探测取证无代码改动（R10 基线）",
     },
     {
         "id": "artemis", "name": "Artemis Engine (PFS)", "status": "PASS",
         "capabilities": "PF6/PF8 归档、.ast Lua 表解析、文本/背景/立绘/存读档/设置/画廊、MP4 与 ASF/WMV（Win MF）视频",
         "representative_games": ["虜ノ鎖", "虜ノ旋律", "世界末日陨落之星（PC）"],
-        "evidence": ["existing9/SUMMARY.md", "existing9/logs/r9_art_pc_wmv.log", "existing9/logs/r9_reg_art_mei.log", "verify7/report.md"],
-        "gaps": "iOS 无 Media Foundation（ASF/WMV 仅记录）；hadaka 差分仅复核未新增实测",
+        "evidence": ["existing9/SUMMARY.md", "existing9/logs/r9_art_pc_wmv.log", "existing9/logs/r9_reg_art_mei.log", "verify7/report.md", "r12/R12-15/SUMMARY.md", "r12/R12-15/logs/r12_reg_art_mei.log", "r12/R12-15/logs/r12_reg_art_pc.log"],
+        "gaps": "iOS 无 Media Foundation（ASF/WMV 仅记录）；hadaka 差分仅复核未新增实测；R12-15 回归 4 作逐项同 R10-13（虜ノ旋律 80f/虜ノ鎖 900f/世界末日 Ty 200f/PC 600f；PC 版两段 ASF/WVC1 仍全部识别/解码）",
     },
     {
         "id": "bgi", "name": "BGI/Ethornell (BURiKO)", "status": "PARTIAL",
         "capabilities": "ARC20/HVL/DSC、BSI 多语言表、BCS 场景 VM、BP/._bp 解释器、BW/Ogg 音频、OTF 字形、3 槽存档",
         "representative_games": ["D:/dgg（liptrip）", "riptrip_01"],
-        "evidence": ["verify9/logs/harness_bgi_bptest.log", "verify9/logs/harness_bgi_enc.log", "lead/bgi9_dgg.log", "verify7/report.md"],
-        "gaps": "title._bp 未端到端驱动可见标题 UI；MPEG-1/BMV 视频未解（R10-05）",
+        "evidence": ["verify9/logs/harness_bgi_bptest.log", "verify9/logs/harness_bgi_enc.log", "lead/bgi9_dgg.log", "verify7/report.md", "r11/R11-02/SUMMARY.md"],
+        "gaps": "title._bp 未端到端驱动可见标题 UI；MPEG-1/BMV 视频未解；R11-02 未交付（零代码，R10 基线不变；bp-test 33/0、encoding-test 7/0 仍 PASS）",
     },
     {
         "id": "blackcyc", "name": "Black Cyc (SaDistic BlooD)", "status": "PARTIAL",
-        "capabilities": "xtx Shift-JIS 配置、GTB/GPK→DWQ PNG/JPEG/BMP、VTB/VPK Ogg 语音、标题合成+标题 BGM、自测 10/10",
+        "capabilities": "xtx Shift-JIS 配置、GTB/GPK→PNG/JPEG/BMP、VTB/VPK Ogg 语音、标题合成+标题 BGM；R11-11：SPT 结构 3/3 头校验（SPTHEADER0）、492,657 u32 词扫描/12,598 字符串堆引用、变量表 97 名（var2.fxf）、GPK ev0=354/sc0=21/sm0=13/bg0=94/ta0=384、ev0/sc0/sm0 解码 5/5（ev01_a1 1280×1190）、CG 浏览页（phase 3）、BCYC1 存读档（内存+GameStore）；自测 32/32",
         "representative_games": ["SaDistic BlooD（D:/狂之血）"],
-        "evidence": ["verify9/logs/harness_blackcyc_selftest.log", "extra9/SUMMARY.md", "lead/round9_changelog.md"],
-        "gaps": "SPT 字节码 VM 未实现（无正文）；.wgq/.mml 音乐未做；汉化 exe 未执行（R10-10）",
+        "evidence": ["r11/R11-11/SUMMARY.md", "r11/R11-11/logs/selftest_blackcyc.log", "r11/R11-11/shots/bc_cg_0.png", "verify9/logs/harness_blackcyc_selftest.log", "extra9/SUMMARY.md", "lead/round9_changelog.md"],
+        "gaps": "SPT opcode dispatcher/VM 未执行（标记词对象流，加载点 0x442300 已定位；正文仍字符串堆 harvest 4,769 句，分支未执行）；立绘 bust 未按脚本定位；.wgq/.mml BGM、vaw SE 未接；存档为引擎自身状态非原版存档；汉化 exe 未执行（R11-11）",
     },
     {
         "id": "cmvs", "name": "CMVS (Purple Software)", "status": "PARTIAL",
-        "capabilities": "CPZ/CPZ5、PB3 图像、PS2A 脚本 VM、CVNS 场景、CMV6 视频+Ogg 音轨、中文借字表、存读档",
+        "capabilities": "CPZ/CPZ5、PB3 图像、PS2A 脚本 VM、CVNS 场景、CMV3/JBP1 视频解码（core/src/cmv.cpp JBP1 分支 + pb2.cpp jbp1_stream_decode）、CMV6 视频+Ogg 音轨、中文借字表、存读档",
         "representative_games": ["ハピメア／FD", "天津罪", "青鸟"],
-        "evidence": ["verify7/report.md", "existing9/SUMMARY.md", "existing9/logs/r9_reg_hap.log", "existing9/logs/r9_cmv3_xilian.log"],
-        "gaps": "色恋華 CMV3/JBP1 未实现（停 logo.pss，texts=0）；色恋華加密 EXE 无文件级补丁；iOS 性能未真机（R10-13）",
+        "evidence": ["verify7/report.md", "existing9/SUMMARY.md", "existing9/logs/r9_reg_hap.log", "existing9/logs/r9_cmv3_xilian.log", "r12/R12-15/SUMMARY.md", "r12/R12-15/logs/r12_cmv3_full_decode.log", "r12/R12-15/logs/r12_reg_hap.log", "r12/R12-17/SUMMARY.md", "r12/R12-17/logs/xl_probe650.log", "r12/R12-17/logs/xl_probe2200c.log", "r12/R12-17/logs/xl_cvns_trace.log"],
+        "gaps": "色恋華 CMV3/JBP1 已实现并 R12 复测全片解码 ok=2965 fail=0（total_nonzero=1407201202，同 R10-13）；色恋華自动可到 title 菜单（menu.pss pc=0x51ae4，title_bg/title_chip 已解码），title 按钮命中坐标未定位 → 未进正文/op.cmv（texts=0）；色恋華加密 EXE 无文件级补丁；iOS 性能未真机（R12-15/R12-17）",
     },
     {
         "id": "cs2", "name": "CatSystem2 (cs2)", "status": "PASS",
         "capabilities": "KIF 归档、HG-3/HF-3 图像、CatScene 解释器子集、BGM/SE/PCM 语音混音（Ogg/WAV）",
         "representative_games": ["いきなりあなたに恋している／突然之间发现我已恋上你"],
-        "evidence": ["existing9/SUMMARY.md", "existing9/logs/r9_cs2_audio_3000.log"],
-        "gaps": "",
+        "evidence": ["existing9/SUMMARY.md", "existing9/logs/r9_cs2_audio_3000.log", "r12/R12-15/SUMMARY.md", "r12/R12-15/logs/r12_cs2_audio_3000_ci25.log"],
+        "gaps": "R12-15 3000f/click-every-25 回归逐字段同 R10-13（probe=99 frames=3000 distinct=645 story=1 messages=70；audio peak=32768 clipped=0 engine_clipped=4357）",
     },
     {
         "id": "generic", "name": "通用引擎 (Generic)", "status": "PASS",
@@ -113,10 +113,10 @@ ENGINES = [
     },
     {
         "id": "krkr", "name": "KiriKiri (XP3)", "status": "PASS",
-        "capabilities": "XP3+补丁挂载、TJS2 宿主（C++）、KAG/ks、EVB/CHS 汉化、GDI 字形、Ogg Vorbis/Opus、软件光栅；R10-04 三作标题→正文（献神/甘神：点击进正文+人名+对白+音频；星相町标题）；harness_krkrplay/krkrz 入 make all + 门禁（R11-07）",
+        "capabilities": "XP3+补丁挂载、TJS2 宿主（C++）、KAG/ks、EVB/CHS 汉化、GDI 字形、Ogg Vorbis/Opus、软件光栅；R10-04 三作标题→正文（献神/甘神：点击进正文+人名+对白+音频；星相町标题）；R11-07：explicit_visible 渲染过滤（非主层 !explicit_visible 不绘制，VG_LEGACY_IMPLICIT_VISIBLE=1 回退）、Layer.clear/fillRect 批量优化、星相町淡入曲线量测（f726→f996，50%@f877，distinct=503）；harness_krkrplay/krkrz 入 make all + 门禁、harness_patch 消费 VGEMU_PATCH_PLAN（R11-19）",
         "representative_games": ["献给神明般的你EX", "冥契のルペルカリア", "甘神様の恋祭", "星相町观光科"],
-        "evidence": ["r10/R10-04/SUMMARY.md", "r11/R11-07/SUMMARY.md", "r11/R11-07/logs/synth_base.log", "r11/R11-07/logs/krkrplay_smoke.log", "verify9/logs/harness_tjs2_synth_selftest.log", "lead/krkr9_offer.log", "lead/krkr9_lupe.log", "lead/round9_changelog.md", "verify7/report.md"],
-        "gaps": "献神/甘神左上模板层叠加残留（保留 visible=1 兼容，R11-07 按场景隐藏）；星相町淡入逐帧曲线未单独量测；エロ本未达标题；冥契等 TJS2 字节码（krkrz）走 krkrz 引擎（R10-04/R11-07）",
+        "evidence": ["r10/R10-04/SUMMARY.md", "r11/R11-07/SUMMARY.md", "r11/R11-07/logs/synth_final.log", "r11/R11-07/logs/krkrplay_smoke.log", "r11/R11-07/logs/star_fade_analysis.txt", "r11/R11-19/SUMMARY.md", "r11/R11-25/logs/verifier_test_patch_plan_krkr.log", "verify9/logs/harness_tjs2_synth_selftest.log", "lead/krkr9_offer.log", "lead/krkr9_lupe.log", "lead/round9_changelog.md", "verify7/report.md"],
+        "gaps": "R11-07 渲染过滤/tick 优化的三作截图对照与优化后 tick 复测未做（仅合成 smoke + synth 70 验证）；献神标题点击在重负载下未进 ADV 未定位；甘神 audio peak=32768 满幅需限幅；星相町淡入逐帧曲线已量测（f726→f996，50%@f877）；エロ本未达标题；冥契等 TJS2 字节码（krkrz）走 krkrz 引擎（R10-04/R11-07）",
     },
     {
         "id": "krkrz", "name": "KrkrZ (TJS2 bytecode / Hxv4)", "status": "PASS",
@@ -127,17 +127,17 @@ ENGINES = [
     },
     {
         "id": "leaf", "name": "Leaf / AQUAPLUS (WHITE ALBUM)", "status": "PARTIAL",
-        "capabilities": "WA1 Filename 容器、WA2 KCAP v2+LZSS、MES.BIN/LSCR 文本解码（CP932/GBK）、标题+正文文本屏",
+        "capabilities": "WA1 Filename 容器、WA2 KCAP v2+LZSS、MES.BIN/LSCR 文本解码（CP932/GBK）、标题+正文文本屏；R12-17 最小脚本 VM：WA1 MES 0F 文本记录 10,106 条（443 段 P*.MES.BIN 拼接）/点击推进/\\k 分页；WA2 LSCR 187 scripts/71,386 行（说话人/对白/旁白分类、<R…|…> ruby 取 base）；3 槽存读档（GameStore leaf_slot*.vgsv，同进程+跨进程 PASS）；selftest 7→15/0/0",
         "representative_games": ["白色相簿（WA1）", "白色相簿2（WA2）"],
-        "evidence": ["verify9/logs/harness_leaf_wa1_selftest.log", "verify9/logs/harness_leaf_wa2_selftest.log", "extra9/SUMMARY.md"],
-        "gaps": "无脚本 VM/存档/选择支；TGA/LZSS 图像、.tex、PAM/WMV、音频未做；WA2 汉化 exe 未消费",
+        "evidence": ["verify9/logs/harness_leaf_wa1_selftest.log", "verify9/logs/harness_leaf_wa2_selftest.log", "extra9/SUMMARY.md", "r12/R12-17/SUMMARY.md", "r12/R12-17/logs/r12_leaf_wa1_selftest.log", "r12/R12-17/logs/r12_leaf_wa2_selftest.log", "r12/R12-17/logs/r12_leaf_wa1_clicks.log", "r12/R12-17/logs/r12_leaf_wa2_script2.log", "r12/R12-17/logs/r12_leaf_wa1_xproc_save.log", "r12/R12-17/logs/r12_leaf_wa1_xproc_load.log"],
+        "gaps": "VM 仅线性正文（无选项分支/旗标/条件；非文本 MES 指令与 LSCR 命令 token 跳过）；TGA/LZSS 图像、.tex、PAM/WMV、音频未做；WA1 Script_c 借字字形未解码（VM 用原版 Script.sdat）；WA2 汉化 exe 未消费；iOS 未实编（R12-17）",
     },
     {
-        "id": "moonstone", "name": "Moonstone DATA$TOP", "status": "PARTIAL",
-        "capabilities": "DATA$TOP 归档解析（5 包 15,592 条，sig/偏移校验）、PNG/Ogg/WAV 透传、Shift-JIS/GBK 脚本 harvest（199,215+172,534 行）、1280x720 信息页；probe=100；11/11 自测；脚本 VM 未做，.mts 未观测",
+        "id": "moonstone", "name": "Moonstone DATA$TOP", "status": "PASS",
+        "capabilities": "DATA$TOP 归档解析（5 包 15,592 条）、PNG 2,069 全部透传+解码、脚本 DSL 解析（504 脚本/6,089 标签）、DSL VM（first.txt *TITLE_START→4 项标题菜单→选 1→0001→尾跳链 402 页/589 文本行/173 说话人行，branches 10 taken 6/skipped 4，calls 2/returns 2，errors=0）、标题 PNG 合成+点击进正文、真实 bg/CG PNG 解析（bg_res 14/evt_res 8）、MSVM1 存读档（内存+GameStore 槽位）、11+30=41/41 自测（R11-12）",
         "representative_games": ["那一天，去往何方（D:/那一天，去往何方）"],
-        "evidence": ["r10/R10-11/SUMMARY.md"],
-        "gaps": "脚本 DSL VM/标题/正文渲染/存读档未做；.mts 无样本（R10-11）",
+        "evidence": ["r11/R11-12/SUMMARY.md", "r11/R11-12/logs/selftest_moonstone.log", "r11/R11-12/shots/ms_0.png", "r11/R11-12/shots/ms_4.png", "r10/R10-11/SUMMARY.md"],
+        "gaps": "立绘 bst 名字映射未解（计数 bst_refs=14）；渐变/遮罩/表现效果、Ogg/WAV 音频、MPEG 视频、CG 画廊 UI 未做；VM 只跑日文 data.pak 脚本（GBK 覆盖脚本文本未进 VM）；.mts 全盘 0 文件不声称（R11-12）",
     },
     {
         "id": "ons", "name": "ONScripter (NScripter)", "status": "PASS",
@@ -148,17 +148,17 @@ ENGINES = [
     },
     {
         "id": "pac", "name": "CRYSTALiA PAC", "status": "PARTIAL",
-        "capabilities": "PAC/Sv20 脚本、TEXT 解码（CP932/GBK）、PS2A VM 运行、PNAP/图像、按钮、BGM/SE/PCM 音频、补丁覆盖层；R10-09：PGD origin 按钮坐标、伊吕波正文（VM_CURRENT/多句）、DEFAULT_FONT.DAT 接渲染、SE 解码（白刃/红月/伊吕波/RE:D/刹那）",
+        "capabilities": "PAC/Sv20 脚本、TEXT 解码（CP932/GBK）、PS2A VM 运行、PNAP/图像、按钮、BGM/SE/PCM 音频、补丁覆盖层；R10-09：PGD origin 按钮坐标、伊吕波正文、DEFAULT_FONT.DAT 接渲染、SE 解码；R11-08：原生脚本线程子系统(0x15)/系统快捷槽(0x0c)/get_async_key(0x090036)/text_init·show·is_text_visible，白刃/红月/伊吕波/白刃 scene91 回归 PASS（pc/正文一致）",
         "representative_games": ["白刃闪耀的恋之旋律", "红月摇曳的恋之星火", "牵绊闪耀的恋之伊吕波"],
-        "evidence": ["r10/R10-09/SUMMARY.md", "r11/R11-08/SUMMARY.md", "verify7/report.md", "verify7/pac_white_click.log", "verify9/logs/harness_pac_selftest.log", "verify9/logs/pac_bairen_8f.log"],
-        "gaps": "RE:D/刹那 X1[87] 等待环未到正文；opening.wmv 未播；伊吕波余下剧情未逐句回归（R10-09；R11-08 跟进）",
+        "evidence": ["r11/R11-08/SUMMARY.md", "r11/R11-08/logs/final_white.log", "r11/R11-08/logs/final_red.log", "r11/R11-08/logs/final_setsuna.log", "r11/R11-08/logs/final_ikikoi.log", "r10/R10-09/SUMMARY.md", "verify7/report.md", "verify7/pac_white_click.log", "verify9/logs/harness_pac_selftest.log", "verify9/logs/pac_bairen_8f.log"],
+        "gaps": "RE:D/刹那 X1[87] 等待环未到正文（pc=0xb84c8/0xbe95c，steps 32818/37716，text_calls=0；卡点定位到点 86 菜单回调，需按 native 语义复核 text_hide(0) 后 is_text_visible 与 0x74d94 分支）；opening.wmv 未播；伊吕波余下剧情未逐句回归；btn_get_push 读后清零未做（R11-08）",
     },
     {
-        "id": "qlie", "name": "QLIE (Warmth/Ko-Ta)", "status": "PARTIAL",
-        "capabilities": "FilePackVer3.0/3.1 解包/解密/1PC/覆盖层、ABMP 静态合成、ImoScript 文本轨道、Ogg 语音、VGQL1 存档、31/31 自测（R9 基线；R11-01 补 ImoScript VM/DPNG/overlay/菜单/存档）",
+        "id": "qlie", "name": "QLIE (Warmth/Ko-Ta)", "status": "PASS",
+        "capabilities": "FilePackVer3.0/3.1 解包/解密/1PC/覆盖层、DPNG 分块立绘、ImoScript VM 子集（@@TOP/@@main/@@label/@@!start/@@!config/@@!end 等）、中文 overlay（VGEMU_QLIE_OVERLAY/set_overlay_dir）、标题按钮命中、VGQL1/VGQL2 存读档、Ogg 语音；R11-01：近月1 + SPIRAL!! 标题→正文（近月1「前略。」advanced=40 distinct=38；SPIRAL scenario 218/218 overlay=214 dialogues=27331 voices=10789）、save/load 39→40→39；自测 31/31",
         "representative_games": ["近月少女的礼仪（近月1）", "SPIRAL!!", "乙女理論とその周辺"],
-        "evidence": ["r11/R11-01/SUMMARY.md", "r11/R11-01/logs/baseline_selftest.log", "r10/R10-06/SUMMARY.md", "verify9/logs/harness_qlie_selftest.log", "qlie9/SUMMARY.md", "lead/round9_changelog.md"],
-        "gaps": "R10-06 未交付（仅头文件声明，qlie_engine.cpp 未改）；ImoScript VM/DPNG 立绘/原生中文/菜单/存读档未落实现 → R11-01 收口中",
+        "evidence": ["r11/R11-01/SUMMARY.md", "r11/R11-01/logs/selftest.log", "r11/R11-01/logs/tsuk1_run3.log", "r11/R11-01/logs/spiral_run1.log", "r11/R11-01/logs/spiral_overlay.log", "r11/R11-25/logs/ind_qlie_selftest.log", "r10/R10-06/SUMMARY.md", "verify9/logs/harness_qlie_selftest.log", "qlie9/SUMMARY.md", "lead/round9_changelog.md"],
+        "gaps": "ImoScript VM 为子集实现（未覆盖指令按直译为文本回退，其它官方脚本变体未测）；iOS CoreBridge QLIE 分支沿用 R10 路径未真机；代表作长跑为成员日志未由 verifier 独立复跑（R11-01）",
     },
     {
         "id": "renpy", "name": "Ren'Py", "status": "PASS",
@@ -176,10 +176,10 @@ ENGINES = [
     },
     {
         "id": "silkyplus", "name": "Silky's PLUS (FileInfo.xml/ARC)", "status": "PARTIAL",
-        "capabilities": "FileInfo.xml、7 归档索引/名称去混淆（14,930 条）、条目分类（AKB/Ogg/RIFF）、信息页渲染、8/8 自测",
+        "capabilities": "FileInfo.xml、7 归档索引/名称去混淆（14,930 条）、LZSS script 59/59 + data.arc 214/214 全解：BIN 9/9=1280×720 8-bit map、AREA 15/15（216/216 几何合法，id,x1,y1,x2,y2）、HLG 8/8（487 偏移）、VO 180/182（<name>.akb）；layer.arc 1,573 条全 AKB（AKB+ 实测 0）；标题合成（AKB 解码 3/3）+正文页/信息页；自测 23/23（R10 17 + R11 6）",
         "representative_games": ["Fuyukara Kururu（D:/Fuyukara Kururu）"],
-        "evidence": ["verify9/logs/harness_silkyplus_selftest.log", "extra9/SUMMARY.md"],
-        "gaps": "Encode=1 载荷未解（script/data 正文不可得）；AKB 图像未解码；无标题/正文；汉化外挂层未消费（R10-10）",
+        "evidence": ["r11/R11-10/SUMMARY.md", "r11/R11-10/logs/selftest_silkyplus.log", "verify9/logs/harness_silkyplus_selftest.log", "extra9/SUMMARY.md"],
+        "gaps": "MES 栈式 VM 未执行（指令表/选项分支未还原，正文仍 CP932 harvest 8892 句/183,479 字）；data.arc BIN/AREA/HLG/VO 语义仅到结构/几何校验层，未接引擎行为；AKB+ 无样本（不虚报）；汉化外挂层未消费（R11-10）",
     },
     {
         "id": "sys35", "name": "AliceSoft System35/39", "status": "PASS",
@@ -190,10 +190,10 @@ ENGINES = [
     },
     {
         "id": "sys4", "name": "System4 (AI2)", "status": "PARTIAL",
-        "capabilities": "AIN/AI2 VM、HLL、AFA 归档、文本/背景/立绘、Rance 系脚本；harness_sys4 入 make all + 门禁（R11-21）",
+        "capabilities": "AIN/AI2 VM、HLL、AFA 归档、文本/背景/立绘、Rance 系脚本；harness_sys4 入 make all + 门禁（R11-21）；R11-03 仅新增 env 门控调试钩子（VG_SYS4_FTRACE/FTRACE_THIS/RETDBG/THISDBG/PUSHDBG，默认行为不变）；回归 Rance01 99.94% / R06 78.04% / R07 94.14% PASS",
         "representative_games": ["Rance01（paced 出标题）", "Rance7（正文 25.8M 指令）", "Rance10/03/08/09"],
-        "evidence": ["r11/R11-03/SUMMARY.md", "r10/R10-08/SUMMARY.md", "verify7/report.md", "sys4_7/logs/r7_story.log"],
-        "gaps": "Rance03 停在 SYS_View_Update 循环无画面；Rance10 View_Update 循环/首帧黑；Rance08/09 无非黑占比提升证据；Rance01 非 paced 仍黑（R10-08 无验收指标证据；R11-03 跟进）",
+        "evidence": ["r11/R11-03/SUMMARY.md", "r11/R11-03/logs/base_r3.log", "r11/R11-03/reg/Rance01_Chs.log", "r10/R10-08/SUMMARY.md", "verify7/report.md", "sys4_7/logs/r7_story.log"],
+        "gaps": "Rance03 1900f 0.00%（根因钉死在 VM：type-21 struct 引用全局 g_partsMotionManager=#248 运行时 -1，createGlobalObject 未写回 → PartsMotioner@update 不进入 → alpha 停 0）；Rance10 600f 0.00%（View_Update / CDebugFPSGraph@CreateText，无进展）；Rance08 300f 0%（需 ≥12000f）、Rance09 9.63%；Rance01 非 paced 仍黑（R11-03）",
     },
     {
         "id": "system3", "name": "AliceSoft System 1-3 (probe-only)", "status": "PARTIAL",
@@ -206,15 +206,15 @@ ENGINES = [
         "id": "tanuki", "name": "TanukiSoft TArc1.10", "status": "PARTIAL",
         "capabilities": "TArc1.00/1.10 索引 Blowfish 解密、PNG/JPEG、WAV/Ogg、CP932 文本条目、标题+文本最小闭环、11/11 自测",
         "representative_games": ["少女波子汽水汉化版（D:/少女波子汽水汉化版）"],
-        "evidence": ["verify9/logs/harness_tanuki_selftest.log", "extra9/SUMMARY.md"],
-        "gaps": "缺 tanuki.lst 仅哈希寻址；脚本 VM（正文/选项/存档）未实现；汉化 exe 未执行",
+        "evidence": ["verify9/logs/harness_tanuki_selftest.log", "extra9/SUMMARY.md", "r12/R12-17/SUMMARY.md", "r12/R12-17/logs/tk_text_lines.txt"],
+        "gaps": "缺 tanuki.lst 仅哈希寻址；脚本 VM（正文/选项/存档）未实现（R12-17 探针确认样本 11 个 text 条目为字体配置文本、非脚本，无字节码可依，不虚报）；汉化 exe 未执行",
     },
     {
         "id": "tyrano", "name": "TyranoScript", "status": "PARTIAL",
-        "capabilities": "Config.tjs、.ks 词法/语法、KAG 子集（jump/call/if/bg/image/ptext/button/wait/macro）、Ogg BGM、game_config",
+        "capabilities": "Config.tjs、.ks 词法/语法、KAG 子集（jump/call/if/bg/image/ptext/button/wait/macro）、Ogg BGM、game_config；R11-15：TYR10 存档格式（TYR9 主体 + 尾部宏定义表）——[macro] 帧内跨进程读档 PASS（进程 A save 848 B → 进程 B load ok pc=24 后继续展开「Before macro.Outer start.」）；R12-15：button role=save/load→ui_open(2/3) 实测 PASS（[save] slot 1 ok → [load] slot 1 ok pc=4）、config/settings→ui_open(4) 仅代码路径确认、3 槽存读档、TYR10 往返回归 + 同进程宏嵌套 PASS",
         "representative_games": ["—（D:/E: 无 tyrano 样本；harness_existing tyrano-run）"],
-        "evidence": ["existing9/SUMMARY.md", "existing7/SUMMARY.md", "verify7/report.md"],
-        "gaps": "存档/设置界面未做（button role unimplemented）；无本机样本运行时验证（R10-13）",
+        "evidence": ["r11/R11-15/SUMMARY.md", "r11/R11-15/logs/lead_xproc_save.log", "r11/R11-15/logs/lead_xproc_load.log", "r11/R11-15/logs/r11_ty_macro_m1.log", "r12/R12-15/SUMMARY.md", "r12/R12-15/logs/r12_ty_role.log", "r12/R12-15/logs/r12_ty_xproc_save.log", "r12/R12-15/logs/r12_ty_xproc_load.log", "r12/R12-15/logs/r12_ty_old_tyr9_load.log", "existing9/SUMMARY.md", "existing7/SUMMARY.md", "verify7/report.md"],
+        "gaps": "TYR9 旧档（无宏表）宏帧读档跨进程为预期失败（[load] slot 0 FAIL: state script missing；文档化于 tyrano_engine.cpp 注释）；设置写盘/读回沿用 R10-13 验证、本轮未重跑；无本机真实样本运行时验证（D:/E: 无 tyrano 样本）；CMVS/Artemis/CS2 深度回归已由 R12-15 补产 PASS（R12-15）",
     },
     {
         "id": "yuris", "name": "Yu-Ris (YS)", "status": "PASS",
@@ -230,6 +230,13 @@ NOT_BUILT = []
 
 # family ids that have a registered engine but whose engine is only a probe skeleton
 SKELETON_FAMILIES = {}
+
+# R12-21（aether-engines-dev）：engine_detect 已检出真实样本、但尚未 REGISTER_ENGINE 的家族说明
+# （仅用于 README 自动块 / 缺口报告文案，不改变 status 统计与 AST 校验）。
+DETECTED_UNIMPLEMENTED_NOTES = {
+    "mages": "有真实样本：STEINS;GATE / STEINS;GATE 0 两作（USRDIR 30 个 .mpk，mpk_archive 30/30 通过）；"
+             "probe 原型 G:/VGEmuTmp/r12/R12-21/probe_mpk.py 已过但未 REGISTER_ENGINE",
+}
 
 
 def _sha256(path):
@@ -320,6 +327,7 @@ def build_gap_report(families, scan_paths):
                            "evidence": r["evidence"]}
         item = {"family_id": fid, "name": ent["name"], "roots": roots,
                 "family_implemented_in_vgemu": False,
+                "note": DETECTED_UNIMPLEMENTED_NOTES.get(fid, ""),
                 "engine_state": ("skeleton_not_built:" + SKELETON_FAMILIES[fid])
                 if fid in SKELETON_FAMILIES else "unimplemented"}
         if fid in SKELETON_FAMILIES:
@@ -508,7 +516,7 @@ def readme_block(res):
     det = [x["family_id"] for x in g["detected_unimplemented"]]
     out = []
     out.append(README_BEGIN)
-    out.append("## 引擎覆盖矩阵（R11 自动生成）")
+    out.append("## 引擎覆盖矩阵（R12 自动生成）")
     out.append("")
     out.append("> 本块由 `py -3 tools/engine_coverage.py --sync-readme` 依据 `tools/engine_coverage.py` 的 ENGINES + "
                "`core/Makefile` SRC/`REGISTER_ENGINE` + `tools/engine_detect.py` 自动生成；`--check` 校验 README 与本块一致"
@@ -530,8 +538,11 @@ def readme_block(res):
     out.append("")
     out.append(markdown_table(res))
     out.append("")
-    out.append("**已检测未实现（D:/E: 只读扫描，`engine_detect`）**：%s；其余 %d 族无样本。" % (
-        "、".join("`%s`" % x for x in det) if det else "无", g["unimplemented_no_sample_count"]))
+    def _det_label(fid):
+        note = DETECTED_UNIMPLEMENTED_NOTES.get(fid, "")
+        return ("`%s`（%s）" % (fid, note)) if note else ("`%s`" % fid)
+    out.append("**已检测未实现（只读扫描，`engine_detect`）**：%s；其余 %d 族无样本。" % (
+        "、".join(_det_label(x) for x in det) if det else "无", g["unimplemented_no_sample_count"]))
     out.append("")
     out.append("**已实现仍 PARTIAL（%d）**：%s；逐引擎缺口见 `tools/engine_coverage.py` 的 `gaps` 字段与 "
                "`py -3 tools/engine_coverage.py --check` 输出。" % (
@@ -598,6 +609,8 @@ def format_text(res):
             out.append("%-14s %s %s: top_dirs=%d dirs=%d conf=%s tops=%s" % (
                 x["family_id"], root, x["name"], r["top_dirs"], r["dirs"], r["max_confidence"],
                 ", ".join(r["top_dir_names"])))
+        if x.get("note"):
+            out.append("%-14s   note: %s" % (x["family_id"], x["note"]))
     for x in g["detected_skeleton_blocked"]:
         for root, r in x["roots"].items():
             out.append("%-14s %s %s: top_dirs=%d dirs=%d conf=%s tops=%s [skeleton]" % (

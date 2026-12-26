@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <sstream>
 
 #include "vgemu/fsutil.h"
@@ -228,6 +229,307 @@ bool decode_akb(const std::vector<uint8_t>& buf, AkbImage& img, std::string* why
     return true;
 }
 
+// ===========================================================================
+// R12: MES stack VM — reconstructed from fuyukuru.exe (clean-room, facts only)
+//
+//  exe dispatch facts (addresses in the retail fuyukuru.exe, imagebase 0x400000):
+//    * decoder/reader class around 0x457bb0..0x457d90 (opcode/operand readers,
+//      "n = %u adv = %s line = %d" diagnostics)
+//    * interpreter loop 0x4553xx: peeks a byte; 0x81..0x9f / 0xe0..0xef (CP932
+//      lead bytes) and controls 0x0a/0x0b/0x1c are inline text (appended via
+//      0x43acb0); everything else is an opcode
+//    * opcode dispatch: movzx eax,[op]; cmp 0xfa; cmp 0x43; remap byte table
+//      @0x457214 (0x44 bytes; 0x1d..0x31 -> shared slot 0x2f); 48-entry handler
+//      table @0x457154; 0xfa = return, 0xfb..0xff -> 5-entry table @0x457258
+//    * handler semantics read off the disassembly:
+//        0x32 push i32 (4 bytes big-endian)           0x33 push string
+//        0x14 JZ (pop cond; u32 BE target; jump if 0)  0x15 JMP (u32 BE target)
+//        0x34 ADD (helper 0x439550)  0x35 SUB  0x36 MUL  0x37 DIV  0x38 MOD
+//        0x39 RND(n)  0x3a LAND  0x3b LOR  0x3c BITAND  0x3d BITOR
+//        0x3e LT  0x3f GT  0x40 LE  0x41 GE  0x42 EQ  0x43 NEQ
+//        0x04/0x05 load var bank A/B   0x0e/0x0f store var bank A/B
+//        0x06/0x10 load/store local slot
+//        0x02/0x03 load byte/word  0x0c/0x0d poke byte/word
+//        0x07/0x08/0x09 load byte/word/dword  0x11/0x12/0x13 store
+//        0x18 CALL builtin (pop id 1..0x1d, jump table @0x43aa28 = CFunc* set)
+//        0x16/0x1a/0x1b u32 operand ops (engine hooks)  0x19 u32 message id
+//        0x17 0x1c call variants  0x00/0x01 trap
+//    * file: u32 n_entries, u32 flags, n_entries u32 offsets (relative to code
+//      base), code base = 8 + 4*n + 4*flags; jump targets relative to code base.
+// ===========================================================================
+struct MesVal {
+    int type = 0;  // 0 = int, 1 = string
+    int32_t i = 0;
+    std::string s;
+    static MesVal mkint(int32_t v) { MesVal m; m.type = 0; m.i = v; return m; }
+    static MesVal mkstr(const std::string& v) { MesVal m; m.type = 1; m.s = v; return m; }
+};
+struct MesImage {
+    std::string name;
+    std::vector<uint8_t> d;
+    uint32_t n = 0, fl = 0, base = 0;
+    std::vector<uint32_t> entries;
+};
+constexpr uint8_t kMesImm5[] = {0x14, 0x15, 0x16, 0x19, 0x1a, 0x1b, 0x32};
+inline bool mes_is_imm5(uint8_t b) { for (uint8_t k : kMesImm5) if (k == b) return true; return false; }
+inline bool mes_is_text_lead(uint8_t b) { return (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xef); }
+
+bool mes_parse_header(MesImage& img) {
+    if (img.d.size() < 8) return false;
+    img.n = rd32le(img.d.data());
+    img.fl = rd32le(img.d.data() + 4);
+    if (img.n > 100000u || img.fl > 8) return false;
+    uint64_t base = 8 + (uint64_t)img.n * 4 + (uint64_t)img.fl * 4;
+    if (base >= img.d.size()) return false;
+    img.base = (uint32_t)base;
+    img.entries.resize(img.n);
+    for (uint32_t i = 0; i < img.n; ++i) img.entries[i] = rd32le(img.d.data() + 8 + (size_t)i * 4);
+    return true;
+}
+// Length (bytes) of the item at p; returns 0 on malformed input.
+// kind: 0 op, 1 text char, 2 text run (0x0a/0x0b/0x1c), 3 cstr, 4 imm5, 5 zero
+size_t mes_item_len(const std::vector<uint8_t>& d, size_t p, int& kind) {
+    if (p >= d.size()) return 0;
+    uint8_t b = d[p];
+    if (mes_is_text_lead(b)) { kind = 1; return (p + 1 < d.size()) ? 2 : 0; }
+    if (b == 0x00) { kind = 5; return 1; }
+    if (b == 0x0a || b == 0x0b || b == 0x1c || b == 0x33) {
+        kind = (b == 0x33) ? 3 : 2;
+        for (size_t q = p + 1; q < d.size(); ++q) if (d[q] == 0) return q + 1 - p;
+        return 0;
+    }
+    if (mes_is_imm5(b)) { kind = 4; return (p + 5 <= d.size()) ? 5 : 0; }
+    kind = 0; return 1;
+}
+// Static decode: count instructions / text runs and validate that every
+// 0x14/0x15 target and every entry-table offset lands on an item boundary.
+void mes_decode_validate(MesImage& img, SilkyPlusMesStats& st, int* op_hist /*0x100 or null*/) {
+    ++st.files;
+    const std::vector<uint8_t>& d = img.d;
+    std::vector<uint8_t> is_start(d.size() + 2, 0);
+    size_t p = img.base; int insns = 0, runs = 0; bool ok = true;
+    while (p < d.size()) {
+        int kind = 0; size_t len = mes_item_len(d, p, kind);
+        if (len == 0) { ok = false; break; }
+        is_start[p] = 1;
+        if (kind == 2) {
+            ++runs;
+            const uint8_t* t = d.data() + p + 1; size_t tl = len - 2;
+            size_t i = 0;
+            while (i < tl) {
+                uint8_t c = t[i];
+                if (c < 0x20 || c == 0x7f) { ++i; continue; }
+                if (c >= 0x81 && c <= 0x9f) { ++st.text_chars; i += 2; }
+                else if (c >= 0xe0 && c <= 0xfc) { ++st.text_chars; i += 2; }
+                else { ++st.text_chars; ++i; }
+            }
+        }
+        if (op_hist && (kind == 0 || kind == 3 || kind == 4)) ++op_hist[d[p]];
+        ++insns; p += len;
+    }
+    // second pass: every 0x14/0x15 target and every entry-table offset must be an item start
+    for (size_t q = img.base; q < d.size();) {
+        int kind = 0; size_t len = mes_item_len(d, q, kind);
+        if (len == 0) break;
+        if (kind == 4 && (d[q] == 0x14 || d[q] == 0x15)) {
+            uint64_t tgt = (uint64_t)img.base + rd32be(d.data() + q + 1);
+            if (tgt >= d.size() || !is_start[tgt]) ok = false;
+        }
+        q += len;
+    }
+    for (uint32_t o : img.entries) { uint64_t tgt = (uint64_t)img.base + o; if (tgt >= d.size() || !is_start[tgt]) ok = false; }
+    if (ok) ++st.valid;
+    if (runs > 0) ++st.with_text;
+    st.insns += (uint64_t)insns; st.text_runs += (uint64_t)runs;
+}
+
+class MesVm {
+public:
+    const MesImage* img = nullptr;
+    uint32_t pc = 0;
+    std::vector<MesVal> st;
+    std::map<int, MesVal> A, B, L;
+    std::map<int, int> g18, g24, g30;
+    uint32_t rng = 0x12345678u;
+    std::string cur;
+    std::vector<std::string> pages;
+    int steps = 0, insns = 0, branches = 0, taken = 0, not_taken = 0, jmps = 0, calls = 0, msgs = 0, text_runs = 0, errors = 0, max_stack = 0;
+    bool halted = false;
+
+    void reset(uint32_t start_pc) {
+        pc = start_pc; st.clear(); A.clear(); B.clear(); L.clear(); g18.clear(); g24.clear(); g30.clear(); cur.clear(); pages.clear();
+        steps = insns = branches = taken = not_taken = jmps = calls = msgs = text_runs = errors = max_stack = 0; halted = false; rng = 0x12345678u;
+    }
+    MesVal pop() { if (st.empty()) { ++errors; return MesVal::mkint(0); } MesVal v = st.back(); st.pop_back(); return v; }
+    void push(const MesVal& v) { st.push_back(v); if ((int)st.size() > max_stack) max_stack = (int)st.size(); }
+    static int32_t as_int(const MesVal& v) { return v.type == 0 ? v.i : 0; }
+    static bool truthy(const MesVal& v) { return v.type == 0 ? v.i != 0 : !v.s.empty(); }
+    static std::string str_of(const MesVal& v) {
+        if (v.type == 1) return v.s;
+        char b[32]; snprintf(b, sizeof(b), "%d", (int)v.i); return b;
+    }
+    // Decode a raw inline text run (bytes between control and NUL) to UTF-8.
+    // Inline control bytes (R10 harvest-verified set) are dropped.
+    static std::string decode_run(const uint8_t* t, size_t tl) {
+        std::string sj;
+        size_t i = 0;
+        while (i < tl) {
+            uint8_t c = t[i];
+            if (c < 0x20 || c == 0x7f) { ++i; continue; }
+            if (c == 0x27 || c == 0x2b || c == 0x2f || c == 0x3e || c == 0x49 || c == 0x4b || c == 0x4c || c == 0x52) { ++i; continue; }
+            if (c >= 0x81 && c <= 0x9f) { if (i + 1 < tl) sj.append((const char*)t + i, 2); i += 2; }
+            else if (c >= 0xe0 && c <= 0xfc) { if (i + 1 < tl) sj.append((const char*)t + i, 2); i += 2; }
+            else { sj.push_back((char)c); ++i; }
+        }
+        return cp932_to_utf8((const uint8_t*)sj.data(), sj.size());
+    }
+    static void flush_page(std::vector<std::string>& pages, std::string& cur) {
+        // trim
+        size_t a = 0, b = cur.size();
+        while (a < b && (cur[a] == ' ' || cur[a] == '\t' || cur[a] == '\r' || cur[a] == '\n' || cur[a] == 0xc2 || cur[a] == 0xa0)) {
+            if (cur[a] == 0xc2 && a + 1 < b && cur[a + 1] == 0xa0) a += 2; else if (cur[a] == ' ' || cur[a] == '\t' || cur[a] == '\r' || cur[a] == '\n') ++a; else break;
+        }
+        while (b > a && (cur[b - 1] == ' ' || cur[b - 1] == '\t' || cur[b - 1] == '\r' || cur[b - 1] == '\n')) --b;
+        if (b > a) pages.push_back(cur.substr(a, b - a));
+        cur.clear();
+    }
+    void run(int max_steps, int max_pages) {
+        const std::vector<uint8_t>& d = img->d; uint32_t base = img->base; size_t end = d.size();
+        while (steps < max_steps && !halted) {
+            if (pc < base || pc >= end) { halted = true; break; }
+            uint8_t b = d[pc]; ++steps;
+            if (mes_is_text_lead(b)) {
+                if (pc + 1 >= end) { halted = true; break; }
+                cur += cp932_to_utf8(&d[pc], 2); pc += 2; continue;
+            }
+            if (b == 0x00) { halted = true; break; }
+            if (b == 0x0a || b == 0x0b || b == 0x1c) {
+                size_t z = pc + 1; while (z < end && d[z] != 0) ++z;
+                if (z >= end) { halted = true; break; }
+                std::string txt = decode_run(d.data() + pc + 1, z - (pc + 1));
+                ++text_runs;
+                if (b == 0x0a) { if (!cur.empty()) flush_page(pages, cur); cur = txt; }
+                else if (b == 0x0b) { cur += txt; }
+                else { cur += txt; flush_page(pages, cur); }
+                pc = (uint32_t)(z + 1);
+                if ((int)pages.size() >= max_pages) break;
+                continue;
+            }
+            ++insns;
+            switch (b) {
+            case 0x32: push(MesVal::mkint((int32_t)rd32be(d.data() + pc + 1))); pc += 5; break;
+            case 0x33: {
+                size_t z = pc + 1; while (z < end && d[z] != 0) ++z;
+                push(MesVal::mkstr(cp932_to_utf8(d.data() + pc + 1, z - (pc + 1)))); pc = (uint32_t)(z + 1); break;
+            }
+            case 0x14: {
+                uint32_t arg = rd32be(d.data() + pc + 1); pc += 5;
+                MesVal c = pop(); ++branches;
+                if (!truthy(c)) { ++taken; pc = base + arg; } else ++not_taken;
+                break;
+            }
+            case 0x15: { uint32_t arg = rd32be(d.data() + pc + 1); ++jmps; pc = base + arg; break; }
+            case 0x34: {
+                MesVal b2 = pop(), a = pop();
+                if (a.type == 1 || b2.type == 1) push(MesVal::mkstr(str_of(a) + str_of(b2)));
+                else push(MesVal::mkint(a.i + b2.i));
+                ++pc; break;
+            }
+            case 0x35: case 0x36: case 0x37: case 0x38: {
+                MesVal b2 = pop(), a = pop(); int32_t x = as_int(a), y = as_int(b2), r = 0;
+                if (b == 0x35) r = x - y;
+                else if (b == 0x36) r = x * y;
+                else if (b == 0x37) r = y ? x / y : 0;
+                else r = y ? x % y : 0;
+                push(MesVal::mkint(r)); ++pc; break;
+            }
+            case 0x39: {
+                int32_t n = as_int(pop());
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                push(MesVal::mkint(n > 0 ? (int32_t)(rng % (uint32_t)n) : 0)); ++pc; break;
+            }
+            case 0x3a: case 0x3b: {
+                MesVal b2 = pop(), a = pop(); int32_t x = as_int(a), y = as_int(b2);
+                bool r = (b == 0x3a) ? (x == 1 && y == 1) : (x == 1 || y == 1);
+                push(MesVal::mkint(r ? 1 : 0)); ++pc; break;
+            }
+            case 0x3c: case 0x3d: {
+                MesVal b2 = pop(), a = pop(); int32_t x = as_int(a), y = as_int(b2);
+                push(MesVal::mkint(b == 0x3c ? (x & y) : (x | y))); ++pc; break;
+            }
+            case 0x3e: case 0x3f: case 0x40: case 0x41: {
+                MesVal b2 = pop(), a = pop(); int32_t x = as_int(a), y = as_int(b2);
+                bool r = (b == 0x3e) ? (x < y) : (b == 0x3f) ? (x > y) : (b == 0x40) ? (x <= y) : (x >= y);
+                push(MesVal::mkint(r ? 1 : 0)); ++pc; break;
+            }
+            case 0x42: case 0x43: {
+                MesVal b2 = pop(), a = pop(); bool eq;
+                if (a.type != b2.type) eq = false;
+                else if (a.type == 0) eq = (a.i == b2.i);
+                else eq = (a.s == b2.s);
+                push(MesVal::mkint((b == 0x42) ? (eq ? 1 : 0) : (eq ? 0 : 1))); ++pc; break;
+            }
+            case 0x04: { int k = as_int(pop()); auto it = A.find(k); push(it == A.end() ? MesVal::mkint(0) : it->second); ++pc; break; }
+            case 0x05: { int k = as_int(pop()); auto it = B.find(k); push(it == B.end() ? MesVal::mkint(0) : it->second); ++pc; break; }
+            case 0x0e: { int k = as_int(pop()); MesVal v = pop(); A[k] = v; ++pc; break; }
+            case 0x0f: { int k = as_int(pop()); MesVal v = pop(); B[k] = v; ++pc; break; }
+            case 0x06: { int k = as_int(pop()); auto it = L.find(k); push(it == L.end() ? MesVal::mkint(0) : it->second); ++pc; break; }
+            case 0x10: { int k = as_int(pop()); MesVal v = pop(); L[k] = v; ++pc; break; }
+            case 0x02: case 0x03: case 0x07: case 0x08: case 0x09: {
+                int k = as_int(pop()); const std::map<int, int>& tb = (b == 0x02) ? g18 : (b == 0x03) ? g24 : g30;
+                auto it = tb.find(k); push(MesVal::mkint(it == tb.end() ? 0 : it->second)); ++pc; break;
+            }
+            case 0x0c: case 0x0d: case 0x11: case 0x12: case 0x13: {
+                int k = as_int(pop()); int v = as_int(pop());
+                if (b == 0x0c) g18[k] = v & 0xff; else if (b == 0x0d) g24[k] = v & 0xffff;
+                else if (b == 0x11) g30[k] = (g30[k] & ~0xff) | (v & 0xff);
+                else if (b == 0x12) g30[k] = (g30[k] & ~0xffff) | (v & 0xffff);
+                else g30[k] = v;
+                ++pc; break;
+            }
+            case 0x16: case 0x1a: case 0x1b: { pc += 5; break; }   // u32-operand engine hooks (recorded as insns)
+            case 0x19: { uint32_t id = rd32be(d.data() + pc + 1); ++msgs; (void)id; cur.clear(); pc += 5; break; }
+            case 0x17: case 0x18: {
+                MesVal fid = pop(); ++calls;
+                int nargs = builtin_argc(fid.type == 0 ? fid.i : -1);
+                for (int k = 0; k < nargs; ++k) pop();
+                push(MesVal::mkint(0)); ++pc; break;
+            }
+            case 0x1c: { ++calls; push(MesVal::mkint(0)); ++pc; break; }
+            default: ++errors; ++pc; break;
+            }
+        }
+        if (!cur.empty()) flush_page(pages, cur);
+    }
+    // Built-in argument counts (pop counts after the id) recovered by reading
+    // the 29-entry IFunc jump table at 0x43aa28: each case body pops its own
+    // args off the VM stack.  Known counts; unknown ids -> 0 args.
+    static int builtin_argc(int id) {
+        switch (id) {
+            case 1: return 1; case 2: return 2; case 3: return 2; case 4: return 4;
+            case 5: return 2; case 6: return 3; case 7: return 1; case 8: return 2;
+            case 9: return 1; case 10: return 1; case 11: return 1; case 12: return 1;
+            case 13: return 4; case 14: return 2; case 15: return 1; case 16: return 1;
+            case 17: return 1; case 18: return 1; case 19: return 2; case 20: return 1;
+            case 21: return 1; case 22: return 3; case 23: return 2; case 24: return 1;
+            case 25: return 1; case 26: return 1; case 27: return 1; case 28: return 1;
+            case 29: return 1;
+            default: return 0;
+        }
+    }
+};
+
+void mes_run_image(const MesImage& img, int max_steps, int max_pages, int seed_slot, int seed_value, SilkyPlusMesStats& out) {
+    MesVm vm; vm.img = &img; vm.reset(img.base);
+    if (seed_slot >= 0) vm.A[seed_slot] = MesVal::mkint(seed_value);
+    vm.run(max_steps, max_pages);
+    out.run_steps += vm.steps; out.run_insns += vm.insns; out.run_branches += vm.branches; out.run_taken += vm.taken; out.run_not_taken += vm.not_taken;
+    out.run_jmps += vm.jmps; out.run_calls += vm.calls; out.run_msgs += vm.msgs; out.run_text_runs += vm.text_runs; out.run_errors += vm.errors;
+    if (vm.max_stack > out.run_max_stack) out.run_max_stack = vm.max_stack;
+    for (const auto& s : vm.pages) out.pages.push_back(s);
+    out.run_pages = (int)out.pages.size();
+}
+
 struct SpEntry {
     uint8_t raw_name_len = 0;
     std::vector<uint8_t> raw_name;
@@ -344,6 +646,13 @@ struct SilkyPlusEngine::Impl {
     SoftGlyphRaster glyph;
     int phase = 0, frames = 0;
     int pointer_x = 0, pointer_y = 0;
+    // --- R12: MES VM images + data.arc semantics wired into behaviour ---
+    std::map<std::string, MesImage> mes_imgs;
+    std::vector<SilkyPlusAreaRec> areas;
+    std::vector<std::string> help_lines;
+    std::vector<std::string> vo_full;
+    int vm_page = 0;
+    std::string vm_script;
 };
 
 SilkyPlusEngine::SilkyPlusEngine() : p_(new Impl()) {}
@@ -354,7 +663,42 @@ const std::string& SilkyPlusEngine::log_text() const { return p_->log; }
 int SilkyPlusEngine::phase() const { return p_->phase; }
 bool SilkyPlusEngine::exited() const { return false; }
 std::string SilkyPlusEngine::last_error() const { return p_->err; }
-const std::vector<std::string>& SilkyPlusEngine::debug_body_lines() const { return p_->body_lines; }
+const std::vector<std::string>& SilkyPlusEngine::debug_body_lines() const { return !p_->stats.mes.pages.empty() ? p_->stats.mes.pages : p_->body_lines; }
+const SilkyPlusMesStats& SilkyPlusEngine::mes_stats() const { return p_->stats.mes; }
+const std::vector<SilkyPlusAreaRec>& SilkyPlusEngine::debug_areas() const { return p_->areas; }
+std::vector<std::string> SilkyPlusEngine::debug_vm_run(const std::string& script, int max_steps, int seed_slot, int seed_value, int* steps_out, int* taken_out) {
+    std::vector<std::string> pages;
+    auto it = p_->mes_imgs.find(script);
+    MesImage tmp;
+    const MesImage* img = nullptr;
+    if (it != p_->mes_imgs.end()) img = &it->second;
+    else {   // also accept a raw MES image passed via <name>=<path-less hex>? no: unknown script
+        return pages;
+    }
+    tmp = *img;
+    if (!mes_parse_header(tmp)) return pages;
+    SilkyPlusMesStats local; local.files = 0;
+    mes_run_image(tmp, max_steps, 400, seed_slot, seed_value, local);
+    if (steps_out) *steps_out = local.run_steps;
+    if (taken_out) *taken_out = local.run_taken;
+    return local.pages;
+}
+namespace {
+std::vector<std::string> silkyplus_mes_vm_run_raw(const std::vector<uint8_t>& image, int max_steps, int seed_slot, int seed_value, int* steps_out, int* taken_out, int* err_out) {
+    std::vector<std::string> pages;
+    MesImage img; img.name = "(inline)"; img.d = image;
+    if (!mes_parse_header(img)) { if (err_out) *err_out = 1; return pages; }
+    SilkyPlusMesStats local;
+    mes_run_image(img, max_steps, 400, seed_slot, seed_value, local);
+    if (steps_out) *steps_out = local.run_steps;
+    if (taken_out) *taken_out = local.run_taken;
+    if (err_out) *err_out = local.run_errors;
+    return local.pages;
+}
+}  // namespace
+std::vector<std::string> silkyplus_mes_run_image(const std::vector<uint8_t>& image, int max_steps, int seed_slot, int seed_value, int* steps_out, int* taken_out, int* err_out) {
+    return silkyplus_mes_vm_run_raw(image, max_steps, seed_slot, seed_value, steps_out, taken_out, err_out);
+}
 
 int SilkyPlusEngine::probe(const GameSource& src) const {
     std::vector<uint8_t> b;
@@ -371,6 +715,7 @@ int SilkyPlusEngine::probe(const GameSource& src) const {
 bool SilkyPlusEngine::start(const GameSource& src, std::string* err) {
     p_->root = src.root; p_->err.clear(); p_->log.clear(); p_->stats = SilkyPlusStats(); p_->arcs.clear(); p_->phase = 0; p_->frames = 0;
     p_->body_lines.clear();
+    p_->mes_imgs.clear(); p_->areas.clear(); p_->help_lines.clear(); p_->vo_full.clear(); p_->vm_page = 0; p_->vm_script.clear();
     p_->title_bg = AkbImage(); p_->logo = AkbImage(); p_->title_p = AkbImage();
     VgemuConfig cfg;
     if (!load_vgemu_config(src.root, cfg)) { p_->err = std::string("vgemu_config: ") + cfg.error; if (err) *err = p_->err; return false; }
@@ -428,6 +773,7 @@ bool SilkyPlusEngine::start(const GameSource& src, std::string* err) {
             ++ok;
             if (is_script) {
                 p_->stats.script_decoded_bytes += dec.size();
+                { MesImage mi; mi.name = e.name; mi.d = dec; p_->mes_imgs[e.name] = std::move(mi); }
                 lines.clear();
                 harvest_text(dec.data(), dec.size(), lines);
                 p_->stats.text_lines += (int)lines.size();
@@ -455,7 +801,11 @@ bool SilkyPlusEngine::start(const GameSource& src, std::string* err) {
                                 int a = (int)rd32le(q), b = (int)rd32le(q + 4), c = (int)rd32le(q + 8), d = (int)rd32le(q + 12), f5 = (int)rd32le(q + 16);
                                 ++p_->stats.area_records;
                                 // A: (id, x1, y1, x2, y2)
-                                if (b < d && c < f5 && d <= 1280 && f5 <= 1280 && b >= 0 && c >= 0) ++p_->stats.area_records_valid;  // scrollable pages reach y<=1280
+                                if (b < d && c < f5 && d <= 1280 && f5 <= 1280 && b >= 0 && c >= 0) {
+                                    ++p_->stats.area_records_valid;  // scrollable pages reach y<=1280
+                                    SilkyPlusAreaRec rec; rec.id = a; rec.x1 = b; rec.y1 = c; rec.x2 = d; rec.y2 = f5;
+                                    p_->areas.push_back(rec);       // R12: wired to pointer hit-testing (page regions)
+                                }
                                 // B: (x1, y1, x2, y2, id)
                                 if (a < c && b < d && c <= 1280 && d <= 720 && a >= 0 && b >= 0) ++p_->stats.area_alt_valid;
                             }
@@ -467,7 +817,22 @@ bool SilkyPlusEngine::start(const GameSource& src, std::string* err) {
                     size_t words = dec.size() / 4;
                     size_t k = 2;
                     while (k < words && rd32le(dec.data() + k * 4) > rd32le(dec.data() + (k - 1) * 4)) ++k;
-                    if (k >= 8) { ++p_->stats.data_hlg_ok; p_->stats.hlg_offsets += (int)(k - 1); }
+                    if (k >= 8) {
+                        ++p_->stats.data_hlg_ok; p_->stats.hlg_offsets += (int)(k - 1);
+                        // R12: help strings live after the offset table, NUL separated (CP932)
+                        size_t tp = k * 4;
+                        while (tp < dec.size()) {
+                            size_t z = tp; while (z < dec.size() && dec[z] != 0) ++z;
+                            if (z > tp) {
+                                // help text tail: stored as UTF-8 in this sample (CP932 fallback otherwise)
+                                bool utf8 = true; size_t i = tp;
+                                while (i < z) { uint8_t c = dec[i]; if (c < 0x80) { ++i; } else if ((c & 0xe0) == 0xc0 && i + 1 < z) { i += 2; } else if ((c & 0xf0) == 0xe0 && i + 2 < z) { i += 3; } else { utf8 = false; break; } }
+                                std::string s = utf8 ? std::string((const char*)dec.data() + tp, z - tp) : cp932_to_utf8(dec.data() + tp, z - tp);
+                                if (p_->help_lines.size() < 512) p_->help_lines.push_back(s);
+                            }
+                            tp = z + 1;
+                        }
+                    }
                 } else if (ext == ".vo") {
                     ++p_->stats.data_vo;
                     if (dec.size() >= 0x80 && dec.size() <= 2048) {
@@ -484,6 +849,7 @@ bool SilkyPlusEngine::start(const GameSource& src, std::string* err) {
                         if (name_ok && sv.size() > 4 && lower_ascii(sv.substr(sv.size() - 4)) == ".akb") {
                             ++p_->stats.vo_named;
                             if (p_->stats.vo_names.size() < 8) p_->stats.vo_names.push_back(sv);
+                            if (p_->vo_full.size() < 512) p_->vo_full.push_back(sv);   // R12: voice descriptor table -> page voice
                         }
                     }
                 }
@@ -548,11 +914,42 @@ bool SilkyPlusEngine::start(const GameSource& src, std::string* err) {
         if (tp_ok) p_->stats.title_p_name = "TITLE_P.AKB";
     }
 
+    // ---- R12: MES static decode (all 59 scripts) + VM execution (FK001.MES) ----
+    {
+        int hist[0x100] = {0};
+        for (auto& kv : p_->mes_imgs) {
+            if (!mes_parse_header(kv.second)) continue;
+            mes_decode_validate(kv.second, p_->stats.mes, hist);
+        }
+        for (int k = 0; k < 0x100; ++k) if (hist[k]) ++p_->stats.mes.op_distinct;
+        p_->log += "MES files=" + std::to_string(p_->stats.mes.files) + " valid=" + std::to_string(p_->stats.mes.valid) + " insns=" + std::to_string(p_->stats.mes.insns) +
+                   " text_runs=" + std::to_string(p_->stats.mes.text_runs) + " text_chars=" + std::to_string(p_->stats.mes.text_chars) + " distinct_ops=" + std::to_string(p_->stats.mes.op_distinct) + "\n";
+        const MesImage* runimg = nullptr;
+        auto it = p_->mes_imgs.find("FK001.MES");
+        if (it != p_->mes_imgs.end()) runimg = &it->second;
+        if (!runimg) for (auto& kv : p_->mes_imgs) if (kv.second.d.size() >= 1024 && kv.second.n > 0) { runimg = &kv.second; break; }
+        if (!runimg) for (auto& kv : p_->mes_imgs) if (kv.second.d.size() >= 1024) { runimg = &kv.second; break; }
+        if (runimg && mes_parse_header(const_cast<MesImage&>(*runimg))) {
+            p_->vm_script = runimg->name;
+            p_->stats.mes.run_script = runimg->name;
+            mes_run_image(*runimg, 200000, 400, -1, 0, p_->stats.mes);
+            p_->log += "MES VM run " + runimg->name + " steps=" + std::to_string(p_->stats.mes.run_steps) + " insns=" + std::to_string(p_->stats.mes.run_insns) +
+                       " pages=" + std::to_string(p_->stats.mes.run_pages) + " branches=" + std::to_string(p_->stats.mes.run_branches) + " taken=" + std::to_string(p_->stats.mes.run_taken) +
+                       " calls=" + std::to_string(p_->stats.mes.run_calls) + " msgs=" + std::to_string(p_->stats.mes.run_msgs) + " max_stack=" + std::to_string(p_->stats.mes.run_max_stack) + "\n";
+        }
+        p_->stats.mes.dispatch_handlers = 48;
+        p_->stats.mes.note = "MES dispatch from fuyukuru.exe: remap@0x457214 + 48 handlers@0x457154 (ops 0x00..0x43, 0xfa return, 0xfb..0xff sub-table@0x457258); inline CP932 text runs; VM executed on real scripts";
+        p_->stats.area_clickable = (int)p_->areas.size();
+        p_->stats.help_entries = (int)p_->help_lines.size();
+        if (!p_->help_lines.empty()) p_->stats.help_sample = p_->help_lines[0];
+        p_->log += "data.arc wired: areas=" + std::to_string(p_->areas.size()) + " help_entries=" + std::to_string(p_->help_lines.size()) + " vo_desc=" + std::to_string(p_->vo_full.size()) + "\n";
+    }
+
     // title from GameExe name or folder name heuristic
     p_->stats.title = "Silky's PLUS";
     size_t sl = src.root.find_last_of("/\\");
     if (sl != std::string::npos && sl + 1 < src.root.size()) p_->stats.title += " — " + src.root.substr(sl + 1);
-    p_->stats.note = "LZSS(Encode=1)+AKB decoded; title from real AKB layers; text harvested from decoded .MES bytecode (no VM) -> PARTIAL";
+    p_->stats.note = "LZSS(Encode=1)+AKB decoded; title from real AKB layers; body pages from MES stack VM executing FK001.MES; AREA/HLG/VO wired; AKB+ unobserved -> PARTIAL";
     p_->log += p_->stats.note + "\n";
     p_->started = true;
     if (err) err->clear();
@@ -596,6 +993,23 @@ std::string SilkyPlusEngine::debug_decode_text(const std::string& arc_entry) con
 
 void SilkyPlusEngine::input(int key, bool down) {
     if (!down) return;
+    if (p_->phase == 1) {
+        int np = (int)p_->stats.mes.pages.size();
+        if (key == 1 || key == 13 || key == 32 || key == 10) {
+            // R12: data.arc .AREA records are page regions: pointer inside one selects that region id (option / advance).
+            for (const auto& a : p_->areas) {
+                if (a.y2 <= kScreenH && p_->pointer_x >= a.x1 && p_->pointer_x < a.x2 && p_->pointer_y >= a.y1 && p_->pointer_y < a.y2) {
+                    ++p_->stats.area_hits; p_->stats.last_area_id = a.id; break;
+                }
+            }
+            if (np > 0) p_->vm_page = (p_->vm_page + 1) % np;
+            return;
+        }
+        if (key == 27) { p_->phase = 0; return; }
+        if (key == 37 || key == 38) { if (np > 0) p_->vm_page = (p_->vm_page + np - 1) % np; return; }
+        if (key == 39 || key == 40) { if (np > 0) p_->vm_page = (p_->vm_page + 1) % np; return; }
+        return;
+    }
     if (key == 13 || key == 32 || key == 10) p_->phase = (p_->phase + 1) % 3;
     else if (key == 27) p_->phase = 0;
     else if (key == 37 || key == 38) p_->phase = (p_->phase + 2) % 3;
@@ -666,20 +1080,36 @@ bool SilkyPlusEngine::step(Frame& frame, AudioChunk& audio) {
     }
 
     if (p_->phase == 1) {
+        // R12: body page = text produced by executing FK001.MES on the MES stack VM.
+        const std::vector<std::string>& vp = p_->stats.mes.pages;
+        int np = (int)vp.size();
+        if (np > 0) p_->vm_page %= np;
         s.clear(16, 18, 28, 255);
         s.fill_rect(0, 0, kScreenW, 64, 40, 30, 64, 255);
         s.fill_rect(48, 80, kScreenW - 96, 560, 26, 28, 44, 255);
         s.fill_rect(48, 80, kScreenW - 96, 2, 190, 170, 235, 255);
+        // data.arc semantics wired: VO descriptor name + HLG help string shown per page
+        p_->stats.cur_vo_name.clear(); p_->stats.cur_help.clear();
+        if (!p_->vo_full.empty()) { p_->stats.cur_vo_name = p_->vo_full[(size_t)p_->vm_page % p_->vo_full.size()]; ++p_->stats.vo_pages_linked; }
+        if (!p_->help_lines.empty()) p_->stats.cur_help = p_->help_lines[(size_t)p_->vm_page % p_->help_lines.size()];
         if (p_->glyph) {
-            SoftTextStyle h; h.size = 30; h.r = 245; h.g = 240; h.b = 255; h.shadow = true;
-            soft_draw_text(s, p_->glyph, "Silky's PLUS — decoded MES text (FK001.MES)", 56, 16, kScreenW - 112, h, 1);
-            SoftTextStyle sty; sty.size = 24; sty.r = 240; sty.g = 236; sty.b = 250; sty.line_height = 40;
+            SoftTextStyle h; h.size = 28; h.r = 245; h.g = 240; h.b = 255; h.shadow = true;
+            std::string hdr = "Silky's PLUS — MES VM  " + p_->vm_script + (np > 0 ? "  [" + std::to_string(p_->vm_page + 1) + "/" + std::to_string(np) + "]" : std::string());
+            soft_draw_text(s, p_->glyph, hdr, 56, 16, kScreenW - 112, h, 1);
+            SoftTextStyle sty; sty.size = 30; sty.r = 242; sty.g = 238; sty.b = 252; sty.line_height = 48;
             std::string body;
-            for (size_t i = 0; i < p_->body_lines.size() && i < 12; ++i) { body += p_->body_lines[i]; body += "\n"; }
-            if (body.empty()) body = "(no text harvested)";
-            soft_draw_text(s, p_->glyph, body, 76, 104, kScreenW - 152, sty, 12);
+            if (np > 0) body = vp[(size_t)p_->vm_page];
+            else if (!p_->body_lines.empty()) body = p_->body_lines[0];
+            if (body.empty()) body = "(MES VM produced no page)";
+            soft_draw_text(s, p_->glyph, body, 84, 112, kScreenW - 168, sty, 9);
             SoftTextStyle f; f.size = 18; f.r = 200; f.g = 200; f.b = 220;
-            soft_draw_text(s, p_->glyph, "[Enter] next  [Esc] title", 56, kScreenH - 32, kScreenW - 112, f, 1);
+            std::string foot = "[Enter] next  [Esc] title";
+            if (!p_->stats.cur_vo_name.empty()) foot += "   VO: " + p_->stats.cur_vo_name;
+            soft_draw_text(s, p_->glyph, foot, 56, kScreenH - 64, kScreenW - 112, f, 1);
+            if (!p_->stats.cur_help.empty()) {
+                SoftTextStyle hlp; hlp.size = 18; hlp.r = 180; hlp.g = 220; hlp.b = 255;
+                soft_draw_text(s, p_->glyph, "HELP: " + p_->stats.cur_help, 56, kScreenH - 34, kScreenW - 112, hlp, 1);
+            }
         }
         s.to_frame(frame);
         return true;
@@ -709,6 +1139,11 @@ bool SilkyPlusEngine::step(Frame& frame, AudioChunk& audio) {
            << " (recs " << p_->stats.area_records_valid << "/" << p_->stats.area_records << " " << p_->stats.area_shape << ")  HLG " << p_->stats.data_hlg_ok << "/" << p_->stats.data_hlg
            << "  VO " << p_->stats.data_vo_ok << "/" << p_->stats.data_vo << "\n";
         os << "layer.arc AKB=" << p_->stats.layer_akb_plain << "  AKB+=" << p_->stats.akb_plus_entries << " (AKB+ not observed in sample)\n";
+        os << "MES: files=" << p_->stats.mes.files << " valid=" << p_->stats.mes.valid << " insns=" << p_->stats.mes.insns << " text_runs=" << p_->stats.mes.text_runs
+           << " ops=" << p_->stats.mes.op_distinct << " handlers=" << p_->stats.mes.dispatch_handlers << "\n";
+        os << "MES VM " << p_->vm_script << ": steps=" << p_->stats.mes.run_steps << " pages=" << p_->stats.mes.run_pages << " branches=" << p_->stats.mes.run_branches
+           << " taken=" << p_->stats.mes.run_taken << " calls=" << p_->stats.mes.run_calls << " msgs=" << p_->stats.mes.run_msgs << " max_stack=" << p_->stats.mes.run_max_stack << "\n";
+        os << "wired: AREA clickable=" << p_->stats.area_clickable << " hits=" << p_->stats.area_hits << "  HLG help=" << p_->stats.help_entries << "  VO desc=" << p_->vo_full.size() << "\n";
         os << "\n" << p_->stats.note << "\n[Enter] title  [Esc] title";
         soft_draw_text(s, p_->glyph, os.str(), 72, 128, kScreenW - 144, sty, 16);
     }

@@ -20,7 +20,11 @@
 //   R11 媒体接线更新（详见 G:/VGEmuTmp/r11/R11-13/SUMMARY.md）：
 //     - WebM（VP9/AV1）：core webm_demux.cpp（EBML，自写零第三方）解复用 + VideoToolbox VTDecompressionSession
 //       （WebMVideoPlayer.swift）硬解 → CVPixelBuffer → pushPixelBuffer；仅当硬件解码探测可用时走帧注入路线，
-//       否则仍 transcodeRequired（不虚报）。音轨（A_OPUS）未接（静音）。
+//       否则仍 transcodeRequired（不虚报）。
+//   R12 媒体接线更新（详见 G:/VGEmuTmp/r12/R12-14/SUMMARY.md）：
+//     - WebM A_OPUS 音轨：core webm_decode_opus（third_party/opus，libopus BSD-3-Clause）→ 交错 int16 PCM 48000Hz；
+//       CoreBridge VGDecodeWebMAudioAtPath（独立流式 demuxer，可在后台线程）→ GameController.pumpWebMAudio 按
+//       player.playbackWall 墙钟节拍喂 AudioOutput（muted 时不解码）；core open_file 改流式按需读（索引驻内存）。
 //     - MPEG-1 PS：GameController tick 用 VGSoftwareVideo（core pl_mpeg）逐帧取帧 → GameScreen.pushVideoFrame；
 //       可选 MP2 音轨后台解码后按帧节拍喂 AudioOutput。AAC 文件解码经 VGDecodeAudioFileAtPath 暴露给 Swift。
 //
@@ -221,7 +225,7 @@ enum VGVideoSupport {
         lines.append("Ogg Theora(.ogv / Siglus OMV): iOS 原生不支持；core 软解（ogv_video.cpp / OMV Theora）帧注入可播")
         lines.append("MPEG-1 PS(.mpg，R10/R11): core mpeg_video.cpp（pl_mpeg，MIT，跨平台）软解 -> GameController tick 经 VGSoftwareVideo 逐帧取帧 -> GameScreen.pushVideoFrame（可选 MP2 音轨喂 AudioOutput）；MPEG-2/TS pl_mpeg 不支持，仍外部转码 MP4(H.264)")
         lines.append("WMV3/WMV2/VC-1(ASF): iOS 原生不支持、core 仅 Windows MF（iOS 无）-> 外部转码 MP4(H.264)")
-        lines.append("MKV/WebM(VP9/AV1，R11): core webm_demux.cpp（EBML，自写）解复用 + WebMVideoPlayer（VideoToolbox VTDecompressionSession 硬解）-> CVPixelBuffer -> pushPixelBuffer；VP9 硬解=" + (hardwareVP9 ? "可用" : "未探测到") + " AV1 硬解=" + (hardwareAV1 ? "可用" : "未探测到") + "；不可用/其他编码仍外部转码；音轨未接；不引 FFmpeg")
+        lines.append("MKV/WebM(VP9/AV1，R11/R12): core webm_demux.cpp（EBML，自写，流式按需读）解复用 + WebMVideoPlayer（VideoToolbox VTDecompressionSession 硬解）-> CVPixelBuffer -> pushPixelBuffer；VP9 硬解=" + (hardwareVP9 ? "可用" : "未探测到") + " AV1 硬解=" + (hardwareAV1 ? "可用" : "未探测到") + "；A_OPUS 音轨（R12）: core libopus 解码 -> VGDecodeWebMAudioAtPath -> 按播放墙钟节拍喂 AudioOutput；不可用/其他编码仍外部转码；不引 FFmpeg")
         lines.append("AAC(.m4a/.aac，R11): VGDecodeAudioFileAtPath（core decode_audio_file_auto；Apple=ExtAudioFile）→ Swift 可直接取交错 PCM16；generic 引擎 BGM 回退同样支持 .wav/.mid/.m4a")
         lines.append("AVI/FLV/MPEG-TS: iOS 原生与 core 均无解码器 -> 外部转码 MP4(H.264)")
         lines.append("AAC-LC(.m4a/.aac，R10): 系统 AudioToolbox/AVFoundation 原生可解（systemAACDecode=" + (systemAACDecode ? "true" : "false") + "）；core decode_aac_file 在 Apple 走 ExtAudioFile、Windows 走 MF；WMA 仅 Windows MF，iOS 无")
@@ -251,7 +255,7 @@ enum VGVideoSupport {
         if containsASCII(b, "V_VP9") {
             if hardwareVP9 {
                 return VGVideoProbeResult(container: .mkv, codec: "VP9 (WebM/MKV)", route: .coreSoftwareFrames, nativePlayable: false,
-                                          note: "WebM/MKV(VP9)：AVPlayer 不解复用 WebM/MKV；R11 走 core webm_demux 解复用 + VideoToolbox VTDecompressionSession VP9 硬解 -> CVPixelBuffer 帧注入（pushPixelBuffer）；音轨未接（静音）；不引 FFmpeg")
+                                          note: "WebM/MKV(VP9)：AVPlayer 不解复用 WebM/MKV；R11/R12 走 core webm_demux 解复用（流式按需读）+ VideoToolbox VTDecompressionSession VP9 硬解 -> CVPixelBuffer 帧注入（pushPixelBuffer）；A_OPUS 音轨经 core libopus 解码后按播放墙钟喂 AudioOutput（R12）；不引 FFmpeg")
             }
             return VGVideoProbeResult(container: .mkv, codec: "VP9 (WebM/MKV)", route: .transcodeRequired, nativePlayable: false,
                                       note: "WebM/MKV(VP9)：AVPlayer 不解复用 WebM/MKV；本机未探测到 VideoToolbox VP9 硬解 -> 外部转 MP4(H.264)；不引 FFmpeg")
@@ -259,7 +263,7 @@ enum VGVideoSupport {
         if containsASCII(b, "V_AV1") {
             if hardwareAV1 {
                 return VGVideoProbeResult(container: .mkv, codec: "AV1 (WebM/MKV)", route: .coreSoftwareFrames, nativePlayable: false,
-                                          note: "WebM/MKV(AV1)：AVPlayer 不解复用 WebM/MKV；R11 走 core webm_demux 解复用 + VideoToolbox VTDecompressionSession AV1 硬解 -> CVPixelBuffer 帧注入（pushPixelBuffer）；音轨未接（静音）；不引 FFmpeg")
+                                          note: "WebM/MKV(AV1)：AVPlayer 不解复用 WebM/MKV；R11/R12 走 core webm_demux 解复用（流式按需读）+ VideoToolbox VTDecompressionSession AV1 硬解 -> CVPixelBuffer 帧注入（pushPixelBuffer）；A_OPUS 音轨经 core libopus 解码后按播放墙钟喂 AudioOutput（R12）；不引 FFmpeg")
             }
             return VGVideoProbeResult(container: .mkv, codec: "AV1 (WebM/MKV)", route: .transcodeRequired, nativePlayable: false,
                                       note: "WebM/MKV(AV1)：AVPlayer 不解复用 WebM/MKV；本机未探测到 VideoToolbox AV1 硬解（仅新机型）-> 外部转 MP4(H.264)；不引 FFmpeg")

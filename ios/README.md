@@ -145,3 +145,17 @@ py -3 tools/ios_preflight.py --selftest         # 14 项离线正/负 fixture（
 ```
 
 复核（证据 `G:/VGEmuTmp/r11/R11-24/`）：`--selftest` **14/14 PASS**；`r10_replay.log` 用 `git show <commit>^/<commit>` 把 R10 的历史错误版本（`accff24^`、`646fd1f^`、`ebdeab6^`、`b27964d^`、无 AudioToolbox 的 `project.yml`）喂给预检，全部 `rc=1` 并命中对应规则；R10 IPA 实编成功的最终写法（a64_jit.c / compat_runtime.c / MetadataSources.swift / project.yml）作为正样例全部 PASS。当前工作树扫描 **PASS=8 FAIL=0 WARN=0 → VERDICT=PASS**（R11-05 改为 `dlsym` 后 `swift_silgen_pthread_jit` 也已是 PASS；只有把旧版 `@_silgen_name` 写法放回去才会 WARN）。发布流程（GHA → 排队自动回退 Codemagic → `tools/release_ipa.py` 审计归档）见仓库根 `RELEASE.md`。
+
+## R12-04 / R12-05 预检 3 条新规则（tools/ios_preflight.py v1.1.0）与版本号
+
+R11 首次用 `c58a87d` 修掉的 3 个 Swift 编译错（Codemagic `cm_r11_buildstep.log`）已固化为 C09–C11（总 11 项检查，`--selftest` **27 项**）：
+
+| 检查 | 拦截的 R11 编译坑 | 正确写法 |
+|---|---|---|
+| `swift_objc_with_error_selector` | ObjC 头 `- (ret)xxxWithError:(Out *)out`（Out 非 `NSError`）导入为 Swift `xxxWithError(_:)`；写 `xxx(withError: &err)` → `has no member 'xxx'`（`GameScreen.swift` `decodeNextFrame(withError:)`） | `sv.decodeNextFrameWithError(&errOut)`（`CoreBridge.h` `-decodeNextFrameWithError:`）；`initWithPath:error:`（NSError**）是 `throws`，不受此规则影响 |
+| `swift_urlrequest_setvalue` | `URLRequest` 没有 `setValue(_:forKey:)`（`SaveSyncBackends.swift` `request.setValue(value, forKey: key)` → `incorrect argument label in call`） | `request.setValue(value, forHTTPHeaderField: key)`；`addValue(_:forHTTPHeaderField:)` 同理 |
+| `vt_ios17_availability` | `kVTVideoDecoderSpecification_*` 仅 iOS 17.0+（`WebMVideoPlayer.swift` 字典字面量直接引用 → `only available in iOS 17.0 or newer`） | `if #available(iOS 17.0, *) { decoderSpec[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder] = true }`（低版本用默认解码器选择） |
+
+当前工作树扫描 **PASS=11 FAIL=0 WARN=0 → VERDICT=PASS**，证据 `G:/VGEmuTmp/r12/R12-04/`（`selftest_ios_preflight.log` 27/27、`ios_preflight.{json,txt}`）。
+
+版本号（R12-05）：`ios/project.yml` `CFBundleShortVersionString = 0.2.0`、`CFBundleVersion = 2`（R7–R11 为 `0.1.0` / build `1`；下文「第七轮 IPA 内实测 `0.1.0` / `1`」为历史记录）。下一个出包的 IPA Info.plist 应为 `0.2.0(2)`。`info.properties` 中 R12-19 的 `NSLocalNetworkUsageDescription` / `NSBonjourServices: [_moonreel._sync._tcp]`（SaveSync LAN）保留不变。符号期望表（`latest = r11`，53 项）与发布流程见 `RELEASE.md`。

@@ -191,6 +191,31 @@ int main(void) {
       uint32_t sob = 0; call("gdi32.dll", "SelectObject", 2, (uint32_t[]){ memdc, brush }, &sob);
       DBG("  [gdi] r=%u gw=%u gh=%u gb=%08x pen=%08x brush=%08x sob=%08x\n", r, gw, gh, gb, pen, brush, sob);
       CHECK(r == 24 && gw == 4 && gh == 4 && (gb >> 16) == 32 && pen != 0 && brush != 0 && (sob & 0xFFFFFF00u) == 0x8F000000u, "gdi32: GetObjectA(BITMAP) 4x4x32 + CreatePen/CreateSolidBrush/SelectObject"); }
+    { /* R12: TextOutA rasterises real glyphs through the C SoftGlyphRaster onto the C3 soft surface (pixel assertions) */
+      uint32_t dc4 = 0; call("gdi32.dll", "CreateCompatibleDC", 1, &hdc, &dc4);
+      uint32_t bmi4 = wmalloc(&g_env, 40); { uint8_t b[40]; memset(b, 0, sizeof(b)); w32(b, 0, 40); w32(b, 4, 48); w32(b, 8, (uint32_t)-24); w16(b, 12, 1); w16(b, 14, 32); x86mem_write(g_mem, bmi4, b, 40); }
+      uint32_t bo4 = wmalloc(&g_env, 4), hb4 = 0; call("gdi32.dll", "CreateDIBSection", 6, (uint32_t[]){ dc4, bmi4, 0, bo4, 0, 0 }, &hb4); uint32_t osel = 0; call("gdi32.dll", "SelectObject", 2, (uint32_t[]){ dc4, hb4 }, &osel);
+      uint32_t blk = 0; call("gdi32.dll", "PatBlt", 6, (uint32_t[]){ dc4, 0, 0, 48, 24, 0x00000042u }, &blk);
+      uint32_t lf = wmalloc(&g_env, 64); { uint8_t b[64]; memset(b, 0, sizeof(b)); w32(b, 0, (uint32_t)-16); x86mem_write(g_mem, lf, b, 64); } /* LOGFONT.lfHeight = -16 */
+      uint32_t font = 0; call("gdi32.dll", "CreateFontIndirectA", 1, &lf, &font); uint32_t fsel = 0; call("gdi32.dll", "SelectObject", 2, (uint32_t[]){ dc4, font }, &fsel);
+      uint32_t oldc = 0, oldb = 0, oldm = 0; call("gdi32.dll", "SetTextColor", 2, (uint32_t[]){ dc4, 0x00FFFFFFu }, &oldc); call("gdi32.dll", "SetBkColor", 2, (uint32_t[]){ dc4, 0 }, &oldb); call("gdi32.dll", "SetBkMode", 2, (uint32_t[]){ dc4, 1 }, &oldm);
+      uint32_t to1 = 0; call("gdi32.dll", "TextOutA", 5, (uint32_t[]){ dc4, 2, 2, g_str("A"), 1 }, &to1);
+      uint32_t pa = 0, ph = 0, pr = 0; call("gdi32.dll", "GetPixel", 3, (uint32_t[]){ dc4, 4, 2 }, &pa); call("gdi32.dll", "GetPixel", 3, (uint32_t[]){ dc4, 2, 2 }, &ph); call("gdi32.dll", "GetPixel", 3, (uint32_t[]){ dc4, 2, 8 }, &pr);
+      DBG("  [text] to=%u pa=%06x ph=%06x pr=%06x font=%08x fsel=%08x\n", to1, pa, ph, pr, font, fsel);
+      CHECK(to1 == 1 && font != 0 && fsel == font && pa == 0xFFFFFFu && ph == 0x000000u && pr == 0xFFFFFFu,
+            "R12 TextOutA: 'A' size 16 white on black -> covered pixel (4,2)=0xFFFFFF, hole (2,2)=0, full row (2,8)=0xFFFFFF (SoftGlyphRaster -> C3 surface)");
+      uint32_t ext = wmalloc(&g_env, 8), ge = 0; call("gdi32.dll", "GetTextExtentPoint32A", 4, (uint32_t[]){ dc4, g_str("AB"), 2, ext }, &ge); int32_t exts[2] = {0,0}; g_read(ext, exts, 8);
+      CHECK(ge == 1 && exts[0] == 24 && exts[1] == 16, "R12 TextOutA: GetTextExtentPoint32A(\"AB\") with -16 font -> 24x16 px (5x7 glyph 10x14 + 2 px advance)");
+      uint32_t oc2 = 0; call("gdi32.dll", "SetTextColor", 2, (uint32_t[]){ dc4, 0x000000FFu }, &oc2); /* COLORREF BBGGRR = pure red */
+      uint32_t to2 = 0; call("gdi32.dll", "TextOutA", 5, (uint32_t[]){ dc4, 20, 2, g_str("."), 1 }, &to2);
+      uint32_t pt1 = 0, pt2 = 0, pt3 = 0; call("gdi32.dll", "GetPixel", 3, (uint32_t[]){ dc4, 22, 12 }, &pt1); call("gdi32.dll", "GetPixel", 3, (uint32_t[]){ dc4, 25, 15 }, &pt2); call("gdi32.dll", "GetPixel", 3, (uint32_t[]){ dc4, 26, 15 }, &pt3);
+      CHECK(to2 == 1 && pt1 == 0xFF0000u && pt2 == 0xFF0000u && pt3 == 0x000000u,
+            "R12 TextOutA: '.' red (COLORREF 0x0000FF -> ARGB 0xFFFF0000) at (20,2) -> dot pixels (22,12),(25,15)=0xFF0000, advance gap (26,15)=0");
+      uint32_t t3 = 0; call("gdi32.dll", "TextOutA", 5, (uint32_t[]){ dc4, 40, 2, g_str("B"), 0 }, &t3); /* cbString == 0 -> NUL-terminated */
+      uint32_t pb = 0; call("gdi32.dll", "GetPixel", 3, (uint32_t[]){ dc4, 42, 2 }, &pb);
+      CHECK(t3 == 1 && pb == 0xFF0000u, "R12 TextOutA: cbString=0 reads NUL-terminated string; 'B' drawn red at (40,2) -> (42,2)=0xFF0000");
+      call("gdi32.dll", "SelectObject", 2, (uint32_t[]){ dc4, osel }, &osel); call("gdi32.dll", "DeleteObject", 1, &hb4, &blk); call("gdi32.dll", "DeleteDC", 1, &dc4, &blk);
+    }
 
     /* ---------- 4. user32 + C4 DirectInput ---------- */
     { VgDiState *di = vg_di_shared(); vg_di_init(di);

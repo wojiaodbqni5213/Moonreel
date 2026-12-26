@@ -94,6 +94,8 @@ typedef struct VgGfxExecutor {
     int has_surface, has_scissor;
     uint32_t scissor_x, scissor_y, scissor_w, scissor_h;
     VgGfxExecStats stats;
+    /* R12: snapshot of the last PRESENTed frame (BGRA) - this is the buffer a CAMetalLayer texture.replace upload reads */
+    uint32_t *last_frame; uint32_t last_frame_w, last_frame_h, last_frame_hash, last_frame_seq;
 } VgGfxExecutor;
 void vg_gfx_exec_init(VgGfxExecutor *ex);
 void vg_gfx_exec_free(VgGfxExecutor *ex);
@@ -103,6 +105,48 @@ int  vg_gfx_exec_stage_texture(VgGfxExecutor *ex, uint32_t tex_id, const uint32_
 int  vg_gfx_exec_run(VgGfxExecutor *ex, const VgGfxPlan *plan);
 /* One-line ASCII state summary (stats, hashes) for diagnostics/logs. */
 int  vg_gfx_exec_describe(const VgGfxExecutor *ex, char *out, size_t cap);
+
+/* ---------------- R12: present -> Metal texture upload hook ---------------- */
+/* Upload callback invoked for every PRESENT command that produced a frame: bg, w*h BGRA words (0xAARRGGBB),
+ * hash = FNV-1a over the frame. On iOS the Swift hook (VGCompatMetalFrameUploader) copies this into an
+ * MTLTexture (bgra8Unorm) / CAMetalLayer drawable; on Windows tests use it to assert the uploaded bytes. */
+typedef void (*VgGfxMetalUploadFn)(void *user, const uint32_t *bg, uint32_t w, uint32_t h, uint32_t hash);
+typedef struct VgGfxPresentSink {
+    VgGfxMetalUploadFn upload; void *user;
+    uint32_t uploads;            /* PRESENT frames delivered to the upload hook */
+    uint64_t upload_bytes;       /* total bg bytes handed to the hook */
+    uint32_t frames_seen;        /* PRESENT commands observed (with or without hook) */
+    uint32_t last_w, last_h, last_hash, last_seq;
+} VgGfxPresentSink;
+void vg_gfx_sink_init(VgGfxPresentSink *s, VgGfxMetalUploadFn fn, void *user);
+/* vg_gfx_exec_run + present sink: on PRESENT the frame hash is recorded (fingerprint, unchanged) AND, when a sink
+ * with an upload hook is attached, the presented BGRA frame is handed to the hook (Metal texture upload path). */
+int  vg_gfx_exec_run_sink(VgGfxExecutor *ex, const VgGfxPlan *plan, VgGfxPresentSink *sink);
+/* Copy of the most recently presented BGRA frame (capacity max_px pixels). Returns pixels copied (0 if none). */
+uint32_t vg_gfx_exec_last_frame(const VgGfxExecutor *ex, uint32_t *dst, uint32_t max_px);
+/* R12 host-hook self-test driver (used by the Swift VGCompatMetalFrameUploader): runs a small 2D plan
+ * (8x8 surface: clear, fill, 2x2->4x4 stretch-blit, PRESENT) through an internal executor and upload sink with
+ * the supplied upload hook, then reports the presented frame + upload accounting so the host can compare its
+ * uploaded texture read-back against the exact pixels (out_px, up to out_cap BGRA words). Returns commands run. */
+int  vg_gfx_metal_sink_selftest(VgGfxMetalUploadFn fn, void *user, uint32_t *out_px, uint32_t out_cap,
+                                uint32_t *out_w, uint32_t *out_h, uint32_t *out_hash, uint32_t *out_uploads, uint64_t *out_bytes);
+
+/* ---------------- R12: SoftGlyphRaster-compatible C glyph raster + text on C3 surfaces ---------------- */
+/* Mirrors core's vgemu::SoftGlyphRaster contract (codepoint, size -> coverage alpha bitmap) for the C99 compat
+ * runtime: built-in 5x7 ASCII bitmap font (lowercase maps to uppercase) scaled by nearest-neighbour to `size`. */
+#define VG_SOFTGLYPH_MAX 32
+typedef struct VgSoftGlyph { int width, height; uint8_t alpha[VG_SOFTGLYPH_MAX * VG_SOFTGLYPH_MAX]; } VgSoftGlyph;
+typedef int (*VgSoftGlyphRasterFn)(uint32_t codepoint, int size, VgSoftGlyph *out);
+/* C SoftGlyphRaster implementation: fills `out` (coverage 0/255); returns 1 when a glyph was produced. */
+int  vg_gfx_softglyph_raster(uint32_t codepoint, int size, VgSoftGlyph *out);
+/* Alpha-blend one coverage glyph onto an RGBA8888 surface at (x,y) with colour argb (0xAARRGGBB); returns
+ * the number of covered pixels written. */
+int  vg_gfx_draw_softglyph(VgGfxSurface *s, const VgSoftGlyph *g, int x, int y, uint32_t argb);
+/* Draw ANSI/Latin-1 text through a SoftGlyphRasterFn at (x,y). n>0: exactly n bytes; n<=0: up to NUL.
+ * Returns the horizontal advance in pixels (negative on bad args). */
+int  vg_gfx_draw_text_raster(VgGfxSurface *s, const char *text, int n, int x, int y, int size, uint32_t argb, VgSoftGlyphRasterFn raster);
+/* Text width in pixels for the same arguments (no drawing). */
+int  vg_gfx_text_measure(const char *text, int n, int size, VgSoftGlyphRasterFn raster);
 #ifdef __cplusplus
 }
 #endif

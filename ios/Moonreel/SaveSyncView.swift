@@ -1,7 +1,9 @@
 // Moonreel iOS — 存档同步界面（端到端加密）：传输方式选择 / 配置校验 / 测试连接 / 口令 / 加密自检 / 上传备份 / 拉取并导入
-// R11-17：WebDAV 与 S3 兼容存储为真实网络传输（只在用户点按按钮时发起请求，且只传 .mrsync 密文）；局域网友好标注为未实现。
+// R11-17：WebDAV 与 S3 兼容存储为真实网络传输（只在用户点按按钮时发起请求，且只传 .mrsync 密文）。
+// R12-19：局域网直连为真实点对点传输（Bonjour/UDP 发现对端 + TCP 分块；可把本机手动开启为局域网主机）；所有网络动作只在用户点按时发生。
 // 镜像文件夹只写 Moonreel 自己的 Documents/SyncMirror 与钥匙串。
 import SwiftUI
+import UIKit
 
 struct SaveSyncView: View {
     let fixedGame: VGToolGame?
@@ -22,6 +24,11 @@ struct SaveSyncView: View {
     @State private var configErrors: [String] = []
     @State private var selfTestItems: [VGSyncSelfTestItem] = []
     @State private var selfTestRan = false
+    @State private var lanPeers: [VGSyncLANPeer] = []
+    @State private var lanDiscovering = false
+    @State private var lanPeersSearched = false
+    @State private var lanHostRunning = false
+    @State private var lanHostBusy = false
 
     init(game: VGToolGame?) {
         self.fixedGame = game
@@ -58,6 +65,14 @@ struct SaveSyncView: View {
         .navigationTitle("跨设备同步")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { load() }
+        .onDisappear {
+            // 离开本页即停止局域网主机监听（不后台常驻、不偷偷联网）
+            if VGSyncLANHost.shared.running {
+                VGSyncLANHost.shared.stop()
+                VGLog.write("save.sync.lan.ui host=off reason=leave")
+            }
+            lanHostRunning = false
+        }
     }
 
     // MARK: - 分区
@@ -215,10 +230,76 @@ struct SaveSyncView: View {
                     .autocorrectionDisabled()
                     .accessibilityLabel("Secret Access Key")
             case .lan:
-                Text("局域网直连本轮未实现（Bonjour 发现 + 点对点收发密文仍为阶段 2 计划）。这里只保存配置，不会发起监听、连接或任何网络请求；同网无云可先把传输方式设为「镜像文件夹」。")
+                Text("同一 Wi-Fi 下直连另一台 Moonreel：发现对端（Bonjour「_moonreel._sync._tcp」为主、UDP 47823 广播公告为回退）→ 用两端相同的同步口令做会话确认（口令不传输、不写日志）→ TCP 47822 分块收发 .mrsync 密文（256 KiB/块，单文件上限 64 MB）。对端只拿到密文。所有网络动作只在你点按下方按钮时发生。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                TextField("局域网对端（留空=自动发现；或 主机:端口 / bonjour:设备名）", text: $config.endpoint)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .accessibilityLabel("局域网对端地址")
+                HStack(spacing: 8) {
+                    Button {
+                        findLANPeers()
+                    } label: {
+                        Label(lanDiscovering ? "正在寻找局域网对端…" : "寻找局域网对端", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.footnote.weight(.semibold))
+                            .frame(minHeight: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(busyText != nil || lanDiscovering || lanHostBusy)
+                    .accessibilityLabel("寻找局域网对端")
+
+                    Button {
+                        toggleLANHost()
+                    } label: {
+                        Label(lanHostBusy ? "请稍候…" : (lanHostRunning ? "关闭局域网主机" : "开启本机为局域网主机"), systemImage: lanHostRunning ? "stop.circle" : "antenna.radiowaves.left.and.right")
+                            .font(.footnote.weight(.semibold))
+                            .frame(minHeight: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(busyText != nil || lanHostBusy)
+                    .accessibilityLabel(Text(lanHostRunning ? "关闭局域网主机" : "开启本机为局域网主机"))
+                }
+                if lanHostRunning {
+                    Text("本机正作为局域网主机（TCP 47822，Bonjour「_moonreel._sync._tcp」）：同一 Wi-Fi 下的对端输入同一同步口令后即可发现并连接本机。对端上传的 .mrsync 密文保存在本机 Documents/SyncMirror/LANShare/；点「关闭局域网主机」或离开本页立即停止监听。")
+                        .font(.caption)
+                        .foregroundStyle(VGToolPalette.accentDeep)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(Array(lanPeers.enumerated()), id: \.offset) { pair in
+                    Button {
+                        config.endpoint = pair.element.endpointText
+                        probeText = nil
+                        errorText = nil
+                        notice = "已选中局域网对端「" + pair.element.name + "」（" + pair.element.via + " · " + pair.element.host + ":" + String(pair.element.port) + "）；点「保存同步设置」后即可「测试连接」或刷新远程列表。"
+                    } label: {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pair.element.name)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(VGToolPalette.ink)
+                                    .lineLimit(1)
+                                Text(pair.element.via + " · " + pair.element.host + ":" + String(pair.element.port))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: config.endpoint == pair.element.endpointText ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(VGToolPalette.accent)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("选择局域网对端 " + pair.element.name)
+                }
+                if lanPeersSearched && lanPeers.isEmpty && !lanDiscovering {
+                    Text("没有发现局域网对端：请确认对端已开启「局域网主机」、两台设备在同一 Wi-Fi；仍找不到时可在「局域网对端」里直接填对端的「主机:端口」。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Button {
@@ -232,29 +313,27 @@ struct SaveSyncView: View {
             .disabled(busyText != nil)
             .accessibilityLabel("保存同步设置")
 
-            if config.kind != .lan {
-                Button {
-                    probeConnection()
-                } label: {
-                    Label("测试连接", systemImage: "network")
-                        .font(.footnote.weight(.semibold))
-                        .frame(minHeight: 40)
-                }
-                .buttonStyle(.bordered)
-                .disabled(busyText != nil)
-                .accessibilityLabel("测试连接")
+            Button {
+                probeConnection()
+            } label: {
+                Label("测试连接", systemImage: "network")
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 40)
+            }
+            .buttonStyle(.bordered)
+            .disabled(busyText != nil)
+            .accessibilityLabel("测试连接")
 
-                if let text = probeText {
-                    Text(text)
-                        .font(.caption)
-                        .foregroundStyle(VGToolPalette.accentDeep)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            if let text = probeText {
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(VGToolPalette.accentDeep)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } header: {
             Text("传输方式与地址")
         } footer: {
-            Text("镜像文件夹只写本机 Documents/SyncMirror；WebDAV 与 S3 兼容存储是真实网络传输，只在你点「测试连接 / 刷新远程列表 / 加密上传 / 下载并导入」时用 HTTPS 连接你填写的服务，且只收发 .mrsync 密文。只支持 https 地址；用户名/Access Key ID 不是机密，密钥只存钥匙串。局域网直连本轮未实现，界面会如实提示。")
+            Text("镜像文件夹只写本机 Documents/SyncMirror；WebDAV 与 S3 兼容存储是真实 HTTPS 传输；局域网直连是真实点对点传输（Bonjour/UDP 发现 + TCP 47822 分块，两端用同一同步口令做会话确认，只收发 .mrsync 密文）。网络动作只在你点「测试连接 / 刷新远程列表 / 加密上传 / 下载并导入 / 寻找局域网对端 / 开启局域网主机」时发生。WebDAV/S3 只支持 https 地址；用户名/Access Key ID 不是机密，密钥只存钥匙串；同步口令不传输、不写日志。")
         }
     }
 
@@ -315,7 +394,7 @@ struct SaveSyncView: View {
         } header: {
             Text("加密自检")
         } footer: {
-            Text("包含 PBKDF2-HMAC-SHA256 标准测试向量、Python 参考实现生成的跨语言固定信封、AES-256-GCM 往返，以及错口令、篡改密文、篡改信封头必须被拒绝的检查。")
+            Text("包含 PBKDF2-HMAC-SHA256 标准测试向量、Python 参考实现生成的跨语言固定信封、AES-256-GCM 往返，以及错口令、篡改密文、篡改信封头必须被拒绝的检查；R12-19 起追加局域网直连纯逻辑用例（帧编解码固定帧、256 KiB 分块/重组、分块异常拒绝、会话确认跨实现固定向量、错口令/换挑战/域分离、发现公告与对端地址解析），不打开任何套接字。")
         }
     }
 
@@ -432,13 +511,13 @@ struct SaveSyncView: View {
         switch config.kind {
         case .localFolder: return "镜像目录里还没有 .mrsync 文件。"
         case .webdav, .s3: return "远程目录里还没有 .mrsync 文件（或尚未刷新 / 配置校验未通过）。"
-        case .lan: return "局域网直连本轮未实现，没有远程列表。"
+        case .lan: return "还没有连上局域网对端，或对端目录里还没有 .mrsync 文件（先点「寻找局域网对端」或填对端地址，输入同步口令后再点「刷新远程列表」）。"
         }
     }
 
     private var honestySection: some View {
         Section {
-            Text("已完成：本地多存档集、命名备份、固定备份与自动清理、导出/导入 zip、加密信封（.mrsync）、本机镜像文件夹传输，以及 WebDAV（PROPFIND/PUT/GET/DELETE+MKCOL）与 S3 兼容存储（AWS SigV4：ListObjectsV2/PUT/GET/DELETE）的真实 HTTPS 传输。\n未实现：局域网直连（Bonjour 发现 + 点对点收发密文，仍是阶段 2 计划；界面会如实提示，不发起请求）。\n未在真机编译验证：本机无 swiftc，协议实现用 Python 参考实现与 AWS 官方测试向量交叉核对。")
+            Text("已完成：本地多存档集、命名备份、固定备份与自动清理、导出/导入 zip、加密信封（.mrsync）、本机镜像文件夹传输、WebDAV（PROPFIND/PUT/GET/DELETE+MKCOL）、S3 兼容存储（AWS SigV4：ListObjectsV2/PUT/GET/DELETE），以及局域网直连（Bonjour「_moonreel._sync._tcp」/ UDP 47823 公告发现 + TCP 47822 分块 256 KiB、单文件上限 64 MB、同步口令 PBKDF2 会话确认；可手动开启本机为局域网主机）。\n网络范围：WebDAV/S3 只连你填写的 https 服务；局域网只在你点按按钮或开启主机时监听/连接同一 Wi-Fi 下的对端；对端只拿到 .mrsync 密文。\n未在真机验证：本机无 swiftc，协议实现用 Python 参考实现逐字节镜像测试（lan_ref.py），真机双机连接与编译待 GHA / 真机确认。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -463,8 +542,14 @@ struct SaveSyncView: View {
             passphrase = stored
             rememberPassphrase = true
         }
+        lanHostRunning = VGSyncLANHost.shared.running
         reloadSets()
-        refreshRemote()
+        // 局域网直连不在进入页面时自动发现/连接：只保存状态，等用户点「寻找局域网对端 / 刷新远程列表」
+        if config.kind != .lan {
+            refreshRemote()
+        } else {
+            remoteItems = []
+        }
     }
 
     private func reloadSets() {
@@ -513,7 +598,7 @@ struct SaveSyncView: View {
             VGSyncKeychain.deleteSecret(account: VGSyncKeychain.passphraseAccount)
         }
         if config.kind == .lan {
-            notice = "已保存同步设置：传输方式「局域网直连」。注意：局域网直连本轮未实现，不会发起任何网络请求。"
+            notice = "已保存同步设置：传输方式「局域网直连」，远程路径 " + config.remotePath + "。下一步：输入同步口令后点「寻找局域网对端」或「开启本机为局域网主机」，再「测试连接」。"
         } else {
             notice = "已保存同步设置：传输方式「" + config.kind.title + "」，远程路径 " + config.remotePath + "。"
         }
@@ -522,6 +607,7 @@ struct SaveSyncView: View {
     private func probeConnection() {
         clearStatus()
         let cfg = config
+        let pass = passphrase
         let hasSecret = !secretInput.isEmpty || VGSyncKeychain.hasStoredSecret(for: cfg.kind)
         let problems = VGSyncValidation.configErrors(cfg, hasSecret: hasSecret)
         if !problems.isEmpty {
@@ -530,14 +616,14 @@ struct SaveSyncView: View {
             return
         }
         configErrors = []
-        if !secretInput.isEmpty && !VGSyncKeychain.hasStoredSecret(for: cfg.kind) {
+        if cfg.kind != .lan && !secretInput.isEmpty && !VGSyncKeychain.hasStoredSecret(for: cfg.kind) {
             errorText = "请先点「保存同步设置」把远程密钥写入钥匙串，再测试连接。"
             return
         }
         busyText = "正在测试连接…"
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let msg = try VGSyncEngine.probe(config: cfg)
+                let msg = try VGSyncEngine.probe(config: cfg, password: pass)
                 DispatchQueue.main.async {
                     busyText = nil
                     probeText = msg
@@ -550,6 +636,65 @@ struct SaveSyncView: View {
                     probeText = nil
                     errorText = error.localizedDescription
                     VGLog.write("save.sync.probe kind=\(cfg.kind.rawValue) ok=0")
+                }
+            }
+        }
+    }
+
+    /// 局域网：「寻找局域网对端」= Bonjour 浏览 + UDP 广播公告（后台队列，超时约 3–5 秒）；只在用户点按时执行
+    private func findLANPeers() {
+        clearStatus()
+        lanDiscovering = true
+        lanPeersSearched = false
+        let device = UIDevice.current.name
+        DispatchQueue.global(qos: .userInitiated).async {
+            let peers = VGSyncLANDiscovery.discover(timeout: 3, deviceName: device)
+            DispatchQueue.main.async {
+                lanDiscovering = false
+                lanPeersSearched = true
+                lanPeers = peers
+                if peers.isEmpty {
+                    errorText = "没有发现局域网对端：请确认对端已在本页开启「局域网主机」、两台设备在同一 Wi-Fi；仍找不到时可直接在「局域网对端」里填对端的「主机:端口」。"
+                } else {
+                    notice = "发现 " + String(peers.count) + " 个局域网对端：点选一个填入「局域网对端」。"
+                }
+                VGLog.write("save.sync.lan.ui discover peers=\(peers.count)")
+            }
+        }
+    }
+
+    /// 局域网：开启/关闭本机作为局域网主机（TCP 47822 + Bonjour「_moonreel._sync._tcp」）；口令不传输、不写日志
+    private func toggleLANHost() {
+        clearStatus()
+        if VGSyncLANHost.shared.running {
+            VGSyncLANHost.shared.stop()
+            lanHostRunning = false
+            notice = "已关闭局域网主机：本机不再监听任何端口。"
+            VGLog.write("save.sync.lan.ui host=off")
+            return
+        }
+        guard !passphrase.isEmpty else {
+            errorText = "请先输入同步口令（两端必须相同），再开启局域网主机。"
+            return
+        }
+        let pass = passphrase
+        let device = UIDevice.current.name
+        lanHostBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try VGSyncLANHost.shared.start(passphrase: pass, deviceName: device)
+                DispatchQueue.main.async {
+                    lanHostBusy = false
+                    lanHostRunning = true
+                    notice = "局域网主机已开启：同一 Wi-Fi 下的对端可发现本机（Bonjour「_moonreel._sync._tcp」/ UDP 47823 公告，TCP 47822）。离开本页会自动关闭。"
+                    VGLog.write("save.sync.lan.ui host=on")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    lanHostBusy = false
+                    lanHostRunning = false
+                    errorText = error.localizedDescription
+                    VGLog.write("save.sync.lan.ui host=fail")
                 }
             }
         }
@@ -575,9 +720,15 @@ struct SaveSyncView: View {
             remoteItems = []
             return
         }
+        let pass = passphrase
+        if cfg.kind == .lan && pass.isEmpty {
+            remoteItems = []
+            errorText = "请先输入同步口令（局域网直连用它与对端做会话确认，口令不传输）。"
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let items = try VGSyncEngine.listRemote(config: cfg)
+                let items = try VGSyncEngine.listRemote(config: cfg, password: pass)
                 DispatchQueue.main.async {
                     remoteItems = items
                 }
@@ -598,7 +749,7 @@ struct SaveSyncView: View {
             return
         }
         guard config.kind.isTransportReady else {
-            errorText = "「" + config.kind.title + "」本轮尚未实现，不会发起网络请求；请改用镜像文件夹、WebDAV 或 S3 兼容存储。"
+            errorText = "「" + config.kind.title + "」尚未就绪；请改用镜像文件夹、WebDAV、S3 兼容存储或局域网直连。"
             return
         }
         let cfg = config

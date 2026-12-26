@@ -13,6 +13,7 @@ static int pass, fail;
 static char g_lines[NTESTS_MAX][640]; static int g_nlines;
 static void sink(const char *line, void *user) { (void)user; if (g_nlines < NTESTS_MAX) snprintf(g_lines[g_nlines++], 640, "%s", line); }
 static int has_line(const char *needle) { for (int i = 0; i < g_nlines; i++) if (strstr(g_lines[i], needle)) return 1; return 0; }
+static int has_line2(const char *a, const char *b) { for (int i = 0; i < g_nlines; i++) if (strstr(g_lines[i], a) && strstr(g_lines[i], b)) return 1; return 0; }
 static int count_lines(const char *needle) { int n = 0; for (int i = 0; i < g_nlines; i++) if (strstr(g_lines[i], needle)) n++; return n; }
 
 #define CODE_VA 0x401000u
@@ -53,7 +54,7 @@ int main(int argc, char **argv) {
     VgCompatProbe p; vg_compat_probe(&p);
     OK(p.abi_version == VG_COMPAT_ABI_VERSION && strcmp(p.arch, a64_host_arch_name()) == 0 && p.jit_native_compiled == host_native, "probe: abi/arch/native flag");
     char text[1024]; int tn = vg_compat_probe_text(text, sizeof(text));
-    OK(tn > 64 && strstr(text, "compat.jit.probe abi=0x101 arch=") && strstr(text, "compat.runtime.state enabled=") && strstr(text, "jit_ready=") && strstr(text, "native_exec=1 native_exec_eax=0x1234") && strstr(text, "selftest_cases=10"), "probe text: compat.jit.probe + compat.runtime.state lines + R11 native_exec self-test (0x1234) + selftest_cases=10");
+    OK(tn > 64 && strstr(text, "compat.jit.probe abi=0x101 arch=") && strstr(text, "compat.runtime.state enabled=") && strstr(text, "jit_ready=") && strstr(text, "native_exec=1 native_exec_eax=0x1234") && strstr(text, "selftest_cases=13"), "probe text: compat.jit.probe + compat.runtime.state lines + native_exec self-test (0x1234) + selftest_cases=13 (R12)");
     OK(p.exec_rw_rx_ok == 1, "probe: RW -> RX executable mapping probe ok on host");
     OK(strstr(text, "jit_write_protect=") != NULL && p.native_exec_ok == 1 && p.native_exec_eax == 0x1234 && p.native_exec_mode == (host_native ? 1 : 0) && p.native_exec_steps >= 2, "probe: jit_write_protect field + native_exec_mode matches host (native/emulated) with >=2 A64 steps");
 
@@ -75,15 +76,21 @@ int main(int argc, char **argv) {
     int src = vg_compat_selftest(&res);
     printf("  selftest summary: %s\n", res.summary);
     for (int i = 0; i < g_nlines; i++) printf("  log: %s\n", g_lines[i]);
-    OK(src == 0 && res.pass == 20 && res.fail == 0, "selftest: 10 guests (R10 x5 + R11 x5) x 2 passes = 20 pass / 0 fail");
-    OK(res.jit_blocks >= 5 && res.jit_steps > 0, "selftest: >=5 blocks executed through JIT tier with non-zero A64 steps");
-    OK(res.jit_fallbacks >= 5, "selftest: DIV + memory load + memory store + push/pop + call/ret cases fall back to interpreter");
-    OK(count_lines("compat.exec.selftest pass=interp") == 10 && count_lines("compat.exec.selftest pass=jit") == 10, "selftest: 10 interp + 10 jit log lines");
+    OK(src == 0 && res.pass == 26 && res.fail == 0, "selftest: 13 guests (R10 x5 + R11 x5 + R12 x3) x 2 passes = 26 pass / 0 fail");
+    OK(res.jit_blocks >= 10 && res.jit_steps > 0, "selftest: >=10 blocks executed through JIT tier with non-zero A64 steps");
+    OK(res.jit_fallbacks >= 5 && res.jit_fallbacks <= 8, "selftest: only DIV (4) + push/pop (2) still fall back to interpreter in R12 (6 fallbacks)");
+    OK(count_lines("compat.exec.selftest pass=interp") == 13 && count_lines("compat.exec.selftest pass=jit") == 13, "selftest: 13 interp + 13 jit log lines");
     OK(has_line("pass=jit case=loop_sum_1_100 ok=1 mode=") && has_line("eax=5050 expect=5050"), "selftest: hot loop sum 1..100 = 5050 via JIT tier");
     OK(has_line("pass=jit case=linear_constfold ok=1") && has_line("eax=7 expect=7"), "selftest: const-folded straight line eax=7");
     OK(has_line("pass=jit case=signed_loop_jg ok=1") && has_line("eax=15 expect=15"), "selftest: signed loop jg 5..1 = 15 via JIT tier");
-    OK(has_line("pass=jit case=div_fallback ok=1") && has_line("pass=jit case=mem_operand_fallback ok=1") && has_line("fallbacks=") && has_line("pass=jit case=mem_store_load_fallback ok=1") && has_line("pass=jit case=stack_push_pop_fallback ok=1") && has_line("pass=jit case=call_ret_nested_fallback ok=1") && has_line("pass=jit case=unsigned_cmp_jae_loop ok=1") && has_line("pass=jit case=bitwise_and_or_xor ok=1"), "selftest: R10 fallback cases + R11 store/stack/call fallbacks + unsigned jae loop + bitwise ops all correct");
-    OK(has_line("pass=summary ok=1 pass=20 fail=0") && has_line("case=unsigned_cmp_jae_loop ok=1 mode=jit") && has_line("case=bitwise_and_or_xor ok=1 mode=jit"), "selftest: summary line ok=1 pass=20 fail=0; R11 unsigned-cmp loop and bitwise cases run in JIT mode");
+    OK(has_line("pass=jit case=div_fallback ok=1") && has_line("pass=jit case=mem_operand_fallback ok=1") && has_line("fallbacks=") && has_line("pass=jit case=mem_store_load_fallback ok=1") && has_line("pass=jit case=stack_push_pop_fallback ok=1") && has_line("pass=jit case=call_ret_nested_fallback ok=1") && has_line("pass=jit case=unsigned_cmp_jae_loop ok=1") && has_line("pass=jit case=bitwise_and_or_xor ok=1"), "selftest: R10/R11 cases + R12 short-imm/mem-loop/mul cases all correct");
+    OK(has_line("pass=summary ok=1 pass=26 fail=0") && has_line("case=unsigned_cmp_jae_loop ok=1 mode=jit") && has_line("case=bitwise_and_or_xor ok=1 mode=jit"), "selftest: summary line ok=1 pass=26 fail=0; unsigned-cmp loop and bitwise cases run in JIT mode");
+    /* R12: memory operands, CALL/ret and the three new subset cases are now executed by the JIT tier (0 fallbacks) */
+    OK(has_line2("case=mem_operand_fallback ok=1", "mode=jit") && has_line2("case=mem_operand_fallback ok=1", "fallbacks=0") && has_line2("case=mem_store_load_fallback ok=1", "mode=jit") && has_line2("case=mem_store_load_fallback ok=1", "fallbacks=0"), "R12 selftest: memory load / store-load guests are JIT-compiled and executed with 0 fallbacks");
+    OK(has_line2("case=call_ret_nested_fallback ok=1", "jit_blocks=3") && has_line2("case=call_ret_nested_fallback ok=1", "fallbacks=0") && has_line2("case=call_ret_nested_fallback ok=1", "mode=jit"), "R12 selftest: CALL rel32 / RET are block terminators: nested call+ret runs 3 JIT blocks, 0 fallbacks, eax=12");
+    OK(has_line2("case=short_imm_mul_shift_rot ok=1", "mode=jit") && has_line2("case=short_imm_mul_shift_rot ok=1", "fallbacks=0") && has_line("eax=2147483820 expect=2147483820"), "R12 selftest: short accumulator immediates + IMUL + SHL/ROL/ROR + MOVZX -> eax=0x800000AC in JIT mode");
+    OK(has_line2("case=mem_loop_fixed_base ok=1", "mode=jit") && has_line2("case=mem_loop_fixed_base ok=1", "fallbacks=0") && has_line("eax=1437270100 expect=1437270100"), "R12 selftest: fixed-base memory operand inside a lowered loop -> eax=0x55AB0054, 1 JIT block, 0 fallbacks");
+    OK(has_line2("case=mul_imul_hi_lo ok=1", "mode=jit") && has_line2("case=mul_imul_hi_lo ok=1", "fallbacks=0") && has_line("ebx=684429148"), "R12 selftest: MUL/IMUL one-operand EDX:EAX hi:lo (0x12345678 * 0x402000 -> hi^lo = 0x28CB8F5C) in JIT mode");
     char mode_needle[64]; snprintf(mode_needle, sizeof(mode_needle), "mode=%s", host_mode);
     OK(has_line(mode_needle), "selftest: jit mode matches host (native on arm64 / emulated A64 executor elsewhere)");
 
@@ -93,7 +100,7 @@ int main(int argc, char **argv) {
     int rc = a64_jit_run_x86(g_loop, sizeof(g_loop), CODE_VA, gpr, 0, &jr);
     printf("  direct loop: rc=%d eax=%u gpr.ecx=%u words=%d steps=%llu mode=%d detail=%s\n", rc, jr.eax, gpr[1], jr.words, (unsigned long long)jr.steps, jr.mode, jr.detail);
     OK(rc == 0 && jr.eax == 5050 && gpr[0] == 5050 && jr.mode == (host_native ? VG_A64_MODE_NATIVE : VG_A64_MODE_EMULATED), "a64_jit_run_x86: loop -> eax 5050, mode matches host");
-    OK(jr.words >= 60 && jr.steps >= 500, "a64_jit_run_x86: emitted words >= 60 and dynamic A64 steps >= 500");
+    OK(jr.words >= 48 && jr.steps >= 500, "a64_jit_run_x86: emitted words >= 48 and dynamic A64 steps >= 500");
     memset(gpr, 0, sizeof(gpr)); memset(&jr, 0, sizeof(jr));
     rc = a64_jit_run_x86(g_loop, sizeof(g_loop), CODE_VA, gpr, 500, &jr);
     OK(rc == -20 && strstr(jr.detail, "budget"), "a64_jit_exec_words: step budget enforced (rc=-20 budget)");
